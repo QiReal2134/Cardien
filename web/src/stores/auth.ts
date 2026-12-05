@@ -1,0 +1,212 @@
+import { defineStore } from 'pinia';
+import { ref, computed } from 'vue';
+import {
+  canAdminCap,
+  hasPerm,
+  parsePerm,
+  type AdminCapKey,
+  type PermFlag,
+} from '@shared/permissions';
+import { api, registerSessionExpiredHandler, type SessionUser } from '@web/api/client';
+import { usePrefsStore } from './prefs';
+
+export type AuthModalTab = 'login' | 'register';
+
+export const useAuthStore = defineStore('auth', () => {
+  const user = ref<SessionUser | null>(null);
+  const permissionsRaw = ref<string>('0');
+  const initialized = ref(false);
+  const loading = ref(false);
+
+  /**
+   * Distinguished from explicitLogout() (fixes CODE-REVIEW P1-6):
+   * When a background API returns 401, we set `sessionExpired = true` and open
+   * the re-login modal WITHOUT wiping active compose drafts.
+   */
+  const sessionExpired = ref(false);
+  const sessionExpiredNotice = ref('');
+  const lastKnownUid = ref<string | null>(null);
+
+  const authModalOpen = ref(false);
+  const authModalTab = ref<AuthModalTab>('login');
+
+  const isLoggedIn = computed(() => Boolean(user.value && !sessionExpired.value));
+  const currentUid = computed<string | null>(() => user.value?.id ?? null);
+  const permMask = computed<bigint>(() => parsePerm(user.value?.permissions ?? permissionsRaw.value));
+
+  function can(flag: PermFlag): boolean {
+    if (!user.value || sessionExpired.value) return false;
+    return hasPerm(permMask.value, flag);
+  }
+
+  /**
+   * Unified admin capability gate backed directly by `@shared/permissions` (fixes P1-8).
+   */
+  function canAdmin(cap: AdminCapKey): boolean {
+    if (!user.value || sessionExpired.value) return false;
+    return canAdminCap(permMask.value, cap);
+  }
+
+  function applySessionUser(nextUser: SessionUser | null, nextPerms?: string): void {
+    const prefs = usePrefsStore();
+    if (nextUser) {
+      const prevUid = lastKnownUid.value;
+      if (prevUid && prevUid !== nextUser.id) {
+        // Switching accounts on a shared machine: clear previous user's foreign drafts
+        prefs.purgeOtherDrafts(nextUser.id);
+      }
+      user.value = nextUser;
+      permissionsRaw.value = nextPerms ?? nextUser.permissions ?? '0';
+      lastKnownUid.value = nextUser.id;
+      sessionExpired.value = false;
+      sessionExpiredNotice.value = '';
+    } else {
+      user.value = null;
+      permissionsRaw.value = '0';
+    }
+    initialized.value = true;
+  }
+
+  /**
+   * Called on unexpected HTTP 401 from API client.
+   * NEVER clears compose drafts (P1-6). Preserves editor state and prompts re-login.
+   */
+  function markSessionExpired(notice?: string): void {
+    if (!user.value && !lastKnownUid.value) {
+      openAuthModal('login', notice || '请先登录校园账号');
+      return;
+    }
+    sessionExpired.value = true;
+    sessionExpiredNotice.value =
+      notice || '登录会话已过期，重新登录后即可继续操作（正在编辑的草稿已安全保留）';
+    authModalTab.value = 'login';
+    authModalOpen.value = true;
+  }
+
+  function openAuthModal(tab: AuthModalTab = 'login', notice = ''): void {
+    authModalTab.value = tab;
+    if (notice) sessionExpiredNotice.value = notice;
+    authModalOpen.value = true;
+  }
+
+  function closeAuthModal(): void {
+    authModalOpen.value = false;
+  }
+
+  async function fetchSession(): Promise<SessionUser | null> {
+    loading.value = true;
+    try {
+      const res = await api.getSession();
+      applySessionUser(res.user ?? null, res.permissions);
+      return user.value;
+    } catch {
+      initialized.value = true;
+      return null;
+    } finally {
+      loading.value = false;
+    }
+  }
+
+  async function login(account: string, password: string, remember = true): Promise<SessionUser> {
+    loading.value = true;
+    try {
+      const res = await api.login({ account: account.trim(), password, remember });
+      applySessionUser(res.user, res.permissions);
+      authModalOpen.value = false;
+      return res.user;
+    } finally {
+      loading.value = false;
+    }
+  }
+
+  async function register(payload: {
+    name: string;
+    studentId: string;
+    password: string;
+    inviteCode?: string;
+  }): Promise<SessionUser> {
+    loading.value = true;
+    try {
+      const res = await api.register({
+        name: payload.name.trim(),
+        studentId: payload.studentId.trim(),
+        password: payload.password,
+        inviteCode: payload.inviteCode?.trim() || undefined,
+      });
+      applySessionUser(res.user, res.permissions);
+      authModalOpen.value = false;
+      return res.user;
+    } finally {
+      loading.value = false;
+    }
+  }
+
+  /**
+   * Explicit user-initiated logout: revokes server session AND clears persisted compose drafts
+   * so the next user on a shared campus computer cannot read them (P1-6 + P1-7).
+   */
+  async function explicitLogout(): Promise<void> {
+    const prevUid = user.value?.id ?? lastKnownUid.value;
+    const prefs = usePrefsStore();
+    try {
+      await api.logout();
+    } catch {
+      // Clear local auth state even if network fails
+    } finally {
+      prefs.clearComposeDraft(prevUid);
+      prefs.purgeOtherDrafts(null);
+      user.value = null;
+      permissionsRaw.value = '0';
+      lastKnownUid.value = null;
+      sessionExpired.value = false;
+      sessionExpiredNotice.value = '';
+    }
+  }
+
+  function updateLocalExpLevel(patch: {
+    exp?: number;
+    level?: number;
+    checkinStreak?: number;
+    totalCheckins?: number;
+  }): void {
+    if (!user.value) return;
+    user.value = {
+      ...user.value,
+      ...(patch.exp !== undefined ? { exp: patch.exp } : {}),
+      ...(patch.level !== undefined ? { level: patch.level } : {}),
+      ...(patch.checkinStreak !== undefined ? { checkinStreak: patch.checkinStreak } : {}),
+      ...(patch.totalCheckins !== undefined ? { totalCheckins: patch.totalCheckins } : {}),
+    };
+  }
+
+  // Bind API 401 callback once
+  registerSessionExpiredHandler(({ message }) => {
+    markSessionExpired(message);
+  });
+
+  return {
+    user,
+    permissionsRaw,
+    initialized,
+    loading,
+    sessionExpired,
+    sessionExpiredNotice,
+    lastKnownUid,
+    authModalOpen,
+    authModalTab,
+    isLoggedIn,
+    currentUid,
+    permMask,
+    can,
+    canAdmin,
+    applySessionUser,
+    markSessionExpired,
+    openAuthModal,
+    closeAuthModal,
+    fetchSession,
+    login,
+    register,
+    explicitLogout,
+    updateLocalExpLevel,
+  };
+});

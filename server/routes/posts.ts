@@ -1,0 +1,1756 @@
+/* ==========================================================================
+   Post Routes · 帖子、评论、置顶、点赞、收藏、投票、搜索（P1-1/P1-3）与用户资料
+   全部写路径采用 Drizzle 事务（根治 P1-2 & P1-9）+ 四层审核 + 脱敏拦截提示
+   ========================================================================== */
+
+import { Hono } from 'hono';
+import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from 'drizzle-orm';
+import {
+  ERROR_CODES,
+  isValidPostId,
+  type PostStatus,
+} from '../../shared/constants';
+import {
+  COMMENT_EXP_REWARD,
+  POST_EXP_REWARD,
+  computeLevelInfo,
+  getShanghaiDateKey,
+  getShanghaiYesterdayKey,
+  resolveUserTitles,
+} from '../../shared/levels';
+import {
+  BLOCK_PERM,
+  PERM,
+  computeNameColor,
+  hasBlockPerm,
+  hasPerm,
+  parsePerm,
+} from '../../shared/permissions';
+import {
+  castVoteSchema,
+  createCommentSchema,
+  createPostSchema,
+  getCommentsQuerySchema,
+  getPostQuerySchema,
+  getUserProfileQuerySchema,
+  pinPostSchema,
+  searchPostsQuerySchema,
+  toggleBookmarkSchema,
+  toggleLikeSchema,
+} from '../../shared/schemas/post';
+import { isPgUniqueViolation, type DbExecutor } from '../db/client';
+import { ilikeEscaped } from '../db/escape';
+import { getSiteConfigRow } from '../db/queries/config';
+import { bumpUserExp } from '../db/queries/exp';
+import {
+  canUserSeePost,
+  chunkIds,
+  formatPostAuthor,
+  preloadVisibilityContext,
+  serializePostItem,
+  type AuthUserContext,
+  type FeedPostQueryRow,
+  type SerializedPostItem,
+} from '../db/queries/pinned';
+import {
+  blockMembers,
+  blocks,
+  bookmarks,
+  mediaAssets,
+  moderationLogs,
+  notifications,
+  pinnedItems,
+  postLikes,
+  postVisibilityAllow,
+  posts,
+  users,
+  type PostPollJson,
+} from '../db/schema';
+import type { AuthUser } from '../middleware/auth';
+import { checkRouteRateLimit } from '../middleware/rate-limit';
+import { sanitizeTextInput } from '../middleware/security';
+import { evaluateForbiddenWords } from '../services/moderation';
+import { randomId, randomNumericId } from '../services/password';
+import type { StorageService } from '../services/storage-r2';
+import {
+  fail,
+  hydrateApprovedMediaMap,
+  loadEnabledForbiddenWords,
+  ok,
+  parseJsonBody,
+  parseQuery,
+  resolveAdminUrl,
+  resolveOwnSiteHostname,
+  writeAudit,
+  type AppDeps,
+  type AppHonoEnv,
+  type HydratedMediaItem,
+} from './context';
+
+interface NormalizedPollOption {
+  index: number;
+  label: string;
+  text: string;
+  votes: number;
+  count: number;
+}
+
+interface NormalizedPollData {
+  question: string;
+  options: NormalizedPollOption[];
+  totalVotes: number;
+}
+
+function normalizePollObject(raw: unknown): NormalizedPollData | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (!Array.isArray(obj.options)) return null;
+
+  const options: NormalizedPollOption[] = obj.options.map((opt, idx) => {
+    if (typeof opt === 'string') {
+      return { index: idx, label: opt, text: opt, votes: 0, count: 0 };
+    }
+    const rec = (opt && typeof opt === 'object' ? opt : {}) as Record<string, unknown>;
+    const label = String(rec.label ?? rec.text ?? `选项 ${idx + 1}`);
+    const votes = Math.max(0, Math.floor(Number(rec.votes ?? rec.count ?? 0) || 0));
+    return { index: idx, label, text: label, votes, count: votes };
+  });
+
+  const totalVotes = options.reduce((sum, o) => sum + o.votes, 0);
+  return {
+    question: String(obj.question ?? obj.title ?? ''),
+    options,
+    totalVotes,
+  };
+}
+
+const VIEW_MILESTONES = new Set([10, 50, 100, 500, 1000, 5000, 10000]);
+
+function toFlatPostDto(
+  item: SerializedPostItem,
+  mediaMap: Map<string, HydratedMediaItem>,
+  authorRole?: string | null,
+  viewCount?: number | null
+) {
+  const media = item.mediaIds
+    .map((id) => mediaMap.get(id))
+    .filter((m): m is HydratedMediaItem => Boolean(m));
+  const poll = normalizePollObject(item.poll);
+
+  return {
+    ...item,
+    viewCount: Number(viewCount ?? 0),
+    media,
+    poll,
+    blockId: item.block?.id ?? null,
+    blockSlug: item.block?.slug ?? null,
+    blockName: item.block?.name ?? null,
+    authorId: item.author.id,
+    authorName: item.author.name,
+    authorRole: item.author.isAnonymous ? null : (authorRole ?? null),
+    authorLevel: item.author.level,
+    authorNameColor: item.author.nameColor,
+    authorSpecialTitle: item.author.specialTitle,
+    isAnonymous: item.author.isAnonymous,
+  };
+}
+
+const POST_SELECT_FIELDS = {
+  id: posts.id,
+  authorId: posts.authorId,
+  blockId: posts.blockId,
+  parentId: posts.parentId,
+  title: posts.title,
+  content: posts.content,
+  mediaIds: posts.mediaIds,
+  pollJson: posts.pollJson,
+  isAnonymous: posts.isAnonymous,
+  visibility: posts.visibility,
+  isPinned: posts.isPinned,
+  status: posts.status,
+  reviewReason: posts.reviewReason,
+  likeCount: posts.likeCount,
+  commentCount: posts.commentCount,
+  viewCount: posts.viewCount,
+  reportCount: posts.reportCount,
+  isDeleted: posts.isDeleted,
+  isArchived: posts.isArchived,
+  createdAt: posts.createdAt,
+  updatedAt: posts.updatedAt,
+  authorName: users.name,
+  authorColor: users.nameColor,
+  authorBadge: users.badge,
+  authorLevel: users.level,
+  authorRole: users.role,
+  authorSpecialTitle: users.specialTitle,
+  authorIsBanned: users.isBanned,
+  blockName: blocks.name,
+  blockSlug: blocks.slug,
+  blockIsPrivate: blocks.isPrivate,
+};
+
+const POST_EXCERPT_SELECT_FIELDS = {
+  ...POST_SELECT_FIELDS,
+  content: sql<string>`SUBSTRING(${posts.content} FROM 1 FOR 601)`,
+};
+
+function toAuthCtx(user: AuthUser | null | undefined): AuthUserContext | null {
+  return user ? { id: user.id, permissions: user.permissions, role: user.role } : null;
+}
+
+function buildVisibilityWhereConditions(user: AuthUser | null): SQL[] {
+  const conds: SQL[] = [];
+  if (!user) {
+    conds.push(eq(posts.visibility, 'public'));
+    conds.push(or(isNull(blocks.isPrivate), eq(blocks.isPrivate, false))!);
+    return conds;
+  }
+
+  conds.push(
+    or(
+      eq(posts.visibility, 'public'),
+      eq(posts.authorId, user.id),
+      and(
+        eq(posts.visibility, 'selected'),
+        sql`EXISTS (
+          SELECT 1 FROM ${postVisibilityAllow} pva
+          WHERE pva.post_id = ${posts.id} AND pva.user_id = ${user.id}
+        )`
+      )
+    )!
+  );
+
+  if (!hasPerm(user.permissions, PERM.MANAGE_BLOCK)) {
+    const viewBit = Number(BLOCK_PERM.VIEW);
+    conds.push(
+      or(
+        isNull(blocks.isPrivate),
+        eq(blocks.isPrivate, false),
+        sql`EXISTS (
+          SELECT 1 FROM ${blockMembers} bm
+          WHERE bm.block_id = ${blocks.id}
+            AND bm.user_id = ${user.id}
+            AND (bm.permissions & ${viewBit}) = ${viewBit}
+        )`
+      )!
+    );
+  }
+  return conds;
+}
+
+async function preloadUserPostFlags(
+  db: DbExecutor,
+  rowsList: readonly FeedPostQueryRow[],
+  user: AuthUser | null
+): Promise<{ likedSet: Set<string>; bmSet: Set<string> }> {
+  const likedSet = new Set<string>();
+  const bmSet = new Set<string>();
+  if (!user || rowsList.length === 0) return { likedSet, bmSet };
+
+  const postIds = rowsList.map((r) => r.id);
+  await Promise.all([
+    (async () => {
+      for (const chunk of chunkIds(postIds)) {
+        const rows = await db
+          .select({ targetId: postLikes.targetId })
+          .from(postLikes)
+          .where(
+            and(
+              eq(postLikes.userId, user.id),
+              eq(postLikes.targetType, 'post'),
+              inArray(postLikes.targetId, chunk)
+            )
+          );
+        for (const r of rows) likedSet.add(r.targetId);
+      }
+    })(),
+    (async () => {
+      for (const chunk of chunkIds(postIds)) {
+        const rows = await db
+          .select({ postId: bookmarks.postId })
+          .from(bookmarks)
+          .where(and(eq(bookmarks.userId, user.id), inArray(bookmarks.postId, chunk)));
+        for (const r of rows) bmSet.add(r.postId);
+      }
+    })(),
+  ]);
+
+  return { likedSet, bmSet };
+}
+
+async function serializeVisiblePosts(
+  db: DbExecutor,
+  storage: StorageService,
+  rowsList: readonly FeedPostQueryRow[],
+  user: AuthUser | null
+) {
+  const authCtx = toAuthCtx(user);
+  const allMediaIds = rowsList.flatMap((r) => (Array.isArray(r.mediaIds) ? r.mediaIds : []));
+  const [{ likedSet, bmSet }, visCtx, mediaMap] = await Promise.all([
+    preloadUserPostFlags(db, rowsList, user),
+    preloadVisibilityContext(db, rowsList, authCtx),
+    hydrateApprovedMediaMap(db, storage, allMediaIds),
+  ]);
+
+  const includeReviewReason = Boolean(user && hasPerm(user.permissions, PERM.MODERATE_POST));
+  const items = [];
+  for (const r of rowsList) {
+    if (await canUserSeePost(db, r, authCtx, visCtx)) {
+      const serialized = serializePostItem(
+        r,
+        { liked: likedSet.has(r.id), bookmarked: bmSet.has(r.id) },
+        { excerptLimit: 600, includeReviewReason }
+      );
+      items.push(toFlatPostDto(serialized, mediaMap, r.authorRole, (r as { viewCount?: number }).viewCount));
+    }
+  }
+  return items;
+}
+
+async function findVisiblePublishedPost(
+  db: DbExecutor,
+  postId: string,
+  user: AuthUser | null
+) {
+  if (!isValidPostId(postId)) return null;
+  const rows = await db
+    .select({
+      id: posts.id,
+      authorId: posts.authorId,
+      blockId: posts.blockId,
+      parentId: posts.parentId,
+      title: posts.title,
+      visibility: posts.visibility,
+      isPinned: posts.isPinned,
+      status: posts.status,
+      isDeleted: posts.isDeleted,
+      isArchived: posts.isArchived,
+      pollJson: posts.pollJson,
+      blockIsPrivate: blocks.isPrivate,
+    })
+    .from(posts)
+    .leftJoin(blocks, eq(blocks.id, posts.blockId))
+    .where(
+      and(
+        eq(posts.id, postId),
+        isNull(posts.parentId),
+        eq(posts.isDeleted, false),
+        eq(posts.isArchived, false),
+        eq(posts.status, 'published')
+      )
+    )
+    .limit(1);
+
+  const row = rows[0];
+  if (!row || !(await canUserSeePost(db, row, toAuthCtx(user)))) return null;
+  return row;
+}
+
+async function canPinPost(
+  db: DbExecutor,
+  user: AuthUser | null,
+  blockId: string | null
+): Promise<boolean> {
+  if (!user) return false;
+  if (hasPerm(user.permissions, PERM.PIN_POST)) return true;
+  if (!blockId) return false;
+  const rows = await db
+    .select({ permissions: blockMembers.permissions })
+    .from(blockMembers)
+    .where(and(eq(blockMembers.blockId, blockId), eq(blockMembers.userId, user.id)))
+    .limit(1);
+  return Boolean(rows[0] && hasBlockPerm(rows[0].permissions, BLOCK_PERM.PIN_POST));
+}
+
+export function createPostRoutes(deps: AppDeps) {
+  const { db, kv, storage, env, moderation } = deps;
+
+  return new Hono<AppHonoEnv>()
+    .get('/post', async (c) => {
+      const user = c.get('user');
+      const rawId = c.req.query('id');
+
+      /* 1. 单帖详情 */
+      if (rawId !== undefined) {
+        const id = rawId.trim();
+        if (!isValidPostId(id)) {
+          return fail(c, ERROR_CODES.INVALID_ID, '无效的帖子 ID', 400);
+        }
+
+        const rows = await db
+          .select(POST_SELECT_FIELDS)
+          .from(posts)
+          .leftJoin(users, eq(users.id, posts.authorId))
+          .leftJoin(blocks, eq(blocks.id, posts.blockId))
+          .where(and(eq(posts.id, id), isNull(posts.parentId)))
+          .limit(1);
+
+        const row = rows[0];
+        const canBypassBan = Boolean(
+          user && (user.id === row?.authorId || hasPerm(user.permissions, PERM.MODERATE_POST))
+        );
+        if (
+          !row ||
+          (row.authorIsBanned && !canBypassBan) ||
+          !(await canUserSeePost(db, row, toAuthCtx(user)))
+        ) {
+          return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在或无权查看', 404);
+        }
+
+        let liked = false;
+        let bookmarked = false;
+        let hasVoted = false;
+        let canPin = false;
+        if (user) {
+          const [lk, bm, vk, userCanPin] = await Promise.all([
+            db
+              .select({ targetId: postLikes.targetId })
+              .from(postLikes)
+              .where(
+                and(
+                  eq(postLikes.userId, user.id),
+                  eq(postLikes.targetType, 'post'),
+                  eq(postLikes.targetId, id)
+                )
+              )
+              .limit(1),
+            db
+              .select({ postId: bookmarks.postId })
+              .from(bookmarks)
+              .where(and(eq(bookmarks.userId, user.id), eq(bookmarks.postId, id)))
+              .limit(1),
+            row.pollJson
+              ? db
+                  .select({ targetId: postLikes.targetId })
+                  .from(postLikes)
+                  .where(
+                    and(
+                      eq(postLikes.userId, user.id),
+                      eq(postLikes.targetType, 'poll'),
+                      eq(postLikes.targetId, id)
+                    )
+                  )
+                  .limit(1)
+              : Promise.resolve([]),
+            canPinPost(db, user, row.blockId),
+          ]);
+          liked = lk.length > 0;
+          bookmarked = bm.length > 0;
+          hasVoted = vk.length > 0;
+          canPin = userCanPin;
+        }
+
+        const [viewUpdated] = await db
+          .update(posts)
+          .set({ viewCount: sql`${posts.viewCount} + 1` })
+          .where(eq(posts.id, id))
+          .returning({ viewCount: posts.viewCount });
+        const nextViewCount = Number(viewUpdated?.viewCount ?? (row.viewCount ?? 0) + 1);
+        if (VIEW_MILESTONES.has(nextViewCount) && row.authorId) {
+          await db
+            .insert(notifications)
+            .values({
+              id: randomId('ntf'),
+              userId: row.authorId,
+              actorId: null,
+              type: 'milestone',
+              title: `你的文章浏览量达到 ${nextViewCount}`,
+              body: row.title || '无标题',
+              link: `/post/${id}`,
+              isRead: false,
+            })
+            .catch(() => {});
+        }
+
+        const mediaMap = await hydrateApprovedMediaMap(
+          db,
+          storage,
+          Array.isArray(row.mediaIds) ? row.mediaIds : []
+        );
+        const includeReviewReason = Boolean(user && hasPerm(user.permissions, PERM.MODERATE_POST));
+        const serialized = serializePostItem(
+          row,
+          { liked, bookmarked },
+          { includeReviewReason }
+        );
+        const postDto = toFlatPostDto(serialized, mediaMap, row.authorRole, nextViewCount);
+
+        return ok(c, {
+          ...postDto,
+          post: postDto,
+          canPin,
+          hasVoted,
+        });
+      }
+
+      /* 2. 列表（收藏 / 我的 / 板块 / 全部） */
+      const parsed = parseQuery(c, getPostQuerySchema);
+      if (!parsed.ok) return parsed.response;
+      const savedOnly = parsed.data.saved === '1';
+      const mineOnly = parsed.data.mine === '1';
+      const likedOnly = parsed.data.liked === '1';
+      if ((savedOnly || mineOnly || likedOnly) && !user) {
+        return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录校园账号', 401);
+      }
+
+      const limit = parsed.data.limit ?? 50;
+      const offset = parsed.data.offset ?? 0;
+      const blockSlug = parsed.data.block?.trim();
+
+      const conds: SQL[] = [
+        isNull(posts.parentId),
+        eq(posts.isDeleted, false),
+        eq(posts.isArchived, false),
+      ];
+
+      if (mineOnly && user) {
+        conds.push(eq(posts.authorId, user.id));
+      } else {
+        conds.push(eq(posts.status, 'published'));
+        conds.push(or(isNull(users.isBanned), eq(users.isBanned, false))!);
+      }
+
+      conds.push(...buildVisibilityWhereConditions(user));
+
+      if (blockSlug && blockSlug !== 'all') {
+        conds.push(eq(blocks.slug, blockSlug));
+      }
+
+      let rawList: FeedPostQueryRow[];
+      if (savedOnly && user) {
+        rawList = await db
+          .select(POST_EXCERPT_SELECT_FIELDS)
+          .from(posts)
+          .innerJoin(
+            bookmarks,
+            and(eq(bookmarks.postId, posts.id), eq(bookmarks.userId, user.id))
+          )
+          .leftJoin(users, eq(users.id, posts.authorId))
+          .leftJoin(blocks, eq(blocks.id, posts.blockId))
+          .where(and(...conds))
+          .orderBy(desc(bookmarks.createdAt))
+          .limit(limit + 1)
+          .offset(offset);
+      } else if (likedOnly && user) {
+        rawList = await db
+          .select(POST_EXCERPT_SELECT_FIELDS)
+          .from(posts)
+          .innerJoin(
+            postLikes,
+            and(
+              eq(postLikes.targetId, posts.id),
+              eq(postLikes.targetType, 'post'),
+              eq(postLikes.userId, user.id)
+            )
+          )
+          .leftJoin(users, eq(users.id, posts.authorId))
+          .leftJoin(blocks, eq(blocks.id, posts.blockId))
+          .where(and(...conds))
+          .orderBy(desc(postLikes.createdAt))
+          .limit(limit + 1)
+          .offset(offset);
+      } else {
+        rawList = await db
+          .select(POST_EXCERPT_SELECT_FIELDS)
+          .from(posts)
+          .leftJoin(users, eq(users.id, posts.authorId))
+          .leftJoin(blocks, eq(blocks.id, posts.blockId))
+          .where(and(...conds))
+          .orderBy(desc(posts.isPinned), desc(posts.createdAt))
+          .limit(limit + 1)
+          .offset(offset);
+      }
+
+      const hasMore = rawList.length > limit;
+      const sliced = hasMore ? rawList.slice(0, limit) : rawList;
+      const nextOffset = hasMore && offset + limit <= 2000 ? offset + limit : null;
+      const items = await serializeVisiblePosts(db, storage, sliced, user);
+
+      return ok(c, {
+        items,
+        posts: items,
+        hasMore: nextOffset !== null,
+        nextOffset,
+      });
+    })
+
+    .post('/post', async (c) => {
+      const user = c.get('user');
+      if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录后再发帖', 401);
+      if (!hasPerm(user.permissions, PERM.CREATE_POST)) {
+        return fail(c, ERROR_CODES.FORBIDDEN, '账号暂无发帖权限', 403);
+      }
+
+      const nowMs = deps.now ? deps.now() : Date.now();
+      const rl = await checkRouteRateLimit(kv, 'create_post', user.id, 10, 60_000, nowMs);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSec));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '发帖过于频繁，请稍后再试', 429);
+      }
+
+      const parsed = await parseJsonBody(c, createPostSchema);
+      if (!parsed.ok) return parsed.response;
+      const body = parsed.data;
+
+      const rawTitle = sanitizeTextInput(body.title, { singleLine: true });
+      const rawContent = sanitizeTextInput(body.content);
+      if (!rawTitle || rawTitle.length > 80) {
+        return fail(c, ERROR_CODES.INVALID_INPUT, '标题需为 1–80 个字符', 400);
+      }
+      if (!rawContent || rawContent.length > 20_000) {
+        return fail(c, ERROR_CODES.INVALID_INPUT, '正文需为 1–20000 个字符', 400);
+      }
+
+      const blockSlugOrId = (body.block || body.blockId || 'discussion').trim();
+      const [{ config }, blockRows] = await Promise.all([
+        getSiteConfigRow(db),
+        db
+          .select()
+          .from(blocks)
+          .where(or(eq(blocks.slug, blockSlugOrId), eq(blocks.id, blockSlugOrId)))
+          .limit(1),
+      ]);
+
+      const block = blockRows[0];
+      if (!block) return fail(c, ERROR_CODES.INVALID_BLOCK, '指定的版块不存在', 400);
+
+      if (block.isPrivate && !hasPerm(user.permissions, PERM.MANAGE_BLOCK)) {
+        const bmRows = await db
+          .select({ permissions: blockMembers.permissions })
+          .from(blockMembers)
+          .where(and(eq(blockMembers.blockId, block.id), eq(blockMembers.userId, user.id)))
+          .limit(1);
+        const memberPerm = bmRows[0] ? parsePerm(bmRows[0].permissions) : 0n;
+        if ((memberPerm & BLOCK_PERM.VIEW) !== BLOCK_PERM.VIEW) {
+          return fail(c, ERROR_CODES.INVALID_BLOCK, '指定的版块不存在', 400);
+        }
+        if ((memberPerm & BLOCK_PERM.POST) !== BLOCK_PERM.POST) {
+          return fail(c, ERROR_CODES.FORBIDDEN, '无权在该私密板块发帖', 403);
+        }
+      }
+
+      const rawPollLabels = (body.pollOptions ?? [])
+        .map((s) => sanitizeTextInput(s, { singleLine: true }).slice(0, 60))
+        .filter(Boolean);
+      if (rawPollLabels.length > 0) {
+        if (rawPollLabels.length < 2 || rawPollLabels.length > 6) {
+          return fail(c, ERROR_CODES.INVALID_POLL, '投票需为 2–6 个有效选项', 400);
+        }
+        if (!hasPerm(user.permissions, PERM.CREATE_VOTE)) {
+          return fail(c, ERROR_CODES.FORBIDDEN, '账号暂无发起投票权限', 403);
+        }
+      }
+
+      /* 校验附加媒体：拒绝未完成隔离上传或已拦截媒体，防止未审先露 */
+      const mediaIds = [...new Set((body.mediaIds ?? []).filter(Boolean))];
+      let hasReviewMedia = false;
+      if (mediaIds.length > 0) {
+        const mediaRows = await db
+          .select({
+            id: mediaAssets.id,
+            uploaderId: mediaAssets.uploaderId,
+            visibility: mediaAssets.visibility,
+            status: mediaAssets.status,
+          })
+          .from(mediaAssets)
+          .where(inArray(mediaAssets.id, mediaIds));
+
+        if (mediaRows.length !== mediaIds.length) {
+          return fail(c, ERROR_CODES.MEDIA_NOT_READY, '部分图片不存在或尚未完成上传校验', 400);
+        }
+        for (const m of mediaRows) {
+          if (m.status === 'blocked') {
+            return fail(c, ERROR_CODES.CONTENT_BLOCKED, '附件图片未通过内容安全审核', 400);
+          }
+          if (m.status === 'quarantine') {
+            return fail(c, ERROR_CODES.MEDIA_NOT_READY, '图片尚未完成上传校验，请稍候重试', 400);
+          }
+          if (m.uploaderId !== user.id && !(m.status === 'approved' && m.visibility === 'public')) {
+            return fail(c, ERROR_CODES.FORBIDDEN, '无权引用该图片资源', 403);
+          }
+          if (m.status === 'review') {
+            hasReviewMedia = true;
+          }
+        }
+      }
+
+      /* 提前计算匿名状态，防止匿名帖拦截审计泄露作者身份 */
+      const wantAnon = typeof body.isAnonymous === 'boolean' ? body.isAnonymous : block.isAnonymous;
+      const isAnon = Boolean(config.allowAnonymous && wantAnon);
+      const auditActor = isAnon
+        ? { id: null, name: '匿名同学' }
+        : { id: user.id, name: user.name };
+
+      const [rules, userPostCountRows] = await Promise.all([
+        loadEnabledForbiddenWords(db, kv),
+        db
+          .select({ c: sql<number>`COUNT(*)::int` })
+          .from(posts)
+          .where(
+            and(
+              eq(posts.authorId, user.id),
+              isNull(posts.parentId),
+              eq(posts.isDeleted, false),
+              eq(posts.status, 'published')
+            )
+          ),
+      ]);
+      const userPostCount = Number(userPostCountRows[0]?.c ?? 0);
+
+      const now = new Date(nowMs);
+      const isModerator = hasPerm(user.permissions, PERM.MODERATE_POST);
+
+      const modResult = await moderation.moderateContent({
+        targetType: 'post',
+        title: rawTitle,
+        content: rawContent,
+        userId: user.id,
+        isAnonymous: isAnon,
+        userPostCount,
+        hasImages: mediaIds.length > 0,
+        isSensitiveBlock: block.isAnonymous || block.slug === 'confession',
+        bypassModeHold: isModerator,
+        mode: config.moderationMode,
+        nightGuardWindow: config.nightGuardWindow,
+        ownSiteHostname: resolveOwnSiteHostname(env, c.req.url),
+        forbiddenWords: rules,
+        now,
+      });
+
+      /* 同步检查投票选项 */
+      let pollHitReview = false;
+      let pollReplaced = false;
+      const finalPollLabels = [...rawPollLabels];
+      for (let i = 0; i < finalPollLabels.length; i += 1) {
+        const optMod = evaluateForbiddenWords(rules, { content: finalPollLabels[i] });
+        if (optMod.decision === 'block') {
+          await writeAudit(
+            db,
+            auditActor,
+            'block_forbidden_post',
+            'post',
+            null,
+            { message: '发帖投票选项触发内容安全拦截', words: optMod.words.slice(0, 5) },
+            now
+          );
+          return fail(c, ERROR_CODES.CONTENT_BLOCKED, '投票选项疑似包含不当信息，暂无法发布', 400);
+        }
+        if (optMod.decision === 'review') pollHitReview = true;
+        if (optMod.hits.some((h) => h.action === 'replace')) {
+          pollReplaced = true;
+          const cleanedOpt = optMod.sanitizedContent.trim();
+          if (!cleanedOpt) {
+            return fail(c, ERROR_CODES.CONTENT_BLOCKED, '投票选项疑似包含不当信息，暂无法发布', 400);
+          }
+          finalPollLabels[i] = cleanedOpt;
+        }
+      }
+
+      if (modResult.decision === 'block') {
+        await db.transaction(async (tx) => {
+          await tx.insert(moderationLogs).values({
+            id: randomId('mod'),
+            targetType: 'post',
+            targetId: 'blocked_submission',
+            stage: modResult.internalDetail.stages[modResult.internalDetail.stages.length - 1]?.stage ?? 'local_ac',
+            decision: 'block',
+            riskTags: modResult.internalDetail.riskTags,
+            rawSnapshot: `${rawTitle}\n${rawContent}`.slice(0, 2000),
+            detail: modResult.internalDetail as unknown as Record<string, unknown>,
+            operatorId: null,
+            createdAt: now,
+          });
+          await writeAudit(
+            tx,
+            auditActor,
+            'block_forbidden_post',
+            'post',
+            null,
+            {
+              message: `发帖触发四层审核拦截`,
+              reasonSummary: modResult.internalDetail.reasonSummary,
+              riskTags: modResult.internalDetail.riskTags,
+            },
+            now
+          );
+        });
+
+        if (modResult.shouldAlertAdmin) {
+          await moderation.notifyHighRisk({
+            result: modResult,
+            targetType: 'post',
+            adminUrl: resolveAdminUrl(env, '/admin/review'),
+          });
+        }
+
+        /* 严禁向普通用户泄露具体命中词！仅返回脱敏大类提示 */
+        return fail(
+          c,
+          ERROR_CODES.CONTENT_BLOCKED,
+          modResult.userMessage || '内容不符合社区规范，暂无法发布',
+          400,
+          modResult.careNotice ? { careNotice: modResult.careNotice } : undefined
+        );
+      }
+
+      const finalTitle = modResult.sanitizedTitle.trim();
+      const finalContent = modResult.sanitizedContent.trim();
+      if (!finalTitle || !finalContent) {
+        return fail(c, ERROR_CODES.CONTENT_BLOCKED, '内容不符合社区规范，暂无法发布', 400);
+      }
+
+      const postStatus: Exclude<PostStatus, 'folded'> =
+        hasReviewMedia || pollHitReview || modResult.postStatus === 'pending'
+          ? 'pending'
+          : 'published';
+
+      const internalReasonParts: string[] = [];
+      if (modResult.internalDetail.reasonSummary) {
+        internalReasonParts.push(modResult.internalDetail.reasonSummary);
+      }
+      if (pollHitReview) internalReasonParts.push('投票选项命中人工审核规则');
+      if (hasReviewMedia) internalReasonParts.push('附带待审核图片');
+      const internalReviewReason =
+        postStatus === 'pending' && internalReasonParts.length > 0
+          ? internalReasonParts.join('；')
+          : null;
+
+      const pollJson: PostPollJson | null =
+        finalPollLabels.length >= 2
+          ? ({
+              question: finalTitle,
+              options: finalPollLabels.map((label, index) => ({
+                index,
+                label,
+                text: label,
+                votes: 0,
+                count: 0,
+              })),
+              totalVotes: 0,
+            } as unknown as PostPollJson)
+          : null;
+
+      const allowedUserIds =
+        body.visibility === 'selected'
+          ? [...new Set((body.allowedUserIds ?? []).filter((id) => id && id !== user.id))]
+          : [];
+
+      let pid = '';
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const candidate = randomNumericId(12);
+        try {
+          /* 单事务原子落库：发帖 + 可见白名单 + bumpUserExp + 审核日志 + 审计日志（根治 P1-2 & P1-9） */
+          await db.transaction(async (tx) => {
+            await tx.insert(posts).values({
+              id: candidate,
+              authorId: user.id,
+              blockId: block.id,
+              parentId: null,
+              title: finalTitle,
+              content: finalContent,
+              mediaIds,
+              pollJson,
+              isAnonymous: isAnon,
+              visibility: body.visibility,
+              isPinned: false,
+              status: postStatus,
+              reviewReason: internalReviewReason,
+              likeCount: 0,
+              commentCount: 0,
+              reportCount: 0,
+              isDeleted: false,
+              isArchived: false,
+              createdAt: now,
+              updatedAt: now,
+            });
+
+            if (allowedUserIds.length > 0) {
+              const validTargets = await tx
+                .select({ id: users.id })
+                .from(users)
+                .where(inArray(users.id, allowedUserIds));
+              if (validTargets.length > 0) {
+                await tx
+                  .insert(postVisibilityAllow)
+                  .values(validTargets.map((u) => ({ postId: candidate, userId: u.id })))
+                  .onConflictDoNothing();
+              }
+            }
+
+            if (postStatus === 'published') {
+              await bumpUserExp(tx, user.id, POST_EXP_REWARD, { now });
+            }
+
+            for (const st of modResult.internalDetail.stages) {
+              await tx.insert(moderationLogs).values({
+                id: randomId('mod'),
+                targetType: 'post',
+                targetId: candidate,
+                stage: st.stage,
+                decision: st.decision,
+                riskTags: st.riskTags,
+                rawSnapshot: postStatus === 'pending' ? `${rawTitle}\n${rawContent}`.slice(0, 2000) : null,
+                detail: {
+                  ...st.detail,
+                  reasonSummary: modResult.internalDetail.reasonSummary,
+                  appliedMode: modResult.internalDetail.appliedMode,
+                  modeReason: modResult.internalDetail.modeReason,
+                },
+                operatorId: null,
+                createdAt: now,
+              });
+            }
+
+            await writeAudit(
+              tx,
+              auditActor,
+              postStatus === 'pending' ? 'submit_review_post' : 'create_post',
+              'post',
+              candidate,
+              {
+                message:
+                  postStatus === 'pending'
+                    ? `提交帖子《${finalTitle.slice(0, 24)}》进入人工审核`
+                    : `发布帖子《${finalTitle.slice(0, 24)}》`,
+                status: postStatus,
+                ...(internalReviewReason ? { reasonSummary: internalReviewReason } : {}),
+              },
+              now
+            );
+          });
+
+          pid = candidate;
+          break;
+        } catch (err) {
+          if (!isPgUniqueViolation(err) || attempt === 2) throw err;
+        }
+      }
+
+      if (modResult.shouldAlertAdmin) {
+        await moderation.notifyHighRisk({
+          result: modResult,
+          targetType: 'post',
+          targetId: pid,
+          adminUrl: resolveAdminUrl(env, '/admin/review'),
+        });
+      }
+
+      const createdRows = await db
+        .select(POST_SELECT_FIELDS)
+        .from(posts)
+        .leftJoin(users, eq(users.id, posts.authorId))
+        .leftJoin(blocks, eq(blocks.id, posts.blockId))
+        .where(eq(posts.id, pid))
+        .limit(1);
+
+      const created = createdRows[0];
+      if (!created) return fail(c, ERROR_CODES.INTERNAL_ERROR, '帖子创建后读取失败', 500);
+
+      const mediaMap = await hydrateApprovedMediaMap(db, storage, mediaIds);
+      const serialized = serializePostItem(created, {}, { includeReviewReason: false });
+      const postDto = toFlatPostDto(serialized, mediaMap, created.authorRole);
+
+      return ok(c, {
+        ...postDto,
+        post: postDto,
+        status: postStatus,
+        needsReview: postStatus === 'pending',
+        message: modResult.userMessage ?? (postStatus === 'pending' ? '内容已提交，正在等待管理员审核后展示' : null),
+        careNotice: modResult.careNotice,
+        expAwarded: postStatus === 'published' ? POST_EXP_REWARD : 0,
+        sanitized: modResult.decision === 'replace' || pollReplaced,
+      });
+    })
+
+    /* 帖子置顶切换（无权限或不存在统一返回 404，防止 ID 枚举） */
+    .post('/post/pin', async (c) => {
+      const user = c.get('user');
+      const parsed = await parseJsonBody(c, pinPostSchema);
+      if (!parsed.ok) {
+        return fail(c, ERROR_CODES.NOT_FOUND, '未找到目标帖子', 404);
+      }
+      if (!user) return fail(c, ERROR_CODES.NOT_FOUND, '未找到目标帖子', 404);
+
+      const nowMs = deps.now ? deps.now() : Date.now();
+      const rl = await checkRouteRateLimit(kv, 'pin_post', user.id, 30, 60_000, nowMs);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSec));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '操作过于频繁，请稍后再试', 429);
+      }
+
+      const id = parsed.data.id;
+      const row = await findVisiblePublishedPost(db, id, user);
+      if (!row || row.visibility === 'private' || !(await canPinPost(db, user, row.blockId))) {
+        return fail(c, ERROR_CODES.NOT_FOUND, '未找到目标帖子', 404);
+      }
+
+      const prevPinned = Boolean(row.isPinned);
+      const nextPinned = !prevPinned;
+      const now = new Date(nowMs);
+
+      const updated = await db.transaction(async (tx) => {
+        const res = await tx
+          .update(posts)
+          .set({ isPinned: nextPinned, updatedAt: now })
+          .where(
+            and(
+              eq(posts.id, id),
+              eq(posts.isPinned, prevPinned),
+              eq(posts.isDeleted, false),
+              eq(posts.isArchived, false),
+              eq(posts.status, 'published')
+            )
+          )
+          .returning({ id: posts.id });
+
+        if (res.length === 0) return false;
+        if (!nextPinned) {
+          await tx
+            .delete(pinnedItems)
+            .where(and(eq(pinnedItems.targetType, 'post'), eq(pinnedItems.targetId, id)));
+        }
+
+        await writeAudit(
+          tx,
+          { id: user.id, name: user.name },
+          nextPinned ? 'pin_post' : 'unpin_post',
+          'post',
+          id,
+          { message: `${nextPinned ? '置顶' : '取消置顶'}《${String(row.title || '').slice(0, 24)}》` },
+          now
+        );
+        return true;
+      });
+
+      if (!updated) {
+        return fail(c, ERROR_CODES.CONFLICT, '帖子状态已变更，请刷新后重试', 409);
+      }
+
+      return ok(c, { pinned: nextPinned });
+    })
+
+    .get('/post/comments', async (c) => {
+      const user = c.get('user');
+      const parsed = parseQuery(c, getCommentsQuerySchema);
+      if (!parsed.ok) return parsed.response;
+
+      const postId = (parsed.data.postId || parsed.data.id || '').trim();
+      const parentRows = await db
+        .select({
+          id: posts.id,
+          authorId: posts.authorId,
+          blockId: posts.blockId,
+          visibility: posts.visibility,
+          status: posts.status,
+          isDeleted: posts.isDeleted,
+          isArchived: posts.isArchived,
+          blockIsPrivate: blocks.isPrivate,
+          authorIsBanned: users.isBanned,
+        })
+        .from(posts)
+        .leftJoin(users, eq(users.id, posts.authorId))
+        .leftJoin(blocks, eq(blocks.id, posts.blockId))
+        .where(and(eq(posts.id, postId), isNull(posts.parentId)))
+        .limit(1);
+
+      const parent = parentRows[0];
+      const canBypassBan = Boolean(
+        user && (user.id === parent?.authorId || hasPerm(user.permissions, PERM.MODERATE_POST))
+      );
+      if (
+        !parent ||
+        (parent.authorIsBanned && !canBypassBan) ||
+        !(await canUserSeePost(db, parent, toAuthCtx(user)))
+      ) {
+        return fail(c, ERROR_CODES.NOT_FOUND, '原帖不存在或无权查看', 404);
+      }
+
+      const limit = parsed.data.limit ?? 20;
+      const offset = parsed.data.offset ?? 0;
+
+      const commentCond = and(
+        eq(posts.parentId, postId),
+        eq(posts.isDeleted, false),
+        eq(posts.status, 'published'),
+        or(isNull(users.isBanned), eq(users.isBanned, false))
+      );
+
+      const [countRows, rows] = await Promise.all([
+        db
+          .select({ c: sql<number>`COUNT(*)::int` })
+          .from(posts)
+          .leftJoin(users, eq(users.id, posts.authorId))
+          .where(commentCond),
+        db
+          .select({
+            id: posts.id,
+            parentId: posts.parentId,
+            authorId: posts.authorId,
+            content: posts.content,
+            isAnonymous: posts.isAnonymous,
+            status: posts.status,
+            createdAt: posts.createdAt,
+            authorName: users.name,
+            authorColor: users.nameColor,
+            authorBadge: users.badge,
+            authorLevel: users.level,
+            authorRole: users.role,
+            authorSpecialTitle: users.specialTitle,
+            authorIsBanned: users.isBanned,
+          })
+          .from(posts)
+          .leftJoin(users, eq(users.id, posts.authorId))
+          .where(commentCond)
+          .orderBy(asc(posts.createdAt))
+          .limit(limit + 1)
+          .offset(offset),
+      ]);
+
+      const hasMore = rows.length > limit;
+      const sliced = hasMore ? rows.slice(0, limit) : rows;
+      const total = Number(countRows[0]?.c ?? 0);
+      const nextOffset = hasMore && offset + sliced.length <= 2000 ? offset + sliced.length : null;
+
+      const items = sliced.map((r) => {
+        const author = formatPostAuthor(r);
+        return {
+          id: r.id,
+          postId,
+          content: r.content,
+          author,
+          authorId: author.id,
+          authorName: author.name,
+          authorRole: r.isAnonymous ? null : r.authorRole,
+          authorLevel: author.level,
+          authorNameColor: author.nameColor,
+          authorSpecialTitle: author.specialTitle,
+          isAnonymous: author.isAnonymous,
+          status: r.status,
+          createdAt: r.createdAt instanceof Date ? r.createdAt.toISOString() : String(r.createdAt),
+        };
+      });
+
+      return ok(c, {
+        items,
+        comments: items,
+        total,
+        hasMore: nextOffset !== null,
+        nextOffset,
+      });
+    })
+
+    .post('/post/comments', async (c) => {
+      const user = c.get('user');
+      if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录后再发表评论', 401);
+      if (!hasPerm(user.permissions, PERM.CREATE_COMMENT)) {
+        return fail(c, ERROR_CODES.FORBIDDEN, '暂无评论权限', 403);
+      }
+
+      const nowMs = deps.now ? deps.now() : Date.now();
+      const rl = await checkRouteRateLimit(kv, 'create_comment', user.id, 20, 60_000, nowMs);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSec));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '评论过于频繁，请稍后再试', 429);
+      }
+
+      const parsed = await parseJsonBody(c, createCommentSchema);
+      if (!parsed.ok) return parsed.response;
+      const postId = parsed.data.postId;
+      const rawContent = sanitizeTextInput(parsed.data.content);
+      if (!rawContent || rawContent.length > 1000) {
+        return fail(c, ERROR_CODES.INVALID_INPUT, '评论内容需为 1–1000 个字符', 400);
+      }
+
+      const [{ config }, parent] = await Promise.all([
+        getSiteConfigRow(db),
+        findVisiblePublishedPost(db, postId, user),
+      ]);
+      if (!parent) {
+        return fail(c, ERROR_CODES.NOT_FOUND, '原帖不存在或不可评论', 404);
+      }
+      if (parent.blockIsPrivate && !hasPerm(user.permissions, PERM.MANAGE_BLOCK)) {
+        const bmRows = await db
+          .select({ permissions: blockMembers.permissions })
+          .from(blockMembers)
+          .where(and(eq(blockMembers.blockId, parent.blockId!), eq(blockMembers.userId, user.id)))
+          .limit(1);
+        if (!bmRows[0] || !hasBlockPerm(bmRows[0].permissions, BLOCK_PERM.POST)) {
+          return fail(c, ERROR_CODES.FORBIDDEN, '无权在该私密板块发表评论', 403);
+        }
+      }
+
+      const isAnon = Boolean(config.allowAnonymous && parsed.data.isAnonymous === true);
+      const cmtAuditActor = isAnon
+        ? { id: null, name: '匿名同学' }
+        : { id: user.id, name: user.name };
+      const now = new Date(nowMs);
+      const rules = await loadEnabledForbiddenWords(db, kv);
+
+      const modResult = await moderation.moderateContent({
+        targetType: 'comment',
+        content: rawContent,
+        userId: user.id,
+        isAnonymous: isAnon,
+        bypassModeHold: hasPerm(user.permissions, PERM.MODERATE_POST),
+        mode: config.moderationMode,
+        nightGuardWindow: config.nightGuardWindow,
+        ownSiteHostname: resolveOwnSiteHostname(env, c.req.url),
+        forbiddenWords: rules,
+        now,
+      });
+
+      if (modResult.decision === 'block') {
+        await writeAudit(
+          db,
+          cmtAuditActor,
+          'block_forbidden_comment',
+          'post',
+          postId,
+          {
+            message: '评论触发内容安全拦截',
+            reasonSummary: modResult.internalDetail.reasonSummary,
+            riskTags: modResult.internalDetail.riskTags,
+          },
+          now
+        );
+        return fail(
+          c,
+          ERROR_CODES.CONTENT_BLOCKED,
+          modResult.userMessage || '评论疑似包含不当信息，暂无法发布',
+          400,
+          modResult.careNotice ? { careNotice: modResult.careNotice } : undefined
+        );
+      }
+
+      const finalContent = modResult.sanitizedContent.trim();
+      if (!finalContent) {
+        return fail(c, ERROR_CODES.CONTENT_BLOCKED, '评论疑似包含不当信息，暂无法发布', 400);
+      }
+
+      const commentStatus: Exclude<PostStatus, 'folded'> =
+        modResult.postStatus === 'pending' ? 'pending' : 'published';
+      const cid = randomId('c');
+
+      const txResult = await db.transaction(async (tx) => {
+        const aliveParent = await tx
+          .select({ id: posts.id })
+          .from(posts)
+          .where(
+            and(
+              eq(posts.id, postId),
+              isNull(posts.parentId),
+              eq(posts.isDeleted, false),
+              eq(posts.isArchived, false),
+              eq(posts.status, 'published')
+            )
+          )
+          .for('update')
+          .limit(1);
+
+        if (aliveParent.length === 0) return { inserted: false as const, expResult: null };
+
+        await tx.insert(posts).values({
+          id: cid,
+          authorId: user.id,
+          blockId: parent.blockId,
+          parentId: postId,
+          title: '',
+          content: finalContent,
+          mediaIds: [],
+          pollJson: null,
+          isAnonymous: isAnon,
+          visibility: 'public',
+          isPinned: false,
+          status: commentStatus,
+          reviewReason:
+            commentStatus === 'pending' ? modResult.internalDetail.reasonSummary : null,
+          likeCount: 0,
+          commentCount: 0,
+          reportCount: 0,
+          isDeleted: false,
+          isArchived: false,
+          createdAt: now,
+          updatedAt: now,
+        });
+
+        let expResult: Awaited<ReturnType<typeof bumpUserExp>> = null;
+        if (commentStatus === 'published') {
+          await tx
+            .update(posts)
+            .set({
+              commentCount: sql`${posts.commentCount} + 1`,
+              updatedAt: now,
+            })
+            .where(eq(posts.id, postId));
+
+          expResult = await bumpUserExp(tx, user.id, COMMENT_EXP_REWARD, { now });
+        }
+
+        await writeAudit(
+          tx,
+          cmtAuditActor,
+          commentStatus === 'pending' ? 'submit_review_comment' : 'create_comment',
+          'post',
+          cid,
+          { message: `发表评论至帖子 ${postId}`, postId, status: commentStatus },
+          now
+        );
+        return { inserted: true as const, expResult };
+      });
+
+      if (!txResult.inserted) {
+        return fail(c, ERROR_CODES.NOT_FOUND, '原帖不存在或不可评论', 404);
+      }
+      const expResult = txResult.expResult;
+
+      if (modResult.shouldAlertAdmin) {
+        await moderation.notifyHighRisk({
+          result: modResult,
+          targetType: 'comment',
+          targetId: cid,
+          adminUrl: resolveAdminUrl(env, '/admin/review'),
+        });
+      }
+
+      const nextLevel = expResult ? expResult.level : user.level;
+      const nextColor = expResult ? expResult.nameColor : computeNameColor(user.role, nextLevel);
+      const titles = resolveUserTitles({
+        level: nextLevel,
+        role: user.role,
+        specialTitle: user.specialTitle,
+        badge: user.badge,
+      });
+
+      const author = isAnon
+        ? {
+            id: null,
+            name: '匿名同学',
+            nameColor: null,
+            badge: null,
+            level: null,
+            levelTitle: null,
+            specialTitle: null,
+            titles: [] as string[],
+            isAnonymous: true,
+          }
+        : {
+            id: user.id,
+            name: user.name,
+            nameColor: nextColor,
+            badge: user.badge,
+            level: titles.level,
+            levelTitle: titles.levelTitle,
+            specialTitle: titles.specialTitle,
+            titles: titles.titles,
+            isAnonymous: false,
+          };
+
+      const commentDto = {
+        id: cid,
+        postId,
+        content: finalContent,
+        author,
+        authorId: author.id,
+        authorName: author.name,
+        authorRole: isAnon ? null : user.role,
+        authorLevel: author.level,
+        authorNameColor: author.nameColor,
+        authorSpecialTitle: author.specialTitle,
+        isAnonymous: author.isAnonymous,
+        status: commentStatus,
+        createdAt: now.toISOString(),
+      };
+
+      return ok(c, {
+        ...commentDto,
+        comment: commentDto,
+        status: commentStatus,
+        message: modResult.userMessage,
+        careNotice: modResult.careNotice,
+      });
+    })
+
+    .post('/like', async (c) => {
+      const user = c.get('user');
+      if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
+      if (!hasPerm(user.permissions, PERM.LIKE_CONTENT)) {
+        return fail(c, ERROR_CODES.FORBIDDEN, '暂无点赞权限', 403);
+      }
+
+      const nowMs = deps.now ? deps.now() : Date.now();
+      const rl = await checkRouteRateLimit(kv, 'like', user.id, 60, 60_000, nowMs);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSec));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '操作过于频繁，请稍后再试', 429);
+      }
+
+      const parsed = await parseJsonBody(c, toggleLikeSchema);
+      if (!parsed.ok) return parsed.response;
+      const postId = (parsed.data.id || parsed.data.targetId || '').trim();
+
+      const target = await findVisiblePublishedPost(db, postId, user);
+      if (!target) return fail(c, ERROR_CODES.NOT_FOUND, '目标帖子不存在或无权操作', 404);
+
+      const now = new Date(nowMs);
+      const result = await db.transaction(async (tx) => {
+        const deleted = await tx
+          .delete(postLikes)
+          .where(
+            and(
+              eq(postLikes.userId, user.id),
+              eq(postLikes.targetType, 'post'),
+              eq(postLikes.targetId, postId)
+            )
+          )
+          .returning({ targetId: postLikes.targetId });
+
+        let liked = false;
+        if (deleted.length > 0) {
+          await tx
+            .update(posts)
+            .set({ likeCount: sql`GREATEST(0, ${posts.likeCount} - 1)` })
+            .where(eq(posts.id, postId));
+          liked = false;
+        } else {
+          const inserted = await tx
+            .insert(postLikes)
+            .values({
+              userId: user.id,
+              targetType: 'post',
+              targetId: postId,
+              createdAt: now,
+            })
+            .onConflictDoNothing()
+            .returning({ targetId: postLikes.targetId });
+
+          if (inserted.length > 0) {
+            await tx
+              .update(posts)
+              .set({ likeCount: sql`${posts.likeCount} + 1` })
+              .where(eq(posts.id, postId));
+          }
+          liked = true;
+        }
+
+        const updated = await tx
+          .select({ likeCount: posts.likeCount })
+          .from(posts)
+          .where(eq(posts.id, postId))
+          .limit(1);
+
+        return { liked, likeCount: Number(updated[0]?.likeCount ?? 0) };
+      });
+
+      if (result.liked && target.authorId && target.authorId !== user.id) {
+        await db
+          .insert(notifications)
+          .values({
+            id: randomId('ntf'),
+            userId: target.authorId,
+            actorId: user.id,
+            type: 'like',
+            title: `${user.name} 赞了你的文章`,
+            body: target.title || '无标题',
+            link: `/post/${postId}`,
+            isRead: false,
+            createdAt: now,
+          })
+          .catch(() => {});
+      }
+
+      return ok(c, result);
+    })
+
+    .post('/bookmark', async (c) => {
+      const user = c.get('user');
+      if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
+
+      const nowMs = deps.now ? deps.now() : Date.now();
+      const rl = await checkRouteRateLimit(kv, 'bookmark', user.id, 60, 60_000, nowMs);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSec));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '操作过于频繁，请稍后再试', 429);
+      }
+
+      const parsed = await parseJsonBody(c, toggleBookmarkSchema);
+      if (!parsed.ok) return parsed.response;
+      const postId = (parsed.data.id || parsed.data.postId || '').trim();
+
+      const target = await findVisiblePublishedPost(db, postId, user);
+      if (!target) return fail(c, ERROR_CODES.NOT_FOUND, '目标帖子不存在或无权收藏', 404);
+
+      const now = new Date(nowMs);
+      const bookmarked = await db.transaction(async (tx) => {
+        const deleted = await tx
+          .delete(bookmarks)
+          .where(and(eq(bookmarks.userId, user.id), eq(bookmarks.postId, postId)))
+          .returning({ postId: bookmarks.postId });
+        if (deleted.length > 0) return false;
+
+        await tx
+          .insert(bookmarks)
+          .values({ userId: user.id, postId, createdAt: now })
+          .onConflictDoNothing();
+        return true;
+      });
+
+      return ok(c, { bookmarked });
+    })
+
+    .post('/vote/cast', async (c) => {
+      const user = c.get('user');
+      if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录后参与投票', 401);
+      if (!hasPerm(user.permissions, PERM.CREATE_VOTE)) {
+        return fail(c, ERROR_CODES.FORBIDDEN, '账号暂无投票权限', 403);
+      }
+
+      const nowMs = deps.now ? deps.now() : Date.now();
+      const rl = await checkRouteRateLimit(kv, 'vote', user.id, 60, 60_000, nowMs);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSec));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '投票过于频繁，请稍后再试', 429);
+      }
+
+      const parsed = await parseJsonBody(c, castVoteSchema);
+      if (!parsed.ok) return parsed.response;
+      const { postId, optionIndex } = parsed.data;
+
+      const visible = await findVisiblePublishedPost(db, postId, user);
+      if (!visible || !visible.pollJson) {
+        return fail(c, ERROR_CODES.NOT_FOUND, '投票不存在', 404);
+      }
+
+      const now = new Date(nowMs);
+      type VoteOutcome =
+        | { kind: 'ok'; poll: NormalizedPollData }
+        | { kind: 'not_found' }
+        | { kind: 'invalid_option' }
+        | { kind: 'already_voted' };
+
+      const outcome: VoteOutcome = await db.transaction(async (tx) => {
+        const locked = await tx
+          .select({ pollJson: posts.pollJson })
+          .from(posts)
+          .where(
+            and(
+              eq(posts.id, postId),
+              eq(posts.isDeleted, false),
+              eq(posts.isArchived, false),
+              eq(posts.status, 'published')
+            )
+          )
+          .for('update')
+          .limit(1);
+
+        const poll = normalizePollObject(locked[0]?.pollJson);
+        if (!poll) return { kind: 'not_found' };
+        if (optionIndex < 0 || optionIndex >= poll.options.length) {
+          return { kind: 'invalid_option' };
+        }
+
+        const inserted = await tx
+          .insert(postLikes)
+          .values({
+            userId: user.id,
+            targetType: 'poll',
+            targetId: postId,
+            createdAt: now,
+          })
+          .onConflictDoNothing()
+          .returning({ targetId: postLikes.targetId });
+
+        if (inserted.length === 0) {
+          return { kind: 'already_voted' };
+        }
+
+        const targetOpt = poll.options[optionIndex]!;
+        targetOpt.votes += 1;
+        targetOpt.count = targetOpt.votes;
+        poll.totalVotes += 1;
+
+        await tx
+          .update(posts)
+          .set({ pollJson: poll as unknown as PostPollJson, updatedAt: now })
+          .where(eq(posts.id, postId));
+
+        return { kind: 'ok', poll };
+      });
+
+      if (outcome.kind === 'not_found') return fail(c, ERROR_CODES.NOT_FOUND, '投票不存在', 404);
+      if (outcome.kind === 'invalid_option') return fail(c, ERROR_CODES.INVALID_OPTION, '选项无效', 400);
+      if (outcome.kind === 'already_voted') return fail(c, ERROR_CODES.ALREADY_VOTED, '你已经参与过该投票', 409);
+
+      return ok(c, { poll: outcome.poll, votedIndex: optionIndex });
+    })
+
+    /* 关键词与板块搜索（单源 escapeLike + ILIKE ESCAPE '!'，根治 P1-1 & P1-3） */
+    .get('/search', async (c) => {
+      const user = c.get('user');
+      const parsed = parseQuery(c, searchPostsQuerySchema);
+      if (!parsed.ok) return parsed.response;
+
+      const q = parsed.data.q.trim();
+      if (!q) return ok(c, { items: [], posts: [], total: 0, hasMore: false, nextOffset: null });
+
+      const blockSlug = parsed.data.block?.trim();
+      const limit = parsed.data.limit ?? 20;
+      const offset = parsed.data.offset ?? 0;
+      const terms = [...new Set(q.split(/\s+/).filter(Boolean))].slice(0, 5);
+
+      const conds: SQL[] = [
+        isNull(posts.parentId),
+        eq(posts.isDeleted, false),
+        eq(posts.isArchived, false),
+        eq(posts.status, 'published'),
+        or(isNull(users.isBanned), eq(users.isBanned, false))!,
+        ...buildVisibilityWhereConditions(user),
+      ];
+
+      if (blockSlug && blockSlug !== 'all') {
+        conds.push(eq(blocks.slug, blockSlug));
+      }
+
+      for (const term of terms) {
+        conds.push(
+          or(
+            ilikeEscaped(posts.title, term),
+            ilikeEscaped(posts.content, term),
+            and(eq(posts.isAnonymous, false), ilikeEscaped(users.name, term)),
+            ilikeEscaped(blocks.name, term)
+          )!
+        );
+      }
+
+      const firstTerm = terms[0]!;
+      const scoreExpr = sql<number>`(
+        (CASE WHEN ${ilikeEscaped(posts.title, q)} THEN 100 ELSE 0 END) +
+        (CASE WHEN ${ilikeEscaped(posts.content, q)} THEN 40 ELSE 0 END) +
+        (CASE WHEN ${ilikeEscaped(posts.title, firstTerm)} THEN 25 ELSE 0 END) +
+        (CASE WHEN ${posts.isPinned} = TRUE THEN 10 ELSE 0 END)
+      )`;
+
+      const rawList = await db
+        .select(POST_EXCERPT_SELECT_FIELDS)
+        .from(posts)
+        .leftJoin(users, eq(users.id, posts.authorId))
+        .leftJoin(blocks, eq(blocks.id, posts.blockId))
+        .where(and(...conds))
+        .orderBy(desc(scoreExpr), desc(posts.createdAt))
+        .limit(limit + 1)
+        .offset(offset);
+
+      const hasMore = rawList.length > limit;
+      const sliced = hasMore ? rawList.slice(0, limit) : rawList;
+      const nextOffset = hasMore && offset + limit <= 300 ? offset + limit : null;
+      const items = await serializeVisiblePosts(db, storage, sliced, user);
+
+      return ok(c, {
+        items,
+        posts: items,
+        total: items.length,
+        hasMore: nextOffset !== null,
+        nextOffset,
+      });
+    })
+
+    .get('/user/profile', async (c) => {
+      const user = c.get('user');
+      const parsed = parseQuery(c, getUserProfileQuerySchema);
+      if (!parsed.ok) return parsed.response;
+
+      const uid = (parsed.data.id || parsed.data.userId || user?.id || '').trim();
+      if (!uid) return fail(c, ERROR_CODES.NOT_FOUND, '未指定用户', 404);
+
+      const rows = await db
+        .select({
+          id: users.id,
+          name: users.name,
+          role: users.role,
+          level: users.level,
+          exp: users.exp,
+          nameColor: users.nameColor,
+          badge: users.badge,
+          specialTitle: users.specialTitle,
+          isBanned: users.isBanned,
+          checkinStreak: users.checkinStreak,
+          totalCheckins: users.totalCheckins,
+          lastCheckinDate: users.lastCheckinDate,
+          createdAt: users.createdAt,
+        })
+        .from(users)
+        .where(eq(users.id, uid))
+        .limit(1);
+
+      const u = rows[0];
+      if (!u) return fail(c, ERROR_CODES.NOT_FOUND, '用户不存在', 404);
+
+      const canSeeRole = Boolean(
+        user && (user.id === u.id || hasPerm(user.permissions, PERM.ACCESS_ADMIN))
+      );
+      if (u.isBanned && !canSeeRole) {
+        return fail(c, ERROR_CODES.NOT_FOUND, '用户不存在', 404);
+      }
+
+      const statRows = await db
+        .select({
+          postCount: sql<number>`COUNT(*)::int`,
+          likeSum: sql<number>`COALESCE(SUM(${posts.likeCount}), 0)::int`,
+        })
+        .from(posts)
+        .where(
+          and(
+            eq(posts.authorId, u.id),
+            isNull(posts.parentId),
+            eq(posts.isDeleted, false),
+            eq(posts.status, 'published'),
+            eq(posts.isAnonymous, false)
+          )
+        );
+
+      const levelInfo = computeLevelInfo(u.exp, u.level);
+      const titleInfo = resolveUserTitles({
+        level: levelInfo.level,
+        role: u.role,
+        isBanned: u.isBanned,
+        specialTitle: u.specialTitle,
+        badge: u.badge,
+      });
+
+      const today = getShanghaiDateKey();
+      const yesterday = getShanghaiYesterdayKey();
+      const activeStreak =
+        u.lastCheckinDate && (u.lastCheckinDate >= today || u.lastCheckinDate === yesterday)
+          ? Number(u.checkinStreak || 0)
+          : 0;
+
+      const profile = {
+        id: u.id,
+        name: u.name,
+        ...(canSeeRole ? { role: u.role } : {}),
+        level: levelInfo.level,
+        exp: levelInfo.exp,
+        levelInfo,
+        nameColor: u.nameColor,
+        badge: u.badge,
+        specialTitle: titleInfo.specialTitle,
+        levelTitle: titleInfo.levelTitle,
+        titles: titleInfo.titles,
+        isBanned: u.isBanned,
+        checkinStreak: activeStreak,
+        totalCheckins: Number(u.totalCheckins || 0),
+        lastCheckinDate: u.lastCheckinDate || null,
+        createdAt: u.createdAt instanceof Date ? u.createdAt.toISOString() : String(u.createdAt),
+      };
+
+      const stats = {
+        posts: Number(statRows[0]?.postCount ?? 0),
+        likes: Number(statRows[0]?.likeSum ?? 0),
+      };
+
+      return ok(c, {
+        ...profile,
+        user: profile,
+        stats,
+      });
+    });
+}

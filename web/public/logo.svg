@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="GXSC">
+  <rect width="64" height="64" rx="12" fill="#FEC803"/>
+  <g fill="#FFFFFF" font-family="'Arial Black', 'Segoe UI', system-ui, -apple-system, sans-serif" font-weight="900" font-size="33" text-anchor="middle">
+    <text x="32" y="29.5" letter-spacing="1">GX</text>
+    <text x="32" y="59" letter-spacing="1">SC</text>
+  </g>
+</svg>

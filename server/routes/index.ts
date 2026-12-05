@@ -1,0 +1,16 @@
+/* ==========================================================================
+   Routes Barrel · 统一导出全部 10 组 API 路由工厂
+   ========================================================================== */
+
+export * from './context';
+export * from './system';
+export * from './auth';
+export * from './blocks';
+export * from './recommend';
+export * from './posts';
+export * from './chat';
+export * from './checkin';
+export * from './upload';
+export * from './report';
+export * from './admin';
+export * from './messages';

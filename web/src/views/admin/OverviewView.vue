@@ -1,0 +1,163 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue';
+import { api, ApiError, type AdminOverviewData, type IpAccessLogItem } from '@web/api/client';
+import { useAuthStore } from '@web/stores/auth';
+import { useSiteStore } from '@web/stores/site';
+import { formatShanghaiFull } from '@web/utils/format';
+
+const auth = useAuthStore();
+const site = useSiteStore();
+
+const loading = ref(true);
+const overview = ref<AdminOverviewData | null>(null);
+const ipLogs = ref<IpAccessLogItem[]>([]);
+const ipLoading = ref(false);
+
+const canViewIpLogs = computed(() => auth.canAdmin('ipLogs'));
+
+const trendMax = computed(() => {
+  const list = overview.value?.trend || [];
+  return Math.max(1, ...list.map((d) => Number(d.count || 0)));
+});
+
+const ipColumns = [
+  { colKey: 'ip', title: '来源 IP', width: 150 },
+  { colKey: 'method', title: '方法', width: 80 },
+  { colKey: 'path', title: '请求路径', ellipsis: true },
+  { colKey: 'status', title: '状态', width: 90 },
+  { colKey: 'createdAt', title: '时间（东八区）', width: 165 },
+];
+
+async function loadData() {
+  loading.value = true;
+  try {
+    overview.value = await api.adminOverview();
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '加载后台概览失败', 'error');
+  } finally {
+    loading.value = false;
+  }
+
+  if (canViewIpLogs.value) {
+    ipLoading.value = true;
+    try {
+      const res = await api.adminIpLogs({ limit: 50 });
+      ipLogs.value = res.items || res.logs || [];
+    } catch {
+      // ignore
+    } finally {
+      ipLoading.value = false;
+    }
+  }
+}
+
+onMounted(loadData);
+</script>
+
+<template>
+  <div class="flex flex-col gap-5">
+    <!-- 4 KPI Cards -->
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <t-card :bordered="true" shadow="hover">
+        <div class="text-[0.75rem] text-[var(--ds-color-text-3)]">用户数</div>
+        <div class="text-[1.625rem] font-semibold tabular-nums mt-1">
+          {{ overview?.kpi?.totalUsers ?? '—' }}
+        </div>
+      </t-card>
+
+      <t-card :bordered="true" shadow="hover">
+        <div class="text-[0.75rem] text-[var(--ds-color-text-3)]">帖子 / 今日</div>
+        <div class="text-[1.625rem] font-semibold tabular-nums mt-1">
+          {{ overview?.kpi?.totalPosts ?? '—' }}
+          <span class="text-[0.875rem] text-[var(--ds-color-brand-text)] font-normal">
+            +{{ overview?.kpi?.postsToday ?? 0 }}
+          </span>
+        </div>
+      </t-card>
+
+      <t-card :bordered="true" shadow="hover">
+        <div class="text-[0.75rem] text-[var(--ds-color-text-3)]">待审核</div>
+        <div class="text-[1.625rem] font-semibold tabular-nums mt-1" style="color: var(--ds-color-accent-text)">
+          {{ overview?.kpi?.pendingReviews ?? 0 }}
+        </div>
+      </t-card>
+
+      <t-card :bordered="true" shadow="hover">
+        <div class="text-[0.75rem] text-[var(--ds-color-text-3)]">已拦截</div>
+        <div class="text-[1.625rem] font-semibold tabular-nums mt-1" style="color: var(--ds-color-danger)">
+          {{ overview?.kpi?.blockedRequests ?? overview?.ipSummary?.blockedRequests ?? 0 }}
+        </div>
+      </t-card>
+    </div>
+
+    <!-- 7-Day Trend + Audit Feed -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <t-card title="7 日趋势" :bordered="true">
+        <div
+          v-if="overview?.trend?.length"
+          class="h-[200px] pt-4 pb-1 px-2 flex items-end justify-between gap-2 border-b border-[var(--ds-color-border)]"
+        >
+          <div
+            v-for="bar in overview.trend"
+            :key="bar.date"
+            class="flex-1 h-full flex flex-col justify-end items-center gap-1.5"
+          >
+            <span class="text-[0.6875rem] tabular-nums text-[var(--ds-color-text-3)]">{{ bar.count }}</span>
+            <div
+              class="w-full max-w-[30px] rounded-t-[3px] transition-all duration-300"
+              style="background: var(--ds-color-brand)"
+              :style="{ height: `${Math.max(4, Math.round((bar.count / trendMax) * 100))}%` }"
+            />
+            <span class="text-[0.6875rem] tabular-nums text-[var(--ds-color-text-3)]">{{ bar.date.slice(5) }}</span>
+          </div>
+        </div>
+        <div v-else class="py-10 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">暂无趋势统计</div>
+      </t-card>
+
+      <t-card title="审计日志" :bordered="true">
+        <div v-if="overview?.auditLogs?.length" class="flex flex-col divide-y divide-[var(--ds-color-border)] max-h-[220px] overflow-y-auto">
+          <div v-for="log in overview.auditLogs.slice(0, 12)" :key="log.id" class="py-2.5 flex items-center justify-between gap-2 text-[0.8125rem]">
+            <div class="min-w-0">
+              <div class="font-semibold truncate">{{ log.action }}</div>
+              <div class="text-[0.75rem] text-[var(--ds-color-text-3)] truncate">
+                操作者：{{ log.operatorName || '系统' }}
+                <span v-if="log.targetId"> · 目标 #{{ log.targetId }}</span>
+              </div>
+            </div>
+            <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums shrink-0">
+              {{ formatShanghaiFull(log.createdAt) }}
+            </span>
+          </div>
+        </div>
+        <div v-else class="py-10 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">暂无审计日志</div>
+      </t-card>
+    </div>
+
+    <!-- IP Access Logs Table (Strictly Gated by canAdmin('ipLogs')) -->
+    <t-card v-if="canViewIpLogs" title="IP 访问日志" :bordered="true">
+      <template #actions>
+        <t-button size="small" variant="outline" :loading="ipLoading" @click="loadData">刷新</t-button>
+      </template>
+
+      <t-table
+        row-key="id"
+        :data="ipLogs"
+        :columns="ipColumns"
+        :loading="ipLoading"
+        size="small"
+        stripe
+        hover
+        empty="暂无 IP 日志记录"
+      >
+        <template #status="{ row }">
+          <t-tag :theme="row.blocked || (row.status && row.status >= 400) ? 'danger' : 'success'" variant="light" size="small">
+            {{ row.status ?? (row.blocked ? '已拦截' : '200') }}
+          </t-tag>
+        </template>
+        <template #createdAt="{ row }">
+          <span class="tabular-nums text-[0.75rem]">{{ formatShanghaiFull(row.createdAt || row.lastSeenAt) }}</span>
+        </template>
+      </t-table>
+    </t-card>
+  </div>
+</template>

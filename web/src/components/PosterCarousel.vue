@@ -1,0 +1,259 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import type { PosterSlide } from '@shared/constants';
+import { sanitizeUrl } from '@web/utils/markdown';
+
+const props = defineProps<{
+  slides: PosterSlide[];
+}>();
+
+interface SafeSlide {
+  url: string;
+  link: string;
+  external: boolean;
+}
+
+const safeSlides = computed<SafeSlide[]>(() =>
+  (props.slides || [])
+    .map((s) => {
+      const url = sanitizeUrl(s?.url || '', true);
+      if (!url) return null;
+      const link = sanitizeUrl(s?.link || '', false);
+      return {
+        url,
+        link,
+        external: /^https?:\/\//i.test(link),
+      };
+    })
+    .filter((s): s is SafeSlide => s !== null)
+);
+
+const activeIndex = ref(0);
+const hovering = ref(false);
+let timerId: number | null = null;
+let touchStartX = 0;
+
+const multi = computed(() => safeSlides.value.length > 1);
+const slidesSignature = computed(() => JSON.stringify(safeSlides.value));
+
+function isReducedMotion(): boolean {
+  if (typeof document === 'undefined') return false;
+  if (document.documentElement.getAttribute('data-motion') === 'reduce') return true;
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
+function go(nextIdx: number) {
+  const count = safeSlides.value.length;
+  if (!count) return;
+  activeIndex.value = ((nextIdx % count) + count) % count;
+}
+
+function stopTimer() {
+  if (timerId !== null) {
+    window.clearInterval(timerId);
+    timerId = null;
+  }
+}
+
+function startTimer() {
+  stopTimer();
+  if (
+    safeSlides.value.length > 1 &&
+    !hovering.value &&
+    typeof document !== 'undefined' &&
+    !document.hidden &&
+    !isReducedMotion()
+  ) {
+    timerId = window.setInterval(() => {
+      go(activeIndex.value + 1);
+    }, 5000);
+  }
+}
+
+function onPrev() {
+  go(activeIndex.value - 1);
+  startTimer();
+}
+
+function onNext() {
+  go(activeIndex.value + 1);
+  startTimer();
+}
+
+function onSelectDot(idx: number) {
+  go(idx);
+  startTimer();
+}
+
+function onMouseEnter() {
+  hovering.value = true;
+  stopTimer();
+}
+
+function onMouseLeave() {
+  hovering.value = false;
+  startTimer();
+}
+
+function onTouchStart(e: TouchEvent) {
+  touchStartX = e.touches[0]?.clientX ?? 0;
+  stopTimer();
+}
+
+function onTouchEnd(e: TouchEvent) {
+  const endX = e.changedTouches[0]?.clientX ?? 0;
+  const dx = endX - touchStartX;
+  if (multi.value && Math.abs(dx) > 36) {
+    go(dx < 0 ? activeIndex.value + 1 : activeIndex.value - 1);
+  }
+  startTimer();
+}
+
+function onVisibilityChange() {
+  if (document.hidden) stopTimer();
+  else startTimer();
+}
+
+watch(slidesSignature, () => {
+  activeIndex.value = 0;
+  startTimer();
+});
+
+onMounted(() => {
+  startTimer();
+  document.addEventListener('visibilitychange', onVisibilityChange);
+});
+
+onUnmounted(() => {
+  stopTimer();
+  document.removeEventListener('visibilitychange', onVisibilityChange);
+});
+</script>
+
+<template>
+  <div
+    v-if="safeSlides.length"
+    class="home-poster flex flex-col"
+    @mouseenter="onMouseEnter"
+    @mouseleave="onMouseLeave"
+    @focusin="stopTimer"
+    @focusout="startTimer"
+    @touchstart.passive="onTouchStart"
+    @touchend.passive="onTouchEnd"
+  >
+    <!-- Poster Viewport -->
+    <div class="relative rounded-[var(--ds-radius-md)] overflow-hidden bg-[var(--ds-color-surface-soft)]">
+      <div
+        class="flex transition-transform duration-300 ease-out"
+        :style="{ transform: `translateX(-${activeIndex * 100}%)` }"
+      >
+        <div
+          v-for="(slide, idx) in safeSlides"
+          :key="`${slide.url}-${idx}`"
+          class="flex-[0_0_100%] min-w-0"
+        >
+          <a
+            v-if="slide.link"
+            :href="slide.link"
+            :target="slide.external ? '_blank' : undefined"
+            :rel="slide.external ? 'noopener noreferrer' : undefined"
+            class="block no-underline"
+          >
+            <img
+              :src="slide.url"
+              alt=""
+              :loading="idx === 0 ? 'eager' : 'lazy'"
+              :decoding="idx === 0 ? 'auto' : 'async'"
+              class="poster-img block w-full h-auto aspect-[16/6] object-cover select-none"
+            />
+          </a>
+          <img
+            v-else
+            :src="slide.url"
+            alt=""
+            :loading="idx === 0 ? 'eager' : 'lazy'"
+            :decoding="idx === 0 ? 'auto' : 'async'"
+            class="poster-img block w-full h-auto aspect-[16/6] object-cover select-none"
+          />
+        </div>
+      </div>
+
+      <template v-if="multi">
+        <button type="button" class="home-poster-nav left-3" aria-label="上一张" @click="onPrev">
+          <svg viewBox="0 0 24 24" fill="none" width="16" height="16" aria-hidden="true">
+            <path stroke="currentColor" stroke-linecap="square" stroke-width="2" d="M14.5 17.5 9 12l5.5-5.5" />
+          </svg>
+        </button>
+
+        <button type="button" class="home-poster-nav right-3" aria-label="下一张" @click="onNext">
+          <svg viewBox="0 0 24 24" fill="none" width="16" height="16" aria-hidden="true">
+            <path stroke="currentColor" stroke-linecap="square" stroke-width="2" d="M9.5 17.5 15 12 9.5 6.5" />
+          </svg>
+        </button>
+      </template>
+    </div>
+
+    <!-- Dots Indicator Centered BELOW the Poster Image (28x28 hit area, 8x8 visual dot) -->
+    <div v-if="multi" class="flex items-center justify-center gap-0.5 pt-2">
+      <button
+        v-for="(_, idx) in safeSlides"
+        :key="idx"
+        type="button"
+        class="w-7 h-7 p-0 border-0 bg-transparent rounded-full cursor-pointer inline-flex items-center justify-center"
+        :aria-label="`切换到第 ${idx + 1} 张海报`"
+        :aria-current="idx === activeIndex ? 'true' : 'false'"
+        @click="onSelectDot(idx)"
+      >
+        <span
+          class="h-2 rounded-full transition-all duration-200"
+          :class="idx === activeIndex ? 'w-5' : 'w-2'"
+          :style="{
+            background: idx === activeIndex ? 'var(--ds-color-brand)' : 'var(--td-gray-color-5)',
+          }"
+        />
+      </button>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.home-poster-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 36px;
+  height: 36px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.38);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  backdrop-filter: blur(12px) saturate(140%);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.88;
+  transition: opacity var(--dur-fast) var(--ds-ease), background-color var(--dur-fast) var(--ds-ease), transform var(--dur-fast) var(--ease-out);
+}
+.home-poster-nav:active {
+  transform: translateY(-50%) scale(0.94);
+}
+@media (hover: hover) {
+  .home-poster-nav:hover {
+    opacity: 1;
+    background: rgba(0, 0, 0, 0.56);
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .home-poster-nav {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background: rgba(0, 0, 0, 0.72);
+  }
+}
+</style>

@@ -1,0 +1,16 @@
+node_modules/
+web/dist/
+dist/
+coverage/
+.env
+.env.local
+.env.*.local
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+*_report.json
+.agents/
+.data/
+.pglite-data/
+.edgeone/

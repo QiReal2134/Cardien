@@ -1,0 +1,145 @@
+<script setup lang="ts">
+import { onMounted, ref } from 'vue';
+import { useRouter } from 'vue-router';
+import { api, ApiError } from '@web/api/client';
+import { useSiteStore } from '@web/stores/site';
+
+const router = useRouter();
+const site = useSiteStore();
+
+const loading = ref(true);
+const initialized = ref(false);
+const setupTokenConfigured = ref(true);
+const allowLocalSetup = ref(false);
+const guidance = ref('');
+
+const setupToken = ref('');
+const siteName = ref('三初校园墙');
+const adminStudentId = ref('admin');
+const adminPassword = ref('');
+const loginWall = ref<'none' | 'soft' | 'hard'>('hard');
+const submitting = ref(false);
+const errorMsg = ref('');
+
+onMounted(async () => {
+  try {
+    const status = await api.setupStatus();
+    initialized.value = status.initialized;
+    setupTokenConfigured.value = status.setupTokenConfigured;
+    allowLocalSetup.value = Boolean(status.allowLocalSetup);
+    guidance.value = status.guidance || '';
+    if (status.initialized) {
+      router.replace('/');
+    }
+  } catch (err) {
+    errorMsg.value = err instanceof ApiError ? err.message : '无法获取初始化状态';
+  } finally {
+    loading.value = false;
+  }
+});
+
+async function submit() {
+  errorMsg.value = '';
+  if (adminPassword.value.length < 8) {
+    errorMsg.value = '站长密码至少 8 位';
+    return;
+  }
+  submitting.value = true;
+  try {
+    await api.setupInitialize({
+      setupToken: setupToken.value.trim() || undefined,
+      siteName: siteName.value.trim() || '三初校园墙',
+      adminStudentId: adminStudentId.value.trim(),
+      adminPassword: adminPassword.value,
+      loginWall: loginWall.value,
+    });
+    site.notify('站点初始化完成，请使用站长账号登录', 'success');
+    await site.loadBootstrap();
+    router.replace('/');
+  } catch (err) {
+    errorMsg.value = err instanceof ApiError ? err.message : '初始化失败';
+  } finally {
+    submitting.value = false;
+  }
+}
+</script>
+
+<template>
+  <div class="max-w-[520px] mx-auto my-6">
+    <div class="ds-card p-6 flex flex-col gap-4">
+      <div class="flex items-center gap-3">
+        <img src="/logo.svg" alt="" width="36" height="36" class="rounded-[10px]" />
+        <h1 class="text-[1.25rem] font-semibold">站点初始化</h1>
+      </div>
+
+      <div v-if="loading" class="py-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
+        加载中…
+      </div>
+
+      <template v-else>
+        <!-- P0-4 Fail-Fast Production Guidance -->
+        <div
+          v-if="!setupTokenConfigured && !allowLocalSetup"
+          class="p-3.5 rounded-[var(--ds-radius-md)] text-[0.8125rem] leading-relaxed"
+          style="background: var(--ds-color-danger-soft); color: var(--ds-color-danger)"
+        >
+          {{ guidance || '缺少环境变量 SETUP_TOKEN，请配置后重试。' }}
+        </div>
+
+        <form class="flex flex-col gap-3.5" @submit.prevent="submit">
+          <div v-if="!allowLocalSetup" class="flex flex-col gap-1">
+            <label class="text-[0.8125rem] font-semibold" for="setup-token">初始化令牌（SETUP_TOKEN）</label>
+            <input
+              id="setup-token"
+              v-model="setupToken"
+              type="password"
+              class="ds-input"
+              placeholder="与环境变量 SETUP_TOKEN 一致"
+              required
+            />
+          </div>
+
+          <div class="flex flex-col gap-1">
+            <label class="text-[0.8125rem] font-semibold" for="setup-site-name">站点名称</label>
+            <input id="setup-site-name" v-model="siteName" type="text" maxlength="40" class="ds-input" required />
+          </div>
+
+          <div class="flex flex-col gap-1">
+            <label class="text-[0.8125rem] font-semibold" for="setup-admin-id">站长账号 / 学号</label>
+            <input id="setup-admin-id" v-model="adminStudentId" type="text" maxlength="64" class="ds-input" required />
+          </div>
+
+          <div class="flex flex-col gap-1">
+            <label class="text-[0.8125rem] font-semibold" for="setup-admin-pwd">站长密码（至少 8 位）</label>
+            <input id="setup-admin-pwd" v-model="adminPassword" type="password" maxlength="128" class="ds-input" required />
+          </div>
+
+          <div class="flex flex-col gap-1">
+            <label class="text-[0.8125rem] font-semibold" for="setup-wall">登录墙</label>
+            <select id="setup-wall" v-model="loginWall" class="ds-select">
+              <option value="hard">硬登录墙</option>
+              <option value="soft">软登录墙</option>
+              <option value="none">开放浏览</option>
+            </select>
+          </div>
+
+          <p
+            v-if="errorMsg"
+            class="px-3 py-2 rounded-[var(--ds-radius-sm)] text-[0.8125rem]"
+            style="background: var(--ds-color-danger-soft); color: var(--ds-color-danger)"
+          >
+            {{ errorMsg }}
+          </p>
+
+          <button
+            type="submit"
+            class="ds-btn ds-btn--primary ds-btn--lg w-full mt-1"
+            :disabled="submitting || (!setupTokenConfigured && !allowLocalSetup)"
+          >
+            {{ submitting ? '正在初始化…' : '完成站点初始化' }}
+          </button>
+        </form>
+      </template>
+    </div>
+  </div>
+</template>

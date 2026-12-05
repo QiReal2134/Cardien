@@ -1,0 +1,529 @@
+/* ==========================================================================
+   Rippling v2.0 Design Tokens · 三层令牌体系（--td-* 原始/语义 -> --ds-* 站内语义 -> 组件）
+   保留高新一中天青蓝（#0093D6 / #0077B6）与校徽金（#F9C020 / #FFC82D）品牌基因，
+   严格遵循 4px/8px 栅格、400/600 双字重、4 档圆角与 WCAG AA/AAA 对比度，
+   彻底取代 442KB 全量 tdesign.min.css。
+   ========================================================================== */
+
+:root {
+  --td-screen-xs: 320px;
+  --td-screen-sm: 768px;
+  --td-screen-md: 992px;
+  --td-screen-lg: 1200px;
+  --td-screen-xl: 1400px;
+
+  /* Apple HIG 连续感圆角阶梯 + 胶囊圆 */
+  --td-radius-small: 4px;
+  --td-radius-default: 6px;
+  --td-radius-medium: 10px;
+  --td-radius-large: 14px;
+  --td-radius-extraLarge: 18px;
+  --td-radius-round: 999px;
+  --td-radius-circle: 50%;
+
+  /* Apple 风格无衬线字体栈（优先 PingFang / SF Pro / HarmonyOS / Noto，避免 Windows 假粗体生硬感） */
+  --td-font-family: 'SF Pro Text', 'SF Pro Display', -apple-system, BlinkMacSystemFont,
+    'PingFang SC', 'HarmonyOS Sans SC', 'MiSans', 'Noto Sans SC', 'Source Han Sans SC',
+    'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif,
+    'Apple Color Emoji', 'Segoe UI Emoji', 'Segoe UI Symbol';
+  --td-font-family-medium: var(--td-font-family);
+  --td-font-weight-regular: 400;
+  --td-font-weight-medium: 500;
+  --td-font-weight-semibold: 600;
+  --td-font-size-body-small: 0.75rem;
+  --td-font-size-body-medium: 0.875rem;
+  --td-font-size-body-large: 1rem;
+  --td-font-size-title-small: 0.875rem;
+  --td-font-size-title-medium: 1rem;
+  --td-font-size-title-large: 1.125rem;
+  --td-font-size-title-extraLarge: 1.25rem;
+  --td-font-size-headline-small: 1.5rem;
+  --td-font-size-headline-medium: 1.75rem;
+  --td-line-height-body-small: 1.25rem;
+  --td-line-height-body-medium: 1.375rem;
+  --td-line-height-body-large: 1.5rem;
+  --td-line-height-title-small: 1.375rem;
+  --td-line-height-title-medium: 1.5rem;
+  --td-line-height-title-large: 1.625rem;
+  --td-line-height-title-extraLarge: 1.75rem;
+  --td-line-height-headline-small: 2rem;
+  --td-line-height-headline-medium: 2.25rem;
+
+  /* 4px/8px 尺寸阶梯 */
+  --td-size-1: 2px;
+  --td-size-2: 4px;
+  --td-size-3: 6px;
+  --td-size-4: 8px;
+  --td-size-5: 12px;
+  --td-size-6: 16px;
+  --td-size-7: 20px;
+  --td-size-8: 24px;
+  --td-size-9: 28px;
+  --td-size-10: 32px;
+  --td-size-11: 36px;
+  --td-size-12: 40px;
+  --td-size-13: 48px;
+  --td-size-14: 56px;
+  --td-size-15: 64px;
+
+  --td-comp-size-xs: var(--td-size-8);
+  --td-comp-size-s: var(--td-size-9);
+  --td-comp-size-m: var(--td-size-10);
+  --td-comp-size-l: var(--td-size-11);
+  --td-comp-size-xl: var(--td-size-12);
+
+  /* Apple HIG 流畅减速与弹簧感曲线 */
+  --td-anim-time-fn-easing: cubic-bezier(0.22, 1, 0.36, 1);
+  --td-anim-time-fn-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --td-anim-time-fn-ease-in: cubic-bezier(0.7, 0, 0.84, 0);
+  --td-anim-time-fn-linear: linear;
+  --td-anim-duration-fast: 120ms;
+  --td-anim-duration-base: 200ms;
+  --td-anim-duration-moderate: 240ms;
+  --td-anim-duration-slow: 300ms;
+
+  /* 布局与排版便捷令牌（Apple 清晰字阶，支持系统字号缩放至 200%） */
+  --ds-text-xs: 0.8125rem;
+  --ds-text-sm: 0.875rem;
+  --ds-text-base: 0.9375rem;
+  --ds-text-md: 1rem;
+  --ds-text-lg: 1.0625rem;
+  --ds-text-xl: 1.25rem;
+  --ds-text-2xl: 1.5rem;
+  --ds-text-3xl: 1.875rem;
+
+  --ds-space-1: 4px;
+  --ds-space-2: 8px;
+  --ds-space-3: 12px;
+  --ds-space-4: 16px;
+  --ds-space-5: 20px;
+  --ds-space-6: 24px;
+  --ds-space-8: 32px;
+  --ds-space-10: 40px;
+
+  --ds-radius-sm: var(--td-radius-default);
+  --ds-radius-md: var(--td-radius-medium);
+  --ds-radius-lg: var(--td-radius-large);
+  --ds-radius-xl: var(--td-radius-extraLarge);
+  --ds-radius-pill: var(--td-radius-round);
+
+  --ds-rail: 56px;
+  --ds-topbar: 56px;
+  --ds-sidebar: 232px;
+  --ds-gap: 16px;
+  --dur-fast: var(--td-anim-duration-fast);
+  --dur-base: var(--td-anim-duration-base);
+  --dur-slow: var(--td-anim-duration-moderate);
+  --dur-slower: var(--td-anim-duration-slow);
+  --ds-ease: var(--td-anim-time-fn-easing);
+  --ease-out: var(--td-anim-time-fn-ease-out);
+  --ease-in: var(--td-anim-time-fn-ease-in);
+  --ds-font: var(--td-font-family);
+  --ds-mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* ---------- Light Theme Tokens ---------- */
+:root,
+:root[theme-mode='light'],
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  /* 克制克莱因/苹果墨蓝 1–10（替代高饱和青蓝，避免 AI 模板感） */
+  --td-brand-color-1: #edf5ff;
+  --td-brand-color-2: #d6e9ff;
+  --td-brand-color-3: #adcfff;
+  --td-brand-color-4: #7ab3ff;
+  --td-brand-color-5: #4594ff;
+  --td-brand-color-6: #1a7eff;
+  --td-brand-color-7: #0071e3;
+  --td-brand-color-8: #0066cc;
+  --td-brand-color-9: #0051a8;
+  --td-brand-color-10: #003a7a;
+
+  /* 校徽金 / 琥珀金 1–10 */
+  --td-warning-color-1: #fff9e6;
+  --td-warning-color-2: #ffefc2;
+  --td-warning-color-3: #ffe08a;
+  --td-warning-color-4: #ffc82d;
+  --td-warning-color-5: #f9c020;
+  --td-warning-color-6: #946600;
+  --td-warning-color-7: #7d5500;
+  --td-warning-color-8: #5e3e00;
+  --td-warning-color-9: #422a00;
+  --td-warning-color-10: #2b1a00;
+
+  /* Error Red 1–10 */
+  --td-error-color-1: #fff0ed;
+  --td-error-color-2: #ffd8d2;
+  --td-error-color-3: #ffb9b0;
+  --td-error-color-4: #ff9285;
+  --td-error-color-5: #f6685d;
+  --td-error-color-6: #c93e37;
+  --td-error-color-7: #ad352f;
+  --td-error-color-8: #881f1c;
+  --td-error-color-9: #68070a;
+  --td-error-color-10: #490002;
+
+  /* Success Green 1–10 */
+  --td-success-color-1: #e3f9e9;
+  --td-success-color-2: #c6f3d7;
+  --td-success-color-3: #92dab2;
+  --td-success-color-4: #56c08d;
+  --td-success-color-5: #2ba471;
+  --td-success-color-6: #007a4e;
+  --td-success-color-7: #006c45;
+  --td-success-color-8: #005334;
+  --td-success-color-9: #003b23;
+  --td-success-color-10: #002515;
+
+  /* Neutral Gray 1–14（Apple 纸感中性灰 #F5F5F7 画布 + 深炭墨文字 #1D1D1F） */
+  --td-gray-color-1: #f5f5f7;
+  --td-gray-color-2: #ebebef;
+  --td-gray-color-3: #e4e4e9;
+  --td-gray-color-4: #d2d2d7;
+  --td-gray-color-5: #c2c2c7;
+  --td-gray-color-6: #aeaeb2;
+  --td-gray-color-7: #86868b;
+  --td-gray-color-8: #6e6e73;
+  --td-gray-color-9: #515154;
+  --td-gray-color-10: #424245;
+  --td-gray-color-11: #323236;
+  --td-gray-color-12: #262629;
+  --td-gray-color-13: #1c1c1e;
+  --td-gray-color-14: #0d0d0f;
+
+  --td-font-white-1: #f5f5f7;
+  --td-font-white-2: rgba(245, 245, 247, 0.68);
+  --td-font-white-3: rgba(245, 245, 247, 0.48);
+  --td-font-white-4: rgba(245, 245, 247, 0.28);
+  --td-font-gray-1: #1d1d1f;
+  --td-font-gray-2: #6e6e73;
+  --td-font-gray-3: #86868b;
+  --td-font-gray-4: #aeaeb2;
+
+  --td-brand-color: var(--td-brand-color-7);
+  --td-brand-color-hover: var(--td-brand-color-8);
+  --td-brand-color-focus: var(--td-brand-color-2);
+  --td-brand-color-active: var(--td-brand-color-9);
+  --td-brand-color-disabled: var(--td-brand-color-3);
+  --td-brand-color-light: var(--td-brand-color-1);
+  --td-brand-color-light-hover: var(--td-brand-color-2);
+
+  --td-info-color: var(--td-brand-color-7);
+  --td-info-color-light: var(--td-brand-color-1);
+  --td-warning-color: var(--td-warning-color-5);
+  --td-warning-color-light: var(--td-warning-color-1);
+  --td-error-color: var(--td-error-color-6);
+  --td-error-color-focus: var(--td-error-color-2);
+  --td-error-color-light: var(--td-error-color-1);
+  --td-success-color: var(--td-success-color-5);
+  --td-success-color-light: var(--td-success-color-1);
+
+  --td-mask-active: rgba(0, 0, 0, 0.56);
+  --td-bg-color-page: var(--td-gray-color-1);
+  --td-bg-color-container: #ffffff;
+  --td-bg-color-container-hover: #f7f7fa;
+  --td-bg-color-container-active: #ececf1;
+  --td-bg-color-container-select: #ffffff;
+  --td-bg-color-secondarycontainer: #f5f5f7;
+  --td-bg-color-secondarycontainer-hover: #ececf1;
+  --td-bg-color-component: #e8e8ed;
+  --td-bg-color-component-hover: #dedee5;
+  --td-bg-color-component-disabled: #ececf1;
+  --td-bg-color-specialcomponent: #ffffff;
+
+  --td-text-color-primary: var(--td-font-gray-1);
+  --td-text-color-secondary: var(--td-font-gray-2);
+  --td-text-color-placeholder: var(--td-font-gray-3);
+  --td-text-color-disabled: var(--td-font-gray-4);
+  --td-text-color-anti: #ffffff;
+  --td-text-color-brand: #0066cc;
+  --td-text-color-link: #0066cc;
+
+  --td-border-level-1-color: var(--td-gray-color-3);
+  --td-component-stroke: var(--td-gray-color-3);
+  --td-border-level-2-color: var(--td-gray-color-4);
+  --td-component-border: var(--td-gray-color-4);
+
+  --td-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 14px rgba(0, 0, 0, 0.04);
+  --td-shadow-2: 0 4px 16px rgba(0, 0, 0, 0.08), 0 1px 4px rgba(0, 0, 0, 0.04);
+  --td-shadow-3: 0 12px 36px rgba(0, 0, 0, 0.14), 0 2px 8px rgba(0, 0, 0, 0.06);
+  --td-scrollbar-color: rgba(0, 0, 0, 0.14);
+  --td-scrollbar-hover-color: rgba(0, 0, 0, 0.3);
+
+  /* 站内语义映射 (--ds-*) */
+  --ds-color-brand: var(--td-brand-color-7);
+  --ds-color-brand-hover: var(--td-brand-color-8);
+  --ds-color-brand-strong: var(--td-brand-color-9);
+  --ds-color-brand-text: #0066cc;
+  --ds-color-on-brand: var(--td-text-color-anti);
+  --ds-color-brand-soft: rgba(0, 113, 227, 0.08);
+
+  --ds-color-accent: var(--td-warning-color-5);
+  --ds-color-accent-hover: var(--td-warning-color-4);
+  --ds-color-accent-text: var(--td-warning-color-6);
+  --ds-color-on-accent: var(--td-gray-color-14);
+  --ds-color-accent-soft: var(--td-warning-color-1);
+
+  --ds-color-focus: var(--td-brand-color-7);
+  --ds-color-focus-ring: var(--td-brand-color-2);
+
+  --ds-color-bg: var(--td-bg-color-page);
+  --ds-color-surface: var(--td-bg-color-container);
+  --ds-color-surface-elevated: var(--td-bg-color-container);
+  --ds-color-surface-soft: var(--td-bg-color-secondarycontainer);
+  --ds-color-surface-sink: var(--td-bg-color-component);
+  --ds-color-border: rgba(60, 60, 67, 0.12);
+  --ds-color-border-hover: rgba(60, 60, 67, 0.22);
+  --ds-color-backdrop: var(--td-mask-active);
+  --ds-glass-bg: rgba(255, 255, 255, 0.76);
+  --ds-topbar-glass-bg: rgba(255, 255, 255, 0.76);
+  --ds-topbar-glass-border: rgba(60, 60, 67, 0.11);
+  --ds-topbar-glass-highlight: rgba(255, 255, 255, 0.72);
+  --ds-topbar-pill-bg: rgba(118, 118, 128, 0.1);
+  --ds-topbar-pill-active: rgba(255, 255, 255, 0.94);
+
+  --ds-shadow-card-hover: var(--td-shadow-1);
+  --ds-shadow-pop: var(--td-shadow-2);
+  --ds-shadow-float: var(--td-shadow-3);
+
+  --ds-color-text: var(--td-text-color-primary);
+  --ds-color-text-2: var(--td-gray-color-10);
+  --ds-color-text-3: var(--td-text-color-secondary);
+  --ds-color-muted: var(--td-gray-color-7);
+
+  --ds-color-success: var(--td-success-color-6);
+  --ds-color-success-soft: var(--td-success-color-1);
+  --ds-color-warning: var(--td-warning-color-6);
+  --ds-color-warning-soft: var(--td-warning-color-1);
+  --ds-color-danger: #c43730;
+  --ds-color-danger-solid: #c43730;
+  --ds-color-danger-solid-hover: var(--td-error-color-7);
+  --ds-color-danger-soft: var(--td-error-color-1);
+  --ds-color-info: var(--td-info-color);
+  --ds-color-info-soft: var(--td-info-color-light);
+
+  /* Hero 打卡组件语义令牌（还原洛谷大日历绿 + 暖橙打卡按钮，亮暗均满足 WCAG AA ≥ 4.8:1） */
+  --ds-cal-ink: #2e7d32;
+  --ds-checkin-bg: #b85600;
+  --ds-checkin-bg-hover: #9a4700;
+  --ds-fortune-color: var(--ds-color-accent-text);
+
+  /* 用户名 / 头像动态语义色（亮暗双模式均保证 ≥ 4.9:1 对比度） */
+  --ds-name-lv1: var(--td-gray-color-9);
+  --ds-name-lv2: var(--td-success-color-6);
+  --ds-name-lv3: #006ba1;
+  --ds-name-lv4: var(--td-brand-color-9);
+  --ds-name-lv5: var(--td-warning-color-6);
+  --ds-name-lv6: var(--td-error-color-7);
+  --ds-name-super-admin: var(--td-warning-color-6);
+  --ds-name-admin: #c43730;
+
+  /* LV1~LV6 等级角标令牌（全部 ≥ 4.8:1） */
+  --ds-lv1-bg: var(--td-gray-color-1);
+  --ds-lv1-fg: var(--td-gray-color-9);
+  --ds-lv1-bd: var(--td-gray-color-4);
+  --ds-lv2-bg: var(--td-success-color-1);
+  --ds-lv2-fg: var(--td-success-color-7);
+  --ds-lv2-bd: var(--td-success-color-3);
+  --ds-lv3-bg: var(--td-brand-color-1);
+  --ds-lv3-fg: #006ba1;
+  --ds-lv3-bd: var(--td-brand-color-3);
+  --ds-lv4-bg: var(--td-brand-color-2);
+  --ds-lv4-fg: var(--td-brand-color-9);
+  --ds-lv4-bd: var(--td-brand-color-4);
+  --ds-lv5-bg: var(--td-warning-color-1);
+  --ds-lv5-fg: var(--td-warning-color-7);
+  --ds-lv5-bd: var(--td-warning-color-3);
+  --ds-lv6-bg: var(--td-error-color-1);
+  --ds-lv6-fg: var(--td-error-color-7);
+  --ds-lv6-bd: var(--td-error-color-3);
+}
+
+/* ---------- Dark Theme Tokens ---------- */
+.dark,
+:root[theme-mode='dark'],
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --td-brand-color-1: #10253d;
+  --td-brand-color-2: #143254;
+  --td-brand-color-3: #184170;
+  --td-brand-color-4: #175291;
+  --td-brand-color-5: #1266ba;
+  --td-brand-color-6: #0a74e0;
+  --td-brand-color-7: #0a84ff;
+  --td-brand-color-8: #2997ff;
+  --td-brand-color-9: #5eb0ff;
+  --td-brand-color-10: #99cdff;
+
+  --td-warning-color-1: #3a2e10;
+  --td-warning-color-2: #4a3a14;
+  --td-warning-color-3: #66501b;
+  --td-warning-color-4: #8a6c22;
+  --td-warning-color-5: #f9c020;
+  --td-warning-color-6: #ffc82d;
+  --td-warning-color-7: #ffd55e;
+  --td-warning-color-8: #ffe08a;
+  --td-warning-color-9: #ffefc2;
+  --td-warning-color-10: #fff9e6;
+
+  --td-error-color-1: #472324;
+  --td-error-color-2: #5e2a2d;
+  --td-error-color-3: #703439;
+  --td-error-color-4: #83383e;
+  --td-error-color-5: #a03f46;
+  --td-error-color-6: #c64751;
+  --td-error-color-7: #de6670;
+  --td-error-color-8: #ec888e;
+  --td-error-color-9: #edb1b6;
+  --td-error-color-10: #eeced0;
+
+  --td-success-color-1: #193a2a;
+  --td-success-color-2: #1a4230;
+  --td-success-color-3: #17533d;
+  --td-success-color-4: #0d7a55;
+  --td-success-color-5: #059465;
+  --td-success-color-6: #43af8a;
+  --td-success-color-7: #46bf96;
+  --td-success-color-8: #80d2b6;
+  --td-success-color-9: #b4e1d3;
+  --td-success-color-10: #deede8;
+
+  --td-font-white-1: rgba(255, 255, 255, 0.9);
+  --td-font-white-2: rgba(255, 255, 255, 0.65);
+  --td-font-white-3: rgba(255, 255, 255, 0.52);
+  --td-font-white-4: rgba(255, 255, 255, 0.36);
+
+  --td-brand-color: var(--td-brand-color-6);
+  --td-brand-color-hover: #006ba1;
+  --td-brand-color-focus: var(--td-brand-color-2);
+  --td-brand-color-active: var(--td-brand-color-9);
+  --td-brand-color-disabled: var(--td-brand-color-3);
+  --td-brand-color-light: var(--td-brand-color-1);
+  --td-brand-color-light-hover: var(--td-brand-color-2);
+
+  --td-info-color: var(--td-brand-color-8);
+  --td-info-color-light: var(--td-brand-color-1);
+  --td-warning-color: var(--td-warning-color-5);
+  --td-warning-color-light: var(--td-warning-color-1);
+  --td-error-color: var(--td-error-color-6);
+  --td-error-color-focus: var(--td-error-color-2);
+  --td-error-color-light: var(--td-error-color-1);
+  --td-success-color: var(--td-success-color-5);
+  --td-success-color-light: var(--td-success-color-1);
+
+  --td-mask-active: rgba(0, 0, 0, 0.68);
+  --td-bg-color-page: #0f0f12;
+  --td-bg-color-container: #1c1c1e;
+  --td-bg-color-container-hover: #242428;
+  --td-bg-color-container-active: #2e2e33;
+  --td-bg-color-container-select: #2c2c30;
+  --td-bg-color-secondarycontainer: #242428;
+  --td-bg-color-secondarycontainer-hover: #2c2c32;
+  --td-bg-color-component: #2c2c30;
+  --td-bg-color-component-hover: #36363c;
+  --td-bg-color-component-disabled: #242428;
+  --td-bg-color-specialcomponent: #1c1c1e;
+
+  --td-text-color-primary: var(--td-font-white-1);
+  --td-text-color-secondary: var(--td-font-white-2);
+  --td-text-color-placeholder: var(--td-font-white-3);
+  --td-text-color-disabled: var(--td-font-white-4);
+  --td-text-color-anti: #ffffff;
+  --td-text-color-brand: var(--td-brand-color-9);
+  --td-text-color-link: var(--td-brand-color-9);
+
+  --td-border-level-1-color: var(--td-gray-color-11);
+  --td-component-stroke: var(--td-gray-color-11);
+  --td-border-level-2-color: var(--td-gray-color-9);
+  --td-component-border: var(--td-gray-color-9);
+
+  --td-shadow-1: 0 4px 8px rgba(0, 0, 0, 0.28), 0 1px 3px rgba(0, 0, 0, 0.24);
+  --td-shadow-2: 0 8px 18px rgba(0, 0, 0, 0.36), 0 3px 8px rgba(0, 0, 0, 0.24);
+  --td-shadow-3: 0 16px 32px rgba(0, 0, 0, 0.44), inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --td-scrollbar-color: rgba(255, 255, 255, 0.14);
+  --td-scrollbar-hover-color: rgba(255, 255, 255, 0.3);
+
+  --ds-color-brand: var(--td-brand-color-6);
+  --ds-color-brand-hover: var(--td-brand-color-7);
+  --ds-color-brand-strong: var(--td-brand-color-9);
+  --ds-color-brand-text: var(--td-brand-color-8);
+  --ds-color-on-brand: var(--td-text-color-anti);
+  --ds-color-brand-soft: rgba(10, 132, 255, 0.14);
+
+  --ds-color-accent: var(--td-warning-color-5);
+  --ds-color-accent-hover: var(--td-warning-color-6);
+  --ds-color-accent-text: var(--td-warning-color-8);
+  --ds-color-on-accent: var(--td-gray-color-14);
+  --ds-color-accent-soft: var(--td-warning-color-1);
+
+  --ds-color-focus: var(--td-brand-color-8);
+  --ds-color-focus-ring: var(--td-brand-color-3);
+
+  --ds-color-bg: var(--td-bg-color-page);
+  --ds-color-surface: var(--td-bg-color-container);
+  --ds-color-surface-elevated: #262629;
+  --ds-color-surface-soft: var(--td-bg-color-secondarycontainer);
+  --ds-color-surface-sink: var(--td-bg-color-component);
+  --ds-color-border: rgba(255, 255, 255, 0.1);
+  --ds-color-border-hover: rgba(255, 255, 255, 0.2);
+  --ds-color-backdrop: var(--td-mask-active);
+  --ds-glass-bg: rgba(24, 24, 28, 0.74);
+  --ds-topbar-glass-bg: rgba(24, 24, 28, 0.74);
+  --ds-topbar-glass-border: rgba(255, 255, 255, 0.11);
+  --ds-topbar-glass-highlight: rgba(255, 255, 255, 0.07);
+  --ds-topbar-pill-bg: rgba(255, 255, 255, 0.08);
+  --ds-topbar-pill-active: rgba(255, 255, 255, 0.16);
+
+  --ds-color-text: var(--td-text-color-primary);
+  --ds-color-text-2: var(--td-gray-color-4);
+  --ds-color-text-3: var(--td-text-color-secondary);
+  --ds-color-muted: #9a9a9a;
+
+  --ds-color-success: var(--td-success-color-7);
+  --ds-color-success-soft: var(--td-success-color-1);
+  --ds-color-warning: var(--td-warning-color-8);
+  --ds-color-warning-soft: var(--td-warning-color-1);
+  --ds-color-danger: var(--td-error-color-8);
+  --ds-color-danger-solid: var(--td-error-color-6);
+  --ds-color-danger-solid-hover: var(--td-error-color-5);
+  --ds-color-danger-soft: var(--td-error-color-1);
+  --ds-color-info: var(--td-info-color);
+  --ds-color-info-soft: var(--td-info-color-light);
+
+  /* Hero 打卡组件暗色语义令牌（洛谷亮绿 #4ADE80 8.91:1 + 暖橙 #B85600 4.81:1） */
+  --ds-cal-ink: #4ade80;
+  --ds-checkin-bg: #b85600;
+  --ds-checkin-bg-hover: #9a4700;
+  --ds-fortune-color: var(--ds-color-accent-text);
+
+  /* 用户名 / 头像暗色语义色（on #242424 全部 ≥ 6.2:1） */
+  --ds-name-lv1: var(--td-gray-color-5);
+  --ds-name-lv2: var(--td-success-color-8);
+  --ds-name-lv3: var(--td-brand-color-9);
+  --ds-name-lv4: var(--td-brand-color-10);
+  --ds-name-lv5: var(--td-warning-color-8);
+  --ds-name-lv6: var(--td-error-color-8);
+  --ds-name-super-admin: var(--td-warning-color-8);
+  --ds-name-admin: var(--td-error-color-8);
+
+  --ds-lv1-bg: var(--td-gray-color-12);
+  --ds-lv1-fg: var(--td-gray-color-5);
+  --ds-lv1-bd: var(--td-gray-color-9);
+  --ds-lv2-bg: var(--td-success-color-1);
+  --ds-lv2-fg: var(--td-success-color-8);
+  --ds-lv2-bd: var(--td-success-color-4);
+  --ds-lv3-bg: var(--td-brand-color-1);
+  --ds-lv3-fg: var(--td-brand-color-9);
+  --ds-lv3-bd: var(--td-brand-color-5);
+  --ds-lv4-bg: var(--td-brand-color-2);
+  --ds-lv4-fg: var(--td-brand-color-10);
+  --ds-lv4-bd: var(--td-brand-color-6);
+  --ds-lv5-bg: var(--td-warning-color-1);
+  --ds-lv5-fg: var(--td-warning-color-8);
+  --ds-lv5-bd: var(--td-warning-color-4);
+  --ds-lv6-bg: var(--td-error-color-1);
+  --ds-lv6-fg: var(--td-error-color-8);
+  --ds-lv6-bd: var(--td-error-color-5);
+}

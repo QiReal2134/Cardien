@@ -1,0 +1,517 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { RouterLink, useRoute, useRouter } from 'vue-router';
+import { api, ApiError, type PostItem } from '@web/api/client';
+import { useAuthStore } from '@web/stores/auth';
+import { useSiteStore } from '@web/stores/site';
+import { resolveUserTitles } from '@shared/levels';
+import { extractPlainExcerpt, highlightSearchHtml } from '@web/utils/markdown';
+import { formatRelativeTime, resolveAdaptiveNameColor } from '@web/utils/format';
+import AvatarBadge from '@web/components/AvatarBadge.vue';
+import ReportModal from '@web/components/ReportModal.vue';
+import ImageLightbox from '@web/components/ImageLightbox.vue';
+import IconSvg from '@web/components/IconSvg.vue';
+
+const route = useRoute();
+const router = useRouter();
+const auth = useAuthStore();
+const site = useSiteStore();
+
+const items = ref<PostItem[]>([]);
+const nextCursor = ref<string | null>(null);
+const hasMore = ref(false);
+const loading = ref(false);
+const loadingMore = ref(false);
+const errorMsg = ref('');
+const sortBy = ref<'latest' | 'hot'>('latest');
+
+const reportTargetId = ref('');
+const reportOpen = ref(false);
+const lightboxSrc = ref<string | null>(null);
+
+const activeBlock = computed(() =>
+  typeof route.query.block === 'string' ? route.query.block.trim() : ''
+);
+const searchQuery = computed(() =>
+  typeof route.query.q === 'string' ? route.query.q.trim() : ''
+);
+
+const activeBlockInfo = computed(() =>
+  site.blocks.find((b) => b.slug === activeBlock.value) || null
+);
+
+const displayItems = computed(() => {
+  if (sortBy.value !== 'hot') return items.value;
+  return [...items.value].sort((a, b) => {
+    const scoreA = (a.likeCount ?? 0) * 2 + (a.commentCount ?? 0);
+    const scoreB = (b.likeCount ?? 0) * 2 + (b.commentCount ?? 0);
+    if (scoreB !== scoreA) return scoreB - scoreA;
+    return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+  });
+});
+
+const loadSentinel = ref<HTMLElement | null>(null);
+let observer: IntersectionObserver | null = null;
+
+function selectBlock(slug: string) {
+  router.push({
+    path: '/articles',
+    query: {
+      ...(slug ? { block: slug } : {}),
+      ...(searchQuery.value ? { q: searchQuery.value } : {}),
+    },
+  });
+}
+
+function clearSearch() {
+  router.push({
+    path: '/articles',
+    query: activeBlock.value ? { block: activeBlock.value } : {},
+  });
+}
+
+function titleHtml(post: PostItem): string {
+  return highlightSearchHtml(post.title || '无标题', searchQuery.value);
+}
+
+function excerptHtml(post: PostItem): string {
+  return highlightSearchHtml(extractPlainExcerpt(post.content || '', 160), searchQuery.value);
+}
+
+function authorSpecialTitle(post: PostItem): string | null {
+  if (post.isAnonymous) return null;
+  return resolveUserTitles({
+    level: post.authorLevel ?? 1,
+    role: post.authorRole ?? 'user',
+    specialTitle: post.authorSpecialTitle ?? null,
+  }).specialTitle;
+}
+
+async function onLike(post: PostItem) {
+  if (!auth.isLoggedIn) {
+    auth.openAuthModal('login');
+    return;
+  }
+  const prevLiked = Boolean(post.liked);
+  const prevCount = Number(post.likeCount ?? 0);
+  post.liked = !prevLiked;
+  post.likeCount = Math.max(0, prevCount + (post.liked ? 1 : -1));
+  try {
+    const res = await api.toggleLike(post.id);
+    post.liked = res.liked;
+    post.likeCount = res.likeCount;
+  } catch (err) {
+    post.liked = prevLiked;
+    post.likeCount = prevCount;
+    site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
+  }
+}
+
+async function onBookmark(post: PostItem) {
+  if (!auth.isLoggedIn) {
+    auth.openAuthModal('login');
+    return;
+  }
+  const prev = Boolean(post.bookmarked);
+  post.bookmarked = !prev;
+  try {
+    const res = await api.toggleBookmark(post.id);
+    post.bookmarked = res.bookmarked;
+    site.notify(res.bookmarked ? '已收藏' : '已取消收藏', 'success', 1800);
+  } catch (err) {
+    post.bookmarked = prev;
+    site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
+  }
+}
+
+function openReport(postId: string) {
+  if (!auth.isLoggedIn) {
+    auth.openAuthModal('login');
+    return;
+  }
+  reportTargetId.value = postId;
+  reportOpen.value = true;
+}
+
+function onRowClick(e: MouseEvent, postId: string) {
+  const target = e.target as HTMLElement | null;
+  if (target?.closest('a, button, input, textarea, select')) return;
+  if (window.getSelection?.()?.toString().trim()) return;
+  void router.push(`/post/${postId}`);
+}
+
+async function loadArticles(reset = true) {
+  if (reset) {
+    loading.value = true;
+    errorMsg.value = '';
+    nextCursor.value = null;
+  } else {
+    if (loadingMore.value || !hasMore.value) return;
+    loadingMore.value = true;
+  }
+
+  try {
+    if (searchQuery.value) {
+      const res = await api.search({
+        q: searchQuery.value,
+        block: activeBlock.value || undefined,
+        limit: 30,
+      });
+      items.value = res.items || res.posts || [];
+      hasMore.value = false;
+      nextCursor.value = null;
+    } else {
+      const res = await api.getRecommend({
+        block: activeBlock.value || undefined,
+        cursor: reset ? undefined : nextCursor.value || undefined,
+        limit: site.config.perPage || 20,
+      });
+      const fetched = res.items || [];
+      items.value = reset ? fetched : [...items.value, ...fetched];
+      nextCursor.value = res.nextCursor ?? null;
+      hasMore.value = Boolean(res.hasMore && res.nextCursor);
+    }
+  } catch (err) {
+    errorMsg.value = err instanceof ApiError ? err.message : '加载失败';
+  } finally {
+    loading.value = false;
+    loadingMore.value = false;
+  }
+}
+
+watch(
+  () => [activeBlock.value, searchQuery.value, auth.isLoggedIn],
+  () => {
+    void loadArticles(true);
+  },
+  { immediate: true }
+);
+
+onMounted(() => {
+  if (typeof IntersectionObserver !== 'undefined') {
+    observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting) && hasMore.value && !loading.value && !loadingMore.value) {
+          void loadArticles(false);
+        }
+      },
+      { rootMargin: '240px' }
+    );
+    if (loadSentinel.value) observer.observe(loadSentinel.value);
+  }
+});
+
+watch(loadSentinel, (el) => {
+  observer?.disconnect();
+  if (el) observer?.observe(el);
+});
+
+onUnmounted(() => {
+  observer?.disconnect();
+});
+</script>
+
+<template>
+  <div class="max-w-[920px] mx-auto flex flex-col gap-5">
+    <!-- Page Header -->
+    <div class="flex items-end justify-between gap-4 flex-wrap px-1">
+      <div>
+        <h1 class="text-[1.375rem] font-semibold tracking-[-0.02em] text-[var(--ds-color-text)] leading-tight">
+          {{ activeBlockInfo ? activeBlockInfo.name : '文章' }}
+        </h1>
+        <p v-if="activeBlockInfo?.description" class="mt-1 text-[0.875rem] text-[var(--ds-color-text-3)]">
+          {{ activeBlockInfo.description }}
+        </p>
+      </div>
+
+      <div class="flex items-center gap-2.5">
+        <div
+          class="inline-flex items-center p-0.5 rounded-[9px]"
+          style="background: var(--ds-color-surface-sink)"
+          role="tablist"
+          aria-label="排序方式"
+        >
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="sortBy === 'latest'"
+            class="h-7 px-3 rounded-[7px] text-[0.8125rem] border-0 cursor-pointer transition-all"
+            :style="
+              sortBy === 'latest'
+                ? { background: 'var(--ds-color-surface)', color: 'var(--ds-color-text)', fontWeight: 500, boxShadow: '0 1px 2px rgba(0,0,0,0.06)' }
+                : { background: 'transparent', color: 'var(--ds-color-text-3)' }
+            "
+            @click="sortBy = 'latest'"
+          >
+            最新
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="sortBy === 'hot'"
+            class="h-7 px-3 rounded-[7px] text-[0.8125rem] border-0 cursor-pointer transition-all"
+            :style="
+              sortBy === 'hot'
+                ? { background: 'var(--ds-color-surface)', color: 'var(--ds-color-text)', fontWeight: 500, boxShadow: '0 1px 2px rgba(0,0,0,0.06)' }
+                : { background: 'transparent', color: 'var(--ds-color-text-3)' }
+            "
+            @click="sortBy = 'hot'"
+          >
+            热门
+          </button>
+        </div>
+
+        <RouterLink to="/compose" class="ds-btn ds-btn--primary ds-btn--sm no-underline">
+          <IconSvg name="pen" :size="14" />
+          <span>写文章</span>
+        </RouterLink>
+      </div>
+    </div>
+
+    <!-- Main Articles Card -->
+    <section class="ds-card overflow-hidden">
+      <!-- Block Filter Bar -->
+      <div class="px-5 sm:px-6 border-b border-[var(--ds-color-border)] flex items-center justify-between gap-3 flex-wrap">
+        <div class="flex items-center gap-5 overflow-x-auto no-scrollbar -mb-px">
+          <button
+            type="button"
+            class="relative py-3.5 px-0.5 text-[0.875rem] border-0 bg-transparent cursor-pointer whitespace-nowrap transition-colors"
+            :class="!activeBlock ? 'font-semibold text-[var(--ds-color-text)]' : 'font-normal text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)]'"
+            @click="selectBlock('')"
+          >
+            全部
+            <span
+              v-if="!activeBlock"
+              class="absolute left-0 right-0 bottom-0 h-[2px] rounded-full"
+              style="background: var(--ds-color-text)"
+            />
+          </button>
+          <button
+            v-for="b in site.blocks"
+            :key="b.id"
+            type="button"
+            class="relative py-3.5 px-0.5 text-[0.875rem] border-0 bg-transparent cursor-pointer whitespace-nowrap inline-flex items-center gap-1 transition-colors"
+            :class="activeBlock === b.slug ? 'font-semibold text-[var(--ds-color-text)]' : 'font-normal text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)]'"
+            @click="selectBlock(b.slug)"
+          >
+            <IconSvg v-if="b.isPrivate" name="lock" :size="12" />
+            <span>{{ b.name }}</span>
+            <span
+              v-if="activeBlock === b.slug"
+              class="absolute left-0 right-0 bottom-0 h-[2px] rounded-full"
+              style="background: var(--ds-color-text)"
+            />
+          </button>
+        </div>
+
+        <div v-if="searchQuery" class="flex items-center gap-2 py-2">
+          <div
+            class="inline-flex items-center gap-1 pl-3 pr-1 h-7 rounded-full text-[0.75rem]"
+            style="background: var(--ds-color-surface-soft); border: 1px solid var(--ds-color-border)"
+          >
+            <span>“{{ searchQuery }}” · {{ displayItems.length }} 篇</span>
+            <button
+              type="button"
+              class="w-5 h-5 rounded-full inline-flex items-center justify-center border-0 bg-transparent p-0 text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)] cursor-pointer"
+              aria-label="清除搜索"
+              @click="clearSearch"
+            >
+              <IconSvg name="x" :size="12" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Error / Loading / Empty -->
+      <div v-if="errorMsg" class="p-10 text-center flex flex-col items-center gap-3">
+        <p class="text-[0.875rem] text-[var(--ds-color-danger)]">{{ errorMsg }}</p>
+        <button type="button" class="ds-btn ds-btn--sm" @click="loadArticles(true)">
+          <IconSvg name="refresh" :size="14" /> 重试
+        </button>
+      </div>
+
+      <div v-else-if="loading" class="px-5 sm:px-6 py-2">
+        <div v-for="i in 5" :key="i" class="py-5 animate-pulse flex flex-col gap-2.5 border-b border-[var(--ds-color-border)] last:border-b-0">
+          <div class="h-4.5 w-2/5 rounded" style="background: var(--ds-color-surface-sink)" />
+          <div class="h-3.5 w-4/5 rounded" style="background: var(--ds-color-surface-soft)" />
+          <div class="h-3 w-1/4 rounded" style="background: var(--ds-color-surface-soft)" />
+        </div>
+      </div>
+
+      <div v-else-if="!displayItems.length" class="p-12 text-center flex flex-col items-center gap-3">
+        <p class="text-[0.9375rem] text-[var(--ds-color-text-3)]">
+          {{ searchQuery ? '没有找到匹配的文章' : '暂无文章' }}
+        </p>
+        <RouterLink v-if="!searchQuery" to="/compose" class="ds-btn ds-btn--primary ds-btn--sm no-underline">
+          发布第一篇
+        </RouterLink>
+      </div>
+
+      <!-- Editorial Article Rows -->
+      <div v-else>
+        <article
+          v-for="(post, idx) in displayItems"
+          :key="post.id"
+          class="group/row relative px-5 sm:px-6 py-5 flex items-start justify-between gap-5 cursor-pointer transition-colors hover:bg-[var(--td-bg-color-container-hover)]"
+          @click="onRowClick($event, post.id)"
+        >
+          <div
+            v-if="idx > 0"
+            aria-hidden="true"
+            class="pointer-events-none absolute top-0 left-5 right-5 sm:left-6 sm:right-6 h-px"
+            style="background: var(--ds-color-border)"
+          />
+          <div class="flex-1 min-w-0 flex flex-col">
+            <div class="flex items-baseline gap-2 flex-wrap">
+              <span v-if="post.isPinned" class="inline-flex items-center text-[var(--ds-color-accent-text)] shrink-0 translate-y-[1px]" title="置顶" aria-label="置顶">
+                <IconSvg name="pin" :size="14" />
+              </span>
+              <RouterLink
+                :to="`/post/${post.id}`"
+                class="text-[1.0625rem] font-semibold leading-[1.42] tracking-[-0.015em] text-[var(--ds-color-text)] hover:text-[var(--ds-color-brand-text)] no-underline break-words transition-colors"
+                v-html="titleHtml(post)"
+              />
+              <span v-if="post.status === 'pending'" class="ds-badge ds-badge--accent shrink-0">审核中</span>
+              <span v-else-if="post.status === 'folded'" class="ds-badge ds-badge--danger shrink-0">已折叠</span>
+              <span v-if="post.poll?.options?.length" class="inline-flex items-center text-[var(--ds-color-muted)] shrink-0" title="含投票" aria-label="含投票">
+                <IconSvg name="poll" :size="13" />
+              </span>
+            </div>
+
+            <RouterLink
+              v-if="post.content"
+              :to="`/post/${post.id}`"
+              class="mt-1.5 text-[0.9375rem] leading-[1.6] text-[var(--ds-color-text-2)] line-clamp-2 no-underline hover:no-underline break-words max-w-[68ch]"
+              v-html="excerptHtml(post)"
+            />
+
+            <div class="mt-3 flex items-center justify-between gap-3 flex-wrap text-[0.8125rem] text-[var(--ds-color-muted)]">
+              <div class="flex items-center gap-1.5 flex-wrap min-w-0">
+                <AvatarBadge
+                  :name="post.isAnonymous ? '匿名同学' : post.authorName"
+                  :role="post.authorRole"
+                  :level="post.authorLevel"
+                  :name-color="post.authorNameColor"
+                  :anonymous="Boolean(post.isAnonymous)"
+                  size="xs"
+                />
+                <span
+                  class="font-medium truncate text-[var(--ds-color-text-2)]"
+                  :style="!post.isAnonymous && post.authorNameColor ? { color: resolveAdaptiveNameColor(post.authorNameColor, post.authorRole, post.authorLevel) } : undefined"
+                >
+                  {{ post.isAnonymous ? '匿名同学' : post.authorName || '校园同学' }}
+                </span>
+                <span v-if="!post.isAnonymous && post.authorLevel" class="text-[0.75rem] opacity-75 tabular-nums">
+                  Lv{{ post.authorLevel }}
+                </span>
+                <span v-if="authorSpecialTitle(post)" class="ds-badge ds-badge--accent !h-[18px] !text-[0.6875rem]">
+                  {{ authorSpecialTitle(post) }}
+                </span>
+                <span aria-hidden="true" class="opacity-40">·</span>
+                <span class="tabular-nums">{{ formatRelativeTime(post.createdAt) }}</span>
+                <template v-if="post.blockName">
+                  <span aria-hidden="true" class="opacity-40">·</span>
+                  <button
+                    type="button"
+                    class="border-0 bg-transparent p-0 text-[0.8125rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-brand-text)] cursor-pointer transition-colors"
+                    @click="selectBlock(site.blocks.find((b) => b.name === post.blockName)?.slug || '')"
+                  >
+                    {{ post.blockName }}
+                  </button>
+                </template>
+              </div>
+
+              <div class="flex items-center gap-1.5 sm:gap-1">
+                <span
+                  v-if="(post.viewCount ?? 0) > 0"
+                  class="hidden sm:inline-flex items-center gap-1 px-1.5 text-[0.8125rem] text-[var(--ds-color-muted)] tabular-nums"
+                  title="浏览"
+                >
+                  <IconSvg name="eye" :size="13" /> {{ post.viewCount }}
+                </span>
+                <button
+                  type="button"
+                  class="ds-btn ds-btn--ghost ds-btn--sm !h-8 sm:!h-7 !px-2 tabular-nums"
+                  :style="post.liked ? { color: 'var(--ds-color-danger)' } : undefined"
+                  aria-label="点赞"
+                  @click="onLike(post)"
+                >
+                  <IconSvg :name="post.liked ? 'heart-filled' : 'heart'" :size="14" />
+                  <span>{{ post.likeCount ?? 0 }}</span>
+                </button>
+                <RouterLink
+                  :to="`/post/${post.id}#comments`"
+                  class="ds-btn ds-btn--ghost ds-btn--sm !h-8 sm:!h-7 !px-2 tabular-nums no-underline"
+                  aria-label="评论"
+                >
+                  <IconSvg name="comment" :size="14" />
+                  <span>{{ post.commentCount ?? 0 }}</span>
+                </RouterLink>
+                <button
+                  type="button"
+                  class="ds-btn ds-btn--ghost ds-btn--sm !h-8 sm:!h-7 !px-2"
+                  :style="post.bookmarked ? { color: 'var(--ds-color-brand-text)' } : undefined"
+                  aria-label="收藏"
+                  @click="onBookmark(post)"
+                >
+                  <IconSvg :name="post.bookmarked ? 'bookmark-filled' : 'bookmark'" :size="14" />
+                </button>
+                <button
+                  type="button"
+                  class="ds-btn ds-btn--ghost ds-btn--sm !h-8 sm:!h-7 !px-1.5 sm:opacity-0 sm:group-hover/row:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
+                  aria-label="举报"
+                  title="举报"
+                  @click="openReport(post.id)"
+                >
+                  <IconSvg name="flag" :size="13" />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <button
+            v-if="post.media?.[0]?.url"
+            type="button"
+            class="hidden sm:block w-[120px] h-[80px] shrink-0 rounded-[var(--ds-radius-md)] overflow-hidden border border-[var(--ds-color-border)] p-0 bg-[var(--ds-color-surface-soft)] cursor-zoom-in"
+            @click="lightboxSrc = post.media[0].url!"
+          >
+            <img
+              :src="post.media[0].url"
+              alt=""
+              loading="lazy"
+              decoding="async"
+              class="w-full h-full object-cover block"
+            />
+          </button>
+        </article>
+      </div>
+
+      <!-- Pagination Footer -->
+      <div
+        v-if="displayItems.length"
+        ref="loadSentinel"
+        class="px-5 py-4 flex justify-center"
+      >
+        <button
+          v-if="hasMore"
+          type="button"
+          class="ds-btn ds-btn--sm"
+          :disabled="loadingMore"
+          @click="loadArticles(false)"
+        >
+          {{ loadingMore ? '加载中…' : '加载更多' }}
+        </button>
+        <span v-else class="text-[0.8125rem] text-[var(--ds-color-muted)] opacity-75">· 已显示全部 ·</span>
+      </div>
+    </section>
+
+    <ReportModal
+      :open="reportOpen"
+      target-type="post"
+      :target-id="reportTargetId"
+      @close="reportOpen = false"
+      @submitted="loadArticles(true)"
+    />
+    <ImageLightbox :src="lightboxSrc" @close="lightboxSrc = null" />
+  </div>
+</template>

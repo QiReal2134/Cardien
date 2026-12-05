@@ -1,0 +1,566 @@
+<script setup lang="ts">
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { RouterLink, useRoute, useRouter } from 'vue-router';
+import { api } from '@web/api/client';
+import { useAuthStore } from '@web/stores/auth';
+import { usePrefsStore } from '@web/stores/prefs';
+import { useSiteStore } from '@web/stores/site';
+import { formatRelativeTime } from '@web/utils/format';
+import IconSvg, { type IconName } from '@web/components/IconSvg.vue';
+import AvatarBadge from '@web/components/AvatarBadge.vue';
+import AuthModal from '@web/components/AuthModal.vue';
+import ToastHost from '@web/components/ToastHost.vue';
+
+const route = useRoute();
+const router = useRouter();
+const auth = useAuthStore();
+const prefs = usePrefsStore();
+const site = useSiteStore();
+
+const searchOpen = ref(Boolean(route.query.q));
+const searchInput = ref<HTMLInputElement | null>(null);
+const searchText = ref(String(route.query.q || ''));
+
+const unreadMessages = ref(0);
+const unreadNotifications = ref(0);
+const notifOpen = ref(false);
+const notifRef = ref<HTMLElement | null>(null);
+const notifLoading = ref(false);
+const notifItems = ref<Array<{ id: string; title: string; body: string; link: string | null; isRead: boolean; createdAt: string }>>([]);
+
+async function refreshUnread() {
+  if (!auth.isLoggedIn) {
+    unreadMessages.value = 0;
+    unreadNotifications.value = 0;
+    return;
+  }
+  try {
+    const res = await api.getUnreadCounts();
+    unreadMessages.value = res.unreadMessages || 0;
+    unreadNotifications.value = res.unreadNotifications || 0;
+  } catch {
+    // ignore transient error
+  }
+}
+
+async function toggleNotifications() {
+  if (!auth.isLoggedIn) {
+    auth.openAuthModal('login');
+    return;
+  }
+  notifOpen.value = !notifOpen.value;
+  if (notifOpen.value) {
+    notifLoading.value = true;
+    try {
+      const res = await api.listNotifications();
+      notifItems.value = res.items || [];
+    } catch {
+      // ignore
+    } finally {
+      notifLoading.value = false;
+    }
+  }
+}
+
+async function markAllNotificationsRead() {
+  try {
+    await api.markNotificationsRead();
+    unreadNotifications.value = 0;
+    notifItems.value = notifItems.value.map((n) => ({ ...n, isRead: true }));
+  } catch {
+    // ignore
+  }
+}
+
+async function openNotification(n: { id: string; link: string | null; isRead: boolean }) {
+  if (!n.isRead) {
+    n.isRead = true;
+    unreadNotifications.value = Math.max(0, unreadNotifications.value - 1);
+    void api.markNotificationsRead(n.id);
+  }
+  notifOpen.value = false;
+  if (n.link) {
+    await router.push(n.link);
+  }
+}
+
+const softAllowedRoute = computed(
+  () =>
+    site.config.loginWall === 'soft' &&
+    (route.path.startsWith('/post/') || route.path === '/chat')
+);
+
+const shouldBlockByWall = computed(
+  () =>
+    site.wallBlocked &&
+    !auth.isLoggedIn &&
+    route.path !== '/setup' &&
+    !softAllowedRoute.value
+);
+
+watch(
+  () => route.query.q,
+  (val) => {
+    const q = typeof val === 'string' ? val : '';
+    searchText.value = q;
+    if (q) searchOpen.value = true;
+  }
+);
+
+interface NavItem {
+  id: string;
+  label: string;
+  to: string;
+  icon: IconName;
+  match: (path: string) => boolean;
+}
+
+const topLinks: Array<{ label: string; to: string; match: (p: string) => boolean }> = [
+  { label: '首页', to: '/', match: (p) => p === '/' },
+  { label: '文章', to: '/articles', match: (p) => p === '/articles' || p.startsWith('/post/') },
+  { label: '板块', to: '/boards', match: (p) => p === '/boards' },
+  { label: '聊天室', to: '/chat', match: (p) => p === '/chat' },
+];
+
+const primaryRailItems: NavItem[] = [
+  { id: 'feed', label: '首页', to: '/', icon: 'home', match: (p) => p === '/' },
+  { id: 'articles', label: '文章', to: '/articles', icon: 'article', match: (p) => p === '/articles' || p.startsWith('/post/') },
+  { id: 'boards', label: '板块', to: '/boards', icon: 'grid', match: (p) => p === '/boards' },
+  { id: 'saved', label: '收藏', to: '/saved', icon: 'bookmark', match: (p) => p === '/saved' },
+  { id: 'me', label: '我的', to: '/me', icon: 'user', match: (p) => p === '/me' },
+];
+
+const secondaryRailItems = computed<NavItem[]>(() => {
+  const list: NavItem[] = [
+    { id: 'chat', label: '聊天室', to: '/chat', icon: 'chat', match: (p) => p === '/chat' },
+    { id: 'messages', label: '私信', to: '/messages', icon: 'mail', match: (p) => p.startsWith('/messages') },
+  ];
+  if (auth.canAdmin('overview')) {
+    list.push({
+      id: 'admin',
+      label: '后台',
+      to: '/admin',
+      icon: 'shield',
+      match: (p) => p.startsWith('/admin'),
+    });
+  }
+  return list;
+});
+
+const themeIcon = computed<IconName>(() => (prefs.themePref === 'dark' ? 'sun' : 'moon'));
+const themeLabel = computed(() =>
+  prefs.themePref === 'dark' ? '切换到浅色模式' : '切换到深色模式'
+);
+
+const isScrolled = ref(false);
+const showBackTop = ref(false);
+
+function onWindowScroll() {
+  const y = window.scrollY || 0;
+  isScrolled.value = y > 8;
+  showBackTop.value = y > 480;
+}
+
+function scrollToTop() {
+  const reduced =
+    document.documentElement.getAttribute('data-motion') === 'reduce' ||
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  window.scrollTo({ top: 0, behavior: reduced ? 'auto' : 'smooth' });
+}
+
+function openSearch() {
+  searchOpen.value = true;
+  nextTick(() => searchInput.value?.focus());
+}
+
+function submitSearch() {
+  const q = searchText.value.trim();
+  router.push({ path: '/articles', query: q ? { q } : {} });
+}
+
+function onSearchEsc() {
+  if (searchText.value) {
+    searchText.value = '';
+    return;
+  }
+  clearSearch();
+}
+
+function clearSearch() {
+  searchText.value = '';
+  searchOpen.value = false;
+  if ((route.path === '/' || route.path === '/articles') && route.query.q) {
+    router.push({ path: route.path, query: {} });
+  }
+}
+
+function onGlobalKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && notifOpen.value) {
+    notifOpen.value = false;
+    return;
+  }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    openSearch();
+    return;
+  }
+  if (
+    e.key === '/' &&
+    !e.ctrlKey &&
+    !e.metaKey &&
+    !e.altKey &&
+    document.activeElement?.tagName !== 'INPUT' &&
+    document.activeElement?.tagName !== 'TEXTAREA' &&
+    !(document.activeElement as HTMLElement | null)?.isContentEditable
+  ) {
+    e.preventDefault();
+    openSearch();
+  }
+}
+
+function onGlobalPointerDown(e: PointerEvent) {
+  if (notifOpen.value && notifRef.value && !notifRef.value.contains(e.target as Node)) {
+    notifOpen.value = false;
+  }
+}
+
+watch(
+  () => auth.isLoggedIn,
+  () => {
+    void refreshUnread();
+  }
+);
+
+watch(
+  () => route.fullPath,
+  () => {
+    notifOpen.value = false;
+    void refreshUnread();
+  }
+);
+
+onMounted(() => {
+  window.addEventListener('keydown', onGlobalKeydown);
+  window.addEventListener('pointerdown', onGlobalPointerDown);
+  window.addEventListener('scroll', onWindowScroll, { passive: true });
+  onWindowScroll();
+  void refreshUnread();
+});
+onUnmounted(() => {
+  window.removeEventListener('keydown', onGlobalKeydown);
+  window.removeEventListener('pointerdown', onGlobalPointerDown);
+  window.removeEventListener('scroll', onWindowScroll);
+});
+</script>
+
+<template>
+  <div class="min-h-dvh flex flex-col">
+    <!-- Full-Width Sticky Liquid Glass Topbar (Functional Layer Only) -->
+    <header
+      class="ds-topbar-glass sticky top-0 z-40 h-14 px-4 sm:px-5 flex items-center justify-between gap-3 transition-shadow duration-200"
+      :style="isScrolled ? { boxShadow: '0 2px 16px rgba(0, 0, 0, 0.06)' } : undefined"
+    >
+      <div class="flex items-center gap-4 sm:gap-5 min-w-0">
+        <RouterLink to="/" class="flex items-center gap-2 shrink-0 no-underline text-[var(--ds-color-text)]">
+          <img src="/logo.svg" alt="" width="28" height="28" class="rounded-[7px]" />
+          <span class="text-[1rem] font-semibold tracking-[-0.015em] truncate max-w-[140px] sm:max-w-none">
+            {{ site.config.siteName }}
+          </span>
+        </RouterLink>
+
+        <nav class="hidden md:inline-flex ds-toptab-group" aria-label="顶部导航">
+          <RouterLink
+            v-for="link in topLinks"
+            :key="link.to"
+            :to="link.to"
+            class="ds-toptab"
+            :aria-current="link.match(route.path) ? 'page' : undefined"
+          >
+            {{ link.label }}
+          </RouterLink>
+        </nav>
+      </div>
+
+      <!-- Right Minimal Utility Icons -->
+      <div class="flex items-center gap-1 sm:gap-1.5 shrink-0">
+        <form
+          v-if="searchOpen"
+          class="flex items-center gap-1.5 h-9 pl-3 pr-1.5 rounded-full border border-[var(--ds-color-border)] w-[168px] sm:w-[232px] focus-within:border-[var(--ds-color-focus)] focus-within:ring-2 focus-within:ring-[var(--ds-color-focus-ring)] transition-shadow"
+          style="background: var(--ds-color-surface)"
+          @submit.prevent="submitSearch"
+        >
+          <IconSvg name="search" :size="15" class="text-[var(--ds-color-text-3)] shrink-0" />
+          <input
+            ref="searchInput"
+            v-model="searchText"
+            type="search"
+            placeholder="搜索文章…"
+            class="flex-1 min-w-0 bg-transparent border-0 outline-none text-[0.8125rem] text-[var(--ds-color-text)]"
+            @keydown.esc="onSearchEsc"
+          />
+          <button
+            type="button"
+            class="w-6 h-6 rounded-full inline-flex items-center justify-center border-0 bg-transparent text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-soft)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
+            aria-label="关闭搜索"
+            @click="clearSearch"
+          >
+            <IconSvg name="x" :size="13" />
+          </button>
+        </form>
+        <button
+          v-else
+          type="button"
+          class="ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0"
+          title="搜索 (/ 或 Ctrl+K)"
+          aria-label="搜索"
+          @click="openSearch"
+        >
+          <IconSvg name="search" :size="18" />
+        </button>
+
+        <RouterLink
+          to="/messages"
+          class="relative ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0 no-underline"
+          :title="unreadMessages > 0 ? `私信（${unreadMessages} 条未读）` : '私信'"
+          :aria-label="unreadMessages > 0 ? `私信（${unreadMessages} 条未读）` : '私信'"
+        >
+          <IconSvg name="mail" :size="18" />
+          <span
+            v-if="unreadMessages > 0"
+            aria-hidden="true"
+            class="absolute top-1.5 right-1.5 w-2 h-2 rounded-full"
+            style="background: var(--ds-color-danger-solid)"
+          />
+        </RouterLink>
+
+        <div ref="notifRef" class="relative">
+          <button
+            type="button"
+            class="relative ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0"
+            :title="unreadNotifications > 0 ? `通知（${unreadNotifications} 条未读）` : '通知'"
+            :aria-label="unreadNotifications > 0 ? `通知（${unreadNotifications} 条未读）` : '通知'"
+            :aria-expanded="notifOpen"
+            @click="toggleNotifications"
+          >
+            <IconSvg name="bell" :size="18" />
+            <span
+              v-if="unreadNotifications > 0"
+              aria-hidden="true"
+              class="absolute top-1.5 right-1.5 w-2 h-2 rounded-full"
+              style="background: var(--ds-color-danger-solid)"
+            />
+          </button>
+
+          <div
+            v-if="notifOpen"
+            class="absolute right-0 mt-2 w-[310px] max-w-[calc(100vw-24px)] ds-card overflow-hidden z-50"
+            style="background: var(--ds-color-surface-elevated); box-shadow: var(--ds-shadow-float)"
+          >
+            <div class="px-3.5 py-2.5 border-b border-[var(--ds-color-border)] flex items-center justify-between">
+              <span class="text-[0.875rem] font-semibold">通知</span>
+              <button
+                v-if="unreadNotifications > 0"
+                type="button"
+                class="text-[0.75rem] border-0 bg-transparent text-[var(--ds-color-brand-text)] cursor-pointer"
+                @click="markAllNotificationsRead"
+              >
+                全部已读
+              </button>
+            </div>
+            <div class="max-h-[320px] overflow-y-auto divide-y divide-[var(--ds-color-border)]">
+              <div v-if="notifLoading" class="p-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
+                加载中…
+              </div>
+              <div v-else-if="!notifItems.length" class="p-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
+                暂无通知
+              </div>
+              <button
+                v-for="n in notifItems"
+                :key="n.id"
+                type="button"
+                class="w-full px-3.5 py-2.5 border-0 text-left flex flex-col gap-0.5 cursor-pointer transition-colors hover:bg-[var(--ds-color-surface-soft)]"
+                :style="{ background: n.isRead ? 'transparent' : 'var(--ds-color-brand-soft)' }"
+                @click="openNotification(n)"
+              >
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-[0.8125rem] font-semibold text-[var(--ds-color-text)] truncate">{{ n.title }}</span>
+                  <span class="text-[0.6875rem] text-[var(--ds-color-text-3)] tabular-nums shrink-0">{{ formatRelativeTime(n.createdAt) }}</span>
+                </div>
+                <span v-if="n.body" class="text-[0.75rem] text-[var(--ds-color-text-3)] line-clamp-2">{{ n.body }}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          class="inline-flex ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0"
+          :title="themeLabel"
+          :aria-label="themeLabel"
+          @click="prefs.cycleTheme()"
+        >
+          <IconSvg :name="themeIcon" :size="18" />
+        </button>
+
+        <RouterLink
+          to="/compose"
+          class="ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0 no-underline"
+          title="发帖"
+          aria-label="发帖"
+        >
+          <IconSvg name="pen" :size="18" />
+        </RouterLink>
+
+        <RouterLink
+          v-if="auth.canAdmin('overview')"
+          to="/admin"
+          class="ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0 no-underline"
+          title="管理后台"
+          aria-label="管理后台"
+        >
+          <IconSvg name="shield" :size="18" />
+        </RouterLink>
+
+        <RouterLink
+          v-if="auth.isLoggedIn && auth.user"
+          to="/me"
+          class="ml-1 inline-flex items-center rounded-full no-underline hover:opacity-90"
+          :title="auth.user.name"
+          aria-label="个人主页"
+        >
+          <AvatarBadge
+            :name="auth.user.name"
+            :role="auth.user.role"
+            :level="auth.user.level"
+            :name-color="auth.user.nameColor"
+            size="md"
+          />
+        </RouterLink>
+
+        <button
+          v-else
+          type="button"
+          class="ml-1 ds-btn ds-btn--primary ds-btn--sm"
+          @click="auth.openAuthModal('login')"
+        >
+          登录
+        </button>
+      </div>
+    </header>
+
+    <!-- Slim Fixed Left Icon Rail (Desktop 56px below topbar) / Mobile Bottom TabBar -->
+    <aside class="rail" aria-label="主导航">
+      <nav class="rail-nav">
+        <RouterLink
+          v-for="item in primaryRailItems"
+          :key="item.id"
+          :to="item.to"
+          class="rail-btn"
+          :title="item.label"
+          :aria-label="item.label"
+          :aria-current="item.match(route.path) ? 'page' : undefined"
+        >
+          <IconSvg :name="item.icon" :size="20" />
+          <span class="rail-label">{{ item.label }}</span>
+        </RouterLink>
+      </nav>
+
+      <div class="rail-divider" aria-hidden="true" />
+
+      <nav class="rail-nav">
+        <RouterLink
+          v-for="item in secondaryRailItems"
+          :key="item.id"
+          :to="item.to"
+          class="rail-btn"
+          :class="item.id === 'chat' ? '' : '!hidden md:!inline-flex'"
+          :title="item.label"
+          :aria-label="item.label"
+          :aria-current="item.match(route.path) ? 'page' : undefined"
+        >
+          <IconSvg :name="item.icon" :size="20" />
+          <span class="rail-label">{{ item.label }}</span>
+        </RouterLink>
+      </nav>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="app-page flex-1">
+      <div
+        v-if="site.setupRequired && route.path !== '/setup'"
+        class="max-w-[1160px] mx-auto px-4 sm:px-6 pt-4"
+      >
+        <div
+          class="p-3.5 rounded-[var(--ds-radius-md)] border flex items-center justify-between gap-3 flex-wrap"
+          style="background: var(--ds-color-accent-soft); border-color: var(--ds-color-accent)"
+        >
+          <strong class="text-[0.875rem]">站点尚未初始化</strong>
+          <RouterLink to="/setup" class="ds-btn ds-btn--primary ds-btn--sm no-underline">
+            初始化
+          </RouterLink>
+        </div>
+      </div>
+
+      <main class="px-3 sm:px-6 py-4 sm:py-5">
+        <div
+          v-if="softAllowedRoute && !auth.isLoggedIn"
+          class="max-w-[1160px] mx-auto mb-4 px-4 py-2.5 rounded-[var(--ds-radius-md)] border flex items-center justify-between gap-3 flex-wrap text-[0.8125rem]"
+          style="background: var(--ds-color-brand-soft); border-color: color-mix(in srgb, var(--ds-color-brand) 30%, transparent)"
+        >
+          <span>登录后可参与互动</span>
+          <button type="button" class="ds-btn ds-btn--primary ds-btn--sm" @click="auth.openAuthModal('login')">
+            登录
+          </button>
+        </div>
+
+        <div
+          v-if="shouldBlockByWall"
+          class="max-w-[440px] mx-auto my-10 ds-card p-6 sm:p-8 text-center flex flex-col items-center gap-4"
+        >
+          <img src="/logo.svg" alt="" width="48" height="48" class="rounded-[10px]" />
+          <h1 class="text-[1.25rem] font-semibold">{{ site.config.siteName }}</h1>
+          <div class="flex items-center gap-2.5">
+            <button type="button" class="ds-btn ds-btn--primary ds-btn--lg" @click="auth.openAuthModal('login')">
+              登录
+            </button>
+            <button type="button" class="ds-btn ds-btn--lg" @click="auth.openAuthModal('register')">
+              注册
+            </button>
+          </div>
+        </div>
+
+        <slot v-else />
+      </main>
+    </div>
+
+    <!-- Floating Circular '+' Compose FAB (Mobile Only; Desktop uses Topbar) -->
+    <RouterLink
+      v-if="route.path !== '/compose'"
+      to="/compose"
+      class="fab-compose md:!hidden"
+      title="发帖"
+      aria-label="发帖"
+    >
+      <IconSvg name="plus" :size="24" />
+    </RouterLink>
+
+    <!-- Back to Top Button (Appears after scrolling down) -->
+    <button
+      v-if="showBackTop"
+      type="button"
+      class="fixed right-5 bottom-6 md:bottom-7 z-30 w-10 h-10 rounded-full border border-[var(--ds-color-border)] inline-flex items-center justify-center cursor-pointer transition-all hover:-translate-y-0.5 active:scale-95"
+      style="background: var(--ds-color-surface); color: var(--ds-color-text-2); box-shadow: var(--ds-shadow-pop)"
+      title="回到顶部"
+      aria-label="回到顶部"
+      @click="scrollToTop"
+    >
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 19V5" />
+        <path d="m5 12 7-7 7 7" />
+      </svg>
+    </button>
+
+    <AuthModal />
+    <ToastHost />
+  </div>
+</template>

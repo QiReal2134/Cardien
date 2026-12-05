@@ -1,0 +1,696 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { useRouter } from 'vue-router';
+import {
+  MAX_IMAGES_PER_POST,
+  MAX_POLL_OPTIONS,
+  MIN_POLL_OPTIONS,
+  RECOMMENDED_COMPRESSED_IMAGE_BYTES,
+  type PostVisibility,
+} from '@shared/constants';
+import { api, ApiError, uploadFileToPresignedUrl } from '@web/api/client';
+import { useAuthStore } from '@web/stores/auth';
+import { usePrefsStore } from '@web/stores/prefs';
+import { useSiteStore } from '@web/stores/site';
+import { renderSafeMarkdown } from '@web/utils/markdown';
+import { compressImageForUpload, formatBytes } from '@web/utils/image-compress';
+import { formatShanghaiTime } from '@web/utils/format';
+import IconSvg from '@web/components/IconSvg.vue';
+
+interface UploadedImageEntry {
+  localId: string;
+  mediaId?: string;
+  previewUrl: string;
+  status: 'compressing' | 'uploading' | 'checking' | 'approved' | 'review' | 'error';
+  progress: number;
+  sizeText: string;
+  errorText?: string;
+}
+
+const router = useRouter();
+const auth = useAuthStore();
+const prefs = usePrefsStore();
+const site = useSiteStore();
+
+const blockId = ref('');
+const title = ref('');
+const content = ref('');
+const isAnonymous = ref(false);
+const visibility = ref<PostVisibility>('public');
+const allowedUserIdsText = ref('');
+
+const pollEnabled = ref(false);
+const pollQuestion = ref('');
+const pollOptions = ref<string[]>(['', '']);
+const pollExpiresHours = ref(72);
+
+const editorMode = ref<'write' | 'preview' | 'split'>('write');
+const textareaEl = ref<HTMLTextAreaElement | null>(null);
+const fileInputEl = ref<HTMLInputElement | null>(null);
+
+const images = ref<UploadedImageEntry[]>([]);
+const draftSavedAt = ref<number | null>(null);
+const submitting = ref(false);
+const submitError = ref('');
+const careNotice = ref('');
+
+let draftTimer: number | null = null;
+let submittedSuccess = false;
+
+const postableBlocks = computed(() =>
+  site.blocks.filter((b) => b.canPost !== false)
+);
+
+const renderedPreview = computed(() => renderSafeMarkdown(content.value));
+
+const readyMediaIds = computed(() =>
+  images.value
+    .filter((i) => (i.status === 'approved' || i.status === 'review') && i.mediaId)
+    .map((i) => i.mediaId!)
+);
+
+const hasUploadingImage = computed(() =>
+  images.value.some((i) => i.status === 'compressing' || i.status === 'uploading' || i.status === 'checking')
+);
+
+function loadDraftForCurrentUser() {
+  const uid = auth.currentUid;
+  if (!uid) return;
+  const saved = prefs.readComposeDraft(uid);
+  if (!saved) return;
+
+  if (saved.blockId) blockId.value = saved.blockId;
+  title.value = saved.title;
+  content.value = saved.content;
+  isAnonymous.value = saved.isAnonymous;
+  visibility.value = saved.visibility;
+  allowedUserIdsText.value = saved.allowedUserIdsText;
+  pollEnabled.value = saved.pollEnabled;
+  pollQuestion.value = saved.pollQuestion;
+  pollOptions.value = saved.pollOptions.length >= 2 ? [...saved.pollOptions] : ['', ''];
+  pollExpiresHours.value = saved.pollExpiresHours || 72;
+  draftSavedAt.value = saved.updatedAt;
+}
+
+function scheduleDraftSave() {
+  if (submittedSuccess) return;
+  // Save using currentUid (or lastKnownUid while sessionExpired so accidental 401 keeps edits safe!)
+  const ownerUid = auth.currentUid ?? (auth.sessionExpired ? auth.lastKnownUid : null);
+  if (!ownerUid) return;
+
+  if (draftTimer !== null) window.clearTimeout(draftTimer);
+  draftTimer = window.setTimeout(() => {
+    const saved = prefs.saveComposeDraft(ownerUid, {
+      blockId: blockId.value,
+      title: title.value,
+      content: content.value,
+      isAnonymous: isAnonymous.value,
+      visibility: visibility.value,
+      allowedUserIdsText: allowedUserIdsText.value,
+      pollEnabled: pollEnabled.value,
+      pollQuestion: pollQuestion.value,
+      pollOptions: [...pollOptions.value],
+      pollExpiresHours: pollExpiresHours.value,
+    });
+    if (saved) draftSavedAt.value = saved.updatedAt;
+  }, 500);
+}
+
+function discardDraft() {
+  const ownerUid = auth.currentUid ?? auth.lastKnownUid;
+  prefs.clearComposeDraft(ownerUid);
+  title.value = '';
+  content.value = '';
+  isAnonymous.value = false;
+  visibility.value = 'public';
+  allowedUserIdsText.value = '';
+  pollEnabled.value = false;
+  pollQuestion.value = '';
+  pollOptions.value = ['', ''];
+  draftSavedAt.value = null;
+  site.notify('已清空草稿', 'info', 2000);
+}
+
+function insertMarkdown(before: string, after = '', placeholder = '文本') {
+  const el = textareaEl.value;
+  if (!el) {
+    content.value += `${before}${placeholder}${after}`;
+    return;
+  }
+  const start = el.selectionStart ?? content.value.length;
+  const end = el.selectionEnd ?? start;
+  const selected = content.value.slice(start, end) || placeholder;
+  content.value = content.value.slice(0, start) + before + selected + after + content.value.slice(end);
+  requestAnimationFrame(() => {
+    el.focus();
+    el.setSelectionRange(start + before.length, start + before.length + selected.length);
+  });
+}
+
+function addPollOption() {
+  if (pollOptions.value.length < MAX_POLL_OPTIONS) {
+    pollOptions.value.push('');
+  }
+}
+
+function removePollOption(idx: number) {
+  if (pollOptions.value.length > MIN_POLL_OPTIONS) {
+    pollOptions.value.splice(idx, 1);
+  }
+}
+
+async function handleFilesSelected(evt: Event) {
+  const input = evt.target as HTMLInputElement;
+  const files = Array.from(input.files || []);
+  input.value = '';
+  if (!files.length) return;
+
+  if (!auth.isLoggedIn) {
+    auth.openAuthModal('login', '登录后即可上传图片');
+    return;
+  }
+
+  const remaining = MAX_IMAGES_PER_POST - images.value.length;
+  if (remaining <= 0) {
+    site.notify(`最多附加 ${MAX_IMAGES_PER_POST} 张图片`, 'warning');
+    return;
+  }
+
+  for (const file of files.slice(0, remaining)) {
+    const entry: UploadedImageEntry = {
+      localId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      previewUrl: '',
+      status: 'compressing',
+      progress: 5,
+      sizeText: formatBytes(file.size),
+    };
+    images.value.push(entry);
+
+    try {
+      const compressed = await compressImageForUpload(file, {
+        targetMaxBytes: RECOMMENDED_COMPRESSED_IMAGE_BYTES,
+        maxDimension: 1920,
+        onProgress: (p) => {
+          entry.progress = Math.round(p.percent * 0.35);
+        },
+      });
+      entry.previewUrl = compressed.previewUrl;
+      entry.sizeText = formatBytes(compressed.sizeBytes);
+      entry.status = 'uploading';
+      entry.progress = 40;
+
+      const mediaVisibility = visibility.value === 'public' ? 'public' : 'private';
+      const presign = await api.presignUpload({
+        sha256: compressed.sha256,
+        sizeBytes: compressed.sizeBytes,
+        mimeType: compressed.mimeType,
+        visibility: mediaVisibility,
+        filename: `${compressed.sha256.slice(0, 12)}.${compressed.extension}`,
+      });
+
+      entry.mediaId = presign.mediaId;
+
+      if (presign.deduplicated) {
+        entry.status = presign.status === 'review' ? 'review' : 'approved';
+        entry.progress = 100;
+        continue;
+      }
+
+      if (!presign.uploadUrl) {
+        throw new Error('服务端未返回预签名直传地址');
+      }
+
+      await uploadFileToPresignedUrl(
+        presign.uploadUrl,
+        compressed.blob,
+        compressed.mimeType,
+        (pct) => {
+          entry.progress = 40 + Math.round(pct * 0.45);
+        },
+        presign.requiredHeaders
+      );
+
+      entry.status = 'checking';
+      entry.progress = 90;
+
+      const done = await api.completeUpload({ mediaId: presign.mediaId });
+      if (done.status === 'blocked') {
+        entry.status = 'error';
+        entry.errorText = done.message || '图片未通过安全审核';
+      } else {
+        entry.status = done.status === 'review' ? 'review' : 'approved';
+        entry.progress = 100;
+      }
+    } catch (err) {
+      entry.status = 'error';
+      entry.errorText = err instanceof Error ? err.message : '图片处理或上传失败';
+    }
+  }
+}
+
+function removeImage(localId: string) {
+  const idx = images.value.findIndex((i) => i.localId === localId);
+  if (idx !== -1) {
+    const [removed] = images.value.splice(idx, 1);
+    if (removed?.previewUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(removed.previewUrl);
+    }
+  }
+}
+
+async function submitPost() {
+  submitError.value = '';
+  careNotice.value = '';
+
+  if (!auth.isLoggedIn) {
+    auth.openAuthModal('login', '请重新登录后提交帖子（当前编辑内容与草稿已完整保留）');
+    return;
+  }
+
+  const trimmedTitle = title.value.trim();
+  const trimmedContent = content.value.trim();
+  if (!trimmedTitle) {
+    submitError.value = '请填写帖子标题';
+    return;
+  }
+  if (!trimmedContent) {
+    submitError.value = '请填写帖子正文内容';
+    return;
+  }
+  if (hasUploadingImage.value) {
+    submitError.value = '请等待图片压缩与上传校验完成';
+    return;
+  }
+
+  let validPollOptions: string[] | undefined;
+  if (pollEnabled.value) {
+    validPollOptions = pollOptions.value.map((o) => o.trim()).filter(Boolean);
+    if (validPollOptions.length < MIN_POLL_OPTIONS) {
+      submitError.value = `投票至少需要 ${MIN_POLL_OPTIONS} 个非空选项`;
+      return;
+    }
+    if (validPollOptions.length > MAX_POLL_OPTIONS) {
+      submitError.value = `投票最多支持 ${MAX_POLL_OPTIONS} 个选项`;
+      return;
+    }
+  }
+
+  const allowedUserIds =
+    visibility.value === 'selected'
+      ? allowedUserIdsText.value
+          .split(/[\s,，;；]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined;
+
+  submitting.value = true;
+  try {
+    const selectedBlock = site.blocks.find((b) => b.id === blockId.value || b.slug === blockId.value);
+    const res = await api.createPost({
+      blockId: selectedBlock?.id || blockId.value || undefined,
+      block: selectedBlock?.slug || undefined,
+      title: trimmedTitle,
+      content: trimmedContent,
+      isAnonymous: isAnonymous.value,
+      visibility: visibility.value,
+      allowedUserIds,
+      mediaIds: readyMediaIds.value.length ? readyMediaIds.value : undefined,
+      pollOptions: validPollOptions,
+    });
+
+    submittedSuccess = true;
+    prefs.clearComposeDraft(auth.currentUid);
+
+    if (res.careNotice) {
+      careNotice.value = res.careNotice;
+    }
+
+    if (res.status === 'pending') {
+      site.notify(res.message || '帖子已提交，进入人工审核队列后将自动公开', 'info', 4500);
+      router.push('/me');
+    } else {
+      site.notify('发布成功！+10 EXP', 'success');
+      router.push(res.post?.id ? `/post/${res.post.id}` : '/');
+    }
+  } catch (err) {
+    submitError.value = err instanceof ApiError ? err.message : '发布失败，请稍后重试（请勿重复提交）';
+  } finally {
+    submitting.value = false;
+  }
+}
+
+watch(
+  [blockId, title, content, isAnonymous, visibility, allowedUserIdsText, pollEnabled, pollQuestion, pollOptions],
+  () => scheduleDraftSave(),
+  { deep: true }
+);
+
+watch(
+  () => postableBlocks.value,
+  (list) => {
+    if (!blockId.value && list.length > 0) {
+      blockId.value = list[0]!.id;
+    }
+  },
+  { immediate: true }
+);
+
+watch(
+  () => auth.currentUid,
+  (uid, prev) => {
+    if (uid && uid !== prev && !title.value && !content.value) {
+      loadDraftForCurrentUser();
+    }
+  }
+);
+
+function onEditorKeydown(e: KeyboardEvent) {
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+    e.preventDefault();
+    void submitPost();
+  }
+}
+
+onMounted(() => {
+  loadDraftForCurrentUser();
+});
+
+onUnmounted(() => {
+  if (draftTimer !== null) window.clearTimeout(draftTimer);
+  for (const img of images.value) {
+    if (img.previewUrl.startsWith('blob:')) URL.revokeObjectURL(img.previewUrl);
+  }
+});
+</script>
+
+<template>
+  <div class="max-w-[920px] mx-auto flex flex-col gap-4">
+    <div class="ds-card p-5 sm:p-6 flex flex-col gap-5">
+      <!-- Header + Draft Status Pill -->
+      <div class="flex items-center justify-between gap-3 flex-wrap">
+        <div class="flex items-center gap-2">
+          <button
+            type="button"
+            class="ds-btn ds-btn--ghost ds-btn--sm !px-2"
+            aria-label="返回"
+            @click="router.back()"
+          >
+            <IconSvg name="back" :size="16" />
+          </button>
+          <h1 class="text-[1.25rem] font-semibold tracking-[-0.02em]">写文章</h1>
+        </div>
+
+        <div class="flex items-center gap-2">
+          <span
+            v-if="draftSavedAt"
+            class="ds-badge ds-badge--brand tabular-nums"
+          >
+            已自动保存 {{ formatShanghaiTime(draftSavedAt) }}
+          </span>
+          <button
+            v-if="title || content"
+            type="button"
+            class="ds-btn ds-btn--ghost ds-btn--sm"
+            @click="discardDraft"
+          >
+            清空草稿
+          </button>
+        </div>
+      </div>
+
+      <!-- Auth Banner -->
+      <div
+        v-if="!auth.isLoggedIn"
+        class="px-4 py-3 rounded-[var(--ds-radius-md)] border flex items-center justify-between gap-3 flex-wrap text-[0.8125rem]"
+        style="background: var(--ds-color-brand-soft); border-color: color-mix(in srgb, var(--ds-color-brand) 30%, transparent)"
+      >
+        <span>{{ auth.sessionExpired ? '登录已过期，请重新登录' : '请先登录' }}</span>
+        <button type="button" class="ds-btn ds-btn--primary ds-btn--sm" @click="auth.openAuthModal('login')">
+          {{ auth.sessionExpired ? '重新登录' : '登录' }}
+        </button>
+      </div>
+
+      <!-- Care Helpline Notice (when self_harm detected) -->
+      <div
+        v-if="careNotice"
+        class="px-4 py-3 rounded-[var(--ds-radius-md)] text-[0.8125rem] leading-relaxed"
+        style="background: var(--ds-color-success-soft); color: var(--ds-color-success)"
+      >
+        {{ careNotice }}
+      </div>
+
+      <!-- Block & Title Row -->
+      <div class="grid grid-cols-1 sm:grid-cols-[200px_minmax(0,1fr)] gap-3.5">
+        <div class="flex flex-col gap-1.5">
+          <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="compose-block">选择板块</label>
+          <select id="compose-block" v-model="blockId" class="ds-select">
+            <option v-for="b in postableBlocks" :key="b.id" :value="b.id">
+              {{ b.name }}{{ b.isPrivate ? '（私密）' : '' }}
+            </option>
+          </select>
+        </div>
+
+        <div class="flex flex-col gap-1.5">
+          <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="compose-title">
+            帖子标题 <span class="font-normal text-[var(--ds-color-text-3)]">({{ title.length }}/80)</span>
+          </label>
+          <input
+            id="compose-title"
+            v-model="title"
+            type="text"
+            maxlength="80"
+            class="ds-input"
+            placeholder="用一句话概括你想分享的内容"
+          />
+        </div>
+      </div>
+
+      <!-- Visibility & Anonymous Options -->
+      <div class="flex flex-col gap-3">
+        <div class="flex items-center justify-between gap-3 flex-wrap">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]">可见范围：</span>
+            <label
+              v-for="opt in [
+                { val: 'public', label: '全校公开' },
+                { val: 'private', label: '仅自己可见' },
+                { val: 'selected', label: '指定同学可见' },
+              ] as const"
+              :key="opt.val"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[var(--ds-radius-md)] border text-[0.8125rem] cursor-pointer transition-colors"
+              :style="
+                visibility === opt.val
+                  ? { background: 'var(--ds-color-brand-soft)', borderColor: 'var(--ds-color-brand)', color: 'var(--ds-color-brand-text)' }
+                  : { background: 'var(--ds-color-surface)', borderColor: 'var(--ds-color-border)', color: 'var(--ds-color-text-2)' }
+              "
+            >
+              <input v-model="visibility" type="radio" :value="opt.val" class="accent-[var(--ds-color-brand)]" />
+              {{ opt.label }}
+            </label>
+          </div>
+
+          <label
+            v-if="site.config.allowAnonymous"
+            class="inline-flex items-center gap-2 text-[0.8125rem] text-[var(--ds-color-text-2)] cursor-pointer select-none"
+          >
+            <input v-model="isAnonymous" type="checkbox" class="accent-[var(--ds-color-brand)]" />
+            匿名发布
+          </label>
+        </div>
+
+        <div v-if="visibility === 'selected'" class="flex flex-col gap-1">
+          <label class="text-[0.75rem] text-[var(--ds-color-text-3)]" for="compose-allow">
+            允许查看的用户 ID（使用逗号或空格分隔）
+          </label>
+          <input
+            id="compose-allow"
+            v-model="allowedUserIdsText"
+            type="text"
+            class="ds-input"
+            placeholder="例如：u_1001, u_1002"
+          />
+        </div>
+      </div>
+
+      <!-- Markdown Editor + Live Sanitized Preview -->
+      <div class="flex flex-col gap-2">
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <div class="flex items-center gap-1 flex-wrap">
+            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="insertMarkdown('**', '**', '加粗文本')"><strong>B</strong></button>
+            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="insertMarkdown('*', '*', '斜体文本')"><em>I</em></button>
+            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="insertMarkdown('\n## ', '', '小标题')">H2</button>
+            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="insertMarkdown('\n> ', '', '引用内容')">引用</button>
+            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="insertMarkdown('`', '`', '代码')">代码</button>
+            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="insertMarkdown('\n- ', '', '列表项')">列表</button>
+          </div>
+
+          <div class="flex items-center gap-2.5">
+            <span class="text-[0.75rem] text-[var(--ds-color-muted)] tabular-nums">
+              {{ content.length }} 字
+            </span>
+            <div class="inline-flex p-0.5 rounded-[9px] gap-0.5" style="background: var(--ds-color-surface-sink)">
+              <button
+                v-for="m in [
+                  { key: 'write', label: '编辑' },
+                  { key: 'preview', label: '预览' },
+                  { key: 'split', label: '分栏' },
+                ] as const"
+                :key="m.key"
+                type="button"
+                class="h-7 px-3 rounded-[7px] text-[0.75rem] border-0 cursor-pointer transition-all"
+                :class="m.key === 'split' ? 'hidden md:inline-flex items-center' : ''"
+                :style="
+                  editorMode === m.key
+                    ? { background: 'var(--ds-color-surface)', color: 'var(--ds-color-text)', fontWeight: 500, boxShadow: '0 1px 2px rgba(0,0,0,0.06)' }
+                    : { background: 'transparent', color: 'var(--ds-color-text-3)' }
+                "
+                @click="editorMode = m.key"
+              >
+                {{ m.label }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div
+          class="grid gap-3"
+          :class="editorMode === 'split' ? 'grid-cols-1 md:grid-cols-2' : 'grid-cols-1'"
+        >
+          <textarea
+            v-show="editorMode !== 'preview'"
+            ref="textareaEl"
+            v-model="content"
+            rows="11"
+            maxlength="20000"
+            class="ds-textarea font-mono text-[0.875rem] leading-relaxed min-h-[260px]"
+            placeholder="正文（支持 Markdown，Ctrl+Enter 快捷发布）…"
+            @keydown="onEditorKeydown"
+          />
+
+          <div
+            v-show="editorMode !== 'write'"
+            class="min-h-[260px] max-h-[420px] overflow-y-auto p-4 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)]"
+            style="background: var(--ds-color-surface-soft)"
+          >
+            <div v-if="content.trim()" class="md-prose" v-html="renderedPreview" />
+            <div v-else class="text-[0.8125rem] text-[var(--ds-color-text-3)]">暂无预览</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- R2 Presigned Image Uploader -->
+      <div class="flex flex-col gap-2.5">
+        <span class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]">
+          图片（{{ images.length }}/{{ MAX_IMAGES_PER_POST }}）
+        </span>
+
+        <input
+          ref="fileInputEl"
+          type="file"
+          accept="image/jpeg,image/png,image/webp,image/gif"
+          multiple
+          class="hidden"
+          @change="handleFilesSelected"
+        />
+
+        <div class="flex flex-wrap gap-3">
+          <div
+            v-for="img in images"
+            :key="img.localId"
+            class="relative w-28 h-28 rounded-[var(--ds-radius-md)] overflow-hidden border border-[var(--ds-color-border)] flex flex-col items-center justify-center text-center"
+            style="background: var(--ds-color-surface-soft)"
+          >
+            <img v-if="img.previewUrl" :src="img.previewUrl" alt="待上传图片" class="w-full h-full object-cover" />
+            <div
+              v-if="img.status !== 'approved'"
+              class="absolute inset-0 bg-black/55 text-white p-1.5 flex flex-col items-center justify-center gap-1 text-[0.6875rem]"
+            >
+              <span v-if="img.status === 'compressing'">压缩中 {{ img.progress }}%</span>
+              <span v-else-if="img.status === 'uploading'">直传中 {{ img.progress }}%</span>
+              <span v-else-if="img.status === 'checking'">安全机审中…</span>
+              <span v-else-if="img.status === 'review'" class="text-amber-300 font-semibold">待人工审</span>
+              <span v-else-if="img.status === 'error'" class="text-red-300 leading-tight">{{ img.errorText }}</span>
+            </div>
+            <button
+              type="button"
+              class="absolute top-1 right-1 w-6 h-6 rounded-full bg-black/65 text-white border-0 flex items-center justify-center cursor-pointer"
+              aria-label="移除图片"
+              @click="removeImage(img.localId)"
+            >
+              <IconSvg name="x" :size="13" />
+            </button>
+          </div>
+
+          <button
+            v-if="images.length < MAX_IMAGES_PER_POST"
+            type="button"
+            class="w-28 h-28 rounded-[var(--ds-radius-md)] border border-dashed border-[var(--ds-color-border-hover)] flex flex-col items-center justify-center gap-1.5 text-[0.75rem] text-[var(--ds-color-text-3)] hover:border-[var(--ds-color-brand)] hover:text-[var(--ds-color-brand-text)] bg-transparent cursor-pointer transition-colors"
+            @click="fileInputEl?.click()"
+          >
+            <IconSvg name="image" :size="22" />
+            <span>添加图片</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Poll Builder -->
+      <div class="p-4 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] flex flex-col gap-3" style="background: var(--ds-color-surface-soft)">
+        <label class="inline-flex items-center gap-2 text-[0.8125rem] font-semibold cursor-pointer select-none">
+          <input v-model="pollEnabled" type="checkbox" class="accent-[var(--ds-color-brand)]" />
+          <IconSvg name="poll" :size="15" /> 添加投票
+        </label>
+
+        <div v-if="pollEnabled" class="flex flex-col gap-2">
+          <div v-for="(_, idx) in pollOptions" :key="idx" class="flex items-center gap-2">
+            <input
+              v-model="pollOptions[idx]"
+              type="text"
+              maxlength="60"
+              class="ds-input"
+              :placeholder="`选项 ${idx + 1}`"
+            />
+            <button
+              v-if="pollOptions.length > MIN_POLL_OPTIONS"
+              type="button"
+              class="ds-btn ds-btn--ghost ds-btn--sm !px-2"
+              aria-label="删除选项"
+              @click="removePollOption(idx)"
+            >
+              <IconSvg name="trash" :size="15" />
+            </button>
+          </div>
+
+          <button
+            v-if="pollOptions.length < MAX_POLL_OPTIONS"
+            type="button"
+            class="ds-btn ds-btn--sm self-start"
+            @click="addPollOption"
+          >
+            <IconSvg name="plus" :size="14" /> 添加选项
+          </button>
+        </div>
+      </div>
+
+      <!-- Submit Footer -->
+      <p
+        v-if="submitError"
+        class="px-3.5 py-2.5 rounded-[var(--ds-radius-sm)] text-[0.8125rem]"
+        style="background: var(--ds-color-danger-soft); color: var(--ds-color-danger)"
+      >
+        {{ submitError }}
+      </p>
+
+      <div class="pt-3 border-t border-[var(--ds-color-border)] flex items-center justify-end gap-2">
+        <button type="button" class="ds-btn" @click="router.push('/')">取消</button>
+        <button
+          type="button"
+          class="ds-btn ds-btn--primary ds-btn--lg"
+          :disabled="submitting || hasUploadingImage"
+          @click="submitPost"
+        >
+          {{ submitting ? '发布中…' : '发布' }}
+        </button>
+      </div>
+    </div>
+  </div>
+</template>

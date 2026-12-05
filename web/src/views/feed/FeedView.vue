@@ -1,0 +1,726 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { RouterLink, useRoute, useRouter } from 'vue-router';
+import { api, ApiError, type PostItem } from '@web/api/client';
+import { useAuthStore } from '@web/stores/auth';
+import { useSiteStore } from '@web/stores/site';
+import { computeLevelInfo, resolveUserTitles } from '@shared/levels';
+import { extractPlainExcerpt, highlightSearchHtml } from '@web/utils/markdown';
+import { formatRelativeTime, resolveAdaptiveNameColor } from '@web/utils/format';
+import PosterCarousel from '@web/components/PosterCarousel.vue';
+import CheckinHeroWidget from '@web/components/CheckinHeroWidget.vue';
+import AvatarBadge from '@web/components/AvatarBadge.vue';
+import ReportModal from '@web/components/ReportModal.vue';
+import ImageLightbox from '@web/components/ImageLightbox.vue';
+import IconSvg from '@web/components/IconSvg.vue';
+
+const props = withDefaults(
+  defineProps<{
+    mode?: 'feed' | 'boards' | 'saved' | 'me';
+  }>(),
+  { mode: 'feed' }
+);
+
+const route = useRoute();
+const router = useRouter();
+const auth = useAuthStore();
+const site = useSiteStore();
+
+const items = ref<PostItem[]>([]);
+const nextCursor = ref<string | null>(null);
+const hasMore = ref(false);
+const loading = ref(false);
+const loadingMore = ref(false);
+const errorMsg = ref('');
+
+const reportTargetId = ref('');
+const reportOpen = ref(false);
+const lightboxSrc = ref<string | null>(null);
+const meTab = ref<'mine' | 'saved' | 'liked'>('mine');
+
+// Password change form inside /me
+const pwdFormOpen = ref(false);
+const currentPassword = ref('');
+const newPassword = ref('');
+const pwdSubmitting = ref(false);
+
+const activeBlock = computed(() =>
+  typeof route.query.block === 'string' ? route.query.block.trim() : ''
+);
+const searchQuery = computed(() =>
+  typeof route.query.q === 'string' ? route.query.q.trim() : ''
+);
+
+const showHeroPoster = computed(
+  () =>
+    site.config.posterEnabled !== false &&
+    Array.isArray(site.config.posterSlides) &&
+    site.config.posterSlides.some((s) => Boolean(s?.url))
+);
+
+const HOME_HOT_LIMIT = 6;
+
+const hotItems = computed(() =>
+  [...items.value]
+    .sort((a, b) => {
+      const scoreA = (a.likeCount ?? 0) * 2 + (a.commentCount ?? 0);
+      const scoreB = (b.likeCount ?? 0) * 2 + (b.commentCount ?? 0);
+      if (scoreB !== scoreA) return scoreB - scoreA;
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    })
+    .slice(0, HOME_HOT_LIMIT)
+);
+
+const visibleItems = computed(() =>
+  props.mode === 'feed' && !searchQuery.value ? hotItems.value : items.value
+);
+
+const levelInfo = computed(() =>
+  auth.user ? computeLevelInfo(auth.user.exp ?? 0, auth.user.level ?? 1) : null
+);
+const userTitles = computed(() =>
+  auth.user
+    ? resolveUserTitles({
+        level: auth.user.level,
+        role: auth.user.role,
+        specialTitle: auth.user.specialTitle,
+      })
+    : null
+);
+
+const loadSentinel = ref<HTMLElement | null>(null);
+let observer: IntersectionObserver | null = null;
+
+function selectBlock(slug: string) {
+  router.push({
+    path: '/articles',
+    query: {
+      ...(slug ? { block: slug } : {}),
+      ...(searchQuery.value ? { q: searchQuery.value } : {}),
+    },
+  });
+}
+
+function clearSearch() {
+  router.push({
+    path: '/',
+    query: activeBlock.value ? { block: activeBlock.value } : {},
+  });
+}
+
+function titleHtml(post: PostItem): string {
+  return highlightSearchHtml(post.title || '无标题', searchQuery.value);
+}
+
+function excerptHtml(post: PostItem): string {
+  return highlightSearchHtml(extractPlainExcerpt(post.content || '', 150), searchQuery.value);
+}
+
+function authorSpecialTitle(post: PostItem): string | null {
+  if (post.isAnonymous) return null;
+  return resolveUserTitles({
+    level: post.authorLevel ?? 1,
+    role: post.authorRole ?? 'user',
+    specialTitle: post.authorSpecialTitle ?? null,
+  }).specialTitle;
+}
+
+async function onLike(post: PostItem) {
+  if (!auth.isLoggedIn) {
+    auth.openAuthModal('login');
+    return;
+  }
+  const prevLiked = Boolean(post.liked);
+  const prevCount = Number(post.likeCount ?? 0);
+  post.liked = !prevLiked;
+  post.likeCount = Math.max(0, prevCount + (post.liked ? 1 : -1));
+  try {
+    const res = await api.toggleLike(post.id);
+    post.liked = res.liked;
+    post.likeCount = res.likeCount;
+  } catch (err) {
+    post.liked = prevLiked;
+    post.likeCount = prevCount;
+    site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
+  }
+}
+
+async function onBookmark(post: PostItem) {
+  if (!auth.isLoggedIn) {
+    auth.openAuthModal('login');
+    return;
+  }
+  const prev = Boolean(post.bookmarked);
+  post.bookmarked = !prev;
+  try {
+    const res = await api.toggleBookmark(post.id);
+    post.bookmarked = res.bookmarked;
+    site.notify(res.bookmarked ? '已收藏' : '已取消收藏', 'success', 1800);
+  } catch (err) {
+    post.bookmarked = prev;
+    site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
+  }
+}
+
+async function loadFeed(reset = true) {
+  if (props.mode === 'boards') {
+    await site.refreshBlocks();
+    return;
+  }
+  if ((props.mode === 'saved' || props.mode === 'me') && !auth.isLoggedIn) {
+    items.value = [];
+    hasMore.value = false;
+    return;
+  }
+
+  if (reset) {
+    loading.value = true;
+    errorMsg.value = '';
+    nextCursor.value = null;
+  } else {
+    if (loadingMore.value || !hasMore.value) return;
+    loadingMore.value = true;
+  }
+
+  try {
+    if (props.mode === 'feed' && searchQuery.value) {
+      const res = await api.search({
+        q: searchQuery.value,
+        block: activeBlock.value || undefined,
+        limit: 30,
+      });
+      items.value = res.items || res.posts || [];
+      hasMore.value = false;
+      nextCursor.value = null;
+    } else if (props.mode === 'saved') {
+      const res = await api.listPosts({ saved: 1, limit: 30 });
+      items.value = res.items || res.posts || [];
+      hasMore.value = false;
+    } else if (props.mode === 'me') {
+      const query =
+        meTab.value === 'saved'
+          ? { saved: 1, limit: 30 }
+          : meTab.value === 'liked'
+            ? { liked: 1, limit: 30 }
+            : { mine: 1, limit: 30 };
+      const res = await api.listPosts(query);
+      items.value = res.items || res.posts || [];
+      hasMore.value = false;
+    } else {
+      const res = await api.getRecommend({
+        block: activeBlock.value || undefined,
+        cursor: reset ? undefined : nextCursor.value || undefined,
+        limit: props.mode === 'feed' ? 20 : site.config.perPage || 20,
+      });
+      const fetched = res.items || [];
+      items.value = reset ? fetched : [...items.value, ...fetched];
+      nextCursor.value = props.mode === 'feed' ? null : (res.nextCursor ?? null);
+      hasMore.value = props.mode === 'feed' ? false : Boolean(res.hasMore && res.nextCursor);
+    }
+  } catch (err) {
+    errorMsg.value = err instanceof ApiError ? err.message : '加载失败';
+  } finally {
+    loading.value = false;
+    loadingMore.value = false;
+  }
+}
+
+function openReport(postId: string) {
+  if (!auth.isLoggedIn) {
+    auth.openAuthModal('login');
+    return;
+  }
+  reportTargetId.value = postId;
+  reportOpen.value = true;
+}
+
+function onRowClick(e: MouseEvent, postId: string) {
+  const target = e.target as HTMLElement | null;
+  if (target?.closest('a, button, input, textarea, select')) return;
+  if (window.getSelection?.()?.toString().trim()) return;
+  void router.push(`/post/${postId}`);
+}
+
+async function handleChangePassword() {
+  if (newPassword.value.length < 8) {
+    site.notify('新密码至少 8 位', 'warning');
+    return;
+  }
+  pwdSubmitting.value = true;
+  try {
+    await api.changePassword({
+      currentPassword: currentPassword.value,
+      newPassword: newPassword.value,
+    });
+    currentPassword.value = '';
+    newPassword.value = '';
+    pwdFormOpen.value = false;
+    site.notify('密码已修改', 'success');
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '修改失败', 'error');
+  } finally {
+    pwdSubmitting.value = false;
+  }
+}
+
+async function handleLogout() {
+  await auth.explicitLogout();
+  site.notify('已退出登录', 'info');
+  await site.loadBootstrap();
+  router.push('/');
+}
+
+watch(
+  () => [props.mode, activeBlock.value, searchQuery.value, auth.isLoggedIn],
+  () => {
+    loadFeed(true);
+  },
+  { immediate: true }
+);
+
+onMounted(() => {
+  if (typeof IntersectionObserver !== 'undefined') {
+    observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting) && hasMore.value && !loading.value && !loadingMore.value) {
+          loadFeed(false);
+        }
+      },
+      { rootMargin: '240px' }
+    );
+    if (loadSentinel.value) observer.observe(loadSentinel.value);
+  }
+});
+
+watch(loadSentinel, (el) => {
+  observer?.disconnect();
+  if (el) observer?.observe(el);
+});
+
+onUnmounted(() => {
+  observer?.disconnect();
+});
+</script>
+
+<template>
+  <div class="max-w-[1160px] mx-auto flex flex-col gap-4">
+    <!-- Mode: Boards Directory -->
+    <template v-if="mode === 'boards'">
+      <div class="ds-card p-5 flex flex-col gap-4">
+        <div class="flex items-center justify-between gap-3">
+          <h1 class="text-[1.0625rem] font-semibold">板块</h1>
+          <RouterLink to="/compose" class="ds-btn ds-btn--primary ds-btn--sm no-underline">
+            <IconSvg name="pen" :size="14" /> 发帖
+          </RouterLink>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          <button
+            v-for="b in site.blocks"
+            :key="b.id"
+            type="button"
+            class="p-4 rounded-[var(--ds-radius-lg)] border border-[var(--ds-color-border)] text-left w-full flex flex-col gap-2 cursor-pointer transition-all hover:border-[var(--ds-color-brand)] hover:shadow-[var(--ds-shadow-card-hover)]"
+            style="background: var(--ds-color-surface)"
+            @click="selectBlock(b.slug)"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)]">{{ b.name }}</span>
+              <div class="flex items-center gap-1.5">
+                <span v-if="b.isPrivate" class="ds-badge ds-badge--accent">
+                  <IconSvg name="lock" :size="12" /> 私密
+                </span>
+                <span v-if="b.isAnonymous" class="ds-badge ds-badge--brand">匿名</span>
+              </div>
+            </div>
+            <p v-if="b.description" class="text-[0.8125rem] text-[var(--ds-color-text-3)] leading-relaxed">
+              {{ b.description }}
+            </p>
+            <div class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums mt-auto pt-1">
+              {{ b.postCount ?? 0 }} 篇
+            </div>
+          </button>
+        </div>
+      </div>
+    </template>
+
+    <!-- Mode: Profile (/me) -->
+    <template v-else-if="mode === 'me'">
+      <div v-if="!auth.isLoggedIn || !auth.user" class="ds-card p-8 text-center flex flex-col items-center gap-3">
+        <AvatarBadge ghost size="xl" />
+        <h2 class="text-[1rem] font-semibold">未登录</h2>
+        <button type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">
+          登录
+        </button>
+      </div>
+
+      <template v-else>
+        <section class="ds-card p-5 flex flex-col gap-4">
+          <div class="flex items-start justify-between gap-4 flex-wrap">
+            <div class="flex items-center gap-3.5">
+              <AvatarBadge
+                :name="auth.user.name"
+                :role="auth.user.role"
+                :level="auth.user.level"
+                :name-color="auth.user.nameColor"
+                size="xl"
+                show-level
+              />
+              <div>
+                <div class="flex items-center gap-2 flex-wrap">
+                  <h1 class="text-[1.125rem] font-semibold">{{ auth.user.name }}</h1>
+                  <span v-if="userTitles?.specialTitle" class="ds-badge ds-badge--accent">
+                    {{ userTitles.specialTitle }}
+                  </span>
+                </div>
+                <p class="text-[0.8125rem] text-[var(--ds-color-text-3)] mt-0.5 tabular-nums flex items-center gap-3">
+                  <span>{{ auth.user.studentId || '已绑定' }}</span>
+                  <span>连续打卡 {{ auth.user.checkinStreak ?? 0 }} 天</span>
+                </p>
+              </div>
+            </div>
+
+            <div class="flex items-center gap-2 flex-wrap">
+              <button type="button" class="ds-btn ds-btn--sm" @click="pwdFormOpen = !pwdFormOpen">
+                修改密码
+              </button>
+              <button type="button" class="ds-btn ds-btn--danger ds-btn--sm" @click="handleLogout">
+                <IconSvg name="logout" :size="14" /> 退出登录
+              </button>
+            </div>
+          </div>
+
+          <div v-if="levelInfo" class="flex flex-col gap-1.5">
+            <div class="flex items-center justify-between text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
+              <span>{{ levelInfo.levelTitle }} {{ levelInfo.exp }} EXP</span>
+              <span v-if="!levelInfo.isMax">距下一级 {{ Math.max(0, levelInfo.nextLevelExp - levelInfo.exp) }} EXP</span>
+              <span v-else>MAX</span>
+            </div>
+            <div class="h-2 rounded-full overflow-hidden" style="background: var(--ds-color-surface-sink)">
+              <div
+                class="h-full rounded-full transition-all duration-300"
+                style="background: var(--ds-color-brand)"
+                :style="{ width: `${levelInfo.progressPct}%` }"
+              />
+            </div>
+          </div>
+
+          <form
+            v-if="pwdFormOpen"
+            class="pt-4 border-t border-[var(--ds-color-border)] grid grid-cols-1 sm:grid-cols-2 gap-3"
+            @submit.prevent="handleChangePassword"
+          >
+            <input v-model="currentPassword" type="password" class="ds-input" placeholder="当前密码" required />
+            <input v-model="newPassword" type="password" class="ds-input" placeholder="新密码（8–128 位）" required />
+            <div class="sm:col-span-2 flex justify-end gap-2">
+              <button type="button" class="ds-btn ds-btn--sm" @click="pwdFormOpen = false">取消</button>
+              <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm" :disabled="pwdSubmitting">
+                {{ pwdSubmitting ? '保存中…' : '保存' }}
+              </button>
+            </div>
+          </form>
+        </section>
+      </template>
+    </template>
+
+    <!-- Mode: Saved (/saved) -->
+    <template v-else-if="mode === 'saved'">
+      <div v-if="!auth.isLoggedIn" class="ds-card p-8 text-center flex flex-col items-center gap-3">
+        <p class="text-[0.875rem] text-[var(--ds-color-text-3)]">请先登录</p>
+        <button type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">登录</button>
+      </div>
+    </template>
+
+    <!-- Mode: Main Homepage (Luogu-style Unified Hero Card: Poster + Big Calendar Check-in, NO Pinned Posts) -->
+    <template v-else>
+      <section
+        v-if="!searchQuery"
+        class="ds-card p-5 sm:p-6"
+      >
+        <div
+          class="grid grid-cols-1 gap-6 items-center"
+          :class="showHeroPoster ? 'lg:grid-cols-[minmax(0,1fr)_300px]' : ''"
+        >
+          <PosterCarousel v-if="showHeroPoster" :slides="site.config.posterSlides" />
+          <CheckinHeroWidget />
+        </div>
+      </section>
+    </template>
+
+    <!-- Articles Section: Homepage shows curated Hot Articles; /me & /saved show user lists -->
+    <div v-if="mode !== 'boards' && (mode === 'feed' || auth.isLoggedIn)">
+      <section class="ds-card overflow-hidden min-w-0">
+      <!-- Header -->
+      <div class="px-5 sm:px-6 border-b border-[var(--ds-color-border)] flex items-center justify-between gap-3 flex-wrap">
+        <div v-if="mode === 'feed'" class="py-3.5 flex items-baseline gap-2.5">
+          <h2 class="text-[1.125rem] font-semibold tracking-[-0.02em] text-[var(--ds-color-text)]">
+            热门文章
+          </h2>
+          <span class="text-[0.8125rem] text-[var(--ds-color-muted)]">按热度精选</span>
+        </div>
+
+        <div v-else-if="mode === 'me'" class="flex items-center gap-5 -mb-px">
+          <button
+            v-for="tab in ([
+              { key: 'mine', label: '我的文章' },
+              { key: 'saved', label: '收藏' },
+              { key: 'liked', label: '点赞' },
+            ] as const)"
+            :key="tab.key"
+            type="button"
+            class="relative py-3.5 px-0.5 text-[0.875rem] border-0 bg-transparent cursor-pointer transition-colors"
+            :class="meTab === tab.key ? 'font-semibold text-[var(--ds-color-text)]' : 'font-normal text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)]'"
+            @click="meTab = tab.key; loadFeed(true)"
+          >
+            {{ tab.label }}
+            <span
+              v-if="meTab === tab.key"
+              class="absolute left-0 right-0 bottom-0 h-[2px] rounded-full"
+              style="background: var(--ds-color-text)"
+            />
+          </button>
+          <span class="text-[0.8125rem] text-[var(--ds-color-muted)] tabular-nums">{{ visibleItems.length }}</span>
+        </div>
+
+        <h2 v-else class="py-3.5 text-[1.125rem] font-semibold tracking-[-0.02em]">
+          收藏
+          <span class="ml-1.5 text-[0.8125rem] font-normal text-[var(--ds-color-muted)] tabular-nums">{{ visibleItems.length }}</span>
+        </h2>
+
+        <div class="flex items-center gap-2 ml-auto py-2">
+          <RouterLink
+            v-if="mode === 'feed' && !searchQuery"
+            to="/articles"
+            class="text-[0.875rem] font-medium text-[var(--ds-color-brand-text)] hover:underline no-underline"
+          >
+            查看全部文章 →
+          </RouterLink>
+          <div
+            v-if="searchQuery"
+            class="inline-flex items-center gap-1 pl-3 pr-1 h-8 rounded-full text-[0.75rem]"
+            style="background: var(--ds-color-surface-soft); border: 1px solid var(--ds-color-border)"
+          >
+            <span>“{{ searchQuery }}” {{ visibleItems.length }}</span>
+            <button
+              type="button"
+              class="w-6 h-6 rounded-full inline-flex items-center justify-center border-0 bg-transparent p-0 text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-sink)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
+              aria-label="清除搜索"
+              @click="clearSearch"
+            >
+              <IconSvg name="x" :size="12" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Error / Loading / Empty -->
+      <div v-if="errorMsg" class="p-8 text-center flex flex-col items-center gap-3">
+        <p class="text-[0.875rem] text-[var(--ds-color-danger)]">{{ errorMsg }}</p>
+        <button type="button" class="ds-btn ds-btn--sm" @click="loadFeed(true)">
+          <IconSvg name="refresh" :size="14" /> 重试
+        </button>
+      </div>
+
+      <div v-else-if="loading" class="px-5 sm:px-6 py-2">
+        <div v-for="i in 4" :key="i" class="py-5 animate-pulse flex flex-col gap-2.5 border-b border-[var(--ds-color-border)] last:border-b-0">
+          <div class="h-4.5 w-2/5 rounded" style="background: var(--ds-color-surface-sink)" />
+          <div class="h-3.5 w-4/5 rounded" style="background: var(--ds-color-surface-soft)" />
+          <div class="h-3 w-1/4 rounded" style="background: var(--ds-color-surface-soft)" />
+        </div>
+      </div>
+
+      <div v-else-if="!visibleItems.length" class="p-10 text-center flex flex-col items-center gap-3">
+        <p class="text-[0.9375rem] text-[var(--ds-color-text-3)]">
+          {{ searchQuery ? '无匹配文章' : mode === 'saved' ? '暂无收藏' : '暂无文章' }}
+        </p>
+        <RouterLink v-if="!searchQuery" to="/compose" class="ds-btn ds-btn--primary ds-btn--sm no-underline">
+          发帖
+        </RouterLink>
+      </div>
+
+      <!-- Editorial Article Rows (Strict Left Alignment, Inset Dividers, Quiet Meta) -->
+      <div v-else>
+        <article
+          v-for="(post, idx) in visibleItems"
+          :key="post.id"
+          class="group/row relative px-5 sm:px-6 py-5 flex items-start justify-between gap-5 cursor-pointer transition-colors hover:bg-[var(--td-bg-color-container-hover)]"
+          @click="onRowClick($event, post.id)"
+        >
+          <div
+            v-if="idx > 0"
+            aria-hidden="true"
+            class="pointer-events-none absolute top-0 left-5 right-5 sm:left-6 sm:right-6 h-px"
+            style="background: var(--ds-color-border)"
+          />
+          <div class="flex-1 min-w-0 flex flex-col">
+            <!-- Title Row (Strictly Left-Aligned) -->
+            <div class="flex items-baseline gap-2 flex-wrap">
+              <span
+                v-if="mode === 'feed' && !searchQuery"
+                class="text-[0.875rem] font-semibold tabular-nums mr-0.5"
+                :style="{ color: idx < 3 ? 'var(--ds-color-brand-text)' : 'var(--ds-color-muted)' }"
+              >
+                {{ String(idx + 1).padStart(2, '0') }}
+              </span>
+              <span v-if="post.isPinned" class="inline-flex items-center text-[var(--ds-color-accent-text)] shrink-0 translate-y-[1px]" title="置顶" aria-label="置顶">
+                <IconSvg name="pin" :size="14" />
+              </span>
+              <RouterLink
+                :to="`/post/${post.id}`"
+                class="text-[1.0625rem] font-semibold leading-[1.42] tracking-[-0.015em] text-[var(--ds-color-text)] hover:text-[var(--ds-color-brand-text)] no-underline break-words transition-colors"
+                v-html="titleHtml(post)"
+              />
+              <span v-if="post.status === 'pending'" class="ds-badge ds-badge--accent shrink-0">审核中</span>
+              <span v-else-if="post.status === 'folded'" class="ds-badge ds-badge--danger shrink-0">已折叠</span>
+              <span v-if="post.poll?.options?.length" class="inline-flex items-center text-[var(--ds-color-muted)] shrink-0" title="含投票" aria-label="含投票">
+                <IconSvg name="poll" :size="13" />
+              </span>
+            </div>
+
+            <!-- Concise Snippet -->
+            <RouterLink
+              v-if="post.content"
+              :to="`/post/${post.id}`"
+              class="mt-1.5 text-[0.9375rem] leading-[1.6] text-[var(--ds-color-text-2)] line-clamp-2 no-underline hover:no-underline break-words max-w-[68ch]"
+              v-html="excerptHtml(post)"
+            />
+
+            <!-- Quiet Author + Board Meta + Compact Actions -->
+            <div class="mt-3 flex items-center justify-between gap-3 flex-wrap text-[0.8125rem] text-[var(--ds-color-muted)]">
+              <div class="flex items-center gap-1.5 flex-wrap min-w-0">
+                <AvatarBadge
+                  :name="post.isAnonymous ? '匿名同学' : post.authorName"
+                  :role="post.authorRole"
+                  :level="post.authorLevel"
+                  :name-color="post.authorNameColor"
+                  :anonymous="Boolean(post.isAnonymous)"
+                  size="xs"
+                />
+                <span
+                  class="font-medium truncate text-[var(--ds-color-text-2)]"
+                  :style="!post.isAnonymous && post.authorNameColor ? { color: resolveAdaptiveNameColor(post.authorNameColor, post.authorRole, post.authorLevel) } : undefined"
+                >
+                  {{ post.isAnonymous ? '匿名同学' : post.authorName || '校园同学' }}
+                </span>
+                <span v-if="!post.isAnonymous && post.authorLevel" class="text-[0.75rem] opacity-75 tabular-nums">
+                  Lv{{ post.authorLevel }}
+                </span>
+                <span v-if="authorSpecialTitle(post)" class="ds-badge ds-badge--accent !h-[18px] !text-[0.6875rem]">
+                  {{ authorSpecialTitle(post) }}
+                </span>
+                <span aria-hidden="true" class="opacity-40">·</span>
+                <span class="tabular-nums">{{ formatRelativeTime(post.createdAt) }}</span>
+                <template v-if="post.blockName">
+                  <span aria-hidden="true" class="opacity-40">·</span>
+                  <button
+                    type="button"
+                    class="border-0 bg-transparent p-0 text-[0.8125rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-brand-text)] cursor-pointer transition-colors"
+                    @click="selectBlock(site.blocks.find((b) => b.name === post.blockName)?.slug || '')"
+                  >
+                    {{ post.blockName }}
+                  </button>
+                </template>
+              </div>
+
+              <div class="flex items-center gap-1.5 sm:gap-1">
+                <span
+                  v-if="(post.viewCount ?? 0) > 0"
+                  class="hidden sm:inline-flex items-center gap-1 px-1.5 text-[0.8125rem] text-[var(--ds-color-muted)] tabular-nums"
+                  title="浏览"
+                >
+                  <IconSvg name="eye" :size="13" /> {{ post.viewCount }}
+                </span>
+                <button
+                  type="button"
+                  class="ds-btn ds-btn--ghost ds-btn--sm !h-8 sm:!h-7 !px-2 tabular-nums"
+                  :style="post.liked ? { color: 'var(--ds-color-danger)' } : undefined"
+                  aria-label="点赞"
+                  @click="onLike(post)"
+                >
+                  <IconSvg :name="post.liked ? 'heart-filled' : 'heart'" :size="14" />
+                  <span>{{ post.likeCount ?? 0 }}</span>
+                </button>
+                <RouterLink
+                  :to="`/post/${post.id}#comments`"
+                  class="ds-btn ds-btn--ghost ds-btn--sm !h-8 sm:!h-7 !px-2 tabular-nums no-underline"
+                  aria-label="评论"
+                >
+                  <IconSvg name="comment" :size="14" />
+                  <span>{{ post.commentCount ?? 0 }}</span>
+                </RouterLink>
+                <button
+                  type="button"
+                  class="ds-btn ds-btn--ghost ds-btn--sm !h-8 sm:!h-7 !px-2"
+                  :style="post.bookmarked ? { color: 'var(--ds-color-brand-text)' } : undefined"
+                  aria-label="收藏"
+                  @click="onBookmark(post)"
+                >
+                  <IconSvg :name="post.bookmarked ? 'bookmark-filled' : 'bookmark'" :size="14" />
+                </button>
+                <button
+                  type="button"
+                  class="ds-btn ds-btn--ghost ds-btn--sm !h-8 sm:!h-7 !px-1.5 sm:opacity-0 sm:group-hover/row:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
+                  aria-label="举报"
+                  title="举报"
+                  @click="openReport(post.id)"
+                >
+                  <IconSvg name="flag" :size="13" />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Optional Right Thumbnail -->
+          <button
+            v-if="post.media?.[0]?.url"
+            type="button"
+            class="hidden sm:block w-[120px] h-[80px] shrink-0 rounded-[var(--ds-radius-md)] overflow-hidden border border-[var(--ds-color-border)] p-0 bg-[var(--ds-color-surface-soft)] cursor-zoom-in"
+            @click="lightboxSrc = post.media[0].url!"
+          >
+            <img
+              :src="post.media[0].url"
+              alt=""
+              loading="lazy"
+              decoding="async"
+              class="w-full h-full object-cover block"
+            />
+          </button>
+        </article>
+      </div>
+
+      <!-- Footer -->
+      <div
+        v-if="visibleItems.length"
+        ref="loadSentinel"
+        class="px-5 py-4 border-t border-[var(--ds-color-border)] flex justify-center"
+      >
+        <RouterLink
+          v-if="mode === 'feed' && !searchQuery"
+          to="/articles"
+          class="ds-btn ds-btn--sm no-underline"
+        >
+          进入文章页，查看全部内容 →
+        </RouterLink>
+        <button
+          v-else-if="hasMore"
+          type="button"
+          class="ds-btn ds-btn--sm"
+          :disabled="loadingMore"
+          @click="loadFeed(false)"
+        >
+          {{ loadingMore ? '加载中…' : '加载更多' }}
+        </button>
+        <span v-else class="text-[0.8125rem] text-[var(--ds-color-muted)] opacity-75">· 已显示全部 ·</span>
+      </div>
+      </section>
+    </div>
+
+    <ReportModal
+      :open="reportOpen"
+      target-type="post"
+      :target-id="reportTargetId"
+      @close="reportOpen = false"
+      @submitted="loadFeed(true)"
+    />
+    <ImageLightbox :src="lightboxSrc" @close="lightboxSrc = null" />
+  </div>
+</template>

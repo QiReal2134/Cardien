@@ -1,0 +1,478 @@
+<script setup lang="ts">
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue';
+import { CHAT_MAX_MESSAGE_LENGTH, DEFAULT_CHAT_ROOM_ID } from '@shared/constants';
+import { PERM } from '@shared/permissions';
+import { api, ApiError, type ChatMessageItem } from '@web/api/client';
+import { useAuthStore } from '@web/stores/auth';
+import { useSiteStore } from '@web/stores/site';
+import { formatShanghaiTime, resolveAdaptiveNameColor } from '@web/utils/format';
+import AvatarBadge from '@web/components/AvatarBadge.vue';
+import IconSvg from '@web/components/IconSvg.vue';
+import ReportModal from '@web/components/ReportModal.vue';
+
+const PUBLIC_ROOM_ID = DEFAULT_CHAT_ROOM_ID;
+const MAX_BUFFER_MESSAGES = 300;
+const POLL_MIN_MS = 5000;
+const POLL_MAX_MS = 10000;
+
+const auth = useAuthStore();
+const site = useSiteStore();
+
+const messages = ref<ChatMessageItem[]>([]);
+const loading = ref(false);
+const loadingOlder = ref(false);
+const hasMoreOlder = ref(false);
+const sending = ref(false);
+
+const draftText = ref('');
+const replyTarget = ref<ChatMessageItem | null>(null);
+const reportMsgId = ref<string | null>(null);
+const streamEl = ref<HTMLElement | null>(null);
+const chatInputEl = ref<HTMLInputElement | null>(null);
+const showJumpBottom = ref(false);
+
+function setReplyTarget(msg: ChatMessageItem) {
+  replyTarget.value = msg;
+  nextTick(() => chatInputEl.value?.focus());
+}
+
+function onStreamScroll() {
+  showJumpBottom.value = !isNearBottom();
+}
+
+const transportMode = ref<'realtime' | 'polling'>('polling');
+let pollTimer: number | null = null;
+let pollDelayMs = POLL_MIN_MS;
+let supabaseChannel: { unsubscribe: () => Promise<unknown> } | null = null;
+
+const canModerate = computed(() => auth.can(PERM.MODERATE_POST));
+
+function scrollToBottom() {
+  nextTick(() => {
+    const el = streamEl.value;
+    if (el) el.scrollTop = el.scrollHeight;
+  });
+}
+
+function isNearBottom(): boolean {
+  const el = streamEl.value;
+  if (!el) return true;
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 96;
+}
+
+function mergeIncomingMessages(incoming: ChatMessageItem[], prepend = false) {
+  if (!incoming.length) return;
+  const shouldAutoScroll = !prepend && isNearBottom();
+  const map = new Map<string, ChatMessageItem>();
+
+  const ordered = prepend ? [...incoming, ...messages.value] : [...messages.value, ...incoming];
+  for (const m of ordered) {
+    map.set(m.id, m);
+  }
+  const merged = Array.from(map.values());
+  messages.value =
+    merged.length > MAX_BUFFER_MESSAGES ? merged.slice(merged.length - MAX_BUFFER_MESSAGES) : merged;
+
+  if (shouldAutoScroll) scrollToBottom();
+}
+
+function applyRecalledIds(ids: string[]) {
+  if (!ids.length) return;
+  const set = new Set(ids);
+  for (let i = 0; i < messages.value.length; i += 1) {
+    const m = messages.value[i];
+    if (m && set.has(m.id) && !m.isDeleted) {
+      messages.value[i] = { ...m, isDeleted: true, content: '消息已撤回' };
+    }
+  }
+}
+
+async function loadInitialMessages() {
+  loading.value = true;
+  messages.value = [];
+  replyTarget.value = null;
+  try {
+    const res = await api.getChatMessages({ room: PUBLIC_ROOM_ID, limit: 50 });
+    const list = res.items || res.messages || [];
+    messages.value = list.slice(-MAX_BUFFER_MESSAGES);
+    hasMoreOlder.value = Boolean(res.hasMore && list.length > 0);
+    scrollToBottom();
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '加载失败', 'error');
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function loadOlderMessages() {
+  if (loadingOlder.value || !hasMoreOlder.value || !messages.value.length) return;
+  const first = messages.value[0];
+  if (!first) return;
+  loadingOlder.value = true;
+  const prevHeight = streamEl.value?.scrollHeight ?? 0;
+  try {
+    const res = await api.getChatMessages({
+      room: PUBLIC_ROOM_ID,
+      before: first.createdAt,
+      beforeId: first.id,
+      limit: 40,
+    });
+    const list = res.items || res.messages || [];
+    mergeIncomingMessages(list, true);
+    hasMoreOlder.value = Boolean(res.hasMore && list.length > 0);
+    nextTick(() => {
+      if (streamEl.value) {
+        streamEl.value.scrollTop = streamEl.value.scrollHeight - prevHeight;
+      }
+    });
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '加载失败', 'error');
+  } finally {
+    loadingOlder.value = false;
+  }
+}
+
+async function pollDelta() {
+  if (typeof document !== 'undefined' && document.hidden) {
+    schedulePoll();
+    return;
+  }
+  const latest = messages.value[messages.value.length - 1];
+  const oldest = messages.value[0];
+  try {
+    const res = await api.getChatMessages({
+      room: PUBLIC_ROOM_ID,
+      ...(latest ? { after: latest.createdAt, afterId: latest.id } : {}),
+      ...(oldest ? { recallAfter: oldest.createdAt } : {}),
+      limit: 50,
+    });
+    const list = res.items || res.messages || [];
+    if (list.length > 0) {
+      mergeIncomingMessages(list, false);
+      pollDelayMs = POLL_MIN_MS;
+    } else {
+      pollDelayMs = Math.min(POLL_MAX_MS, pollDelayMs + 1500);
+    }
+    if (res.deletedIds?.length) {
+      applyRecalledIds(res.deletedIds);
+    }
+  } catch {
+    pollDelayMs = POLL_MAX_MS;
+  } finally {
+    schedulePoll();
+  }
+}
+
+function stopPolling() {
+  if (pollTimer !== null) {
+    window.clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function schedulePoll() {
+  stopPolling();
+  if (transportMode.value !== 'polling') return;
+  pollTimer = window.setTimeout(() => {
+    void pollDelta();
+  }, pollDelayMs);
+}
+
+async function disconnectRealtime() {
+  if (supabaseChannel) {
+    try {
+      await supabaseChannel.unsubscribe();
+    } catch {
+      // ignore
+    }
+    supabaseChannel = null;
+  }
+}
+
+async function startTransport() {
+  stopPolling();
+  await disconnectRealtime();
+  pollDelayMs = POLL_MIN_MS;
+
+  const supaUrl = import.meta.env.VITE_SUPABASE_URL;
+  const supaKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
+
+  if (!supaUrl || !supaKey) {
+    transportMode.value = 'polling';
+    schedulePoll();
+    return;
+  }
+
+  try {
+    const { createClient } = await import('@supabase/supabase-js');
+    const client = createClient(supaUrl, supaKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+
+    const channel = client.channel(`chat:${PUBLIC_ROOM_ID}`, {
+      config: { broadcast: { self: false } },
+    });
+
+    channel
+      .on(
+        'broadcast',
+        { event: 'new_message' },
+        (payload: { payload?: { message?: ChatMessageItem } }) => {
+          const msg = payload?.payload?.message;
+          if (msg?.id) {
+            mergeIncomingMessages([msg], false);
+          }
+        }
+      )
+      .on(
+        'broadcast',
+        { event: 'recall_message' },
+        (payload: { payload?: { id?: string } }) => {
+          if (payload?.payload?.id) {
+            applyRecalledIds([payload.payload.id]);
+          }
+        }
+      )
+      .subscribe((status: string) => {
+        if (status === 'SUBSCRIBED') {
+          transportMode.value = 'realtime';
+          stopPolling();
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          transportMode.value = 'polling';
+          schedulePoll();
+        }
+      });
+
+    supabaseChannel = channel;
+  } catch {
+    transportMode.value = 'polling';
+    schedulePoll();
+  }
+}
+
+async function sendMessage() {
+  if (!auth.isLoggedIn) {
+    auth.openAuthModal('login');
+    return;
+  }
+  const text = draftText.value.trim();
+  if (!text || sending.value) return;
+
+  sending.value = true;
+  try {
+    const res = await api.sendChatMessage({
+      room: PUBLIC_ROOM_ID,
+      content: text,
+      replyToId: replyTarget.value?.id || null,
+    });
+    draftText.value = '';
+    replyTarget.value = null;
+    if (res.message) {
+      mergeIncomingMessages([res.message], false);
+      scrollToBottom();
+    }
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '发送失败', 'error');
+  } finally {
+    sending.value = false;
+  }
+}
+
+async function recallMessage(msg: ChatMessageItem) {
+  try {
+    await api.recallChatMessage(msg.id);
+    applyRecalledIds([msg.id]);
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '撤回失败', 'error');
+  }
+}
+
+function canRecall(msg: ChatMessageItem): boolean {
+  if (msg.isDeleted || !auth.isLoggedIn) return false;
+  return msg.authorId === auth.currentUid || canModerate.value;
+}
+
+function onVisibilityChange() {
+  if (!document.hidden && transportMode.value === 'polling') {
+    pollDelayMs = POLL_MIN_MS;
+    void pollDelta();
+  }
+}
+
+onMounted(async () => {
+  await loadInitialMessages();
+  await startTransport();
+  document.addEventListener('visibilitychange', onVisibilityChange);
+});
+
+onUnmounted(async () => {
+  document.removeEventListener('visibilitychange', onVisibilityChange);
+  stopPolling();
+  await disconnectRealtime();
+});
+</script>
+
+<template>
+  <div class="max-w-[880px] mx-auto">
+    <section class="ds-card flex flex-col h-[calc(100dvh-148px)] md:h-[calc(100dvh-112px)] min-h-[460px] overflow-hidden">
+      <div class="px-4 py-3 border-b border-[var(--ds-color-border)] flex items-center justify-between gap-2">
+        <h1 class="text-[1rem] font-semibold tracking-[-0.015em]">公共聊天室</h1>
+        <span class="inline-flex items-center gap-1.5 text-[0.75rem] text-[var(--ds-color-text-3)]">
+          <span
+            class="w-2 h-2 rounded-full shrink-0"
+            :style="{
+              background: transportMode === 'realtime' ? 'var(--ds-color-success)' : 'var(--ds-color-brand)',
+            }"
+            aria-hidden="true"
+          />
+          <span>{{ transportMode === 'realtime' ? '实时连接' : '同步中' }}</span>
+        </span>
+      </div>
+
+      <div class="relative flex-1 min-h-0 flex flex-col">
+        <div ref="streamEl" class="flex-1 overflow-y-auto px-4 py-3 flex flex-col gap-3" @scroll.passive="onStreamScroll">
+        <div v-if="hasMoreOlder" class="flex justify-center">
+          <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" :disabled="loadingOlder" @click="loadOlderMessages">
+            {{ loadingOlder ? '加载中…' : '更早消息' }}
+          </button>
+        </div>
+
+        <div v-if="loading" class="py-12 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
+          加载中…
+        </div>
+
+        <div v-else-if="!messages.length" class="py-12 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
+          暂无消息
+        </div>
+
+        <div
+          v-for="msg in messages"
+          :key="msg.id"
+          class="group flex items-start gap-2.5"
+        >
+          <AvatarBadge
+            :name="msg.authorName"
+            :role="msg.authorRole"
+            :level="msg.authorLevel"
+            :name-color="msg.authorNameColor"
+            size="sm"
+            show-level
+          />
+
+          <div class="flex-1 min-w-0">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span
+                class="text-[0.8125rem] font-semibold"
+                :style="msg.authorNameColor ? { color: resolveAdaptiveNameColor(msg.authorNameColor, msg.authorRole, msg.authorLevel) } : undefined"
+              >
+                {{ msg.authorName || '同学' }}
+              </span>
+              <span class="text-[0.6875rem] text-[var(--ds-color-text-3)] tabular-nums">
+                {{ formatShanghaiTime(msg.createdAt) }}
+              </span>
+
+              <div v-if="!msg.isDeleted" class="opacity-100 sm:opacity-0 sm:group-hover:opacity-100 flex items-center gap-1 ml-auto transition-opacity">
+                <button
+                  type="button"
+                  class="text-[0.6875rem] px-1.5 py-0.5 rounded border-0 bg-transparent text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-brand-text)] cursor-pointer inline-flex items-center gap-0.5"
+                  @click="setReplyTarget(msg)"
+                >
+                  <IconSvg name="reply" :size="12" /> 引用
+                </button>
+                <button
+                  v-if="canRecall(msg)"
+                  type="button"
+                  class="text-[0.6875rem] px-1.5 py-0.5 rounded border-0 bg-transparent text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] cursor-pointer"
+                  @click="recallMessage(msg)"
+                >
+                  撤回
+                </button>
+                <button
+                  v-else
+                  type="button"
+                  class="text-[0.6875rem] px-1.5 py-0.5 rounded border-0 bg-transparent text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] cursor-pointer"
+                  @click="reportMsgId = msg.id"
+                >
+                  举报
+                </button>
+              </div>
+            </div>
+
+            <div
+              v-if="msg.replyPreview && !msg.isDeleted"
+              class="mt-1 mb-1 px-2.5 py-1 rounded-[var(--ds-radius-sm)] border-l-2 text-[0.75rem] text-[var(--ds-color-text-3)] truncate"
+              style="background: var(--ds-color-surface-soft); border-left-color: var(--ds-color-brand)"
+            >
+              {{ msg.replyPreview.authorName || '同学' }}：{{ msg.replyPreview.content }}
+            </div>
+
+            <p
+              class="text-[0.875rem] leading-relaxed break-words whitespace-pre-wrap mt-0.5"
+              :class="msg.isDeleted ? 'italic text-[var(--ds-color-text-3)] text-[0.8125rem]' : 'text-[var(--ds-color-text-2)]'"
+            >
+              {{ msg.isDeleted ? '消息已撤回' : msg.content }}
+            </p>
+          </div>
+        </div>
+        </div>
+
+        <button
+          v-if="showJumpBottom"
+          type="button"
+          class="absolute right-4 bottom-3 z-10 h-8 px-3 rounded-full border border-[var(--ds-color-border)] text-[0.75rem] font-medium cursor-pointer inline-flex items-center gap-1 transition-all hover:-translate-y-0.5"
+          style="background: var(--ds-color-surface); color: var(--ds-color-text-2); box-shadow: var(--ds-shadow-pop)"
+          @click="scrollToBottom(); showJumpBottom = false"
+        >
+          ↓ 回到底部
+        </button>
+      </div>
+
+      <div class="p-3 border-t border-[var(--ds-color-border)] flex flex-col gap-2" style="background: var(--ds-color-surface-soft)">
+        <div
+          v-if="replyTarget"
+          class="pl-3 pr-1.5 py-1.5 rounded-[var(--ds-radius-sm)] flex items-center justify-between gap-2 text-[0.75rem]"
+          style="background: var(--ds-color-surface); border: 1px solid var(--ds-color-border)"
+        >
+          <span class="truncate text-[var(--ds-color-text-3)]">
+            <strong class="text-[var(--ds-color-text)]">{{ replyTarget.authorName }}</strong>：{{ replyTarget.content }}
+          </span>
+          <button
+            type="button"
+            class="w-6 h-6 rounded-full inline-flex items-center justify-center border-0 bg-transparent cursor-pointer text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-soft)] hover:text-[var(--ds-color-text)]"
+            aria-label="取消引用"
+            @click="replyTarget = null"
+          >
+            <IconSvg name="x" :size="13" />
+          </button>
+        </div>
+
+        <form class="flex items-center gap-2" @submit.prevent="sendMessage">
+          <input
+            ref="chatInputEl"
+            v-model="draftText"
+            type="text"
+            :maxlength="CHAT_MAX_MESSAGE_LENGTH"
+            class="ds-input flex-1"
+            :placeholder="auth.isLoggedIn ? '说点什么…（Enter 发送）' : '登录后发言'"
+            @keydown.esc="replyTarget = null"
+          />
+          <button
+            type="submit"
+            class="ds-btn ds-btn--primary shrink-0"
+            :disabled="sending || !draftText.trim()"
+          >
+            <IconSvg name="send" :size="15" />
+            <span>发送</span>
+          </button>
+        </form>
+      </div>
+    </section>
+
+    <ReportModal
+      :open="Boolean(reportMsgId)"
+      target-type="chat_message"
+      :target-id="reportMsgId || ''"
+      @close="reportMsgId = null"
+    />
+  </div>
+</template>

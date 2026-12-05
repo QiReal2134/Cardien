@@ -1,0 +1,98 @@
+/* ==========================================================================
+   Local Node Dev Server · 基于 @hono/node-server（供 `npm run dev:api` 本地联调）
+   支持直连 PostgreSQL (DATABASE_URL) 或零配置自动启动本地 PGlite
+   ========================================================================== */
+
+import { serve } from '@hono/node-server';
+import { eq } from 'drizzle-orm';
+import { parseEnv, validateStartupEnv, type RawEnvInput } from './env';
+import { createPgDb, createPgliteDb, type DbHandle } from './db/client';
+import { getSiteConfigRow } from './db/queries/config';
+import { users } from './db/schema';
+import { createApp } from './app';
+
+async function startLocalServer(): Promise<void> {
+  const env = parseEnv(process.env as RawEnvInput);
+
+  let dbHandle: DbHandle;
+  if (env.DATABASE_URL) {
+    dbHandle = createPgDb(env.DATABASE_URL);
+    console.info('[dev:api] Connected to PostgreSQL via DATABASE_URL');
+  } else {
+    dbHandle = await createPgliteDb({
+      dataDir: process.env.PGLITE_DATA_DIR || './.pglite-data',
+      applySchema: true,
+    });
+    console.info('[dev:api] DATABASE_URL 未配置，已自动启用本地 PGlite（schema 已自动初始化）');
+  }
+
+  /* 启动期 Fail-Fast 校验（根治 CODE-REVIEW P0-4） */
+  const [{ initialized }, saRows] = await Promise.all([
+    getSiteConfigRow(dbHandle.db),
+    dbHandle.db
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.role, 'super_admin'))
+      .limit(1),
+  ]);
+
+  const startupCheck = validateStartupEnv(env, {
+    initialized,
+    hasSuperAdmin: saRows.length > 0,
+    strict: false,
+  });
+
+  for (const warn of startupCheck.warnings) {
+    console.warn(`[dev:api][WARN] ${warn}`);
+  }
+  if (!startupCheck.ok) {
+    for (const err of startupCheck.errors) {
+      console.error(`[dev:api][FATAL] ${err}`);
+    }
+    await dbHandle.close().catch(() => {});
+    process.exit(1);
+  }
+
+  const socketIpMap = new WeakMap<Request, string>();
+  const app = createApp({
+    db: dbHandle.db,
+    env,
+    resolveSocketIp: (req) => socketIpMap.get(req),
+  });
+
+  const server = serve(
+    {
+      hostname: env.HOST || '127.0.0.1',
+      port: env.PORT,
+      fetch: (request, serverBindings) => {
+        const incoming = (serverBindings as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)
+          ?.incoming;
+        const remoteIp = incoming?.socket?.remoteAddress;
+        if (remoteIp) {
+          socketIpMap.set(request, remoteIp);
+        }
+        return app.fetch(request);
+      },
+    },
+    (info) => {
+      console.info(
+        `[dev:api] Rippling v2.0 Hono API listening on http://${info.address}:${info.port}/api/health (${env.NODE_ENV}, driver=${dbHandle.driver})`
+      );
+    }
+  );
+
+  const shutdown = async (signal: string) => {
+    console.info(`[dev:api] Received ${signal}, shutting down...`);
+    server.close();
+    await dbHandle.close().catch(() => {});
+    process.exit(0);
+  };
+
+  process.once('SIGINT', () => void shutdown('SIGINT'));
+  process.once('SIGTERM', () => void shutdown('SIGTERM'));
+}
+
+startLocalServer().catch((err) => {
+  console.error('[dev:api] Failed to start server:', err instanceof Error ? err.message : String(err));
+  process.exit(1);
+});

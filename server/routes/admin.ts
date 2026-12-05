@@ -1,0 +1,1643 @@
+/* ==========================================================================
+   Admin Routes · 后台概览、快审工作台、帖子审核、违禁词库、用户管理与站点配置
+   全量统一使用 @shared/permissions `canAdminCap()` 门禁（根治 CODE-REVIEW P1-8）
+   ========================================================================== */
+
+import { Hono } from 'hono';
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  gte,
+  inArray,
+  isNull,
+  lt,
+  ne,
+  or,
+  sql,
+  type SQL,
+} from 'drizzle-orm';
+import {
+  ERROR_CODES,
+  PRESIGN_READ_EXPIRES_SEC,
+  type PostStatus,
+} from '../../shared/constants';
+import {
+  COMMENT_EXP_REWARD,
+  LEVEL_THRESHOLDS,
+  POST_EXP_REWARD,
+  clampLevel,
+  computeLevelFromExp,
+  computeLevelInfo,
+  normalizeSpecialTitle,
+  resolveUserTitles,
+} from '../../shared/levels';
+import {
+  PERM,
+  canAdminCap,
+  computeNameColor,
+  getAdminCaps,
+  hasPerm,
+  parsePerm,
+  type AdminCapKey,
+  type UserRole,
+} from '../../shared/permissions';
+import {
+  adminCreateBlockSchema,
+  adminForbiddenWordsCreateSchema,
+  adminForbiddenWordsDeleteSchema,
+  adminForbiddenWordsTestSchema,
+  adminForbiddenWordsUpdateSchema,
+  adminIpLogsQuerySchema,
+  adminPostStatusSchema,
+  adminReviewQueueQuerySchema,
+  adminUpdateBlockSchema,
+  adminUpdateConfigSchema,
+  adminUpdateUserSchema,
+  adminUsersQuerySchema,
+} from '../../shared/schemas/admin';
+import { isPgUniqueViolation, type DbExecutor } from '../db/client';
+import { ilikeEscaped } from '../db/escape';
+import { saveSiteConfig } from '../db/queries/config';
+import { bumpUserExp } from '../db/queries/exp';
+import { canUserViewPrivateBlock, loadViewableBlockIds } from '../db/queries/pinned';
+import {
+  auditLogs,
+  blocks,
+  contentReports,
+  forbiddenWords,
+  ipAccessLogs,
+  mediaAssets,
+  moderationLogs,
+  pinnedItems,
+  postVisibilityAllow,
+  posts,
+  sessions,
+  users,
+} from '../db/schema';
+import type { AuthUser } from '../middleware/auth';
+import { invalidateLoginWallCache } from '../middleware/login-wall';
+import { sanitizeTextInput } from '../middleware/security';
+import {
+  detectCampusPatterns,
+  evaluateForbiddenWords,
+  normalizeWord,
+} from '../services/moderation';
+import { randomId } from '../services/password';
+import {
+  cleanupExpiredSessions,
+  fail,
+  invalidateForbiddenWordsCache,
+  loadEnabledForbiddenWords,
+  ok,
+  parseJsonBody,
+  parseQuery,
+  readSafeJsonBody,
+  writeAudit,
+  type AppContext,
+  type AppDeps,
+  type AppHonoEnv,
+} from './context';
+
+const SHANGHAI_OFFSET_MS = 8 * 3600_000;
+
+function requireAdminCap(
+  c: AppContext,
+  cap: AdminCapKey
+): { ok: true; user: AuthUser } | { ok: false; response: Response } {
+  const user = c.get('user');
+  if (!user) {
+    return {
+      ok: false,
+      response: fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录管理员账号', 401),
+    };
+  }
+  if (!canAdminCap(user.permissions, cap)) {
+    return {
+      ok: false,
+      response: fail(c, ERROR_CODES.FORBIDDEN, '当前账号无权执行该后台管理操作', 403),
+    };
+  }
+  return { ok: true, user };
+}
+
+async function fetchIpStatsAndLogs(
+  db: DbExecutor,
+  limit = 50,
+  blockedOnly = false
+) {
+  const [rows, summaryRows] = await Promise.all([
+    db
+      .select()
+      .from(ipAccessLogs)
+      .where(blockedOnly ? gt(ipAccessLogs.blockedCount, 0) : undefined)
+      .orderBy(desc(ipAccessLogs.lastSeenAt))
+      .limit(limit),
+    db
+      .select({
+        uniqueIps: sql<number>`COUNT(*)::int`,
+        totalHits: sql<number>`COALESCE(SUM(${ipAccessLogs.hitCount}), 0)::int`,
+        totalBlocked: sql<number>`COALESCE(SUM(${ipAccessLogs.blockedCount}), 0)::int`,
+      })
+      .from(ipAccessLogs),
+  ]);
+
+  const summary = summaryRows[0];
+  return {
+    stats: {
+      uniqueIps: Number(summary?.uniqueIps ?? 0),
+      totalHits: Number(summary?.totalHits ?? 0),
+      totalBlocked: Number(summary?.totalBlocked ?? 0),
+    },
+    items: rows.map((r) => ({
+      id: r.ip,
+      ip: r.ip,
+      hitCount: Number(r.hitCount ?? 0),
+      count: Number(r.hitCount ?? 0),
+      blockedCount: Number(r.blockedCount ?? 0),
+      blocked: Number(r.blockedCount ?? 0) > 0,
+      lastMethod: r.lastMethod,
+      method: r.lastMethod,
+      lastPath: r.lastPath,
+      path: r.lastPath,
+      lastUserAgent: r.lastUserAgent,
+      firstSeenAt: r.firstSeenAt instanceof Date ? r.firstSeenAt.toISOString() : String(r.firstSeenAt),
+      lastSeenAt: r.lastSeenAt instanceof Date ? r.lastSeenAt.toISOString() : String(r.lastSeenAt),
+      createdAt: r.firstSeenAt instanceof Date ? r.firstSeenAt.toISOString() : String(r.firstSeenAt),
+    })),
+  };
+}
+
+function buildAdminPostScopeConditions(
+  user: AuthUser,
+  canManageBlocks: boolean,
+  viewableBlockIds: Set<string> | null
+): SQL[] {
+  const conds: SQL[] = [
+    or(
+      and(ne(posts.visibility, 'private'), ne(posts.visibility, 'selected')),
+      eq(posts.authorId, user.id)
+    )!,
+  ];
+
+  if (!canManageBlocks) {
+    const allowed = viewableBlockIds ? [...viewableBlockIds] : [];
+    if (allowed.length > 0) {
+      conds.push(
+        or(
+          isNull(blocks.isPrivate),
+          eq(blocks.isPrivate, false),
+          inArray(posts.blockId, allowed)
+        )!
+      );
+    } else {
+      conds.push(or(isNull(blocks.isPrivate), eq(blocks.isPrivate, false))!);
+    }
+  }
+  return conds;
+}
+
+function parseReviewCursor(raw?: string): { createdAt: Date; id: string } | null {
+  if (!raw) return null;
+  const idx = raw.indexOf('|');
+  if (idx === -1) return null;
+  const ts = Date.parse(raw.slice(0, idx));
+  const id = raw.slice(idx + 1).trim();
+  if (!Number.isFinite(ts) || !id) return null;
+  return { createdAt: new Date(ts), id };
+}
+
+export function createAdminRoutes(deps: AppDeps) {
+  const { db, kv, storage, env } = deps;
+
+  return new Hono<AppHonoEnv>()
+    /* 1. 后台概览（按子权限裁剪） */
+    .get('/overview', async (c) => {
+      const gate = requireAdminCap(c, 'overview');
+      if (!gate.ok) return gate.response;
+      const { user } = gate;
+
+      const nowMs = deps.now ? deps.now() : Date.now();
+      const now = new Date(nowMs);
+      await cleanupExpiredSessions(db, now);
+
+      const canModerate = canAdminCap(user.permissions, 'moderatePost');
+      const canManageBlocks = canAdminCap(user.permissions, 'manageBlocks');
+      const canViewIpLogs = canAdminCap(user.permissions, 'ipLogs');
+
+      const todayStartMs =
+        Math.floor((nowMs + SHANGHAI_OFFSET_MS) / 86400_000) * 86400_000 - SHANGHAI_OFFSET_MS;
+      const todayEndMs = todayStartMs + 86400_000;
+      const todayStart = new Date(todayStartMs);
+      const monthAgo = new Date(todayStartMs - 29 * 86400_000);
+
+      const viewableBlocks = !canManageBlocks ? await loadViewableBlockIds(db, user.id) : null;
+      const scopeConds = buildAdminPostScopeConditions(user, canManageBlocks, viewableBlocks);
+
+      const baseRootPostConds = [isNull(posts.parentId), eq(posts.isDeleted, false), ...scopeConds];
+
+      const [
+        todayPostRows,
+        totalPostRows,
+        newUserRows,
+        totalUserRows,
+        pendingPostRows,
+        activeSessionRows,
+        activeBlockRows,
+        trendHourRows,
+        queueRows,
+        recentLogRows,
+        ipData,
+      ] = await Promise.all([
+        db
+          .select({ c: sql<number>`COUNT(*)::int` })
+          .from(posts)
+          .leftJoin(blocks, eq(blocks.id, posts.blockId))
+          .where(and(...baseRootPostConds, gte(posts.createdAt, todayStart))),
+        db
+          .select({ c: sql<number>`COUNT(*)::int` })
+          .from(posts)
+          .leftJoin(blocks, eq(blocks.id, posts.blockId))
+          .where(and(...baseRootPostConds)),
+        db
+          .select({ c: sql<number>`COUNT(*)::int` })
+          .from(users)
+          .where(gte(users.createdAt, todayStart)),
+        db.select({ c: sql<number>`COUNT(*)::int` }).from(users),
+        db
+          .select({ c: sql<number>`COUNT(*)::int` })
+          .from(posts)
+          .leftJoin(blocks, eq(blocks.id, posts.blockId))
+          .where(
+            and(
+              ...baseRootPostConds,
+              eq(posts.isArchived, false),
+              inArray(posts.status, ['pending', 'folded'])
+            )
+          ),
+        db
+          .select({ c: sql<number>`COUNT(*)::int` })
+          .from(sessions)
+          .where(gt(sessions.expiresAt, now)),
+        db.select({ c: sql<number>`COUNT(*)::int` }).from(blocks),
+        db
+          .select({
+            hourKey: sql<string>`to_char(${posts.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24')`,
+            cnt: sql<number>`COUNT(*)::int`,
+          })
+          .from(posts)
+          .leftJoin(blocks, eq(blocks.id, posts.blockId))
+          .where(and(...baseRootPostConds, gte(posts.createdAt, monthAgo)))
+          .groupBy(sql`to_char(${posts.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24')`),
+        canModerate
+          ? db
+              .select({
+                id: posts.id,
+                title: posts.title,
+                authorId: posts.authorId,
+                isAnonymous: posts.isAnonymous,
+                status: posts.status,
+                reviewReason: posts.reviewReason,
+                reportCount: posts.reportCount,
+                isArchived: posts.isArchived,
+                isPinned: posts.isPinned,
+                createdAt: posts.createdAt,
+                updatedAt: posts.updatedAt,
+                authorName: users.name,
+                authorColor: users.nameColor,
+                blockName: blocks.name,
+              })
+              .from(posts)
+              .leftJoin(users, eq(users.id, posts.authorId))
+              .leftJoin(blocks, eq(blocks.id, posts.blockId))
+              .where(and(...baseRootPostConds))
+              .orderBy(
+                sql`CASE WHEN ${posts.status} IN ('pending', 'folded') THEN 0 ELSE 1 END`,
+                desc(posts.createdAt)
+              )
+              .limit(50)
+          : Promise.resolve([]),
+        canViewIpLogs || canModerate
+          ? db
+              .select({
+                id: auditLogs.id,
+                actorName: auditLogs.actorName,
+                action: auditLogs.action,
+                targetType: auditLogs.targetType,
+                targetId: auditLogs.targetId,
+                detail: auditLogs.detail,
+                createdAt: auditLogs.createdAt,
+              })
+              .from(auditLogs)
+              .leftJoin(posts, eq(posts.id, auditLogs.targetId))
+              .leftJoin(blocks, eq(blocks.id, posts.blockId))
+              .where(
+                canViewIpLogs
+                  ? or(
+                      canManageBlocks
+                        ? ne(auditLogs.targetType, 'post')
+                        : and(
+                            ne(auditLogs.targetType, 'post'),
+                            ne(auditLogs.action, 'block_forbidden_post')
+                          ),
+                      and(eq(auditLogs.targetType, 'post'), sql`${posts.id} IS NOT NULL`, ...scopeConds)
+                    )
+                  : or(
+                      inArray(auditLogs.targetType, ['forbidden_word', 'chat_message']),
+                      and(eq(auditLogs.targetType, 'post'), sql`${posts.id} IS NOT NULL`, ...scopeConds)
+                    )
+              )
+              .orderBy(desc(auditLogs.createdAt))
+              .limit(10)
+          : Promise.resolve([]),
+        canViewIpLogs
+          ? fetchIpStatsAndLogs(db, 50)
+          : Promise.resolve({
+              stats: { uniqueIps: 0, totalHits: 0, totalBlocked: 0 },
+              items: [],
+            }),
+      ]);
+
+      const trend7d = [0, 0, 0, 0, 0, 0, 0];
+      const trend30d = [0, 0, 0, 0, 0, 0, 0];
+      const dailyLabels: string[] = [];
+      for (let i = 6; i >= 0; i -= 1) {
+        const d = new Date(todayStartMs - i * 86400_000 + SHANGHAI_OFFSET_MS);
+        dailyLabels.push(
+          `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`
+        );
+      }
+
+      for (const r of trendHourRows) {
+        const ts = r.hourKey ? Date.parse(`${r.hourKey}:00:00.000Z`) : Number.NaN;
+        const cnt = Number(r.cnt || 0);
+        if (!Number.isFinite(ts) || cnt <= 0) continue;
+        const daysAgo = Math.floor((todayEndMs - 1 - ts) / 86400_000);
+        if (daysAgo >= 0 && daysAgo < 7) trend7d[6 - daysAgo] += cnt;
+        if (daysAgo >= 0 && daysAgo < 30) {
+          const bucket = Math.min(6, Math.floor(((29 - daysAgo) * 7) / 30));
+          trend30d[bucket] += cnt;
+        }
+      }
+
+      const kpis = {
+        todayPosts: Number(todayPostRows[0]?.c ?? 0),
+        totalPosts: Number(totalPostRows[0]?.c ?? 0),
+        newUsers: Number(newUserRows[0]?.c ?? 0),
+        totalUsers: Number(totalUserRows[0]?.c ?? 0),
+        pendingPosts: Number(pendingPostRows[0]?.c ?? 0),
+        activeSessions: Number(activeSessionRows[0]?.c ?? 0),
+      };
+
+      const formattedLogs = recentLogRows.map((l) => ({
+        id: l.id,
+        actorName: l.actorName,
+        operatorName: l.actorName,
+        action: l.action,
+        targetType: l.targetType,
+        targetId: l.targetId,
+        detail:
+          l.detail && typeof l.detail === 'object' && 'message' in l.detail
+            ? String((l.detail as { message?: unknown }).message ?? '')
+            : l.detail,
+        createdAt: l.createdAt instanceof Date ? l.createdAt.toISOString() : String(l.createdAt),
+      }));
+
+      return ok(c, {
+        kpis,
+        kpi: {
+          totalUsers: kpis.totalUsers,
+          totalPosts: kpis.totalPosts,
+          postsToday: kpis.todayPosts,
+          pendingReviews: kpis.pendingPosts,
+          blockedRequests: ipData.stats.totalBlocked,
+          activeBlocks: Number(activeBlockRows[0]?.c ?? 0),
+        },
+        trends: { '7d': trend7d, '30d': trend30d },
+        trend: dailyLabels.map((date, idx) => ({ date, count: trend7d[idx] ?? 0 })),
+        logs: formattedLogs,
+        auditLogs: formattedLogs,
+        ipStats: {
+          ...ipData.stats,
+          rateLimitPerSec: env.IP_RATE_LIMIT,
+        },
+        ipSummary: {
+          totalRequests: ipData.stats.totalHits,
+          blockedRequests: ipData.stats.totalBlocked,
+          uniqueIps: ipData.stats.uniqueIps,
+        },
+        ipLogs: ipData.items,
+        queue: queueRows.map((p) => ({
+          id: p.id,
+          title: p.title,
+          authorName: p.isAnonymous ? '匿名同学' : p.authorName || '未知',
+          authorColor: p.isAnonymous ? null : p.authorColor || '#8A5A00',
+          isAnonymous: p.isAnonymous,
+          blockName: p.blockName || '未分类',
+          status: p.status,
+          reportCount: p.reportCount,
+          reviewReason: p.reviewReason || null,
+          isArchived: p.isArchived,
+          isPinned: p.isPinned,
+          createdAt: p.createdAt instanceof Date ? p.createdAt.toISOString() : String(p.createdAt),
+          updatedAt: p.updatedAt instanceof Date ? p.updatedAt.toISOString() : String(p.updatedAt),
+        })),
+        caps: getAdminCaps(user.permissions),
+      });
+    })
+
+    /* 2. 快审工作台队列（含内部命中词高亮详情、AI 风险标签、私密/隔离图 5 分钟预览链接） */
+    .get('/review-queue', async (c) => {
+      const gate = requireAdminCap(c, 'moderatePost');
+      if (!gate.ok) return gate.response;
+      const { user } = gate;
+
+      const parsed = parseQuery(c, adminReviewQueueQuerySchema);
+      if (!parsed.ok) return parsed.response;
+
+      const statusFilter = parsed.data.status;
+      const limit = parsed.data.limit ?? 30;
+      const cursor = parseReviewCursor(parsed.data.cursor);
+
+      const canManageBlocks = canAdminCap(user.permissions, 'manageBlocks');
+      const canManageUsers = canAdminCap(user.permissions, 'manageUsers');
+      const viewableBlocks = !canManageBlocks ? await loadViewableBlockIds(db, user.id) : null;
+      const scopeConds = buildAdminPostScopeConditions(user, canManageBlocks, viewableBlocks);
+
+      const conds: SQL[] = [
+        eq(posts.isDeleted, false),
+        ...scopeConds,
+        /* 允许待审核评论进入快审队列，防止命中复审的评论永久不可见且无审核出口 */
+        ...(statusFilter === 'pending'
+          ? []
+          : [or(isNull(posts.parentId), eq(posts.status, 'pending'))!]),
+      ];
+      if (statusFilter !== 'all') {
+        conds.push(eq(posts.status, statusFilter));
+      }
+      if (cursor) {
+        conds.push(
+          or(
+            lt(posts.createdAt, cursor.createdAt),
+            and(eq(posts.createdAt, cursor.createdAt), lt(posts.id, cursor.id))
+          )!
+        );
+      }
+
+      const rows = await db
+        .select({
+          id: posts.id,
+          title: posts.title,
+          content: posts.content,
+          mediaIds: posts.mediaIds,
+          authorId: posts.authorId,
+          isAnonymous: posts.isAnonymous,
+          status: posts.status,
+          reportCount: posts.reportCount,
+          reviewReason: posts.reviewReason,
+          createdAt: posts.createdAt,
+          authorName: users.name,
+          authorStudentId: users.studentId,
+          blockName: blocks.name,
+          blockSlug: blocks.slug,
+        })
+        .from(posts)
+        .leftJoin(users, eq(users.id, posts.authorId))
+        .leftJoin(blocks, eq(blocks.id, posts.blockId))
+        .where(and(...conds))
+        .orderBy(desc(posts.createdAt), desc(posts.id))
+        .limit(limit + 1);
+
+      const hasMore = rows.length > limit;
+      const sliced = hasMore ? rows.slice(0, limit) : rows;
+      const postIds = sliced.map((r) => r.id);
+      const allMediaIds = [...new Set(sliced.flatMap((r) => (Array.isArray(r.mediaIds) ? r.mediaIds : [])))];
+
+      const [modLogRows, mediaRows] = await Promise.all([
+        postIds.length > 0
+          ? db
+              .select()
+              .from(moderationLogs)
+              .where(and(eq(moderationLogs.targetType, 'post'), inArray(moderationLogs.targetId, postIds)))
+              .orderBy(desc(moderationLogs.createdAt))
+          : Promise.resolve([]),
+        allMediaIds.length > 0
+          ? db
+              .select()
+              .from(mediaAssets)
+              .where(inArray(mediaAssets.id, allMediaIds))
+          : Promise.resolve([]),
+      ]);
+
+      const modByPost = new Map<
+        string,
+        { matchedWords: Set<string>; riskTags: Set<string>; aiSummary: string | null }
+      >();
+      for (const log of modLogRows) {
+        let agg = modByPost.get(log.targetId);
+        if (!agg) {
+          agg = { matchedWords: new Set(), riskTags: new Set(), aiSummary: null };
+          modByPost.set(log.targetId, agg);
+        }
+        if (Array.isArray(log.riskTags)) {
+          for (const tag of log.riskTags) {
+            if (tag && tag !== 'none') agg.riskTags.add(tag);
+          }
+        }
+        const det = log.detail;
+        if (det && typeof det === 'object') {
+          const mw = (det as { matchedWords?: unknown }).matchedWords;
+          if (Array.isArray(mw)) {
+            for (const w of mw) {
+              if (typeof w === 'string' && w) agg.matchedWords.add(w);
+            }
+          }
+          const summary = (det as { summary?: unknown }).summary;
+          if (!agg.aiSummary && typeof summary === 'string' && summary.trim()) {
+            agg.aiSummary = summary.trim();
+          }
+        }
+      }
+
+      /* 为审核员生成 5 分钟私密/隔离图片预览链接 */
+      const mediaPreviewMap = new Map<
+        string,
+        { id: string; url: string | null; visibility: 'public' | 'private'; status: string; mimeType: string }
+      >();
+      await Promise.all(
+        mediaRows.map(async (m) => {
+          let previewUrl: string | null = null;
+          if (m.status !== 'blocked') {
+            try {
+              previewUrl = await storage.createPresignedReadUrl(m.r2Key, PRESIGN_READ_EXPIRES_SEC);
+            } catch {
+              previewUrl = m.visibility === 'public' ? storage.getPublicUrl(m.r2Key) : null;
+            }
+          }
+          mediaPreviewMap.set(m.id, {
+            id: m.id,
+            url: previewUrl,
+            visibility: m.visibility,
+            status: m.status,
+            mimeType: m.mimeType,
+          });
+        })
+      );
+
+      const items = sliced.map((p) => {
+        const modAgg = modByPost.get(p.id);
+        const media = (Array.isArray(p.mediaIds) ? p.mediaIds : [])
+          .map((id) => mediaPreviewMap.get(id))
+          .filter((m): m is NonNullable<typeof m> => Boolean(m));
+
+        return {
+          id: p.id,
+          targetType: 'post' as const,
+          title: p.title,
+          content: p.content,
+          blockName: p.blockName || '未分类',
+          blockSlug: p.blockSlug || null,
+          authorId: canManageUsers || !p.isAnonymous ? p.authorId : null,
+          authorName: p.isAnonymous ? '匿名同学' : p.authorName || '未知',
+          authorStudentId: canManageUsers ? p.authorStudentId || null : null,
+          isAnonymous: p.isAnonymous,
+          status: p.status,
+          reportCount: p.reportCount,
+          reviewReason: p.reviewReason || null,
+          matchedWords: modAgg ? [...modAgg.matchedWords] : [],
+          riskTags: modAgg ? [...modAgg.riskTags] : [],
+          aiSummary: modAgg?.aiSummary ?? null,
+          media,
+          createdAt: p.createdAt instanceof Date ? p.createdAt.toISOString() : String(p.createdAt),
+        };
+      });
+
+      const last = sliced[sliced.length - 1];
+      const nextCursor =
+        hasMore && last
+          ? `${last.createdAt instanceof Date ? last.createdAt.toISOString() : String(last.createdAt)}|${last.id}`
+          : null;
+
+      return ok(c, { items, nextCursor, hasMore });
+    })
+
+    /* 3. IP 访问日志明细 */
+    .get('/ip-logs', async (c) => {
+      const gate = requireAdminCap(c, 'ipLogs');
+      if (!gate.ok) return gate.response;
+
+      const parsed = parseQuery(c, adminIpLogsQuerySchema);
+      if (!parsed.ok) return parsed.response;
+
+      const limit = parsed.data.limit ?? 50;
+      const blockedOnly = c.req.query('blockedOnly') === 'true' || c.req.query('blockedOnly') === '1';
+      const ipData = await fetchIpStatsAndLogs(db, limit, blockedOnly);
+
+      return ok(c, {
+        stats: {
+          ...ipData.stats,
+          rateLimitPerSec: env.IP_RATE_LIMIT,
+        },
+        items: ipData.items,
+        logs: ipData.items,
+      });
+    })
+
+    /* 4. 帖子审核操作（事务性补发 EXP + 同步转正待审媒体 + 可选删帖封禁） */
+    .post('/post-status', async (c) => {
+      const gate = requireAdminCap(c, 'moderatePost');
+      if (!gate.ok) return gate.response;
+      const { user } = gate;
+
+      const parsed = await parseJsonBody(c, adminPostStatusSchema);
+      if (!parsed.ok) return parsed.response;
+      const { id, action, banAuthor } = parsed.data;
+      const rejectReason = sanitizeTextInput(parsed.data.reason || '', { singleLine: true }).slice(0, 120);
+
+      const postRows = await db
+        .select({
+          id: posts.id,
+          parentId: posts.parentId,
+          authorId: posts.authorId,
+          blockId: posts.blockId,
+          visibility: posts.visibility,
+          status: posts.status,
+          title: posts.title,
+          mediaIds: posts.mediaIds,
+          isDeleted: posts.isDeleted,
+          blockIsPrivate: blocks.isPrivate,
+        })
+        .from(posts)
+        .leftJoin(blocks, eq(blocks.id, posts.blockId))
+        .where(eq(posts.id, id))
+        .limit(1);
+
+      const postRow = postRows[0];
+      if (!postRow) return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在', 404);
+
+      /* 越权访问私密板块/private/selected 统一返回 404，防止 ID 枚举 */
+      if (postRow.blockIsPrivate && !hasPerm(user.permissions, PERM.MANAGE_BLOCK)) {
+        const canView = await canUserViewPrivateBlock(db, postRow.blockId, user.id);
+        if (!canView) return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在', 404);
+      }
+      if (postRow.visibility === 'private' && postRow.authorId !== user.id) {
+        return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在', 404);
+      }
+      if (postRow.visibility === 'selected' && postRow.authorId !== user.id) {
+        const allow = await db
+          .select({ postId: postVisibilityAllow.postId })
+          .from(postVisibilityAllow)
+          .where(and(eq(postVisibilityAllow.postId, postRow.id), eq(postVisibilityAllow.userId, user.id)))
+          .limit(1);
+        if (allow.length === 0) return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在', 404);
+      }
+
+      if (postRow.isDeleted && action !== 'delete') {
+        return fail(c, ERROR_CODES.NOT_FOUND, '帖子已删除，无法执行该操作', 404);
+      }
+      if (postRow.isDeleted && action === 'delete') {
+        return ok(c, { id, action, updated: true, alreadyDeleted: true, status: postRow.status });
+      }
+
+      const nowMs = deps.now ? deps.now() : Date.now();
+      const now = new Date(nowMs);
+      let nextStatus: PostStatus = postRow.status;
+      let bannedAuthor = false;
+
+      /* 先在数据库事务内原子抢占状态更新，提交成功后再执行对象存储转正（避免并发冲突导致隔离源对象被提前删光） */
+      const reviewMediasToPromote: Array<{
+        id: string;
+        r2Key: string;
+        visibility: 'public' | 'private';
+        mimeType: string;
+      }> = [];
+
+      type Outcome = { kind: 'ok' } | { kind: 'conflict' } | { kind: 'not_found' };
+      const outcome: Outcome = await db.transaction(async (tx) => {
+        if (action === 'approve') {
+          if (postRow.status === 'pending') {
+            const upd = await tx
+              .update(posts)
+              .set({
+                status: 'published',
+                isArchived: false,
+                reviewReason: null,
+                updatedAt: now,
+              })
+              .where(
+                and(eq(posts.id, id), eq(posts.isDeleted, false), eq(posts.status, 'pending'))
+              )
+              .returning({ id: posts.id });
+
+            if (upd.length === 0) return { kind: 'conflict' };
+            /* 首次审核通过：若是评论则同步递增父帖 commentCount 并补发评论 EXP；主帖补发发帖 EXP */
+            if (postRow.parentId) {
+              await tx
+                .update(posts)
+                .set({
+                  commentCount: sql`${posts.commentCount} + 1`,
+                  updatedAt: now,
+                })
+                .where(and(eq(posts.id, postRow.parentId), eq(posts.isDeleted, false)));
+            }
+            if (postRow.authorId) {
+              await bumpUserExp(
+                tx,
+                postRow.authorId,
+                postRow.parentId ? COMMENT_EXP_REWARD : POST_EXP_REWARD,
+                { now }
+              );
+            }
+          } else {
+            const upd = await tx
+              .update(posts)
+              .set({
+                status: 'published',
+                isArchived: false,
+                reviewReason: null,
+                updatedAt: now,
+              })
+              .where(and(eq(posts.id, id), eq(posts.isDeleted, false)))
+              .returning({ id: posts.id });
+            if (upd.length === 0) return { kind: 'not_found' };
+          }
+
+          if (Array.isArray(postRow.mediaIds) && postRow.mediaIds.length > 0) {
+            const reviewMedias = await tx
+              .select({
+                id: mediaAssets.id,
+                r2Key: mediaAssets.r2Key,
+                visibility: mediaAssets.visibility,
+                mimeType: mediaAssets.mimeType,
+              })
+              .from(mediaAssets)
+              .where(and(inArray(mediaAssets.id, postRow.mediaIds), eq(mediaAssets.status, 'review')));
+            for (const m of reviewMedias) {
+              if (m.r2Key.startsWith('quarantine/')) {
+                reviewMediasToPromote.push(m);
+              }
+            }
+          }
+
+          await tx
+            .update(contentReports)
+            .set({ status: 'dismissed', resolvedBy: user.id, resolvedAt: now })
+            .where(
+              and(
+                eq(contentReports.targetType, postRow.parentId ? 'comment' : 'post'),
+                eq(contentReports.targetId, id),
+                eq(contentReports.status, 'open')
+              )
+            );
+          nextStatus = 'published';
+        } else if (action === 'reject') {
+          const upd = await tx
+            .update(posts)
+            .set({
+              status: 'rejected',
+              isPinned: false,
+              ...(rejectReason ? { reviewReason: rejectReason } : {}),
+              updatedAt: now,
+            })
+            .where(and(eq(posts.id, id), eq(posts.isDeleted, false)))
+            .returning({ id: posts.id });
+          if (upd.length === 0) return { kind: 'not_found' };
+
+          await tx
+            .delete(pinnedItems)
+            .where(and(eq(pinnedItems.targetType, 'post'), eq(pinnedItems.targetId, id)));
+          await tx
+            .update(contentReports)
+            .set({ status: 'resolved', resolvedBy: user.id, resolvedAt: now })
+            .where(
+              and(
+                eq(contentReports.targetType, 'post'),
+                eq(contentReports.targetId, id),
+                eq(contentReports.status, 'open')
+              )
+            );
+          nextStatus = 'rejected';
+        } else if (action === 'archive') {
+          const upd = await tx
+            .update(posts)
+            .set({ isArchived: true, isPinned: false, updatedAt: now })
+            .where(and(eq(posts.id, id), eq(posts.isDeleted, false)))
+            .returning({ id: posts.id });
+          if (upd.length === 0) return { kind: 'not_found' };
+          await tx
+            .delete(pinnedItems)
+            .where(and(eq(pinnedItems.targetType, 'post'), eq(pinnedItems.targetId, id)));
+        } else if (action === 'delete') {
+          const upd = await tx
+            .update(posts)
+            .set({ isDeleted: true, isPinned: false, updatedAt: now })
+            .where(and(eq(posts.id, id), eq(posts.isDeleted, false)))
+            .returning({ id: posts.id });
+          if (upd.length === 0) return { kind: 'not_found' };
+          await tx
+            .delete(pinnedItems)
+            .where(and(eq(pinnedItems.targetType, 'post'), eq(pinnedItems.targetId, id)));
+          await tx
+            .update(contentReports)
+            .set({ status: 'resolved', resolvedBy: user.id, resolvedAt: now })
+            .where(
+              and(
+                eq(contentReports.targetType, 'post'),
+                eq(contentReports.targetId, id),
+                eq(contentReports.status, 'open')
+              )
+            );
+
+          if (banAuthor && postRow.authorId && postRow.authorId !== user.id && canAdminCap(user.permissions, 'manageUsers')) {
+            const authorRows = await tx
+              .select({ id: users.id, role: users.role, permissions: users.permissions })
+              .from(users)
+              .where(eq(users.id, postRow.authorId))
+              .limit(1);
+            const author = authorRows[0];
+            const canBanTarget =
+              author &&
+              (user.role === 'super_admin' ||
+                (author.role === 'user' && !hasPerm(author.permissions, PERM.ACCESS_ADMIN)));
+            if (canBanTarget) {
+              await tx
+                .update(users)
+                .set({ isBanned: true, updatedAt: now })
+                .where(eq(users.id, author.id));
+              await tx.delete(sessions).where(eq(sessions.userId, author.id));
+              bannedAuthor = true;
+            }
+          }
+        }
+
+        await tx.insert(moderationLogs).values({
+          id: randomId('mod'),
+          targetType: 'post',
+          targetId: id,
+          stage: 'human',
+          decision: action === 'approve' ? 'approve' : 'reject',
+          riskTags: [],
+          rawSnapshot: null,
+          detail: { action, reason: rejectReason || null, bannedAuthor },
+          operatorId: user.id,
+          createdAt: now,
+        });
+
+        await writeAudit(
+          tx,
+          { id: user.id, name: user.name },
+          `moderate_${action}`,
+          'post',
+          id,
+          {
+            message: `对《${String(postRow.title || '').slice(0, 20)}》执行 ${action}${bannedAuthor ? ' 并封禁作者' : ''}`,
+            action,
+            bannedAuthor,
+          },
+          now
+        );
+        return { kind: 'ok' };
+      });
+
+      if (outcome.kind === 'conflict') {
+        return fail(c, ERROR_CODES.CONFLICT, '帖子状态已变更或已删除，请刷新后重试', 409);
+      }
+      if (outcome.kind === 'not_found') {
+        return fail(c, ERROR_CODES.NOT_FOUND, '帖子已删除，无法执行该操作', 404);
+      }
+
+      /* 事务提交成功后再将隔离区媒体转正并更新 media_assets，失败则保持 review 可重试 */
+      for (const m of reviewMediasToPromote) {
+        try {
+          const safeMime =
+            m.mimeType === 'image/webp' ||
+            m.mimeType === 'image/jpeg' ||
+            m.mimeType === 'image/png' ||
+            m.mimeType === 'image/gif'
+              ? m.mimeType
+              : undefined;
+          const promoted = await storage.promoteFromQuarantine(m.r2Key, m.visibility, safeMime);
+          await db
+            .update(mediaAssets)
+            .set({ r2Key: promoted.key, status: 'approved', updatedAt: now })
+            .where(and(eq(mediaAssets.id, m.id), eq(mediaAssets.status, 'review')));
+        } catch {
+          /* 保留 review 原状态，后续可重试 */
+        }
+      }
+
+      return ok(c, { id, action, updated: true, status: nextStatus, bannedAuthor });
+    })
+
+    /* 5. 更新站点配置（支持 4 档审核策略与夜间托管时段） */
+    .put('/config', async (c) => {
+      const gate = requireAdminCap(c, 'manageConfig');
+      if (!gate.ok) return gate.response;
+      const { user } = gate;
+
+      const parsed = await parseJsonBody(c, adminUpdateConfigSchema);
+      if (!parsed.ok) return parsed.response;
+
+      const saved = await saveSiteConfig(db, parsed.data, true);
+      await invalidateLoginWallCache(kv);
+      await writeAudit(
+        db,
+        { id: user.id, name: user.name },
+        'update_config',
+        'site_config',
+        'site_config',
+        {
+          message: `更新站点设置（登录墙：${saved.config.loginWall}，审核档位：${saved.config.moderationMode}）`,
+          loginWall: saved.config.loginWall,
+          moderationMode: saved.config.moderationMode,
+          nightGuardWindow: saved.config.nightGuardWindow,
+        }
+      );
+
+      return ok(c, saved);
+    })
+    .post('/config', async (c) => {
+      const gate = requireAdminCap(c, 'manageConfig');
+      if (!gate.ok) return gate.response;
+      const { user } = gate;
+
+      const parsed = await parseJsonBody(c, adminUpdateConfigSchema);
+      if (!parsed.ok) return parsed.response;
+
+      const saved = await saveSiteConfig(db, parsed.data, true);
+      await invalidateLoginWallCache(kv);
+      await writeAudit(
+        db,
+        { id: user.id, name: user.name },
+        'update_config',
+        'site_config',
+        'site_config',
+        {
+          message: `更新站点设置（登录墙：${saved.config.loginWall}，审核档位：${saved.config.moderationMode}）`,
+          loginWall: saved.config.loginWall,
+          moderationMode: saved.config.moderationMode,
+        }
+      );
+
+      return ok(c, saved);
+    })
+
+    /* 6. 违禁词库 CRUD + 在线测试 */
+    .get('/forbidden-words', async (c) => {
+      const gate = requireAdminCap(c, 'forbiddenWords');
+      if (!gate.ok) return gate.response;
+
+      const categoryFilter = (c.req.query('category') || '').trim();
+      const q = (c.req.query('q') || '').trim().slice(0, 64);
+
+      const conds: SQL[] = [];
+      if (categoryFilter && categoryFilter !== 'all') {
+        conds.push(eq(forbiddenWords.category, categoryFilter));
+      }
+      if (q) {
+        conds.push(ilikeEscaped(forbiddenWords.word, q));
+      }
+
+      const rows = await db
+        .select()
+        .from(forbiddenWords)
+        .where(conds.length > 0 ? and(...conds) : undefined)
+        .orderBy(desc(forbiddenWords.createdAt), asc(forbiddenWords.word));
+
+      const items = rows.map((r) => ({
+        id: r.id,
+        word: r.word,
+        category: r.category,
+        action: r.action,
+        isEnabled: r.isEnabled,
+        createdAt: r.createdAt instanceof Date ? r.createdAt.toISOString() : String(r.createdAt),
+        updatedAt: r.updatedAt instanceof Date ? r.updatedAt.toISOString() : String(r.updatedAt),
+      }));
+
+      return ok(c, { items, words: items });
+    })
+
+    .post('/forbidden-words', async (c) => {
+      const gate = requireAdminCap(c, 'forbiddenWords');
+      if (!gate.ok) return gate.response;
+      const { user } = gate;
+
+      const parsed = await parseJsonBody(c, adminForbiddenWordsCreateSchema);
+      if (!parsed.ok) return parsed.response;
+      const { category, action } = parsed.data;
+
+      const rawInput = Array.isArray(parsed.data.words)
+        ? parsed.data.words
+        : String(parsed.data.words || parsed.data.word || '')
+            .split(/[\r\n,，;；]+/)
+            .map((s) => s.trim());
+
+      const uniqueWords = [
+        ...new Set(rawInput.map((w) => normalizeWord(w)).filter((w) => w && w.length <= 40)),
+      ];
+      if (uniqueWords.length === 0) {
+        return fail(c, ERROR_CODES.INVALID_INPUT, '请输入有效的违禁词（1–40 个字符）', 400);
+      }
+      if (uniqueWords.length > 100) {
+        return fail(c, ERROR_CODES.INVALID_INPUT, '单次最多添加 100 个违禁词', 400);
+      }
+
+      const now = new Date();
+      await db.transaction(async (tx) => {
+        for (const w of uniqueWords) {
+          await tx
+            .insert(forbiddenWords)
+            .values({
+              id: randomId('fw'),
+              word: w,
+              category,
+              action,
+              isEnabled: true,
+              createdBy: user.id,
+              createdAt: now,
+              updatedAt: now,
+            })
+            .onConflictDoUpdate({
+              target: forbiddenWords.word,
+              set: {
+                category,
+                action,
+                isEnabled: true,
+                updatedAt: now,
+              },
+            });
+        }
+
+        await writeAudit(
+          tx,
+          { id: user.id, name: user.name },
+          'upsert_forbidden_words',
+          'forbidden_word',
+          null,
+          {
+            message: `更新违禁词 ${uniqueWords.length} 条（策略：${action}）`,
+            count: uniqueWords.length,
+            action,
+            category,
+          },
+          now
+        );
+      });
+
+      await invalidateForbiddenWordsCache(kv);
+      return ok(c, { added: uniqueWords.length, words: uniqueWords });
+    })
+
+    .patch('/forbidden-words', async (c) => {
+      const gate = requireAdminCap(c, 'forbiddenWords');
+      if (!gate.ok) return gate.response;
+      const { user } = gate;
+
+      const parsed = await parseJsonBody(c, adminForbiddenWordsUpdateSchema);
+      if (!parsed.ok) return parsed.response;
+      const { id, isEnabled, category, action } = parsed.data;
+
+      const existingRows = await db
+        .select()
+        .from(forbiddenWords)
+        .where(eq(forbiddenWords.id, id))
+        .limit(1);
+      const existing = existingRows[0];
+      if (!existing) return fail(c, ERROR_CODES.NOT_FOUND, '违禁词不存在', 404);
+
+      const nextEnabled = typeof isEnabled === 'boolean' ? isEnabled : existing.isEnabled;
+      const nextCategory = category ?? existing.category;
+      const nextAction = action ?? existing.action;
+      const now = new Date();
+
+      await db.transaction(async (tx) => {
+        await tx
+          .update(forbiddenWords)
+          .set({
+            isEnabled: nextEnabled,
+            category: nextCategory,
+            action: nextAction,
+            updatedAt: now,
+          })
+          .where(eq(forbiddenWords.id, id));
+
+        await writeAudit(
+          tx,
+          { id: user.id, name: user.name },
+          'update_forbidden_word',
+          'forbidden_word',
+          id,
+          { message: `调整违禁词「${existing.word}」（${nextEnabled ? '启用' : '停用'} / ${nextAction}）` },
+          now
+        );
+      });
+
+      await invalidateForbiddenWordsCache(kv);
+      return ok(c, {
+        id,
+        word: existing.word,
+        category: nextCategory,
+        action: nextAction,
+        isEnabled: nextEnabled,
+        updated: true,
+        updatedAt: now.toISOString(),
+      });
+    })
+
+    .put('/forbidden-words', async (c) => {
+      const gate = requireAdminCap(c, 'forbiddenWords');
+      if (!gate.ok) return gate.response;
+      const { user } = gate;
+
+      const parsed = await parseJsonBody(c, adminForbiddenWordsUpdateSchema);
+      if (!parsed.ok) return parsed.response;
+      const { id, isEnabled, category, action } = parsed.data;
+
+      const existingRows = await db
+        .select()
+        .from(forbiddenWords)
+        .where(eq(forbiddenWords.id, id))
+        .limit(1);
+      const existing = existingRows[0];
+      if (!existing) return fail(c, ERROR_CODES.NOT_FOUND, '违禁词不存在', 404);
+
+      const nextEnabled = typeof isEnabled === 'boolean' ? isEnabled : existing.isEnabled;
+      const nextCategory = category ?? existing.category;
+      const nextAction = action ?? existing.action;
+      const now = new Date();
+
+      await db.transaction(async (tx) => {
+        await tx
+          .update(forbiddenWords)
+          .set({
+            isEnabled: nextEnabled,
+            category: nextCategory,
+            action: nextAction,
+            updatedAt: now,
+          })
+          .where(eq(forbiddenWords.id, id));
+
+        await writeAudit(
+          tx,
+          { id: user.id, name: user.name },
+          'update_forbidden_word',
+          'forbidden_word',
+          id,
+          { message: `调整违禁词「${existing.word}」` },
+          now
+        );
+      });
+
+      await invalidateForbiddenWordsCache(kv);
+      return ok(c, {
+        id,
+        word: existing.word,
+        category: nextCategory,
+        action: nextAction,
+        isEnabled: nextEnabled,
+        updated: true,
+        updatedAt: now.toISOString(),
+      });
+    })
+
+    .delete('/forbidden-words', async (c) => {
+      const gate = requireAdminCap(c, 'forbiddenWords');
+      if (!gate.ok) return gate.response;
+      const { user } = gate;
+
+      let rawId = (c.req.query('id') || '').trim();
+      if (!rawId) {
+        const body = await readSafeJsonBody(c);
+        if (body) rawId = String(body.id || '').trim();
+      }
+      const parsed = adminForbiddenWordsDeleteSchema.safeParse({ id: rawId });
+      if (!parsed.success) {
+        return fail(c, ERROR_CODES.INVALID_INPUT, '缺少违禁词 ID', 400);
+      }
+      const id = parsed.data.id;
+
+      const existingRows = await db
+        .select({ id: forbiddenWords.id, word: forbiddenWords.word })
+        .from(forbiddenWords)
+        .where(eq(forbiddenWords.id, id))
+        .limit(1);
+      const existing = existingRows[0];
+      if (!existing) return fail(c, ERROR_CODES.NOT_FOUND, '违禁词不存在', 404);
+
+      await db.transaction(async (tx) => {
+        await tx.delete(forbiddenWords).where(eq(forbiddenWords.id, id));
+        await writeAudit(
+          tx,
+          { id: user.id, name: user.name },
+          'delete_forbidden_word',
+          'forbidden_word',
+          id,
+          { message: `删除违禁词「${existing.word}」` }
+        );
+      });
+
+      await invalidateForbiddenWordsCache(kv);
+      return ok(c, { deleted: true, id });
+    })
+
+    .post('/forbidden-words/test', async (c) => {
+      const gate = requireAdminCap(c, 'forbiddenWords');
+      if (!gate.ok) return gate.response;
+
+      const parsed = await parseJsonBody(c, adminForbiddenWordsTestSchema);
+      if (!parsed.ok) return parsed.response;
+
+      const rules = await loadEnabledForbiddenWords(db, kv);
+      const acResult = evaluateForbiddenWords(rules, {
+        title: parsed.data.title,
+        content: parsed.data.content,
+      });
+      const combined = [parsed.data.title, parsed.data.content].filter(Boolean).join('\n');
+      const campusHits = detectCampusPatterns(combined);
+      const privacyHits = campusHits.map((h) => `${h.code}:${h.maskedSample}`);
+
+      let decision = acResult.decision;
+      if (campusHits.length > 0 && (decision === 'pass' || decision === 'replace')) {
+        decision = 'review';
+      }
+
+      return ok(c, {
+        ...acResult,
+        decision,
+        matchedWords: acResult.words,
+        sanitizedText: acResult.sanitizedContent,
+        privacyHits,
+        campusHits,
+      });
+    })
+
+    /* 7. 用户管理（搜索使用 ilikeEscaped 根治 P1-1） */
+    .get('/users', async (c) => {
+      const gate = requireAdminCap(c, 'manageUsers');
+      if (!gate.ok) return gate.response;
+      const { user } = gate;
+
+      const parsed = parseQuery(c, adminUsersQuerySchema);
+      if (!parsed.ok) return parsed.response;
+      const q = (parsed.data.q || '').trim();
+      const limit = parsed.data.limit ?? 100;
+
+      const whereCond = q
+        ? or(
+            ilikeEscaped(users.name, q),
+            ilikeEscaped(users.studentId, q),
+            ilikeEscaped(users.email, q)
+          )
+        : undefined;
+
+      const rows = await db
+        .select({
+          id: users.id,
+          studentId: users.studentId,
+          email: users.email,
+          name: users.name,
+          role: users.role,
+          level: users.level,
+          exp: users.exp,
+          nameColor: users.nameColor,
+          badge: users.badge,
+          specialTitle: users.specialTitle,
+          permissions: users.permissions,
+          isBanned: users.isBanned,
+          lastCheckinDate: users.lastCheckinDate,
+          checkinStreak: users.checkinStreak,
+          totalCheckins: users.totalCheckins,
+          createdAt: users.createdAt,
+        })
+        .from(users)
+        .where(whereCond)
+        .orderBy(desc(users.createdAt))
+        .limit(limit);
+
+      const isSuperAdmin = user.role === 'super_admin';
+      const items = rows.map((u) => {
+        const levelInfo = computeLevelInfo(u.exp, u.level);
+        const titleInfo = resolveUserTitles({
+          level: levelInfo.level,
+          role: u.role,
+          isBanned: u.isBanned,
+          specialTitle: u.specialTitle,
+          badge: u.badge,
+        });
+        const targetHasAdminAccess = hasPerm(u.permissions, PERM.ACCESS_ADMIN);
+        const targetIsMuted = !hasPerm(u.permissions, PERM.CREATE_COMMENT);
+        const canEdit = isSuperAdmin || (u.role === 'user' && !targetHasAdminAccess);
+        const canBan = canEdit && u.id !== user.id;
+
+        return {
+          id: u.id,
+          studentId: u.studentId,
+          email: u.email,
+          name: u.name,
+          role: u.role,
+          permissions: u.permissions.toString(),
+          hasAdminAccess: targetHasAdminAccess,
+          canEdit,
+          canBan,
+          canMute: canBan,
+          level: levelInfo.level,
+          exp: levelInfo.exp,
+          levelInfo,
+          nameColor: u.nameColor,
+          badge: u.badge,
+          specialTitle: titleInfo.specialTitle,
+          levelTitle: titleInfo.levelTitle,
+          titles: titleInfo.titles,
+          isBanned: u.isBanned,
+          isMuted: targetIsMuted,
+          lastCheckinDate: u.lastCheckinDate || null,
+          checkinStreak: Number(u.checkinStreak || 0),
+          totalCheckins: Number(u.totalCheckins || 0),
+          createdAt: u.createdAt instanceof Date ? u.createdAt.toISOString() : String(u.createdAt),
+        };
+      });
+
+      return ok(c, { items, users: items, total: items.length });
+    })
+
+    .patch('/users', async (c) => handleUpdateAdminUser(c, deps))
+    .put('/users', async (c) => handleUpdateAdminUser(c, deps))
+
+    /* 8. 板块管理 */
+    .post('/blocks', async (c) => {
+      const gate = requireAdminCap(c, 'manageBlocks');
+      if (!gate.ok) return gate.response;
+      const { user } = gate;
+
+      const parsed = await parseJsonBody(c, adminCreateBlockSchema);
+      if (!parsed.ok) return parsed.response;
+      const { slug, name, description, isAnonymous, isPrivate, sortOrder } = parsed.data;
+      const id = randomId('b');
+      const now = new Date();
+
+      try {
+        await db.transaction(async (tx) => {
+          await tx.insert(blocks).values({
+            id,
+            slug,
+            name,
+            description,
+            isAnonymous,
+            isPrivate,
+            sortOrder,
+            createdAt: now,
+          });
+          await writeAudit(
+            tx,
+            { id: user.id, name: user.name },
+            'create_block',
+            'block',
+            id,
+            { message: `新建板块「${name}」(${slug})`, isPrivate, isAnonymous },
+            now
+          );
+        });
+      } catch (err) {
+        if (isPgUniqueViolation(err)) {
+          return fail(c, ERROR_CODES.CONFLICT, '该板块标识（slug）已存在', 409);
+        }
+        throw err;
+      }
+
+      return ok(c, {
+        id,
+        slug,
+        name,
+        description,
+        isAnonymous,
+        isPrivate,
+        sortOrder,
+        createdAt: now.toISOString(),
+      });
+    })
+
+    .patch('/blocks', async (c) => {
+      const gate = requireAdminCap(c, 'manageBlocks');
+      if (!gate.ok) return gate.response;
+      const { user } = gate;
+
+      const parsed = await parseJsonBody(c, adminUpdateBlockSchema);
+      if (!parsed.ok) return parsed.response;
+      const { id, name, description, isAnonymous, isPrivate, sortOrder } = parsed.data;
+
+      const existingRows = await db
+        .select()
+        .from(blocks)
+        .where(eq(blocks.id, id))
+        .limit(1);
+      const existing = existingRows[0];
+      if (!existing) return fail(c, ERROR_CODES.NOT_FOUND, '板块不存在', 404);
+
+      const next = {
+        name: name ?? existing.name,
+        description: description ?? existing.description,
+        isAnonymous: isAnonymous ?? existing.isAnonymous,
+        isPrivate: isPrivate ?? existing.isPrivate,
+        sortOrder: sortOrder ?? existing.sortOrder,
+      };
+
+      await db.transaction(async (tx) => {
+        await tx.update(blocks).set(next).where(eq(blocks.id, id));
+        await writeAudit(
+          tx,
+          { id: user.id, name: user.name },
+          'update_block',
+          'block',
+          id,
+          { message: `更新板块「${next.name}」`, ...next }
+        );
+      });
+
+      return ok(c, { id, slug: existing.slug, ...next, updated: true });
+    });
+}
+
+async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
+  const gate = requireAdminCap(c, 'manageUsers');
+  if (!gate.ok) return gate.response;
+  const { user } = gate;
+  const { db } = deps;
+
+  const parsed = await parseJsonBody(c, adminUpdateUserSchema);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.data;
+  const targetId = (body.id || body.userId || '').trim();
+
+  const targetRows = await db.select().from(users).where(eq(users.id, targetId)).limit(1);
+  const target = targetRows[0];
+  if (!target) return fail(c, ERROR_CODES.NOT_FOUND, '用户不存在', 404);
+
+  if (user.role !== 'super_admin') {
+    if (target.role === 'super_admin') {
+      return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可修改站长账号属性', 403);
+    }
+    if (target.role !== 'user' || hasPerm(target.permissions, PERM.ACCESS_ADMIN)) {
+      return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可修改管理员或后台账号属性', 403);
+    }
+  }
+
+  let nextSpecialTitle = target.specialTitle;
+  if (body.specialTitle !== undefined) {
+    if (body.specialTitle === null || body.specialTitle === '') {
+      if (
+        (target.specialTitle === 'Ownner' || target.specialTitle === 'Admin') &&
+        user.role !== 'super_admin'
+      ) {
+        return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可变更管理称号', 403);
+      }
+      nextSpecialTitle = null;
+    } else {
+      const normalized = normalizeSpecialTitle(body.specialTitle);
+      if (!normalized) {
+        return fail(c, ERROR_CODES.INVALID_INPUT, '称号仅支持 Admin、Ownner 或清空', 400);
+      }
+      if ((normalized === 'Ownner' || normalized === 'Admin') && user.role !== 'super_admin') {
+        return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可授予管理称号', 403);
+      }
+      nextSpecialTitle = normalized;
+    }
+  }
+
+  let nextRole: UserRole = target.role;
+  if (body.role !== undefined && body.role !== target.role) {
+    if (user.role !== 'super_admin') {
+      return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可调整用户角色', 403);
+    }
+    if (target.id === user.id && body.role !== 'super_admin') {
+      return fail(c, ERROR_CODES.INVALID_OPERATION, '不能降级当前登录的超级管理员账号', 400);
+    }
+    nextRole = body.role;
+  }
+
+  const nextBanned = typeof body.isBanned === 'boolean' ? body.isBanned : target.isBanned;
+  if (target.id === user.id && nextBanned) {
+    return fail(c, ERROR_CODES.INVALID_OPERATION, '不能封禁当前登录的管理员账号', 400);
+  }
+
+  let nextPermBig = parsePerm(target.permissions);
+  if (body.permissions !== undefined) {
+    if (user.role !== 'super_admin') {
+      return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可直接编辑权限掩码', 403);
+    }
+    nextPermBig = parsePerm(body.permissions);
+  }
+  if (typeof body.isMuted === 'boolean') {
+    if (target.id === user.id && body.isMuted) {
+      return fail(c, ERROR_CODES.INVALID_OPERATION, '不能禁言当前登录的管理员账号', 400);
+    }
+    nextPermBig = body.isMuted
+      ? nextPermBig & ~PERM.CREATE_COMMENT
+      : nextPermBig | PERM.CREATE_COMMENT;
+  }
+  const nextMuted = !hasPerm(nextPermBig, PERM.CREATE_COMMENT);
+
+  let nextExp = Math.max(0, Number(target.exp || 0));
+  const hasExp = body.exp !== undefined;
+  if (hasExp) {
+    nextExp = Math.max(0, Math.floor(body.exp!));
+  }
+
+  let nextLevel = clampLevel(target.level || 1);
+  if (body.level !== undefined) {
+    const parsedLevel = clampLevel(body.level);
+    nextLevel = hasExp ? Math.max(parsedLevel, computeLevelFromExp(nextExp)) : parsedLevel;
+    if (!hasExp) {
+      const floorExp = LEVEL_THRESHOLDS[nextLevel - 1] ?? 0;
+      if (nextExp < floorExp || computeLevelFromExp(nextExp) > nextLevel) {
+        nextExp = floorExp;
+      }
+    }
+  } else if (hasExp) {
+    nextLevel = computeLevelFromExp(nextExp);
+  }
+
+  const nextColor = computeNameColor(nextRole, nextLevel);
+  const now = new Date();
+
+  await db.transaction(async (tx) => {
+    await tx
+      .update(users)
+      .set({
+        role: nextRole,
+        level: nextLevel,
+        exp: nextExp,
+        nameColor: nextColor,
+        specialTitle: nextSpecialTitle,
+        isBanned: nextBanned,
+        permissions: nextPermBig,
+        updatedAt: now,
+      })
+      .where(eq(users.id, targetId));
+
+    if (nextBanned) {
+      await tx.delete(sessions).where(eq(sessions.userId, targetId));
+    }
+
+    const levelInfo = computeLevelInfo(nextExp, nextLevel);
+    const titleInfo = resolveUserTitles({
+      level: levelInfo.level,
+      role: nextRole,
+      isBanned: nextBanned,
+      specialTitle: nextSpecialTitle,
+      badge: target.badge,
+    });
+    const statusTags: string[] = [];
+    if (nextBanned) statusTags.push('已封禁');
+    if (nextMuted) statusTags.push('已禁言');
+
+    await writeAudit(
+      tx,
+      { id: user.id, name: user.name },
+      'update_user_title_level',
+      'user',
+      targetId,
+      {
+        message: `调整用户「${target.name}」：${titleInfo.titles.join(' + ')}${statusTags.length ? `（${statusTags.join('、')}）` : ''}`,
+        isBanned: nextBanned,
+        isMuted: nextMuted,
+        level: levelInfo.level,
+        exp: levelInfo.exp,
+      },
+      now
+    );
+  });
+
+  const levelInfo = computeLevelInfo(nextExp, nextLevel);
+  const titleInfo = resolveUserTitles({
+    level: levelInfo.level,
+    role: nextRole,
+    isBanned: nextBanned,
+    specialTitle: nextSpecialTitle,
+    badge: target.badge,
+  });
+
+  const updatedDto = {
+    id: target.id,
+    studentId: target.studentId,
+    email: target.email,
+    name: target.name,
+    role: nextRole,
+    permissions: nextPermBig.toString(),
+    level: levelInfo.level,
+    exp: levelInfo.exp,
+    levelInfo,
+    nameColor: nextColor,
+    specialTitle: titleInfo.specialTitle,
+    levelTitle: titleInfo.levelTitle,
+    titles: titleInfo.titles,
+    isBanned: nextBanned,
+    isMuted: nextMuted,
+  };
+
+  return ok(c, {
+    ...updatedDto,
+    user: updatedDto,
+  });
+}

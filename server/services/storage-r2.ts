@@ -1,0 +1,665 @@
+/**
+ * S3-Compatible Cloudflare R2 Object Storage Service (Rippling v2.0)
+ *
+ * Implements the quarantine-first upload lifecycle:
+ * 1. `createPresignedUploadUrl()` -> short-lived (60s) PUT URL into `quarantine/{yyyy}/{mm}/{uuid}.{ext}`
+ * 2. `inspectObjectMagicBytes()` -> Range fetch (`bytes=0-15`) validating true JPEG/PNG/WebP/GIF headers,
+ *    strictly rejecting SVG, HTML, JS, XML, and unknown files
+ * 3. `promoteFromQuarantine()` -> copies verified image to `approved/public/...` or `approved/private/...`
+ *    and deletes the quarantine copy
+ * 4. `createPresignedReadUrl()` -> 5-minute private read URL for private posts & admin review preview
+ * 5. `deleteObject()` -> removes rejected/expired media objects
+ *
+ * Provides `MemoryStorageService` implementing `StorageService` for hermetic testing without live R2 creds.
+ */
+
+import { randomUUID } from 'node:crypto';
+import {
+  CopyObjectCommand,
+  DeleteObjectCommand,
+  GetObjectCommand,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+
+export type AllowedImageMime = 'image/webp' | 'image/jpeg' | 'image/png' | 'image/gif';
+export type MediaVisibility = 'public' | 'private';
+
+export const ALLOWED_IMAGE_MIMES: ReadonlySet<string> = new Set<AllowedImageMime>([
+  'image/webp',
+  'image/jpeg',
+  'image/png',
+  'image/gif',
+]);
+
+const MIME_TO_EXT: Record<AllowedImageMime, string> = {
+  'image/webp': 'webp',
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/gif': 'gif',
+};
+
+const ALLOWED_EXTS = new Set(['webp', 'jpg', 'jpeg', 'png', 'gif']);
+
+export const DEFAULT_MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MiB hard ceiling
+export const DEFAULT_UPLOAD_EXPIRES_SEC = 60;
+export const DEFAULT_READ_EXPIRES_SEC = 300;
+
+export interface R2StorageConfig {
+  endpoint: string;
+  bucket: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  /** Optional EdgeOne public CDN origin (e.g. `https://img.yourdomain.com`) serving `approved/public/*`. */
+  publicCdnOrigin?: string;
+  /** Maximum permitted single-object size in bytes (default 5 MiB). */
+  maxUploadBytes?: number;
+  /** Optional custom S3Client instance (useful for advanced mocking). */
+  s3Client?: S3Client;
+}
+
+export interface PresignedUploadParams {
+  /** Optional quarantine key; if omitted, auto-generated under `quarantine/{yyyy}/{mm}/{uuid}.{ext}`. */
+  key?: string;
+  contentType: string;
+  contentLength: number;
+  /** Expiration in seconds (default 60). */
+  expiresInSec?: number;
+}
+
+export interface PresignedUploadResult {
+  key: string;
+  uploadUrl: string;
+  method: 'PUT';
+  headers: Record<string, string>;
+  expiresInSec: number;
+}
+
+export interface MagicBytesResult {
+  valid: boolean;
+  detectedMime: AllowedImageMime | null;
+  reason?: string;
+  headerHex: string;
+}
+
+export interface PromoteResult {
+  key: string;
+  visibility: MediaVisibility;
+  /** Public CDN URL when `visibility === 'public'` and CDN origin is configured; always `null` for `private`. */
+  publicUrl: string | null;
+}
+
+export interface StorageService {
+  createPresignedUploadUrl(params: PresignedUploadParams): Promise<PresignedUploadResult>;
+  inspectObjectMagicBytes(key: string): Promise<MagicBytesResult>;
+  promoteFromQuarantine(
+    quarantineKey: string,
+    visibility: MediaVisibility,
+    contentType?: AllowedImageMime,
+  ): Promise<PromoteResult>;
+  deleteObject(key: string): Promise<void>;
+  createPresignedReadUrl(key: string, expiresInSec?: number): Promise<string>;
+  getPublicUrl(key: string): string | null;
+  getObjectBytes(key: string, maxBytes?: number): Promise<Uint8Array | null>;
+}
+
+function isSafeStorageKey(key: string): boolean {
+  if (!key || key.length > 512) return false;
+  if (key.startsWith('/') || key.includes('\\') || key.includes('..')) return false;
+  if (/[\x00-\x1f\x7f]/.test(key)) return false;
+  return true;
+}
+
+function encodeCopySource(bucket: string, key: string): string {
+  const encodedKey = key
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+  return `${bucket}/${encodedKey}`;
+}
+
+/**
+ * Builds a canonical quarantine storage key: `quarantine/{yyyy}/{mm}/{uuid}.{ext}`.
+ */
+export function buildQuarantineKey(
+  ext = 'webp',
+  now: Date = new Date(),
+  id: string = randomUUID(),
+): string {
+  const cleanExt = ext.toLowerCase().replace(/^\.+/, '');
+  const safeExt = ALLOWED_EXTS.has(cleanExt) ? (cleanExt === 'jpeg' ? 'jpg' : cleanExt) : 'webp';
+  const yyyy = String(now.getUTCFullYear());
+  const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
+  const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '');
+  return `quarantine/${yyyy}/${mm}/${safeId || randomUUID()}.${safeExt}`;
+}
+
+/**
+ * Validates raw file leading bytes (first 16 bytes) against true binary image signatures.
+ * Strictly accepts ONLY JPEG, PNG, WebP, and GIF; rejects SVG, XML, HTML, JS, and unknown payloads.
+ */
+export function detectImageMagicBytes(bytes: Uint8Array): MagicBytesResult {
+  const slice = bytes.subarray(0, 16);
+  const headerHex = Buffer.from(slice).toString('hex');
+
+  if (slice.length < 4) {
+    return {
+      valid: false,
+      detectedMime: null,
+      reason: 'File too small to contain a valid image signature',
+      headerHex,
+    };
+  }
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    slice.length >= 8 &&
+    slice[0] === 0x89 &&
+    slice[1] === 0x50 &&
+    slice[2] === 0x4e &&
+    slice[3] === 0x47 &&
+    slice[4] === 0x0d &&
+    slice[5] === 0x0a &&
+    slice[6] === 0x1a &&
+    slice[7] === 0x0a
+  ) {
+    return { valid: true, detectedMime: 'image/png', headerHex };
+  }
+
+  // JPEG: FF D8 FF
+  if (slice[0] === 0xff && slice[1] === 0xd8 && slice[2] === 0xff) {
+    return { valid: true, detectedMime: 'image/jpeg', headerHex };
+  }
+
+  // GIF: GIF87a or GIF89a
+  if (
+    slice.length >= 6 &&
+    slice[0] === 0x47 && // G
+    slice[1] === 0x49 && // I
+    slice[2] === 0x46 && // F
+    slice[3] === 0x38 && // 8
+    (slice[4] === 0x37 || slice[4] === 0x39) && // 7 or 9
+    slice[5] === 0x61 // a
+  ) {
+    return { valid: true, detectedMime: 'image/gif', headerHex };
+  }
+
+  // WebP: RIFF....WEBP
+  if (
+    slice.length >= 12 &&
+    slice[0] === 0x52 && // R
+    slice[1] === 0x49 && // I
+    slice[2] === 0x46 && // F
+    slice[3] === 0x46 && // F
+    slice[8] === 0x57 && // W
+    slice[9] === 0x45 && // E
+    slice[10] === 0x42 && // B
+    slice[11] === 0x50 // P
+  ) {
+    return { valid: true, detectedMime: 'image/webp', headerHex };
+  }
+
+  // Explicitly diagnose dangerous text-based disguises (SVG/XML/HTML/JS)
+  // Strip optional UTF-8 BOM (EF BB BF) and leading whitespace
+  let offset = 0;
+  if (slice.length >= 3 && slice[0] === 0xef && slice[1] === 0xbb && slice[2] === 0xbf) {
+    offset = 3;
+  }
+  const asciiPrefix = Buffer.from(slice.subarray(offset)).toString('utf8').trimStart().toLowerCase();
+
+  if (asciiPrefix.startsWith('<svg') || asciiPrefix.startsWith('<?xml')) {
+    return {
+      valid: false,
+      detectedMime: null,
+      reason: 'SVG/XML files are strictly prohibited',
+      headerHex,
+    };
+  }
+  if (
+    asciiPrefix.startsWith('<!doc') ||
+    asciiPrefix.startsWith('<html') ||
+    asciiPrefix.startsWith('<scr') ||
+    asciiPrefix.startsWith('<body') ||
+    asciiPrefix.startsWith('<head') ||
+    asciiPrefix.startsWith('<ifr')
+  ) {
+    return {
+      valid: false,
+      detectedMime: null,
+      reason: 'HTML/script content is strictly prohibited',
+      headerHex,
+    };
+  }
+  if (
+    asciiPrefix.startsWith('function') ||
+    asciiPrefix.startsWith('import ') ||
+    asciiPrefix.startsWith('export ') ||
+    asciiPrefix.startsWith('const ') ||
+    asciiPrefix.startsWith('let ') ||
+    asciiPrefix.startsWith('var ') ||
+    asciiPrefix.startsWith('#!')
+  ) {
+    return {
+      valid: false,
+      detectedMime: null,
+      reason: 'Executable or script content is strictly prohibited',
+      headerHex,
+    };
+  }
+
+  return {
+    valid: false,
+    detectedMime: null,
+    reason: 'Unsupported or unrecognized image signature',
+    headerHex,
+  };
+}
+
+async function bodyToUint8Array(body: unknown, maxBytes?: number): Promise<Uint8Array> {
+  if (!body) return new Uint8Array(0);
+  const obj = body as {
+    transformToByteArray?: () => Promise<Uint8Array>;
+    [Symbol.asyncIterator]?: () => AsyncIterator<Uint8Array>;
+  };
+
+  if (typeof obj.transformToByteArray === 'function') {
+    const arr = await obj.transformToByteArray();
+    return maxBytes !== undefined && arr.length > maxBytes ? arr.subarray(0, maxBytes) : arr;
+  }
+
+  if (body instanceof Uint8Array) {
+    return maxBytes !== undefined && body.length > maxBytes ? body.subarray(0, maxBytes) : body;
+  }
+
+  if (typeof obj[Symbol.asyncIterator] === 'function') {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for await (const chunk of obj as AsyncIterable<Uint8Array>) {
+      const buf = chunk instanceof Uint8Array ? chunk : Buffer.from(chunk);
+      chunks.push(buf);
+      total += buf.length;
+      if (maxBytes !== undefined && total >= maxBytes) break;
+    }
+    const merged = Buffer.concat(chunks);
+    return maxBytes !== undefined && merged.length > maxBytes
+      ? merged.subarray(0, maxBytes)
+      : merged;
+  }
+
+  return new Uint8Array(0);
+}
+
+function validateUploadParams(
+  params: PresignedUploadParams,
+  maxUploadBytes: number,
+): { key: string; contentType: AllowedImageMime; contentLength: number; expiresInSec: number } {
+  const mime = String(params.contentType || '').trim().toLowerCase();
+  if (!ALLOWED_IMAGE_MIMES.has(mime)) {
+    throw new Error(`Unsupported or forbidden image MIME type: ${params.contentType}`);
+  }
+  const typedMime = mime as AllowedImageMime;
+
+  const contentLength = Math.floor(Number(params.contentLength));
+  if (!Number.isFinite(contentLength) || contentLength <= 0 || contentLength > maxUploadBytes) {
+    throw new Error(
+      `Invalid contentLength ${params.contentLength}: must be between 1 and ${maxUploadBytes} bytes`,
+    );
+  }
+
+  const key = params.key ? params.key.trim() : buildQuarantineKey(MIME_TO_EXT[typedMime]);
+  if (!isSafeStorageKey(key) || !key.startsWith('quarantine/')) {
+    throw new Error('Presigned upload key must reside safely under quarantine/');
+  }
+  if (key.toLowerCase().endsWith('.svg')) {
+    throw new Error('SVG files are strictly prohibited');
+  }
+
+  const expiresInSec = Math.max(
+    10,
+    Math.min(600, Math.floor(params.expiresInSec ?? DEFAULT_UPLOAD_EXPIRES_SEC)),
+  );
+
+  return { key, contentType: typedMime, contentLength, expiresInSec };
+}
+
+function buildApprovedKey(quarantineKey: string, visibility: MediaVisibility): string {
+  if (!isSafeStorageKey(quarantineKey) || !quarantineKey.startsWith('quarantine/')) {
+    throw new Error('promoteFromQuarantine requires a valid quarantine/ key');
+  }
+  const relative = quarantineKey.slice('quarantine/'.length);
+  if (!relative || relative.startsWith('/')) {
+    throw new Error('Invalid quarantine object key');
+  }
+  return `approved/${visibility}/${relative}`;
+}
+
+/**
+ * Production S3-compatible Cloudflare R2 storage service.
+ */
+export class R2StorageService implements StorageService {
+  private readonly client: S3Client;
+  private readonly bucket: string;
+  private readonly publicCdnOrigin: string | null;
+  private readonly maxUploadBytes: number;
+
+  constructor(config: R2StorageConfig) {
+    this.bucket = config.bucket;
+    this.publicCdnOrigin = config.publicCdnOrigin
+      ? config.publicCdnOrigin.trim().replace(/\/+$/, '')
+      : null;
+    this.maxUploadBytes = config.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
+    this.client =
+      config.s3Client ??
+      new S3Client({
+        region: 'auto',
+        endpoint: config.endpoint,
+        credentials: {
+          accessKeyId: config.accessKeyId,
+          secretAccessKey: config.secretAccessKey,
+        },
+        forcePathStyle: true,
+      });
+  }
+
+  getPublicUrl(key: string): string | null {
+    if (!this.publicCdnOrigin) return null;
+    if (!isSafeStorageKey(key) || !key.startsWith('approved/public/')) return null;
+    return `${this.publicCdnOrigin}/${key}`;
+  }
+
+  async createPresignedUploadUrl(params: PresignedUploadParams): Promise<PresignedUploadResult> {
+    const validated = validateUploadParams(params, this.maxUploadBytes);
+
+    const cmd = new PutObjectCommand({
+      Bucket: this.bucket,
+      Key: validated.key,
+      ContentType: validated.contentType,
+      ContentLength: validated.contentLength,
+    });
+
+    const uploadUrl = await getSignedUrl(this.client, cmd, {
+      expiresIn: validated.expiresInSec,
+      signableHeaders: new Set(['content-type', 'content-length', 'host']),
+    });
+
+    return {
+      key: validated.key,
+      uploadUrl,
+      method: 'PUT',
+      headers: {
+        'Content-Type': validated.contentType,
+      },
+      expiresInSec: validated.expiresInSec,
+    };
+  }
+
+  async inspectObjectMagicBytes(key: string): Promise<MagicBytesResult> {
+    if (!isSafeStorageKey(key)) {
+      return {
+        valid: false,
+        detectedMime: null,
+        reason: 'Invalid storage key',
+        headerHex: '',
+      };
+    }
+
+    try {
+      const res = await this.client.send(
+        new GetObjectCommand({
+          Bucket: this.bucket,
+          Key: key,
+          Range: 'bytes=0-15',
+        }),
+      );
+      const bytes = await bodyToUint8Array(res.Body, 16);
+      return detectImageMagicBytes(bytes);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to read object header';
+      return {
+        valid: false,
+        detectedMime: null,
+        reason: message,
+        headerHex: '',
+      };
+    }
+  }
+
+  async promoteFromQuarantine(
+    quarantineKey: string,
+    visibility: MediaVisibility,
+    contentType?: AllowedImageMime,
+  ): Promise<PromoteResult> {
+    const destKey = buildApprovedKey(quarantineKey, visibility);
+    const verifiedMime =
+      contentType && ALLOWED_IMAGE_MIMES.has(contentType)
+        ? contentType
+        : 'application/octet-stream';
+
+    await this.client.send(
+      new CopyObjectCommand({
+        Bucket: this.bucket,
+        CopySource: encodeCopySource(this.bucket, quarantineKey),
+        Key: destKey,
+        MetadataDirective: 'REPLACE',
+        ContentType: verifiedMime,
+        CacheControl:
+          visibility === 'public'
+            ? 'public, max-age=31536000, immutable'
+            : 'private, no-store',
+      }),
+    );
+
+    await this.client.send(
+      new DeleteObjectCommand({
+        Bucket: this.bucket,
+        Key: quarantineKey,
+      }),
+    );
+
+    return {
+      key: destKey,
+      visibility,
+      publicUrl: visibility === 'public' ? this.getPublicUrl(destKey) : null,
+    };
+  }
+
+  async deleteObject(key: string): Promise<void> {
+    if (!isSafeStorageKey(key)) return;
+    await this.client.send(
+      new DeleteObjectCommand({
+        Bucket: this.bucket,
+        Key: key,
+      }),
+    );
+  }
+
+  async createPresignedReadUrl(
+    key: string,
+    expiresInSec: number = DEFAULT_READ_EXPIRES_SEC,
+  ): Promise<string> {
+    if (!isSafeStorageKey(key)) {
+      throw new Error('Invalid storage key');
+    }
+    const safeExpires = Math.max(10, Math.min(3600, Math.floor(expiresInSec)));
+    const cmd = new GetObjectCommand({
+      Bucket: this.bucket,
+      Key: key,
+    });
+    return getSignedUrl(this.client, cmd, { expiresIn: safeExpires });
+  }
+
+  async getObjectBytes(key: string, maxBytes?: number): Promise<Uint8Array | null> {
+    if (!isSafeStorageKey(key)) return null;
+    try {
+      const res = await this.client.send(
+        new GetObjectCommand({
+          Bucket: this.bucket,
+          Key: key,
+          Range:
+            typeof maxBytes === 'number' && maxBytes > 0
+              ? `bytes=0-${Math.floor(maxBytes) - 1}`
+              : undefined,
+        }),
+      );
+      return await bodyToUint8Array(res.Body, maxBytes);
+    } catch {
+      return null;
+    }
+  }
+}
+
+interface StoredMemoryObject {
+  bytes: Uint8Array;
+  contentType: string;
+}
+
+/**
+ * In-memory `StorageService` for local development and hermetic unit/integration testing
+ * without requiring live Cloudflare R2 credentials.
+ */
+export class MemoryStorageService implements StorageService {
+  private readonly objects = new Map<string, StoredMemoryObject>();
+  private readonly publicCdnOrigin: string;
+  private readonly maxUploadBytes: number;
+
+  constructor(options: { publicCdnOrigin?: string; maxUploadBytes?: number } = {}) {
+    this.publicCdnOrigin = (options.publicCdnOrigin ?? 'https://img.local.test').replace(/\/+$/, '');
+    this.maxUploadBytes = options.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
+  }
+
+  /** Test helper: simulate a client completing a PUT upload directly into the mock bucket. */
+  putTestObject(key: string, bytes: Uint8Array | Buffer | string, contentType = 'image/webp'): void {
+    const data = typeof bytes === 'string' ? Buffer.from(bytes, 'utf8') : new Uint8Array(bytes);
+    this.objects.set(key, { bytes: data, contentType });
+  }
+
+  /** Test helper: check whether a key currently exists in the mock bucket. */
+  hasObject(key: string): boolean {
+    return this.objects.has(key);
+  }
+
+  /** Test helper: list all stored keys. */
+  listKeys(): string[] {
+    return [...this.objects.keys()];
+  }
+
+  clear(): void {
+    this.objects.clear();
+  }
+
+  getPublicUrl(key: string): string | null {
+    if (!isSafeStorageKey(key) || !key.startsWith('approved/public/')) return null;
+    return `${this.publicCdnOrigin}/${key}`;
+  }
+
+  async createPresignedUploadUrl(params: PresignedUploadParams): Promise<PresignedUploadResult> {
+    const validated = validateUploadParams(params, this.maxUploadBytes);
+    const encodedKey = encodeURIComponent(validated.key);
+    return {
+      key: validated.key,
+      uploadUrl: `https://r2-mock.local.test/upload?key=${encodedKey}&expires=${validated.expiresInSec}`,
+      method: 'PUT',
+      headers: {
+        'Content-Type': validated.contentType,
+      },
+      expiresInSec: validated.expiresInSec,
+    };
+  }
+
+  async inspectObjectMagicBytes(key: string): Promise<MagicBytesResult> {
+    if (!isSafeStorageKey(key)) {
+      return {
+        valid: false,
+        detectedMime: null,
+        reason: 'Invalid storage key',
+        headerHex: '',
+      };
+    }
+    const obj = this.objects.get(key);
+    if (!obj) {
+      return {
+        valid: false,
+        detectedMime: null,
+        reason: 'Object not found in storage',
+        headerHex: '',
+      };
+    }
+    return detectImageMagicBytes(obj.bytes.subarray(0, 16));
+  }
+
+  async promoteFromQuarantine(
+    quarantineKey: string,
+    visibility: MediaVisibility,
+    contentType?: AllowedImageMime,
+  ): Promise<PromoteResult> {
+    const destKey = buildApprovedKey(quarantineKey, visibility);
+    const existing = this.objects.get(quarantineKey);
+    if (!existing) {
+      throw new Error(`Quarantine object not found: ${quarantineKey}`);
+    }
+    this.objects.set(destKey, {
+      bytes: new Uint8Array(existing.bytes),
+      contentType: contentType ?? existing.contentType,
+    });
+    this.objects.delete(quarantineKey);
+
+    return {
+      key: destKey,
+      visibility,
+      publicUrl: visibility === 'public' ? this.getPublicUrl(destKey) : null,
+    };
+  }
+
+  async deleteObject(key: string): Promise<void> {
+    this.objects.delete(key);
+  }
+
+  async createPresignedReadUrl(
+    key: string,
+    expiresInSec: number = DEFAULT_READ_EXPIRES_SEC,
+  ): Promise<string> {
+    if (!isSafeStorageKey(key)) {
+      throw new Error('Invalid storage key');
+    }
+    const safeExpires = Math.max(10, Math.min(3600, Math.floor(expiresInSec)));
+    return `https://r2-mock.local.test/read?key=${encodeURIComponent(key)}&expires=${safeExpires}`;
+  }
+
+  async getObjectBytes(key: string, maxBytes?: number): Promise<Uint8Array | null> {
+    const obj = this.objects.get(key);
+    if (!obj) return null;
+    if (typeof maxBytes === 'number' && maxBytes > 0 && obj.bytes.length > maxBytes) {
+      return obj.bytes.subarray(0, Math.floor(maxBytes));
+    }
+    return new Uint8Array(obj.bytes);
+  }
+}
+
+/**
+ * Factory creating a live `R2StorageService` when full R2 credentials are configured,
+ * or falling back to `MemoryStorageService` in local dev/test environments.
+ */
+export function createR2Storage(config?: Partial<R2StorageConfig> | null): StorageService {
+  if (
+    config &&
+    config.endpoint &&
+    config.bucket &&
+    config.accessKeyId &&
+    config.secretAccessKey
+  ) {
+    return new R2StorageService({
+      endpoint: config.endpoint,
+      bucket: config.bucket,
+      accessKeyId: config.accessKeyId,
+      secretAccessKey: config.secretAccessKey,
+      publicCdnOrigin: config.publicCdnOrigin,
+      maxUploadBytes: config.maxUploadBytes,
+      s3Client: config.s3Client,
+    });
+  }
+  return new MemoryStorageService({
+    publicCdnOrigin: config?.publicCdnOrigin,
+    maxUploadBytes: config?.maxUploadBytes,
+  });
+}

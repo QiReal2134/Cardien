@@ -1,0 +1,616 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
+import { api, ApiError, type CommentItem, type PollData, type PostItem } from '@web/api/client';
+import { PERM } from '@shared/permissions';
+import { resolveUserTitles } from '@shared/levels';
+import { useAuthStore } from '@web/stores/auth';
+import { useSiteStore } from '@web/stores/site';
+import { renderSafeMarkdown } from '@web/utils/markdown';
+import { formatRelativeTime, formatShanghaiFull, isValidPostId, resolveAdaptiveNameColor } from '@web/utils/format';
+import AvatarBadge from '@web/components/AvatarBadge.vue';
+import IconSvg from '@web/components/IconSvg.vue';
+import ReportModal from '@web/components/ReportModal.vue';
+import ImageLightbox from '@web/components/ImageLightbox.vue';
+
+const route = useRoute();
+const router = useRouter();
+const auth = useAuthStore();
+const site = useSiteStore();
+
+const post = ref<PostItem | null>(null);
+const comments = ref<CommentItem[]>([]);
+const loading = ref(true);
+const errorMsg = ref('');
+
+const resolvedMediaUrls = ref<Record<string, string>>({});
+const lightboxSrc = ref<string | null>(null);
+const reportTarget = ref<{ type: 'post' | 'comment'; id: string } | null>(null);
+
+const commentInput = ref('');
+const commentAnon = ref(false);
+const commentSubmitting = ref(false);
+const votingIdx = ref<number | null>(null);
+
+// Reading progress (rAF-throttled, fixes P2 #39)
+const readProgress = ref(0);
+let rafPending = false;
+
+const postId = computed(() => String(route.params.id || '').trim());
+
+const sanitizedBody = computed(() => renderSafeMarkdown(post.value?.content || ''));
+
+const authorTitles = computed(() =>
+  post.value && !post.value.isAnonymous
+    ? resolveUserTitles({
+        level: post.value.authorLevel ?? 1,
+        role: post.value.authorRole ?? 'user',
+        specialTitle: post.value.authorSpecialTitle ?? null,
+      })
+    : null
+);
+
+const canPin = computed(() => auth.can(PERM.PIN_POST));
+
+const pollTotal = computed(() => {
+  const p = post.value?.poll;
+  if (!p) return 0;
+  if (typeof p.totalVotes === 'number') return p.totalVotes;
+  return (p.options || []).reduce((acc, o) => acc + Number(o.votes ?? o.count ?? 0), 0);
+});
+
+const myPollVote = computed(() => post.value?.poll?.userVote ?? post.value?.poll?.myVote ?? null);
+
+async function resolvePrivateMedia(p: PostItem) {
+  if (!p.media?.length) return;
+  for (const m of p.media) {
+    if (m.url) {
+      resolvedMediaUrls.value[m.id] = m.url;
+    } else if (m.visibility === 'private' && m.id) {
+      try {
+        const res = await api.getPrivateMediaUrl(m.id);
+        if (res.url) resolvedMediaUrls.value[m.id] = res.url;
+      } catch {
+        // user lacks view rights or media still pending
+      }
+    }
+  }
+}
+
+async function loadPostAndComments() {
+  if (!isValidPostId(postId.value)) {
+    errorMsg.value = '无效的帖子编号';
+    loading.value = false;
+    return;
+  }
+  loading.value = true;
+  errorMsg.value = '';
+  try {
+    const [postRes, commentRes] = await Promise.all([
+      api.getPost(postId.value),
+      api.getComments(postId.value, { limit: 50 }),
+    ]);
+    post.value = postRes.post;
+    comments.value = commentRes.items || commentRes.comments || [];
+    if (post.value) {
+      void resolvePrivateMedia(post.value);
+    }
+  } catch (err) {
+    errorMsg.value = err instanceof ApiError ? err.message : '加载帖子详情失败';
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function onLike() {
+  if (!post.value) return;
+  if (!auth.isLoggedIn) {
+    auth.openAuthModal('login', '登录后即可点赞');
+    return;
+  }
+  try {
+    const res = await api.toggleLike(post.value.id);
+    post.value.liked = res.liked;
+    post.value.likeCount = res.likeCount;
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
+  }
+}
+
+async function onBookmark() {
+  if (!post.value) return;
+  if (!auth.isLoggedIn) {
+    auth.openAuthModal('login', '登录后即可收藏');
+    return;
+  }
+  try {
+    const res = await api.toggleBookmark(post.value.id);
+    post.value.bookmarked = res.bookmarked;
+    site.notify(res.bookmarked ? '已加入收藏' : '已取消收藏', 'success', 2000);
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
+  }
+}
+
+async function onPin() {
+  if (!post.value) return;
+  try {
+    const res = await api.togglePinPost({ postId: post.value.id });
+    post.value.isPinned = res.pinned;
+    site.notify(res.pinned ? '帖子已置顶' : '已取消置顶', 'success');
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '置顶操作失败', 'error');
+  }
+}
+
+async function onVote(idx: number) {
+  if (!post.value?.poll) return;
+  if (!auth.isLoggedIn) {
+    auth.openAuthModal('login', '登录后即可参与投票');
+    return;
+  }
+  if (votingIdx.value !== null || myPollVote.value !== null || post.value.poll.expired) return;
+  votingIdx.value = idx;
+  try {
+    const res = await api.castVote({ postId: post.value.id, optionIndex: idx });
+    if (res.poll) post.value.poll = res.poll as PollData;
+    site.notify('投票成功', 'success', 2000);
+  } catch (err) {
+    if (err instanceof ApiError && (err.status === 409 || err.code === 'ALREADY_VOTED')) {
+      const fresh = await api.getPost(post.value.id);
+      if (fresh.post?.poll) post.value.poll = fresh.post.poll;
+      site.notify('你已经投过票，已同步最新结果', 'info');
+    } else {
+      site.notify(err instanceof ApiError ? err.message : '投票失败', 'error');
+    }
+  } finally {
+    votingIdx.value = null;
+  }
+}
+
+async function submitComment() {
+  if (!post.value) return;
+  if (!auth.isLoggedIn) {
+    auth.openAuthModal('login', '登录后即可发表评论');
+    return;
+  }
+  const text = commentInput.value.trim();
+  if (!text) return;
+
+  commentSubmitting.value = true;
+  try {
+    const res = await api.createComment({
+      postId: post.value.id,
+      content: text,
+      isAnonymous: commentAnon.value,
+    });
+    commentInput.value = '';
+    if (res.status === 'pending') {
+      site.notify('评论已提交，审核通过后展示', 'info');
+    } else {
+      if (res.comment) {
+        comments.value.push(res.comment);
+      } else {
+        await loadPostAndComments();
+      }
+      post.value.commentCount = Number(post.value.commentCount ?? 0) + 1;
+      site.notify('评论发布成功 +5 EXP', 'success', 2400);
+    }
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '发布评论失败', 'error');
+  } finally {
+    commentSubmitting.value = false;
+  }
+}
+
+const shareCopied = ref(false);
+let shareTimer: number | null = null;
+
+function goBack() {
+  if (typeof window !== 'undefined' && window.history.length > 1) {
+    router.back();
+  } else {
+    void router.push('/articles');
+  }
+}
+
+function onCommentKeydown(e: KeyboardEvent) {
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+    e.preventDefault();
+    void submitComment();
+  }
+}
+
+async function copyShareLink() {
+  try {
+    await navigator.clipboard.writeText(window.location.href);
+    shareCopied.value = true;
+    if (shareTimer !== null) window.clearTimeout(shareTimer);
+    shareTimer = window.setTimeout(() => {
+      shareCopied.value = false;
+    }, 1800);
+    site.notify('帖子链接已复制到剪贴板', 'success', 2000);
+  } catch {
+    site.notify('请直接复制浏览器地址栏链接', 'info');
+  }
+}
+
+function optionPct(votes: number): number {
+  if (pollTotal.value <= 0) return 0;
+  return Math.round((votes / pollTotal.value) * 100);
+}
+
+function onScroll() {
+  if (rafPending) return;
+  rafPending = true;
+  requestAnimationFrame(() => {
+    rafPending = false;
+    const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+    readProgress.value = Math.min(1, Math.max(0, window.scrollY / maxScroll));
+  });
+}
+
+watch(postId, () => loadPostAndComments(), { immediate: true });
+
+onMounted(() => window.addEventListener('scroll', onScroll, { passive: true }));
+onUnmounted(() => {
+  window.removeEventListener('scroll', onScroll);
+  if (shareTimer !== null) window.clearTimeout(shareTimer);
+});
+</script>
+
+<template>
+  <div class="max-w-[1120px] mx-auto">
+    <!-- Reading Progress Bar -->
+    <div
+      class="fixed top-14 left-0 right-0 h-[2px] z-20 origin-left pointer-events-none"
+      style="background: var(--ds-color-brand)"
+      :style="{ transform: `scaleX(${readProgress})` }"
+    />
+
+    <div class="mb-4 flex items-center justify-between gap-2">
+      <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="goBack">
+        <IconSvg name="back" :size="16" /> 返回
+      </button>
+      <div class="flex items-center gap-1.5">
+        <button
+          type="button"
+          class="ds-btn ds-btn--ghost ds-btn--sm"
+          :style="shareCopied ? { color: 'var(--ds-color-success)' } : undefined"
+          @click="copyShareLink"
+        >
+          <IconSvg :name="shareCopied ? 'check' : 'share'" :size="15" />
+          <span>{{ shareCopied ? '已复制' : '分享' }}</span>
+        </button>
+        <button
+          v-if="post && canPin"
+          type="button"
+          class="ds-btn ds-btn--sm"
+          @click="onPin"
+        >
+          <IconSvg name="pin" :size="14" /> {{ post.isPinned ? '取消置顶' : '置顶' }}
+        </button>
+      </div>
+    </div>
+
+    <div v-if="loading" class="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_280px] gap-5 items-start">
+      <div class="ds-card p-6 animate-pulse flex flex-col gap-4">
+        <div class="flex items-center gap-3">
+          <div class="w-10 h-10 rounded-full" style="background: var(--ds-color-surface-sink)" />
+          <div class="flex flex-col gap-1.5 flex-1">
+            <div class="h-3.5 w-28 rounded" style="background: var(--ds-color-surface-sink)" />
+            <div class="h-3 w-40 rounded" style="background: var(--ds-color-surface-soft)" />
+          </div>
+        </div>
+        <div class="h-6 w-3/4 rounded" style="background: var(--ds-color-surface-sink)" />
+        <div class="flex flex-col gap-2.5 pt-2">
+          <div class="h-4 w-full rounded" style="background: var(--ds-color-surface-soft)" />
+          <div class="h-4 w-11/12 rounded" style="background: var(--ds-color-surface-soft)" />
+          <div class="h-4 w-2/3 rounded" style="background: var(--ds-color-surface-soft)" />
+        </div>
+      </div>
+      <div class="hidden lg:block ds-card p-4 animate-pulse">
+        <div class="h-4 w-20 rounded mb-3" style="background: var(--ds-color-surface-sink)" />
+        <div class="flex flex-col gap-2.5">
+          <div class="h-3.5 w-full rounded" style="background: var(--ds-color-surface-soft)" />
+          <div class="h-3.5 w-full rounded" style="background: var(--ds-color-surface-soft)" />
+        </div>
+      </div>
+    </div>
+
+    <div v-else-if="errorMsg || !post" class="ds-card p-8 text-center flex flex-col items-center gap-3">
+      <p class="text-[0.9375rem] text-[var(--ds-color-danger)]">{{ errorMsg || '帖子不存在或无权查看' }}</p>
+      <button type="button" class="ds-btn ds-btn--sm" @click="router.push('/')">返回首页</button>
+    </div>
+
+    <div v-else class="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_280px] gap-5 items-start">
+      <!-- Main Article + Comments -->
+      <div class="min-w-0 flex flex-col gap-4">
+        <article class="ds-card p-5 sm:p-6 flex flex-col gap-4">
+          <div
+            v-if="post.status && post.status !== 'published'"
+            class="px-3.5 py-2 rounded-[var(--ds-radius-md)] text-[0.8125rem]"
+            style="background: var(--ds-color-warning-soft); color: var(--ds-color-warning)"
+          >
+            {{
+              post.status === 'pending'
+                ? '审核中'
+                : post.status === 'folded'
+                  ? '已折叠'
+                  : '未通过审核'
+            }}
+          </div>
+
+          <div class="flex items-center justify-between gap-3 flex-wrap">
+            <div class="flex items-center gap-2.5">
+              <AvatarBadge
+                :name="post.isAnonymous ? '匿名同学' : post.authorName"
+                :role="post.authorRole"
+                :level="post.authorLevel"
+                :name-color="post.authorNameColor"
+                :anonymous="Boolean(post.isAnonymous)"
+                size="lg"
+                :show-level="!post.isAnonymous"
+              />
+              <div>
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  <span
+                    class="text-[0.9375rem] font-semibold"
+                    :style="!post.isAnonymous && post.authorNameColor ? { color: resolveAdaptiveNameColor(post.authorNameColor, post.authorRole, post.authorLevel) } : undefined"
+                  >
+                    {{ post.isAnonymous ? '匿名同学' : post.authorName || '校园同学' }}
+                  </span>
+                  <span v-if="post.isAnonymous" class="ds-badge">匿名</span>
+                  <span v-if="authorTitles?.specialTitle" class="ds-badge ds-badge--accent">
+                    {{ authorTitles.specialTitle }}
+                  </span>
+                </div>
+                <div class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
+                  发布于 {{ formatShanghaiFull(post.createdAt) }}
+                </div>
+              </div>
+            </div>
+
+            <div class="flex items-center gap-2 flex-wrap">
+              <span v-if="post.isPinned" class="inline-flex items-center text-[var(--ds-color-accent-text)]" title="置顶" aria-label="置顶">
+                <IconSvg name="pin" :size="15" />
+              </span>
+              <span v-if="post.visibility === 'private'" class="inline-flex items-center text-[var(--ds-color-text-3)]" title="仅自己可见" aria-label="仅自己可见">
+                <IconSvg name="lock" :size="14" />
+              </span>
+              <span v-else-if="post.visibility === 'selected'" class="ds-badge ds-badge--brand">指定可见</span>
+              <span v-if="post.blockName" class="ds-badge">{{ post.blockName }}</span>
+            </div>
+          </div>
+
+          <h1 class="text-[1.5rem] font-semibold leading-[1.45] text-[var(--ds-color-text)] break-words pt-1">
+            {{ post.title || '无标题' }}
+          </h1>
+
+          <!-- Sanitized Markdown Body (Editorial Reading Experience) -->
+          <div class="md-prose !text-[0.96875rem] !leading-[1.82] py-1" v-html="sanitizedBody" />
+
+          <!-- Post Images -->
+          <div
+            v-if="post.media && post.media.length"
+            class="grid grid-cols-1 sm:grid-cols-2 gap-3"
+          >
+            <div
+              v-for="img in post.media"
+              :key="img.id"
+              class="rounded-[var(--ds-radius-md)] overflow-hidden border border-[var(--ds-color-border)] bg-[var(--ds-color-surface-soft)]"
+            >
+              <img
+                v-if="resolvedMediaUrls[img.id] || img.url"
+                :src="resolvedMediaUrls[img.id] || img.url || ''"
+                alt="帖子附图"
+                loading="lazy"
+                class="w-full max-h-[420px] object-cover cursor-zoom-in block"
+                @click="lightboxSrc = resolvedMediaUrls[img.id] || img.url || null"
+              />
+              <div v-else class="p-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
+                {{ img.status === 'review' ? '审核中' : '无查看权限' }}
+              </div>
+            </div>
+          </div>
+
+          <!-- Embedded Poll -->
+          <div
+            v-if="post.poll && post.poll.options?.length"
+            class="p-4 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] flex flex-col gap-2.5"
+            style="background: var(--ds-color-surface-soft)"
+          >
+            <div class="flex items-center justify-between text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
+              <span class="font-semibold text-[var(--ds-color-text)] inline-flex items-center gap-1.5">
+                <IconSvg name="poll" :size="15" /> {{ post.poll.question || post.poll.title || '帖子投票' }}
+              </span>
+              <span>{{ pollTotal }} 票</span>
+            </div>
+            <button
+              v-for="(opt, idx) in post.poll.options"
+              :key="idx"
+              type="button"
+              class="relative w-full min-h-[40px] px-3.5 py-2 rounded-[var(--ds-radius-sm)] border text-left flex items-center justify-between gap-2 overflow-hidden cursor-pointer disabled:cursor-default"
+              :style="{
+                background: 'var(--ds-color-surface)',
+                borderColor: myPollVote === idx ? 'var(--ds-color-brand)' : 'var(--ds-color-border)',
+              }"
+              :disabled="votingIdx !== null || myPollVote !== null || Boolean(post.poll.expired)"
+              @click="onVote(idx)"
+            >
+              <span
+                v-if="myPollVote !== null || post.poll.expired"
+                class="absolute inset-y-0 left-0 pointer-events-none transition-all duration-200"
+                :style="{
+                  width: `${optionPct(Number(opt.votes ?? opt.count ?? 0))}%`,
+                  background: myPollVote === idx ? 'var(--ds-color-brand-soft)' : 'var(--ds-color-surface-sink)',
+                }"
+              />
+              <span class="relative z-10 text-[0.875rem]">{{ opt.text || opt.label }}</span>
+              <span
+                v-if="myPollVote !== null || post.poll.expired"
+                class="relative z-10 text-[0.75rem] font-semibold tabular-nums shrink-0"
+              >
+                {{ Number(opt.votes ?? opt.count ?? 0) }} 票 ({{ optionPct(Number(opt.votes ?? opt.count ?? 0)) }}%)
+              </span>
+            </button>
+          </div>
+
+          <!-- Action Footer -->
+          <div class="flex items-center justify-between pt-3 border-t border-[var(--ds-color-border)] flex-wrap gap-2">
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                class="ds-btn ds-btn--sm tabular-nums"
+                :style="post.liked ? { color: 'var(--ds-color-danger)', borderColor: 'var(--ds-color-danger)' } : undefined"
+                @click="onLike"
+              >
+                <IconSvg :name="post.liked ? 'heart-filled' : 'heart'" :size="15" />
+                赞 {{ post.likeCount ?? 0 }}
+              </button>
+              <button
+                type="button"
+                class="ds-btn ds-btn--sm"
+                :style="post.bookmarked ? { color: 'var(--ds-color-brand-text)', borderColor: 'var(--ds-color-brand)' } : undefined"
+                @click="onBookmark"
+              >
+                <IconSvg :name="post.bookmarked ? 'bookmark-filled' : 'bookmark'" :size="15" />
+                {{ post.bookmarked ? '已收藏' : '收藏' }}
+              </button>
+            </div>
+
+            <button
+              type="button"
+              class="ds-btn ds-btn--ghost ds-btn--sm"
+              @click="reportTarget = { type: 'post', id: post.id }"
+            >
+              <IconSvg name="flag" :size="15" /> 举报帖子
+            </button>
+          </div>
+        </article>
+
+        <!-- Comments Section -->
+        <section id="comments" class="ds-card p-5 flex flex-col gap-4">
+          <h2 class="text-[1rem] font-semibold tabular-nums">全部评论（{{ comments.length }}）</h2>
+
+          <!-- Comment Composer -->
+          <form class="flex flex-col gap-2.5" @submit.prevent="submitComment">
+            <textarea
+              v-model="commentInput"
+              rows="3"
+              maxlength="1000"
+              class="ds-textarea"
+              :placeholder="auth.isLoggedIn ? '写下你的想法…（Ctrl+Enter 快捷发送）' : '登录后即可参与评论'"
+              @keydown="onCommentKeydown"
+            />
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <div class="flex items-center gap-3">
+                <label
+                  v-if="site.config.allowAnonymous"
+                  class="inline-flex items-center gap-1.5 text-[0.8125rem] text-[var(--ds-color-text-3)] cursor-pointer select-none"
+                >
+                  <input v-model="commentAnon" type="checkbox" class="accent-[var(--ds-color-brand)]" />
+                  匿名评论
+                </label>
+                <span v-if="commentInput.length > 0" class="text-[0.75rem] text-[var(--ds-color-muted)] tabular-nums">
+                  {{ commentInput.length }}/1000
+                </span>
+              </div>
+              <button
+                type="submit"
+                class="ds-btn ds-btn--primary ds-btn--sm"
+                :disabled="commentSubmitting || !commentInput.trim()"
+              >
+                <IconSvg name="send" :size="14" />
+                {{ commentSubmitting ? '发送中…' : '发表评论' }}
+              </button>
+            </div>
+          </form>
+
+          <div v-if="!comments.length" class="py-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
+            还没有评论，来发表第一条吧
+          </div>
+
+          <div v-else class="flex flex-col divide-y divide-[var(--ds-color-border)]">
+            <div v-for="c in comments" :key="c.id" class="group/c py-3.5 first:pt-1 last:pb-1 flex gap-3">
+              <AvatarBadge
+                :name="c.isAnonymous ? '匿名同学' : c.authorName"
+                :role="c.authorRole"
+                :level="c.authorLevel"
+                :name-color="c.authorNameColor"
+                :anonymous="Boolean(c.isAnonymous)"
+                size="sm"
+                :show-level="!c.isAnonymous"
+              />
+              <div class="flex-1 min-w-0 flex flex-col gap-1">
+                <div class="flex items-center justify-between gap-2 flex-wrap">
+                  <div class="flex items-center gap-1.5">
+                    <span
+                      class="text-[0.8125rem] font-semibold"
+                      :style="!c.isAnonymous && c.authorNameColor ? { color: resolveAdaptiveNameColor(c.authorNameColor, c.authorRole, c.authorLevel) } : undefined"
+                    >
+                      {{ c.isAnonymous ? '匿名同学' : c.authorName || '校园同学' }}
+                    </span>
+                    <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
+                      {{ formatRelativeTime(c.createdAt) }}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    class="text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] border-0 bg-transparent cursor-pointer sm:opacity-0 sm:group-hover/c:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
+                    @click="reportTarget = { type: 'comment', id: c.id }"
+                  >
+                    举报
+                  </button>
+                </div>
+                <div class="md-prose !text-[0.875rem]" v-html="renderSafeMarkdown(c.content)" />
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Right Meta Sidebar -->
+      <aside class="hidden lg:flex flex-col gap-4 sticky top-[76px]">
+        <div class="ds-card p-4 flex flex-col gap-3">
+          <h3 class="text-[0.875rem] font-semibold">帖子信息</h3>
+          <div class="flex flex-col gap-2 text-[0.8125rem] text-[var(--ds-color-text-3)]">
+            <div class="flex justify-between gap-2">
+              <span>所属板块</span>
+              <strong class="text-[var(--ds-color-text)]">{{ post.blockName || '校园广场' }}</strong>
+            </div>
+            <div class="flex justify-between gap-2">
+              <span>可见范围</span>
+              <strong class="text-[var(--ds-color-text)]">
+                {{ post.visibility === 'private' ? '仅自己' : post.visibility === 'selected' ? '指定同学' : '全校公开' }}
+              </strong>
+            </div>
+            <div class="flex justify-between gap-2 tabular-nums">
+              <span>浏览</span>
+              <strong class="text-[var(--ds-color-text)]">{{ post.viewCount ?? 0 }}</strong>
+            </div>
+            <div class="flex justify-between gap-2 tabular-nums">
+              <span>点赞 / 评论</span>
+              <strong class="text-[var(--ds-color-text)]">{{ post.likeCount ?? 0 }} / {{ post.commentCount ?? comments.length }}</strong>
+            </div>
+          </div>
+          <RouterLink
+            v-if="auth.isLoggedIn && !post.isAnonymous && post.authorId && post.authorId !== auth.user?.id"
+            :to="`/messages?peer=${encodeURIComponent(post.authorId)}`"
+            class="ds-btn ds-btn--sm w-full no-underline mt-1"
+          >
+            <IconSvg name="mail" :size="14" /> 私信作者
+          </RouterLink>
+        </div>
+      </aside>
+    </div>
+
+    <ReportModal
+      :open="Boolean(reportTarget)"
+      :target-type="reportTarget?.type || 'post'"
+      :target-id="reportTarget?.id || ''"
+      @close="reportTarget = null"
+    />
+    <ImageLightbox :src="lightboxSrc" @close="lightboxSrc = null" />
+  </div>
+</template>

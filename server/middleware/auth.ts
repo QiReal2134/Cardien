@@ -1,0 +1,359 @@
+/* ==========================================================================
+   Auth Middleware · HttpOnly Cookie 解析、SHA-256 会话查库与封禁检查
+   ========================================================================== */
+
+import type { MiddlewareHandler } from 'hono';
+import { and, desc, eq, gt } from 'drizzle-orm';
+import {
+  SESSION_COOKIE_NAME,
+  SESSION_REMEMBER_MAX_AGE_SEC,
+} from '../../shared/constants';
+import {
+  computeLevelInfo,
+  getLuckTier,
+  getShanghaiDateKey,
+  getShanghaiYesterdayKey,
+  resolveUserTitles,
+  type LevelInfo,
+  type SpecialTitle,
+} from '../../shared/levels';
+import type { UserRole } from '../../shared/permissions';
+import type { DbClient } from '../db/client';
+import { sessions, userCheckins, users } from '../db/schema';
+import { sha256Hex } from '../services/password';
+
+export const SESSION_COOKIE = SESSION_COOKIE_NAME;
+
+export interface AuthUser {
+  id: string;
+  studentId: string;
+  email: string;
+  name: string;
+  role: UserRole;
+  level: number;
+  exp: number;
+  levelInfo: LevelInfo;
+  nameColor: string;
+  badge: string | null;
+  specialTitle: SpecialTitle | null;
+  levelTitle: string;
+  titles: string[];
+  checkedInToday: boolean;
+  lastCheckinDate: string | null;
+  lastCheckinAt: string | null;
+  checkinStreak: number;
+  totalCheckins: number;
+  todayLuck: number | null;
+  todayLuckTier: string;
+  dailyQuote: string | null;
+  permissions: string;
+  permissionsBigInt: bigint;
+  isBanned: boolean;
+  createdAt: string;
+}
+
+export interface AuthSession {
+  id: string;
+  expiresAt: string;
+  user: AuthUser;
+}
+
+export interface ResolvedSessionResult {
+  token: string | null;
+  user: AuthUser | null;
+  session: AuthSession | null;
+}
+
+export function hashSessionToken(token: string): string {
+  return sha256Hex(String(token || ''));
+}
+
+export function parseCookies(header: string): Record<string, string> {
+  const map: Record<string, string> = Object.create(null);
+  if (!header) return map;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k && k !== '__proto__' && k !== 'constructor' && k !== 'prototype') {
+      try {
+        map[k] = decodeURIComponent(v);
+      } catch {
+        map[k] = v;
+      }
+    }
+  }
+  return map;
+}
+
+export function countCookieOccurrences(header: string, name: string): number {
+  if (!header || !name) return 0;
+  let count = 0;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    if (part.slice(0, idx).trim() === name) count += 1;
+  }
+  return count;
+}
+
+export function makeSessionCookie(
+  token: string,
+  maxAgeSec: number = SESSION_REMEMBER_MAX_AGE_SEC,
+  isSecure = false
+): string {
+  return `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax${isSecure ? '; Secure' : ''}; Max-Age=${maxAgeSec}`;
+}
+
+export function buildSessionCookie(
+  token: string,
+  maxAgeSec: number,
+  isSecure: boolean,
+  remember?: boolean
+): string {
+  if (remember === false) {
+    return `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax${isSecure ? '; Secure' : ''}`;
+  }
+  return makeSessionCookie(token, maxAgeSec, isSecure);
+}
+
+export function clearSessionCookie(isSecure = false): string {
+  return `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax${isSecure ? '; Secure' : ''}; Max-Age=0`;
+}
+
+export interface NormalizedAccount {
+  studentId: string;
+  email: string;
+  isEmail: boolean;
+  valid: boolean;
+}
+
+export function normalizeStudentEmail(account: string): NormalizedAccount {
+  const clean = String(account || '').trim().toLowerCase();
+  if (!clean) return { studentId: '', email: '', isEmail: false, valid: false };
+  if (clean.includes('@')) {
+    const m =
+      /^([a-z0-9._-]{4,32})@([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)$/.exec(
+        clean
+      );
+    if (!m) {
+      return { studentId: '', email: '', isEmail: true, valid: false };
+    }
+    return {
+      studentId: m[1]!,
+      email: clean,
+      isEmail: true,
+      valid: true,
+    };
+  }
+  const validId = /^[a-z0-9._-]{4,32}$/.test(clean);
+  return {
+    studentId: clean,
+    email: `${clean}@rippling.local`,
+    isEmail: false,
+    valid: validId,
+  };
+}
+
+export interface AuthUserSourceRow {
+  id: string;
+  studentId: string;
+  email: string;
+  name: string;
+  role: UserRole;
+  level: number;
+  exp: number;
+  nameColor: string;
+  badge: string | null;
+  specialTitle: string | null;
+  permissions: bigint | string;
+  isBanned: boolean;
+  lastCheckinDate: string | null;
+  checkinStreak: number;
+  totalCheckins: number;
+  createdAt?: Date | string;
+}
+
+export interface LatestCheckinRow {
+  checkinDate: string;
+  luckValue: number | null;
+  dailyQuote: string | null;
+  createdAt: Date | string;
+}
+
+export function serializeAuthUser(
+  row: AuthUserSourceRow,
+  latestCheckin: LatestCheckinRow | null = null,
+  nowMs: number = Date.now()
+): AuthUser {
+  const levelInfo = computeLevelInfo(row.exp, row.level);
+  const titleInfo = resolveUserTitles({
+    level: levelInfo.level,
+    role: row.role,
+    specialTitle: row.specialTitle,
+    badge: row.badge,
+    isBanned: row.isBanned,
+  });
+
+  const today = getShanghaiDateKey(nowMs);
+  const yesterday = getShanghaiYesterdayKey(nowMs);
+  const checkedInToday = Boolean(row.lastCheckinDate && row.lastCheckinDate >= today);
+  const activeStreak =
+    checkedInToday || row.lastCheckinDate === yesterday ? Number(row.checkinStreak || 0) : 0;
+
+  const isTodayCheckin = Boolean(
+    latestCheckin && latestCheckin.checkinDate && latestCheckin.checkinDate >= today
+  );
+  const todayLuck =
+    isTodayCheckin && latestCheckin?.luckValue !== null && latestCheckin?.luckValue !== undefined
+      ? Number(latestCheckin.luckValue)
+      : null;
+  const todayLuckTier = todayLuck !== null ? getLuckTier(todayLuck) : '';
+  const dailyQuote =
+    isTodayCheckin && latestCheckin?.dailyQuote ? String(latestCheckin.dailyQuote) : null;
+  const lastCheckinAt = latestCheckin?.createdAt
+    ? latestCheckin.createdAt instanceof Date
+      ? latestCheckin.createdAt.toISOString()
+      : String(latestCheckin.createdAt)
+    : null;
+
+  const permBig =
+    typeof row.permissions === 'bigint' ? row.permissions : BigInt(row.permissions || '0');
+  const createdAtIso =
+    row.createdAt instanceof Date
+      ? row.createdAt.toISOString()
+      : row.createdAt
+        ? String(row.createdAt)
+        : new Date().toISOString();
+
+  return {
+    id: row.id,
+    studentId: row.studentId,
+    email: row.email,
+    name: row.name,
+    role: row.role,
+    level: levelInfo.level,
+    exp: levelInfo.exp,
+    levelInfo,
+    nameColor: row.nameColor,
+    badge: row.badge,
+    specialTitle: titleInfo.specialTitle,
+    levelTitle: titleInfo.levelTitle,
+    titles: titleInfo.titles,
+    checkedInToday,
+    lastCheckinDate: row.lastCheckinDate || null,
+    lastCheckinAt,
+    checkinStreak: activeStreak,
+    totalCheckins: Number(row.totalCheckins || 0),
+    todayLuck,
+    todayLuckTier,
+    dailyQuote,
+    permissions: permBig.toString(),
+    permissionsBigInt: permBig,
+    isBanned: Boolean(row.isBanned),
+    createdAt: createdAtIso,
+  };
+}
+
+export function toPublicAuthUser(user: AuthUser): Omit<AuthUser, 'permissionsBigInt'> {
+  const { permissionsBigInt: _omit, ...rest } = user;
+  return rest;
+}
+
+export async function resolveSession(
+  db: DbClient,
+  request: Request,
+  nowFn?: () => number
+): Promise<ResolvedSessionResult> {
+  const rawCookie = request.headers.get('cookie') || '';
+  if (!rawCookie || rawCookie.length > 8192) {
+    return { session: null, user: null, token: null };
+  }
+
+  /* 拒绝同名 Cookie 注入/覆盖造成的会话固定攻击 */
+  if (countCookieOccurrences(rawCookie, SESSION_COOKIE) > 1) {
+    return { session: null, user: null, token: null };
+  }
+
+  const cookies = parseCookies(rawCookie);
+  const token = cookies[SESSION_COOKIE];
+  if (!token || !/^[a-zA-Z0-9_-]{8,256}$/.test(token)) {
+    return { session: null, user: null, token: null };
+  }
+
+  const nowMs = nowFn ? nowFn() : Date.now();
+  const now = new Date(nowMs);
+  const tokenHash = hashSessionToken(token);
+
+  const rows = await db
+    .select({
+      sessionId: sessions.id,
+      expiresAt: sessions.expiresAt,
+      id: users.id,
+      studentId: users.studentId,
+      email: users.email,
+      name: users.name,
+      role: users.role,
+      level: users.level,
+      exp: users.exp,
+      nameColor: users.nameColor,
+      badge: users.badge,
+      specialTitle: users.specialTitle,
+      permissions: users.permissions,
+      isBanned: users.isBanned,
+      lastCheckinDate: users.lastCheckinDate,
+      checkinStreak: users.checkinStreak,
+      totalCheckins: users.totalCheckins,
+      createdAt: users.createdAt,
+    })
+    .from(sessions)
+    .innerJoin(users, eq(users.id, sessions.userId))
+    .where(and(eq(sessions.tokenHash, tokenHash), gt(sessions.expiresAt, now)))
+    .limit(1);
+
+  const row = rows[0];
+  if (!row || row.isBanned) {
+    return { session: null, user: null, token: null };
+  }
+
+  let latestCheckin: LatestCheckinRow | null = null;
+  if (row.lastCheckinDate) {
+    const chkRows = await db
+      .select({
+        checkinDate: userCheckins.checkinDate,
+        luckValue: userCheckins.luckValue,
+        dailyQuote: userCheckins.dailyQuote,
+        createdAt: userCheckins.createdAt,
+      })
+      .from(userCheckins)
+      .where(eq(userCheckins.userId, row.id))
+      .orderBy(desc(userCheckins.checkinDate), desc(userCheckins.createdAt))
+      .limit(1);
+    latestCheckin = chkRows[0] ?? null;
+  }
+
+  const user = serializeAuthUser(row, latestCheckin, nowMs);
+  const expiresAtIso =
+    row.expiresAt instanceof Date ? row.expiresAt.toISOString() : String(row.expiresAt);
+
+  return {
+    token,
+    user,
+    session: {
+      id: row.sessionId,
+      expiresAt: expiresAtIso,
+      user,
+    },
+  };
+}
+
+export function createAuthMiddleware(db: DbClient, nowFn?: () => number): MiddlewareHandler {
+  return async (c, next) => {
+    const resolved = await resolveSession(db, c.req.raw, nowFn);
+    c.set('user' as never, resolved.user as never);
+    c.set('session' as never, resolved.session as never);
+    c.set('sessionToken' as never, resolved.token as never);
+    await next();
+  };
+}

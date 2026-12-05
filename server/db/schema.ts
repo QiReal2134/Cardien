@@ -1,0 +1,692 @@
+/* ==========================================================================
+   Rippling v2.0 · PostgreSQL Schema (Drizzle ORM)
+   All 22 tables: 19 core domain tables + 3 media & content governance tables.
+   Native PostgreSQL types: BIGINT (38-bit permissions), TIMESTAMPTZ, BOOLEAN, JSONB.
+   ========================================================================== */
+
+import { sql, type InferInsertModel, type InferSelectModel } from 'drizzle-orm';
+import {
+  bigint,
+  boolean,
+  char,
+  check,
+  foreignKey,
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  primaryKey,
+  smallint,
+  text,
+  timestamp,
+  uniqueIndex,
+  varchar,
+} from 'drizzle-orm/pg-core';
+
+/* --------------------------------------------------------------------------
+   Shared JSONB / Enum Value Types
+   -------------------------------------------------------------------------- */
+
+export type UserRole = 'user' | 'admin' | 'super_admin';
+export type PostVisibility = 'public' | 'private' | 'selected';
+export type PostStatus = 'published' | 'pending' | 'rejected' | 'folded';
+export type ChatModerationStatus = 'approved' | 'pending' | 'recalled';
+export type ForbiddenWordAction = 'block' | 'review' | 'replace';
+export type MediaVisibility = 'public' | 'private';
+export type MediaAssetStatus = 'quarantine' | 'approved' | 'review' | 'blocked';
+export type ReportTargetType = 'post' | 'comment' | 'chat_message';
+export type ReportStatus = 'open' | 'resolved' | 'dismissed';
+export type ModerationTargetType = 'post' | 'comment' | 'chat_message' | 'media' | 'user';
+export type ModerationStage = 'local_ac' | 'tms' | 'ims' | 'llm' | 'human' | 'report_fold';
+export type ModerationDecision = 'pass' | 'review' | 'block' | 'replace' | 'fold' | 'approve' | 'reject';
+
+export interface PostPollJson {
+  voteId?: string;
+  title?: string;
+  question?: string;
+  options: string[];
+  expiresAt?: string | null;
+  multiple?: boolean;
+  [key: string]: unknown;
+}
+
+/* --------------------------------------------------------------------------
+   1. site_config — Global Site Settings (JSONB)
+   -------------------------------------------------------------------------- */
+
+export const siteConfig = pgTable('site_config', {
+  key: varchar('key', { length: 64 }).primaryKey(),
+  value: jsonb('value').$type<Record<string, unknown>>().notNull().default({}),
+  initialized: boolean('initialized').notNull().default(false),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+/* --------------------------------------------------------------------------
+   2. users — Campus Users (renamed from reserved `user`)
+   -------------------------------------------------------------------------- */
+
+export const users = pgTable(
+  'users',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    studentId: varchar('student_id', { length: 64 }).notNull().unique(),
+    email: varchar('email', { length: 191 }).notNull().unique(),
+    name: varchar('name', { length: 128 }).notNull(),
+    passwordHash: text('password_hash').notNull(),
+    role: varchar('role', { length: 32 }).$type<UserRole>().notNull().default('user'),
+    level: smallint('level').notNull().default(1),
+    exp: integer('exp').notNull().default(0),
+    nameColor: varchar('name_color', { length: 32 }).notNull().default('#5E5E5E'),
+    badge: varchar('badge', { length: 64 }),
+    specialTitle: varchar('special_title', { length: 64 }),
+    permissions: bigint('permissions', { mode: 'bigint' }).notNull().default(31n),
+    isBanned: boolean('is_banned').notNull().default(false),
+    lastCheckinDate: varchar('last_checkin_date', { length: 32 }),
+    checkinStreak: integer('checkin_streak').notNull().default(0),
+    totalCheckins: integer('total_checkins').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_users_created_at').on(t.createdAt),
+    check('chk_users_level_range', sql`${t.level} >= 1 AND ${t.level} <= 6`),
+    check('chk_users_exp_nonneg', sql`${t.exp} >= 0`),
+    check('chk_users_permissions_nonneg', sql`${t.permissions} >= 0`),
+  ],
+);
+
+/* --------------------------------------------------------------------------
+   3. sessions — HttpOnly Cookie Sessions (SHA-256 token_hash only)
+   -------------------------------------------------------------------------- */
+
+export const sessions = pgTable(
+  'sessions',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    tokenHash: char('token_hash', { length: 64 }).notNull().unique(),
+    userId: varchar('user_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    ipAddress: varchar('ip_address', { length: 64 }),
+    userAgent: varchar('user_agent', { length: 512 }),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_sessions_user_created').on(t.userId, t.createdAt),
+    index('idx_sessions_expires_at').on(t.expiresAt),
+  ],
+);
+
+/* --------------------------------------------------------------------------
+   4. auth_lockout — Per-(account_hash:ip_hash) Auth Backoff Lockout
+   -------------------------------------------------------------------------- */
+
+export const authLockout = pgTable(
+  'auth_lockout',
+  {
+    lockKey: varchar('lock_key', { length: 128 }).primaryKey(),
+    failures: integer('failures').notNull().default(0),
+    lockUntil: timestamp('lock_until', { withTimezone: true }),
+    resetAt: timestamp('reset_at', { withTimezone: true }).notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index('idx_auth_lockout_reset_at').on(t.resetAt)],
+);
+
+/* --------------------------------------------------------------------------
+   5. blocks — Campus Discussion Boards / Blocks
+   -------------------------------------------------------------------------- */
+
+export const blocks = pgTable(
+  'blocks',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    slug: varchar('slug', { length: 64 }).notNull().unique(),
+    name: varchar('name', { length: 128 }).notNull(),
+    description: varchar('description', { length: 500 }).notNull().default(''),
+    isAnonymous: boolean('is_anonymous').notNull().default(false),
+    isPrivate: boolean('is_private').notNull().default(false),
+    sortOrder: integer('sort_order').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index('idx_blocks_sort_order').on(t.sortOrder, t.createdAt)],
+);
+
+/* --------------------------------------------------------------------------
+   6. block_members — Private Block Membership & Block-Level Permissions
+   -------------------------------------------------------------------------- */
+
+export const blockMembers = pgTable(
+  'block_members',
+  {
+    blockId: varchar('block_id', { length: 64 })
+      .notNull()
+      .references(() => blocks.id, { onDelete: 'cascade' }),
+    userId: varchar('user_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    permissions: bigint('permissions', { mode: 'bigint' }).notNull().default(1n),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.blockId, t.userId] }),
+    index('idx_block_members_user_id').on(t.userId),
+    check('chk_block_members_permissions_nonneg', sql`${t.permissions} >= 0`),
+  ],
+);
+
+/* --------------------------------------------------------------------------
+   7. posts — Posts & Threaded Comments (parent_id IS NULL for root posts)
+   -------------------------------------------------------------------------- */
+
+export const posts = pgTable(
+  'posts',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    authorId: varchar('author_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    blockId: varchar('block_id', { length: 64 }).references(() => blocks.id, { onDelete: 'set null' }),
+    parentId: varchar('parent_id', { length: 64 }),
+    title: varchar('title', { length: 255 }).notNull().default(''),
+    content: text('content').notNull(),
+    mediaIds: jsonb('media_ids').$type<string[]>().notNull().default([]),
+    pollJson: jsonb('poll_json').$type<PostPollJson | null>(),
+    isAnonymous: boolean('is_anonymous').notNull().default(false),
+    visibility: varchar('visibility', { length: 32 }).$type<PostVisibility>().notNull().default('public'),
+    isPinned: boolean('is_pinned').notNull().default(false),
+    status: varchar('status', { length: 32 }).$type<PostStatus>().notNull().default('published'),
+    reviewReason: text('review_reason'),
+    likeCount: integer('like_count').notNull().default(0),
+    commentCount: integer('comment_count').notNull().default(0),
+    viewCount: integer('view_count').notNull().default(0),
+    reportCount: integer('report_count').notNull().default(0),
+    isDeleted: boolean('is_deleted').notNull().default(false),
+    isArchived: boolean('is_archived').notNull().default(false),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.parentId],
+      foreignColumns: [t.id],
+      name: 'fk_posts_parent',
+    }).onDelete('cascade'),
+    index('idx_posts_feed').on(t.parentId, t.isDeleted, t.isArchived, t.status, t.createdAt),
+    index('idx_posts_block_feed').on(t.blockId, t.parentId, t.isDeleted, t.isArchived, t.status, t.isPinned, t.createdAt),
+    index('idx_posts_pinned').on(t.isPinned, t.createdAt),
+    index('idx_posts_parent_live').on(t.parentId, t.isDeleted, t.createdAt),
+    index('idx_posts_author').on(t.authorId, t.createdAt),
+    index('idx_posts_status_created').on(t.status, t.parentId, t.isDeleted, t.createdAt),
+    check('chk_posts_visibility', sql`${t.visibility} IN ('public', 'private', 'selected')`),
+    check('chk_posts_status', sql`${t.status} IN ('published', 'pending', 'rejected', 'folded')`),
+    check('chk_posts_counts_nonneg', sql`${t.likeCount} >= 0 AND ${t.commentCount} >= 0 AND ${t.reportCount} >= 0`),
+  ],
+);
+
+/* --------------------------------------------------------------------------
+   8. post_visibility_allow — Allowlist for visibility='selected' Posts
+   -------------------------------------------------------------------------- */
+
+export const postVisibilityAllow = pgTable(
+  'post_visibility_allow',
+  {
+    postId: varchar('post_id', { length: 64 })
+      .notNull()
+      .references(() => posts.id, { onDelete: 'cascade' }),
+    userId: varchar('user_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+  },
+  (t) => [
+    primaryKey({ columns: [t.postId, t.userId] }),
+    index('idx_post_vis_allow_user_id').on(t.userId),
+  ],
+);
+
+/* --------------------------------------------------------------------------
+   9. post_likes — Post / Comment Likes
+   -------------------------------------------------------------------------- */
+
+export const postLikes = pgTable(
+  'post_likes',
+  {
+    userId: varchar('user_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    targetType: varchar('target_type', { length: 32 }).notNull().default('post'),
+    targetId: varchar('target_id', { length: 64 }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.userId, t.targetType, t.targetId] }),
+    index('idx_post_likes_target').on(t.targetType, t.targetId),
+  ],
+);
+
+/* --------------------------------------------------------------------------
+   10. bookmarks — User Post Bookmarks
+   -------------------------------------------------------------------------- */
+
+export const bookmarks = pgTable(
+  'bookmarks',
+  {
+    userId: varchar('user_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    postId: varchar('post_id', { length: 64 })
+      .notNull()
+      .references(() => posts.id, { onDelete: 'cascade' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.userId, t.postId] }),
+    index('idx_bookmarks_user_created').on(t.userId, t.createdAt),
+    index('idx_bookmarks_post_id').on(t.postId),
+  ],
+);
+
+/* --------------------------------------------------------------------------
+   11. follows — User Follow Graph
+   -------------------------------------------------------------------------- */
+
+export const follows = pgTable(
+  'follows',
+  {
+    followerId: varchar('follower_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    followingId: varchar('following_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.followerId, t.followingId] }),
+    index('idx_follows_following_id').on(t.followingId),
+  ],
+);
+
+/* --------------------------------------------------------------------------
+   12. votes — Polls Attached to Posts or Standalone
+   -------------------------------------------------------------------------- */
+
+export const votes = pgTable(
+  'votes',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    authorId: varchar('author_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    postId: varchar('post_id', { length: 64 }).references(() => posts.id, { onDelete: 'cascade' }),
+    title: varchar('title', { length: 255 }).notNull(),
+    optionsJson: jsonb('options_json').$type<string[]>().notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }),
+    isDeleted: boolean('is_deleted').notNull().default(false),
+    isArchived: boolean('is_archived').notNull().default(false),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index('idx_votes_post_id').on(t.postId)],
+);
+
+/* --------------------------------------------------------------------------
+   13. vote_records — Single-Vote-Per-User Ballot Records
+   -------------------------------------------------------------------------- */
+
+export const voteRecords = pgTable(
+  'vote_records',
+  {
+    voteId: varchar('vote_id', { length: 64 })
+      .notNull()
+      .references(() => votes.id, { onDelete: 'cascade' }),
+    userId: varchar('user_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    optionIndex: integer('option_index').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.voteId, t.userId] }),
+    check('chk_vote_records_option_nonneg', sql`${t.optionIndex} >= 0`),
+  ],
+);
+
+/* --------------------------------------------------------------------------
+   14. pinned_items — Global Pinned Non-Post Entries (Votes, etc.)
+   -------------------------------------------------------------------------- */
+
+export const pinnedItems = pgTable(
+  'pinned_items',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    targetType: varchar('target_type', { length: 32 }).notNull(),
+    targetId: varchar('target_id', { length: 64 }).notNull(),
+    pinnedBy: varchar('pinned_by', { length: 64 }).references(() => users.id, { onDelete: 'set null' }),
+    expiresAt: timestamp('expires_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex('uq_pinned_items_target').on(t.targetType, t.targetId),
+    index('idx_pinned_items_expires').on(t.expiresAt, t.createdAt),
+  ],
+);
+
+/* --------------------------------------------------------------------------
+   15. chat_messages — Realtime Campus Chatroom Messages
+   -------------------------------------------------------------------------- */
+
+export const chatMessages = pgTable(
+  'chat_messages',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    roomId: varchar('room_id', { length: 64 }).notNull().default('public'),
+    authorId: varchar('author_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    replyToId: varchar('reply_to_id', { length: 64 }),
+    content: text('content').notNull(),
+    moderationStatus: varchar('moderation_status', { length: 32 })
+      .$type<ChatModerationStatus>()
+      .notNull()
+      .default('approved'),
+    isDeleted: boolean('is_deleted').notNull().default(false),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_chat_messages_room_time').on(t.roomId, t.isDeleted, t.createdAt),
+    index('idx_chat_messages_author').on(t.authorId),
+    index('idx_chat_messages_active_time').on(t.isDeleted, t.createdAt, t.roomId, t.authorId),
+    check(
+      'chk_chat_messages_mod_status',
+      sql`${t.moderationStatus} IN ('approved', 'pending', 'recalled', 'blocked')`,
+    ),
+  ],
+);
+
+/* --------------------------------------------------------------------------
+   16. user_checkins — Daily Check-ins, Streaks, Luck & Daily Quote
+   -------------------------------------------------------------------------- */
+
+export const userCheckins = pgTable(
+  'user_checkins',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    userId: varchar('user_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    checkinDate: varchar('checkin_date', { length: 32 }).notNull(),
+    streak: integer('streak').notNull().default(1),
+    expGained: integer('exp_gained').notNull().default(15),
+    luckValue: integer('luck_value'),
+    dailyQuote: text('daily_quote'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex('uq_user_checkins_user_date').on(t.userId, t.checkinDate),
+    index('idx_user_checkins_user_date').on(t.userId, t.checkinDate),
+  ],
+);
+
+/* --------------------------------------------------------------------------
+   17. forbidden_words — Local Layer-1 AC Automaton Lexicon
+   -------------------------------------------------------------------------- */
+
+export const forbiddenWords = pgTable(
+  'forbidden_words',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    word: varchar('word', { length: 128 }).notNull().unique(),
+    category: varchar('category', { length: 32 }).notNull().default('general'),
+    action: varchar('action', { length: 32 }).$type<ForbiddenWordAction>().notNull().default('review'),
+    isEnabled: boolean('is_enabled').notNull().default(true),
+    createdBy: varchar('created_by', { length: 64 }).references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_forbidden_words_enabled').on(t.isEnabled, t.action),
+    check('chk_forbidden_words_action', sql`${t.action} IN ('block', 'review', 'replace')`),
+  ],
+);
+
+/* --------------------------------------------------------------------------
+   18. ip_access_logs — Aggregated IP Access & Rate-Limit Summary
+   -------------------------------------------------------------------------- */
+
+export const ipAccessLogs = pgTable(
+  'ip_access_logs',
+  {
+    ip: varchar('ip', { length: 64 }).primaryKey(),
+    hitCount: integer('hit_count').notNull().default(1),
+    blockedCount: integer('blocked_count').notNull().default(0),
+    lastMethod: varchar('last_method', { length: 16 }).notNull().default('GET'),
+    lastPath: varchar('last_path', { length: 255 }).notNull().default('/'),
+    lastUserAgent: varchar('last_user_agent', { length: 255 }).notNull().default(''),
+    firstSeenAt: timestamp('first_seen_at', { withTimezone: true }).notNull().defaultNow(),
+    lastSeenAt: timestamp('last_seen_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index('idx_ip_access_logs_last_seen').on(t.lastSeenAt)],
+);
+
+/* --------------------------------------------------------------------------
+   19. audit_logs — Structured Admin & Security Audit Trail (JSONB detail)
+   -------------------------------------------------------------------------- */
+
+export const auditLogs = pgTable(
+  'audit_logs',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    actorId: varchar('actor_id', { length: 64 }).references(() => users.id, { onDelete: 'set null' }),
+    actorName: varchar('actor_name', { length: 128 }).notNull().default('系统'),
+    action: varchar('action', { length: 64 }).notNull(),
+    targetType: varchar('target_type', { length: 64 }).notNull(),
+    targetId: varchar('target_id', { length: 64 }),
+    detail: jsonb('detail').$type<Record<string, unknown> | string>().notNull().default({}),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_audit_logs_created_at').on(t.createdAt),
+    index('idx_audit_logs_target').on(t.targetType, t.targetId),
+  ],
+);
+
+/* --------------------------------------------------------------------------
+   20. media_assets — R2 Direct-Upload Lifecycle & SHA-256 Moderation Dedup
+   -------------------------------------------------------------------------- */
+
+export const mediaAssets = pgTable(
+  'media_assets',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    uploaderId: varchar('uploader_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    r2Key: varchar('r2_key', { length: 512 }).notNull().unique(),
+    sha256: char('sha256', { length: 64 }).notNull(),
+    mimeType: varchar('mime_type', { length: 64 }).notNull(),
+    sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
+    visibility: varchar('visibility', { length: 16 }).$type<MediaVisibility>().notNull().default('public'),
+    status: varchar('status', { length: 16 }).$type<MediaAssetStatus>().notNull().default('quarantine'),
+    modProvider: varchar('mod_provider', { length: 32 }),
+    modDetail: jsonb('mod_detail').$type<Record<string, unknown> | null>(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_media_assets_sha256_status').on(t.sha256, t.status),
+    index('idx_media_assets_uploader').on(t.uploaderId, t.createdAt),
+    index('idx_media_assets_status_created').on(t.status, t.createdAt),
+    check('chk_media_assets_visibility', sql`${t.visibility} IN ('public', 'private')`),
+    check('chk_media_assets_status', sql`${t.status} IN ('quarantine', 'approved', 'review', 'blocked')`),
+    check('chk_media_assets_size_nonneg', sql`${t.sizeBytes} >= 0`),
+  ],
+);
+
+/* --------------------------------------------------------------------------
+   21. content_reports — Deduplicated Community Reports & Auto-Fold Trigger
+   -------------------------------------------------------------------------- */
+
+export const contentReports = pgTable(
+  'content_reports',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    targetType: varchar('target_type', { length: 32 }).$type<ReportTargetType>().notNull(),
+    targetId: varchar('target_id', { length: 64 }).notNull(),
+    reporterId: varchar('reporter_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    reasonCode: varchar('reason_code', { length: 64 }).notNull(),
+    detail: text('detail').notNull().default(''),
+    status: varchar('status', { length: 32 }).$type<ReportStatus>().notNull().default('open'),
+    resolvedBy: varchar('resolved_by', { length: 64 }).references(() => users.id, { onDelete: 'set null' }),
+    resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex('uq_content_reports_target_reporter').on(t.targetType, t.targetId, t.reporterId),
+    index('idx_content_reports_target_status').on(t.targetType, t.targetId, t.status),
+    index('idx_content_reports_status_created').on(t.status, t.createdAt),
+    check('chk_content_reports_target_type', sql`${t.targetType} IN ('post', 'comment', 'chat_message')`),
+    check('chk_content_reports_status', sql`${t.status} IN ('open', 'resolved', 'dismissed')`),
+  ],
+);
+
+/* --------------------------------------------------------------------------
+   22. moderation_logs — Four-Layer Moderation Audit & Appeal Traceability
+   -------------------------------------------------------------------------- */
+
+export const moderationLogs = pgTable(
+  'moderation_logs',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    targetType: varchar('target_type', { length: 32 }).$type<ModerationTargetType>().notNull(),
+    targetId: varchar('target_id', { length: 64 }).notNull(),
+    stage: varchar('stage', { length: 32 }).$type<ModerationStage>().notNull(),
+    decision: varchar('decision', { length: 32 }).$type<ModerationDecision>().notNull(),
+    riskTags: jsonb('risk_tags').$type<string[]>().notNull().default([]),
+    rawSnapshot: text('raw_snapshot'),
+    detail: jsonb('detail').$type<Record<string, unknown> | null>(),
+    operatorId: varchar('operator_id', { length: 64 }).references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_moderation_logs_target').on(t.targetType, t.targetId, t.createdAt),
+    index('idx_moderation_logs_created_at').on(t.createdAt),
+    check(
+      'chk_moderation_logs_stage',
+      sql`${t.stage} IN ('local_ac', 'tms', 'ims', 'llm', 'human', 'report_fold')`,
+    ),
+    check(
+      'chk_moderation_logs_decision',
+      sql`${t.decision} IN ('pass', 'review', 'block', 'replace', 'fold', 'approve', 'reject')`,
+    ),
+  ],
+);
+
+/* --------------------------------------------------------------------------
+   23. direct_messages — 1-to-1 Campus Private Messages (DM)
+   -------------------------------------------------------------------------- */
+
+export const directMessages = pgTable(
+  'direct_messages',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    senderId: varchar('sender_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    recipientId: varchar('recipient_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    content: text('content').notNull(),
+    isRead: boolean('is_read').notNull().default(false),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_dm_pair_created').on(t.senderId, t.recipientId, t.createdAt),
+    index('idx_dm_recipient_unread').on(t.recipientId, t.isRead, t.createdAt),
+  ],
+);
+
+/* --------------------------------------------------------------------------
+   24. notifications — In-App Bell Notifications (DM / Reply / Like / System)
+   -------------------------------------------------------------------------- */
+
+export const notifications = pgTable(
+  'notifications',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    userId: varchar('user_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    actorId: varchar('actor_id', { length: 64 }).references(() => users.id, { onDelete: 'set null' }),
+    type: varchar('type', { length: 32 }).notNull().default('system'),
+    title: varchar('title', { length: 200 }).notNull(),
+    body: text('body').notNull().default(''),
+    link: varchar('link', { length: 255 }),
+    isRead: boolean('is_read').notNull().default(false),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_notifications_user_read').on(t.userId, t.isRead, t.createdAt),
+  ],
+);
+
+/* --------------------------------------------------------------------------
+   Schema Registry & Inferred Row Types
+   -------------------------------------------------------------------------- */
+
+export const schema = {
+  siteConfig,
+  users,
+  sessions,
+  authLockout,
+  blocks,
+  blockMembers,
+  posts,
+  postVisibilityAllow,
+  postLikes,
+  bookmarks,
+  follows,
+  votes,
+  voteRecords,
+  pinnedItems,
+  chatMessages,
+  userCheckins,
+  forbiddenWords,
+  ipAccessLogs,
+  auditLogs,
+  mediaAssets,
+  contentReports,
+  moderationLogs,
+  directMessages,
+  notifications,
+};
+
+export type Schema = typeof schema;
+
+export type SiteConfigRecord = InferSelectModel<typeof siteConfig>;
+export type UserRow = InferSelectModel<typeof users>;
+export type NewUserRow = InferInsertModel<typeof users>;
+export type SessionRow = InferSelectModel<typeof sessions>;
+export type NewSessionRow = InferInsertModel<typeof sessions>;
+export type AuthLockoutRow = InferSelectModel<typeof authLockout>;
+export type BlockRow = InferSelectModel<typeof blocks>;
+export type NewBlockRow = InferInsertModel<typeof blocks>;
+export type BlockMemberRow = InferSelectModel<typeof blockMembers>;
+export type PostRow = InferSelectModel<typeof posts>;
+export type NewPostRow = InferInsertModel<typeof posts>;
+export type VoteRow = InferSelectModel<typeof votes>;
+export type VoteRecordRow = InferSelectModel<typeof voteRecords>;
+export type PinnedItemRow = InferSelectModel<typeof pinnedItems>;
+export type ChatMessageRow = InferSelectModel<typeof chatMessages>;
+export type UserCheckinRow = InferSelectModel<typeof userCheckins>;
+export type ForbiddenWordRow = InferSelectModel<typeof forbiddenWords>;
+export type IpAccessLogRow = InferSelectModel<typeof ipAccessLogs>;
+export type AuditLogRow = InferSelectModel<typeof auditLogs>;
+export type MediaAssetRow = InferSelectModel<typeof mediaAssets>;
+export type NewMediaAssetRow = InferInsertModel<typeof mediaAssets>;
+export type ContentReportRow = InferSelectModel<typeof contentReports>;
+export type NewContentReportRow = InferInsertModel<typeof contentReports>;
+export type ModerationLogRow = InferSelectModel<typeof moderationLogs>;
+export type NewModerationLogRow = InferInsertModel<typeof moderationLogs>;

@@ -1,0 +1,844 @@
+import {
+  DEFAULT_CHAT_ROOM_ID,
+  ERROR_CODE_MESSAGES,
+  type ChatRoomId,
+  type ErrorCode,
+  type ForbiddenWordAction,
+  type ForbiddenWordCategory,
+  type MediaVisibility,
+  type PostStatus,
+  type PostVisibility,
+  type ReportReasonCode,
+  type ReportTargetType,
+  type SiteConfig,
+} from '@shared/constants';
+import type { AdminCapKey, UserRole } from '@shared/permissions';
+
+export interface ApiEnvelope<T> {
+  success: boolean;
+  data?: T;
+  error?: {
+    code?: string;
+    message?: string;
+    details?: unknown;
+  };
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly retryAfterSec?: number;
+  readonly details?: unknown;
+
+  constructor(
+    message: string,
+    opts: { status: number; code?: string; retryAfterSec?: number; details?: unknown }
+  ) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = opts.status;
+    this.code = opts.code || 'INTERNAL_ERROR';
+    this.retryAfterSec = opts.retryAfterSec;
+    this.details = opts.details;
+  }
+}
+
+export interface SessionUser {
+  id: string;
+  name: string;
+  studentId?: string | null;
+  email?: string | null;
+  role: UserRole;
+  permissions: string;
+  exp: number;
+  level: number;
+  nameColor?: string | null;
+  specialTitle?: string | null;
+  isBanned?: boolean;
+  checkinStreak?: number;
+  totalCheckins?: number;
+  createdAt?: string;
+}
+
+export interface BlockItem {
+  id: string;
+  slug: string;
+  name: string;
+  description?: string | null;
+  isAnonymous?: boolean;
+  isPrivate?: boolean;
+  sortOrder?: number;
+  postCount?: number;
+  canPost?: boolean;
+}
+
+export interface PollOption {
+  id?: string;
+  index?: number;
+  text?: string;
+  label?: string;
+  votes?: number;
+  count?: number;
+}
+
+export interface PollData {
+  id?: string;
+  question?: string;
+  title?: string;
+  options: PollOption[];
+  totalVotes?: number;
+  userVote?: number | null;
+  myVote?: number | null;
+  expiresAt?: string | null;
+  expired?: boolean;
+}
+
+export interface PostMediaItem {
+  id: string;
+  url?: string | null;
+  visibility?: MediaVisibility;
+  status?: string;
+  mimeType?: string;
+  width?: number;
+  height?: number;
+}
+
+export interface PostItem {
+  id: string;
+  title?: string | null;
+  content: string;
+  blockId?: string | null;
+  blockSlug?: string | null;
+  blockName?: string | null;
+  authorId?: string | null;
+  authorName?: string | null;
+  authorRole?: UserRole | null;
+  authorLevel?: number | null;
+  authorNameColor?: string | null;
+  authorSpecialTitle?: string | null;
+  isAnonymous?: boolean;
+  visibility?: PostVisibility;
+  status?: PostStatus;
+  isPinned?: boolean;
+  likeCount?: number;
+  commentCount?: number;
+  viewCount?: number;
+  liked?: boolean;
+  bookmarked?: boolean;
+  media?: PostMediaItem[];
+  mediaIds?: string[];
+  poll?: PollData | null;
+  reviewReason?: string | null;
+  reportCount?: number;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface CommentItem {
+  id: string;
+  postId: string;
+  content: string;
+  authorId?: string | null;
+  authorName?: string | null;
+  authorRole?: UserRole | null;
+  authorLevel?: number | null;
+  authorNameColor?: string | null;
+  authorSpecialTitle?: string | null;
+  isAnonymous?: boolean;
+  status?: PostStatus;
+  createdAt: string;
+}
+
+export interface PinnedItem {
+  id: string;
+  targetType: string;
+  targetId: string;
+  title?: string;
+  summary?: string;
+  blockSlug?: string | null;
+  expiresAt?: string | null;
+  createdAt?: string;
+}
+
+export interface ChatRoomInfo {
+  id: ChatRoomId;
+  name: string;
+  activeCount?: number;
+  messageCount?: number;
+}
+
+export interface ChatMessageItem {
+  id: string;
+  roomId: ChatRoomId;
+  content: string;
+  authorId?: string | null;
+  authorName?: string | null;
+  authorRole?: UserRole | null;
+  authorLevel?: number | null;
+  authorNameColor?: string | null;
+  authorSpecialTitle?: string | null;
+  replyToId?: string | null;
+  replyPreview?: {
+    id: string;
+    authorName?: string | null;
+    content: string;
+  } | null;
+  moderationStatus?: string;
+  isDeleted?: boolean;
+  createdAt: string;
+}
+
+export interface CheckinStatusData {
+  checkedInToday: boolean;
+  streak: number;
+  totalCheckins: number;
+  todayRecord?: {
+    checkinDate: string;
+    expAwarded?: number;
+    luckValue?: number;
+    luckTier?: string;
+    dailyQuote?: string;
+  } | null;
+  recent?: Array<{
+    checkinDate: string;
+    luckValue?: number;
+    expAwarded?: number;
+  }>;
+}
+
+export interface BootstrapResponse {
+  config?: Partial<SiteConfig>;
+  user?: SessionUser | null;
+  permissions?: string;
+  blocks?: BlockItem[];
+  pinned?: PinnedItem[];
+  setupRequired?: boolean;
+  setupTokenConfigured?: boolean;
+  wallBlocked?: boolean;
+}
+
+export interface UploadPresignResult {
+  deduplicated?: boolean;
+  mediaId: string;
+  status: string;
+  url?: string | null;
+  uploadUrl?: string;
+  r2Key?: string;
+  expiresIn?: number;
+  requiredHeaders?: Record<string, string>;
+}
+
+export interface UploadCompleteResult {
+  mediaId: string;
+  status: 'approved' | 'review' | 'blocked' | 'quarantine';
+  url?: string | null;
+  visibility?: MediaVisibility;
+  message?: string;
+}
+
+export interface AdminOverviewData {
+  kpi?: {
+    totalUsers?: number;
+    totalPosts?: number;
+    postsToday?: number;
+    pendingReviews?: number;
+    blockedRequests?: number;
+    activeBlocks?: number;
+  };
+  trend?: Array<{ date: string; count: number }>;
+  auditLogs?: Array<{
+    id: string;
+    action: string;
+    operatorName?: string | null;
+    targetType?: string | null;
+    targetId?: string | null;
+    detail?: unknown;
+    createdAt: string;
+  }>;
+  ipSummary?: {
+    totalRequests?: number;
+    blockedRequests?: number;
+    uniqueIps?: number;
+  };
+  caps?: Partial<Record<AdminCapKey, boolean>>;
+}
+
+export interface ReviewQueueItem {
+  id: string;
+  targetType?: 'post' | 'comment';
+  title?: string | null;
+  content: string;
+  blockName?: string | null;
+  blockSlug?: string | null;
+  authorId?: string | null;
+  authorName?: string | null;
+  authorStudentId?: string | null;
+  isAnonymous?: boolean;
+  status: PostStatus;
+  reportCount?: number;
+  reviewReason?: string | null;
+  matchedWords?: string[];
+  riskTags?: string[];
+  aiSummary?: string | null;
+  media?: PostMediaItem[];
+  createdAt: string;
+}
+
+export interface ForbiddenWordItem {
+  id: string;
+  word: string;
+  category: ForbiddenWordCategory;
+  action: ForbiddenWordAction;
+  isEnabled: boolean;
+  createdAt?: string;
+}
+
+export interface AdminUserItem {
+  id: string;
+  name: string;
+  studentId?: string | null;
+  email?: string | null;
+  role: UserRole;
+  permissions: string;
+  exp: number;
+  level: number;
+  specialTitle?: string | null;
+  isBanned: boolean;
+  hasAdminAccess?: boolean;
+  canEdit?: boolean;
+  canBan?: boolean;
+  createdAt?: string;
+}
+
+export interface IpAccessLogItem {
+  id: string;
+  ip: string;
+  method?: string;
+  path?: string;
+  status?: number;
+  blocked?: boolean;
+  count?: number;
+  lastSeenAt?: string;
+  createdAt?: string;
+}
+
+type SessionExpiredHandler = (info: { path: string; code?: string; message?: string }) => void;
+let sessionExpiredHandler: SessionExpiredHandler | null = null;
+
+export function registerSessionExpiredHandler(handler: SessionExpiredHandler): void {
+  sessionExpiredHandler = handler;
+}
+
+function resolveFriendlyMessage(code?: string, serverMsg?: string): string {
+  if (serverMsg && /[\u4e00-\u9fa5]/.test(serverMsg)) {
+    return serverMsg;
+  }
+  if (code && code in ERROR_CODE_MESSAGES) {
+    return ERROR_CODE_MESSAGES[code as ErrorCode];
+  }
+  return serverMsg || '请求失败，请稍后重试';
+}
+
+export interface RequestOptions {
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  body?: unknown;
+  query?: Record<string, string | number | boolean | null | undefined>;
+  signal?: AbortSignal;
+  /** Suppress triggering global 401 session-expired handler (e.g. initial session probe) */
+  silentAuth?: boolean;
+}
+
+function buildUrl(path: string, query?: RequestOptions['query']): string {
+  const normalizedPath = path.startsWith('/api/') ? path : `/api/${path.replace(/^\/+/, '')}`;
+  if (!query) return normalizedPath;
+  const params = new URLSearchParams();
+  for (const [key, val] of Object.entries(query)) {
+    if (val === undefined || val === null || val === '') continue;
+    params.set(key, String(val));
+  }
+  const qs = params.toString();
+  return qs ? `${normalizedPath}?${qs}` : normalizedPath;
+}
+
+export async function apiRequest<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+  const method = opts.method ?? 'GET';
+  const url = buildUrl(path, opts.query);
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+  };
+
+  let serializedBody: string | undefined;
+  if (opts.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    serializedBody = JSON.stringify(opts.body);
+  } else if (method !== 'GET' && method !== 'DELETE') {
+    headers['Content-Type'] = 'application/json';
+    serializedBody = '{}';
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method,
+      credentials: 'same-origin',
+      headers,
+      body: serializedBody,
+      signal: opts.signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    throw new ApiError('网络连接异常，请检查网络后重试', {
+      status: 0,
+      code: 'NETWORK_ERROR',
+    });
+  }
+
+  const retryHeader = response.headers.get('Retry-After');
+  const retryAfterSec = retryHeader && /^\d+$/.test(retryHeader.trim())
+    ? Number(retryHeader.trim())
+    : undefined;
+
+  const contentType = response.headers.get('Content-Type') || '';
+  if (!contentType.toLowerCase().includes('application/json')) {
+    if (response.status === 401 && !opts.silentAuth) {
+      sessionExpiredHandler?.({ path: url, code: 'UNAUTHORIZED' });
+    }
+    throw new ApiError(
+      response.status === 429
+        ? '操作过于频繁，请稍后再试'
+        : `服务返回异常响应（HTTP ${response.status}）`,
+      {
+        status: response.status,
+        code: response.status === 429 ? 'RATE_LIMITED' : 'INTERNAL_ERROR',
+        retryAfterSec,
+      }
+    );
+  }
+
+  let json: unknown;
+  try {
+    json = await response.json();
+  } catch {
+    throw new ApiError('服务端响应解析失败', {
+      status: response.status,
+      code: 'INTERNAL_ERROR',
+    });
+  }
+
+  // Handle wrapped envelope { success, data, error } and bare bootstrap payload
+  const isEnvelope =
+    json !== null &&
+    typeof json === 'object' &&
+    'success' in json &&
+    typeof (json as ApiEnvelope<T>).success === 'boolean';
+
+  if (isEnvelope) {
+    const env = json as ApiEnvelope<T>;
+    if (!response.ok || !env.success) {
+      const code = env.error?.code || (response.status === 401 ? 'UNAUTHORIZED' : 'INTERNAL_ERROR');
+      const message = resolveFriendlyMessage(code, env.error?.message);
+      if (response.status === 401 && !opts.silentAuth && code !== 'LOGIN_WALL_REQUIRED') {
+        // CRITICAL (P1-6): Notify auth store session expired — NEVER clear compose drafts!
+        sessionExpiredHandler?.({ path: url, code, message });
+      }
+      throw new ApiError(message, {
+        status: response.status,
+        code,
+        retryAfterSec,
+        details: env.error?.details,
+      });
+    }
+    return env.data as T;
+  }
+
+  if (!response.ok) {
+    const code = response.status === 401 ? 'UNAUTHORIZED' : 'INTERNAL_ERROR';
+    if (response.status === 401 && !opts.silentAuth) {
+      sessionExpiredHandler?.({ path: url, code });
+    }
+    throw new ApiError(resolveFriendlyMessage(code), {
+      status: response.status,
+      code,
+      retryAfterSec,
+    });
+  }
+
+  return json as T;
+}
+
+/**
+ * Direct PUT upload to R2 presigned URL (bypasses EdgeOne Functions completely).
+ */
+export function uploadFileToPresignedUrl(
+  uploadUrl: string,
+  blob: Blob,
+  contentType: string,
+  onProgress?: (percent: number) => void,
+  extraHeaders?: Record<string, string>
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', uploadUrl, true);
+    xhr.setRequestHeader('Content-Type', contentType);
+    if (extraHeaders) {
+      for (const [k, v] of Object.entries(extraHeaders)) {
+        if (k.toLowerCase() !== 'content-type' && k.toLowerCase() !== 'host') {
+          xhr.setRequestHeader(k, v);
+        }
+      }
+    }
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && evt.total > 0) {
+        onProgress?.(Math.min(100, Math.round((evt.loaded / evt.total) * 100)));
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress?.(100);
+        resolve();
+      } else {
+        reject(new Error(`图片直传失败（HTTP ${xhr.status}）`));
+      }
+    };
+    xhr.onerror = () => reject(new Error('图片直传网络中断，请重试'));
+    xhr.ontimeout = () => reject(new Error('图片直传超时，请重试'));
+    xhr.timeout = 30_000;
+    xhr.send(blob);
+  });
+}
+
+/* ---------- Strongly Typed API Facade ---------- */
+export const api = {
+  // System & Bootstrap
+  health: () => apiRequest<{ ok: boolean }>('/api/health', { silentAuth: true }),
+  setupStatus: () =>
+    apiRequest<{
+      initialized: boolean;
+      setupTokenConfigured: boolean;
+      allowLocalSetup?: boolean;
+      guidance?: string;
+    }>('/api/setup/status', { silentAuth: true }),
+  setupInitialize: (payload: {
+    setupToken?: string;
+    siteName?: string;
+    adminStudentId: string;
+    adminPassword: string;
+    loginWall?: 'none' | 'soft' | 'hard';
+  }) => apiRequest<{ initialized: boolean }>('/api/setup/initialize', { method: 'POST', body: payload, silentAuth: true }),
+  bootstrap: () => apiRequest<BootstrapResponse>('/api/bootstrap', { silentAuth: true }),
+  getConfig: () => apiRequest<Partial<SiteConfig>>('/api/config', { silentAuth: true }),
+
+  // Auth
+  getSession: () => apiRequest<{ user: SessionUser | null; permissions?: string }>('/api/auth/get-session', { silentAuth: true }),
+  login: (payload: { account: string; password: string; remember?: boolean }) =>
+    apiRequest<{ user: SessionUser; permissions?: string }>('/api/auth/login', {
+      method: 'POST',
+      body: payload,
+      silentAuth: true,
+    }),
+  register: (payload: {
+    name: string;
+    studentId: string;
+    password: string;
+    inviteCode?: string;
+    remember?: boolean;
+  }) =>
+    apiRequest<{ user: SessionUser; permissions?: string }>('/api/auth/register', {
+      method: 'POST',
+      body: {
+        account: payload.studentId,
+        nickname: payload.name,
+        name: payload.name,
+        password: payload.password,
+        inviteCode: payload.inviteCode,
+        remember: payload.remember ?? true,
+      },
+      silentAuth: true,
+    }),
+  logout: () => apiRequest<{ loggedOut: boolean }>('/api/auth/logout', { method: 'POST', silentAuth: true }),
+  changePassword: (payload: { currentPassword: string; newPassword: string }) =>
+    apiRequest<{ updated: boolean }>('/api/auth/password', {
+      method: 'POST',
+      body: {
+        oldPassword: payload.currentPassword,
+        currentPassword: payload.currentPassword,
+        newPassword: payload.newPassword,
+      },
+    }),
+
+  // Blocks & Recommend & Posts
+  listBlocks: () => apiRequest<{ blocks: BlockItem[] }>('/api/block/list'),
+  getBlock: (params: { id?: string; slug?: string }) => apiRequest<{ block: BlockItem }>('/api/block', { query: params }),
+  getRecommend: (params: { cursor?: string; limit?: number; block?: string } = {}) =>
+    apiRequest<{ items: PostItem[]; nextCursor?: string | null; hasMore?: boolean; pinned?: PinnedItem[] }>(
+      '/api/recommend',
+      { query: params }
+    ),
+  listPosts: (params: { block?: string; saved?: number; mine?: number; liked?: number; cursor?: string; limit?: number } = {}) =>
+    apiRequest<{ items: PostItem[]; posts?: PostItem[]; nextCursor?: string | null; hasMore?: boolean }>(
+      '/api/post',
+      { query: params }
+    ),
+  getPost: (id: string) => apiRequest<{ post: PostItem }>('/api/post', { query: { id } }),
+  createPost: (payload: {
+    blockId?: string;
+    block?: string;
+    title: string;
+    content: string;
+    isAnonymous?: boolean;
+    visibility?: PostVisibility;
+    allowedUserIds?: string[];
+    mediaIds?: string[];
+    pollOptions?: string[];
+  }) =>
+    apiRequest<{
+      post: PostItem;
+      status: PostStatus;
+      message?: string;
+      careNotice?: string | null;
+      expAwarded?: number;
+    }>('/api/post', { method: 'POST', body: payload }),
+  togglePinPost: (payload: { postId: string }) =>
+    apiRequest<{ pinned: boolean }>('/api/post/pin', { method: 'POST', body: { id: payload.postId } }),
+  getComments: (postId: string, params: { limit?: number; offset?: number } = {}) =>
+    apiRequest<{ items: CommentItem[]; comments?: CommentItem[]; hasMore?: boolean }>(
+      '/api/post/comments',
+      { query: { postId, id: postId, ...params } }
+    ),
+  createComment: (payload: { postId: string; content: string; isAnonymous?: boolean }) =>
+    apiRequest<{ comment: CommentItem; status?: PostStatus; message?: string }>('/api/post/comments', {
+      method: 'POST',
+      body: payload,
+    }),
+  toggleLike: (postId: string) =>
+    apiRequest<{ liked: boolean; likeCount: number }>('/api/like', {
+      method: 'POST',
+      body: { id: postId, targetId: postId },
+    }),
+  toggleBookmark: (postId: string) =>
+    apiRequest<{ bookmarked: boolean }>('/api/bookmark', {
+      method: 'POST',
+      body: { id: postId, postId },
+    }),
+  castVote: (payload: { postId: string; optionIndex: number }) =>
+    apiRequest<{ poll: PollData }>('/api/vote/cast', { method: 'POST', body: payload }),
+  search: (params: { q: string; block?: string; limit?: number }) =>
+    apiRequest<{ items: PostItem[]; posts?: PostItem[]; total?: number }>('/api/search', { query: params }),
+  getUserProfile: (userId: string) =>
+    apiRequest<{ user: SessionUser; stats?: { posts: number; likes: number } }>('/api/user/profile', {
+      query: { id: userId },
+    }),
+
+  // Upload (R2 presign + complete + private read)
+  presignUpload: (payload: {
+    sha256: string;
+    sizeBytes: number;
+    mimeType: string;
+    visibility: MediaVisibility;
+    filename?: string;
+  }) => apiRequest<UploadPresignResult>('/api/upload/presign', { method: 'POST', body: payload }),
+  completeUpload: (payload: { mediaId: string }) =>
+    apiRequest<UploadCompleteResult>('/api/upload/complete', { method: 'POST', body: payload }),
+  getPrivateMediaUrl: (mediaId: string) =>
+    apiRequest<{ url: string; expiresIn?: number }>(`/api/upload/private/${encodeURIComponent(mediaId)}`),
+
+  // Community Report
+  submitReport: (payload: {
+    targetType: ReportTargetType;
+    targetId: string;
+    reasonCode: ReportReasonCode;
+    detail?: string;
+  }) => apiRequest<{ reported: boolean; autoFolded?: boolean; message?: string }>('/api/report', {
+    method: 'POST',
+    body: payload,
+  }),
+
+  // Chat (single public room)
+  getChatRooms: () => apiRequest<{ rooms: ChatRoomInfo[] }>('/api/chat/rooms'),
+  getChatMessages: (
+    params: {
+      room?: ChatRoomId;
+      before?: string;
+      beforeId?: string;
+      after?: string;
+      afterId?: string;
+      recallAfter?: string;
+      limit?: number;
+    } = {}
+  ) =>
+    apiRequest<{ items: ChatMessageItem[]; messages?: ChatMessageItem[]; deletedIds?: string[]; hasMore?: boolean }>(
+      '/api/chat/messages',
+      { query: { room: DEFAULT_CHAT_ROOM_ID, ...params } }
+    ),
+  sendChatMessage: (payload: { room?: ChatRoomId; content: string; replyToId?: string | null }) =>
+    apiRequest<{ message: ChatMessageItem }>('/api/chat/messages', {
+      method: 'POST',
+      body: {
+        room: payload.room ?? DEFAULT_CHAT_ROOM_ID,
+        roomId: payload.room ?? DEFAULT_CHAT_ROOM_ID,
+        content: payload.content,
+        replyToId: payload.replyToId,
+      },
+    }),
+  recallChatMessage: (id: string) =>
+    apiRequest<{ recalled: boolean; id: string }>('/api/chat/messages', {
+      method: 'DELETE',
+      query: { id },
+      body: { id },
+    }),
+
+  // Check-in
+  getCheckinStatus: () => apiRequest<CheckinStatusData>('/api/checkin/status'),
+  doCheckin: () =>
+    apiRequest<{
+      streak: number;
+      totalCheckins: number;
+      expAwarded: number;
+      luckValue: number;
+      luckTier: string;
+      dailyQuote: string;
+      level?: number;
+      exp?: number;
+    }>('/api/checkin', { method: 'POST' }),
+
+  // Admin
+  adminOverview: () => apiRequest<AdminOverviewData>('/api/admin/overview'),
+  adminIpLogs: (params: { limit?: number; blockedOnly?: boolean } = {}) =>
+    apiRequest<{ items: IpAccessLogItem[]; logs?: IpAccessLogItem[] }>('/api/admin/ip-logs', { query: params }),
+  adminReviewQueue: (params: { status?: PostStatus; cursor?: string; limit?: number } = {}) =>
+    apiRequest<{ items: ReviewQueueItem[]; nextCursor?: string | null; hasMore?: boolean }>(
+      '/api/admin/review-queue',
+      { query: params }
+    ),
+  adminPostStatus: (payload: {
+    postId: string;
+    action: 'approve' | 'reject' | 'archive' | 'delete';
+    reason?: string;
+    banAuthor?: boolean;
+  }) =>
+    apiRequest<{ updated: boolean; status?: PostStatus }>('/api/admin/post-status', {
+      method: 'POST',
+      body: {
+        id: payload.postId,
+        action: payload.action,
+        reason: payload.reason,
+        banAuthor: payload.banAuthor,
+      },
+    }),
+  adminListForbiddenWords: (params: { category?: string; q?: string } = {}) =>
+    apiRequest<{ items: ForbiddenWordItem[]; words?: ForbiddenWordItem[] }>('/api/admin/forbidden-words', {
+      query: params,
+    }),
+  adminAddForbiddenWords: (payload: {
+    words: string[];
+    category: ForbiddenWordCategory;
+    action: ForbiddenWordAction;
+  }) => apiRequest<{ added: number }>('/api/admin/forbidden-words', { method: 'POST', body: payload }),
+  adminUpdateForbiddenWord: (payload: {
+    id: string;
+    category?: ForbiddenWordCategory;
+    action?: ForbiddenWordAction;
+    isEnabled?: boolean;
+  }) => apiRequest<{ updated: boolean }>('/api/admin/forbidden-words', { method: 'PATCH', body: payload }),
+  adminDeleteForbiddenWord: (id: string) =>
+    apiRequest<{ deleted: boolean }>('/api/admin/forbidden-words', {
+      method: 'DELETE',
+      query: { id },
+      body: { id },
+    }),
+  adminTestForbiddenWords: (payload: { title?: string; content: string }) =>
+    apiRequest<{
+      decision: string;
+      matchedWords?: string[];
+      hits?: Array<{ word: string; category: string; action: string }>;
+      sanitizedText?: string;
+      privacyHits?: string[];
+    }>('/api/admin/forbidden-words/test', { method: 'POST', body: payload }),
+  adminListUsers: (params: { q?: string; limit?: number } = {}) =>
+    apiRequest<{ items: AdminUserItem[]; users?: AdminUserItem[]; total?: number }>('/api/admin/users', {
+      query: params,
+    }),
+  adminUpdateUser: (payload: {
+    userId: string;
+    isBanned?: boolean;
+    level?: number;
+    exp?: number;
+    specialTitle?: string | null;
+    permissions?: string;
+    role?: UserRole;
+  }) =>
+    apiRequest<{ user: AdminUserItem }>('/api/admin/users', {
+      method: 'PATCH',
+      body: { id: payload.userId, ...payload },
+    }),
+  adminUpdateConfig: (payload: Partial<SiteConfig>) =>
+    apiRequest<{ config: SiteConfig }>('/api/admin/config', { method: 'PUT', body: payload }),
+
+  // Direct Messages & Notifications
+  getUnreadCounts: () =>
+    apiRequest<{ unreadMessages: number; unreadNotifications: number }>('/api/messages/unread', { silentAuth: true }),
+  listConversations: () =>
+    apiRequest<{
+      items: Array<{
+        peerId: string;
+        peerName: string;
+        peerStudentId: string;
+        peerRole: UserRole;
+        peerLevel: number;
+        peerNameColor: string | null;
+        lastMessage: string;
+        lastAt: string;
+        unreadCount: number;
+      }>;
+    }>('/api/messages/conversations'),
+  getConversationMessages: (peerId: string) =>
+    apiRequest<{
+      peer: {
+        id: string;
+        name: string;
+        studentId: string;
+        role: UserRole;
+        level: number;
+        nameColor: string | null;
+      };
+      items: Array<{
+        id: string;
+        senderId: string;
+        recipientId: string;
+        content: string;
+        isRead: boolean;
+        createdAt: string;
+      }>;
+    }>(`/api/messages/with/${encodeURIComponent(peerId)}`),
+  sendDirectMessage: (payload: { toUserId?: string; toAccount?: string; content: string }) =>
+    apiRequest<{
+      message: {
+        id: string;
+        senderId: string;
+        recipientId: string;
+        content: string;
+        isRead: boolean;
+        createdAt: string;
+      };
+      peerId: string;
+    }>('/api/messages', { method: 'POST', body: payload }),
+  listNotifications: () =>
+    apiRequest<{
+      items: Array<{
+        id: string;
+        type: string;
+        title: string;
+        body: string;
+        link: string | null;
+        isRead: boolean;
+        createdAt: string;
+      }>;
+    }>('/api/notifications'),
+  markNotificationsRead: (id?: string) =>
+    apiRequest<{ ok: boolean }>('/api/notifications/read', {
+      method: 'POST',
+      body: id ? { id } : {},
+    }),
+};
