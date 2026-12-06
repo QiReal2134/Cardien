@@ -129,12 +129,22 @@ function maxDecision(a: AliyunModerationDecision, b: AliyunModerationDecision): 
   return DECISION_RANK[b] > DECISION_RANK[a] ? b : a;
 }
 
-/** RFC 3986 percent-encoding as required by Alibaba Cloud RPC V1 signing. */
+/**
+ * RFC 3986 percent-encoding as required by Alibaba Cloud RPC V1 signing.
+ *
+ * Must match Java's `URLEncoder.encode(...)` + the official replacements, otherwise
+ * URLs containing `!` `'` `(` `)` (common in CDN/OSS image paths) produce
+ * `SignatureDoesNotMatch`. Verified against the live API.
+ */
 function percentEncode(value: string): string {
   return encodeURIComponent(value)
     .replace(/\+/g, '%20')
     .replace(/\*/g, '%2A')
-    .replace(/%7E/g, '~');
+    .replace(/%7E/g, '~')
+    .replace(/!/g, '%21')
+    .replace(/'/g, '%27')
+    .replace(/\(/g, '%28')
+    .replace(/\)/g, '%29');
 }
 
 /**
@@ -225,16 +235,29 @@ interface RawTextResponse {
   Message?: string;
   RequestId?: string;
   Data?: {
+    // Alibaba Cloud returns lowercase keys in practice (`labels` / `reason` /
+    // `descriptions`); the PascalCase variants are kept for forward compatibility.
     Labels?: string;
+    labels?: string;
     Reason?: string;
+    reason?: string;
+    Descriptions?: string;
+    descriptions?: string;
     AccountId?: string;
+    accountId?: string;
   };
 }
 
 interface RawImageLabel {
   Label?: string;
+  label?: string;
+  /** Enhanced edition returns a per-label risk level; `Confidence` is the 1.0-edition shape. */
+  RiskLevel?: string;
+  riskLevel?: string;
   Confidence?: number;
+  confidence?: number;
   Description?: string;
+  description?: string;
 }
 
 interface RawImageResponse {
@@ -244,6 +267,9 @@ interface RawImageResponse {
   RequestId?: string;
   Data?: {
     DataId?: string;
+    /** Top-level verdict: `none` / `low` / `medium` / `high`. */
+    RiskLevel?: string;
+    riskLevel?: string;
     Result?: RawImageLabel[];
     Results?: Array<{ Service?: string; Result?: RawImageLabel[] }>;
   };
@@ -355,20 +381,32 @@ export async function moderateTextWithAliyun(
   }
 
   const resp = call.data;
-  const labels = String(resp.Data?.Labels ?? '').trim();
+  // Real responses use lowercase `labels` / `reason`; accept both casings.
+  const labels = String(resp.Data?.labels ?? resp.Data?.Labels ?? '').trim();
+  const rawReason = resp.Data?.reason ?? resp.Data?.Reason;
   let riskLevel: string | undefined;
   let riskTips: string | undefined;
   const riskWords: string[] = [];
-  if (resp.Data?.Reason) {
+  if (rawReason) {
     try {
-      const reason = JSON.parse(resp.Data.Reason) as {
+      const reason = JSON.parse(rawReason) as {
         riskLevel?: string;
         riskTips?: string;
-        riskWords?: string;
+        riskWords?: string | string[];
       };
       riskLevel = reason.riskLevel;
       riskTips = reason.riskTips;
-      if (reason.riskWords) riskWords.push(reason.riskWords);
+      if (typeof reason.riskWords === 'string') {
+        for (const w of reason.riskWords.split(',')) {
+          const t = w.trim();
+          if (t) riskWords.push(t);
+        }
+      } else if (Array.isArray(reason.riskWords)) {
+        for (const w of reason.riskWords) {
+          const t = String(w).trim();
+          if (t) riskWords.push(t);
+        }
+      }
     } catch {
       riskLevel = undefined;
     }
@@ -428,8 +466,10 @@ export async function moderateImageWithAliyun(
 
   const service = input.service ?? config.imageService ?? 'baselineCheck';
   const serviceParameters: Record<string, string> = {};
+  // Verified against the live API: inline bytes must use `imageBase64Str`.
+  // (`imageContent` / `imageBase64` are rejected with "parameter is null(imageUrl、ossBucketName)".)
   if (imageUrl) serviceParameters.imageUrl = imageUrl;
-  else if (imageContentBase64) serviceParameters.imageContent = imageContentBase64;
+  else if (imageContentBase64) serviceParameters.imageBase64Str = imageContentBase64;
   if (input.dataId) serviceParameters.dataId = String(input.dataId);
 
   const call = await callAliyunApi<RawImageResponse>(config, {
@@ -461,18 +501,51 @@ export async function moderateImageWithAliyun(
   const tagSet = new Set<ModerationRiskTag>();
 
   for (const item of labels) {
-    const label = String(item.Label ?? '').trim();
-    const confidence = typeof item.Confidence === 'number' ? item.Confidence : 0;
+    const label = String(item.Label ?? item.label ?? '').trim();
     if (!label || label === 'nonLabel' || label === 'none') continue;
-    const itemDecision: AliyunModerationDecision =
-      confidence >= 90 ? 'block' : confidence >= 60 ? 'review' : 'pass';
+
+    // The enhanced edition reports a per-label `RiskLevel`; fall back to the
+    // 1.0-edition numeric `Confidence` when present.
+    const itemRiskLevel = String(item.RiskLevel ?? item.riskLevel ?? '').trim();
+    const numericConfidence =
+      typeof item.Confidence === 'number'
+        ? item.Confidence
+        : typeof item.confidence === 'number'
+          ? item.confidence
+          : undefined;
+
+    let itemDecision: AliyunModerationDecision;
+    let itemScore: number;
+    if (itemRiskLevel) {
+      itemDecision = mapRiskLevel(itemRiskLevel);
+      itemScore = itemDecision === 'block' ? 100 : itemDecision === 'review' ? 60 : 0;
+    } else if (numericConfidence !== undefined) {
+      itemDecision =
+        numericConfidence >= 90 ? 'block' : numericConfidence >= 60 ? 'review' : 'pass';
+      itemScore = numericConfidence;
+    } else {
+      itemDecision = 'pass';
+      itemScore = 0;
+    }
+
     decision = maxDecision(decision, itemDecision);
-    if (confidence >= topConfidence) {
-      topConfidence = confidence;
+    if (itemScore >= topConfidence) {
+      topConfidence = itemScore;
       topLabel = label;
     }
     if (itemDecision !== 'pass') {
       for (const tag of mapAliyunLabelToRiskTags(label)) tagSet.add(tag);
+    }
+  }
+
+  // A top-level `Data.RiskLevel` is authoritative when every label was filtered out.
+  const topRiskLevel = String(resp.Data?.RiskLevel ?? resp.Data?.riskLevel ?? '').trim();
+  if (topRiskLevel && decision === 'pass') {
+    const topDecision = mapRiskLevel(topRiskLevel);
+    if (topDecision !== 'pass') {
+      decision = topDecision;
+      topConfidence = topDecision === 'block' ? 100 : 60;
+      if (!topLabel) topLabel = topRiskLevel;
     }
   }
 
@@ -482,6 +555,7 @@ export async function moderateImageWithAliyun(
     provider: 'aliyun-green-image',
     decision,
     label: topLabel,
+    subLabel: topRiskLevel || undefined,
     score: topConfidence,
     riskTags: decision === 'pass' ? [] : [...tagSet],
     requestId: call.requestId,
