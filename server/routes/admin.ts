@@ -502,7 +502,7 @@ export function createAdminRoutes(deps: AppDeps) {
           reviewReason: posts.reviewReason,
           createdAt: posts.createdAt,
           authorName: users.name,
-          authorStudentId: users.studentId,
+          authorUsername: users.username,
           blockName: blocks.name,
           blockSlug: blocks.slug,
         })
@@ -604,7 +604,7 @@ export function createAdminRoutes(deps: AppDeps) {
           blockSlug: p.blockSlug || null,
           authorId: canManageUsers || !p.isAnonymous ? p.authorId : null,
           authorName: p.isAnonymous ? '匿名同学' : p.authorName || '未知',
-          authorStudentId: canManageUsers ? p.authorStudentId || null : null,
+          authorUsername: canManageUsers ? p.authorUsername || null : null,
           isAnonymous: p.isAnonymous,
           status: p.status,
           reportCount: p.reportCount,
@@ -1296,16 +1296,16 @@ export function createAdminRoutes(deps: AppDeps) {
       const whereCond = q
         ? or(
             ilikeEscaped(users.name, q),
-            ilikeEscaped(users.studentId, q),
-            ilikeEscaped(users.email, q)
+            ilikeEscaped(users.username, q),
+            ilikeEscaped(users.phone, q)
           )
         : undefined;
 
       const rows = await db
         .select({
           id: users.id,
-          studentId: users.studentId,
-          email: users.email,
+          username: users.username,
+          phone: users.phone,
           name: users.name,
           role: users.role,
           level: users.level,
@@ -1342,8 +1342,8 @@ export function createAdminRoutes(deps: AppDeps) {
 
         return {
           id: u.id,
-          studentId: u.studentId,
-          email: u.email,
+          username: u.username,
+          phone: u.phone,
           name: u.name,
           role: u.role,
           permissions: u.permissions.toString(),
@@ -1689,8 +1689,8 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
 
   const updatedDto = {
     id: target.id,
-    studentId: target.studentId,
-    email: target.email,
+    username: target.username,
+    phone: target.phone,
     name: target.name,
     role: nextRole,
     permissions: nextPermBig.toString(),

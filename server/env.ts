@@ -54,6 +54,7 @@ export const envSchema = z.object({
   TRUSTED_ORIGINS: optionalTrimmedString(''),
   /** @deprecated 保留向后兼容，邀请制注册现已全面改由数据库 `invite_codes` 表管理 */
   REGISTER_INVITE_CODE: optionalTrimmedString(''),
+  /** @deprecated 校园邮箱已从系统移除，该变量不再生效 */
   ALLOWED_EMAIL_DOMAINS: optionalTrimmedString(''),
 
   /* 注册手机号验证（短信 Webhook；开发环境未配置时返回验证码） */

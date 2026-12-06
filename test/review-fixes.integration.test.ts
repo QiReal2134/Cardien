@@ -22,7 +22,7 @@ let moderatorId: string;
 
 async function addUser(id: string, permissions: bigint, role: 'user' | 'admin' = 'user') {
   await handle.db.insert(users).values({
-    id, studentId: id, email: `${id}@school.test`, name: id,
+    id, username: id.replace(/[^a-z0-9_]/g, '_').slice(0, 32), name: id,
     passwordHash: 'unused', permissions, role, level: 1, exp: 0,
   });
   const token = randomToken();
@@ -54,13 +54,13 @@ beforeAll(async () => {
     env: { NODE_ENV: 'production', SETUP_TOKEN: TOKEN, SITE_ORIGIN: ORIGIN, IP_RATE_LIMIT: 1000 },
   });
   const init = await req('/api/setup/initialize', '', {
-    adminStudentId: 'admin', adminPassword: 'AdminPassword123!',
+    adminUsername: 'admin', adminPassword: 'AdminPassword123!',
   });
   // Setup requires the token header; use a direct request for deterministic initialization.
   if (init.status !== 200) {
     const response = await app.request(`${ORIGIN}/api/setup/initialize`, {
       method: 'POST', headers: { Origin: ORIGIN, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json', 'x-setup-token': TOKEN },
-      body: JSON.stringify({ adminStudentId: 'admin', adminPassword: 'AdminPassword123!' }),
+      body: JSON.stringify({ adminUsername: 'admin', adminPassword: 'AdminPassword123!' }),
     });
     expect(response.status).toBe(200);
   }
@@ -159,11 +159,17 @@ describe('review regression fixes', () => {
     expect(result.body.data.status).toBe('review');
   });
 
-  it('does not resolve private-message recipients by non-unique nickname', async () => {
+  it('lists all candidates when a private-message recipient nickname is not unique', async () => {
     const cookie = await addUser('dm-sender', DEFAULT_USER_PERMISSIONS);
     await handle.db.update(users).set({ name: 'DuplicateNick' }).where(eq(users.id, authorId));
+    await handle.db.update(users).set({ name: 'DuplicateNick' }).where(eq(users.id, moderatorId));
     const result = await req('/api/messages', cookie, { toAccount: 'DuplicateNick', content: 'hello' });
-    expect(result.status).toBe(404);
+    expect(result.status).toBe(409);
+    const candidates = (result.body.error?.details as { candidates?: Array<{ id: string }> } | undefined)
+      ?.candidates;
+    expect(Array.isArray(candidates)).toBe(true);
+    expect(candidates!.length).toBeGreaterThanOrEqual(2);
+    expect(candidates!.some((c) => c.id === authorId)).toBe(true);
   });
 
   it('recounts parent comments after a published comment is rejected', async () => {

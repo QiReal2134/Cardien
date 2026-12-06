@@ -112,8 +112,7 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
       .values([
         {
           id: adminId,
-          studentId: '20240001',
-          email: '20240001@rippling.local',
+          username: 'admin',
           name: '站长',
           passwordHash: adminHash,
           role: 'super_admin',
@@ -129,8 +128,7 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
         },
         {
           id: stu1Id,
-          studentId: '20240108',
-          email: '20240108@rippling.local',
+          username: 'lin_stu',
           name: '三食堂干饭王',
           passwordHash: userHash,
           role: 'user',
@@ -146,8 +144,7 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
         },
         {
           id: stu2Id,
-          studentId: '20240219',
-          email: '20240219@rippling.local',
+          username: 'zhou_stu',
           name: '熬夜写不完论文',
           passwordHash: userHash,
           role: 'user',

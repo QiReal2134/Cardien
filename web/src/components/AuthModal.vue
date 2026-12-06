@@ -12,6 +12,7 @@ const site = useSiteStore();
 const account = ref('');
 const password = ref('');
 const nickname = ref('');
+const username = ref('');
 const inviteCode = ref('');
 const phone = ref('');
 const smsCode = ref('');
@@ -35,8 +36,8 @@ watch(
     if (open) {
       errorMsg.value = '';
       showPassword.value = false;
-      if (auth.user?.studentId && !account.value) {
-        account.value = auth.user.studentId;
+      if (auth.user?.username && !account.value) {
+        account.value = auth.user.username;
       }
       nextTick(() => {
         if (tab === 'register') nicknameInputEl.value?.focus();
@@ -49,6 +50,7 @@ watch(
 
 function clearSensitiveFields(clearAccount: boolean) {
   nickname.value = '';
+  username.value = '';
   phone.value = '';
   smsCode.value = '';
   inviteCode.value = '';
@@ -129,14 +131,18 @@ async function submit() {
   try {
     if (auth.authModalTab === 'login') {
       if (!account.value.trim() || !password.value) {
-        errorMsg.value = '请输入学号/邮箱与密码';
+        errorMsg.value = '请输入手机号/用户名与密码';
         return;
       }
       await auth.login(account.value, password.value, remember.value);
       site.notify('欢迎回来！', 'success');
     } else {
-      if (!nickname.value.trim() || !account.value.trim() || password.value.length < 8) {
-        errorMsg.value = '请填写昵称、学号/邮箱与至少 8 位密码';
+      if (!nickname.value.trim() || password.value.length < 8) {
+        errorMsg.value = '请填写昵称与至少 8 位密码';
+        return;
+      }
+      if (!/^[a-zA-Z0-9_]{3,32}$/.test(username.value.trim())) {
+        errorMsg.value = '用户名需为 3–32 位字母、数字或下划线';
         return;
       }
       if (!inviteCode.value.trim()) {
@@ -153,7 +159,7 @@ async function submit() {
       }
       await auth.register({
         name: nickname.value,
-        studentId: account.value,
+        username: username.value.trim().toLowerCase(),
         phone: phone.value.trim(),
         smsCode: smsCode.value.trim(),
         password: password.value,
@@ -269,20 +275,38 @@ async function submit() {
             </div>
           </Transition>
 
-          <div class="flex flex-col gap-1.5">
-            <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-account">学号 / 校园邮箱</label>
-            <input
-              id="auth-account"
-              ref="accountInputEl"
-              v-model="account"
-              type="text"
-              maxlength="64"
-              autocomplete="username"
-              class="ds-input"
-              :placeholder="site.config.studentIdHint || '请输入学号、工号或校园邮箱'"
-              required
-            />
-          </div>
+          <Transition name="ds-expand">
+            <div v-if="auth.authModalTab === 'register'" class="flex flex-col gap-1.5">
+              <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-username">用户名</label>
+              <input
+                id="auth-username"
+                v-model="username"
+                type="text"
+                maxlength="32"
+                autocomplete="username"
+                class="ds-input"
+                placeholder="3–32 位字母、数字或下划线"
+                required
+              />
+            </div>
+          </Transition>
+
+          <Transition name="ds-expand">
+            <div v-if="auth.authModalTab === 'login'" class="flex flex-col gap-1.5">
+              <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-account">手机号 / 用户名</label>
+              <input
+                id="auth-account"
+                ref="accountInputEl"
+                v-model="account"
+                type="text"
+                maxlength="64"
+                autocomplete="username"
+                class="ds-input"
+                placeholder="请输入手机号或用户名"
+                required
+              />
+            </div>
+          </Transition>
 
           <Transition name="ds-expand">
             <div v-if="auth.authModalTab === 'register'" class="flex flex-col gap-1.5">

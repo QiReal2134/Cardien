@@ -275,7 +275,6 @@ async function saveConfig() {
       posterSlides: cleanedSlides,
       moderationMode: form.value.moderationMode,
       nightGuardWindow: win,
-      studentIdHint: form.value.studentIdHint,
       chatRoomName: form.value.chatRoomName,
       reportReasonLabels: { ...form.value.reportReasonLabels },
       feedbackCategoryLabels: { ...form.value.feedbackCategoryLabels },
@@ -328,10 +327,6 @@ onMounted(loadConfig);
         <div class="md:col-span-2">
           <div class="text-[0.8125rem] font-semibold mb-1.5">站点简介</div>
           <t-textarea v-model="form.siteIntro" :maxlength="160" :autosize="{ minRows: 2, maxRows: 4 }" />
-        </div>
-        <div>
-          <div class="text-[0.8125rem] font-semibold mb-1.5">学号输入提示</div>
-          <t-input v-model="form.studentIdHint" :maxlength="120" />
         </div>
         <div class="flex items-center justify-between px-3 py-2 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)]">
           <span class="text-[0.8125rem] font-semibold">允许匿名</span>

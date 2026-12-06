@@ -135,7 +135,7 @@ export const useAuthStore = defineStore('auth', () => {
 
   async function register(payload: {
     name: string;
-    studentId: string;
+    username: string;
     phone: string;
     smsCode: string;
     password: string;
@@ -145,7 +145,7 @@ export const useAuthStore = defineStore('auth', () => {
     try {
       const res = await api.register({
         name: payload.name.trim(),
-        studentId: payload.studentId.trim(),
+        username: payload.username.trim().toLowerCase(),
         phone: payload.phone.trim(),
         smsCode: payload.smsCode.trim(),
         password: payload.password,

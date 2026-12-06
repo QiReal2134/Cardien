@@ -78,7 +78,7 @@ async function createHarness(smsSenderOverride?: { send: (input: { phone: string
   const setup = await json('/api/setup/initialize', {
     headers: { 'x-setup-token': SETUP_TOKEN },
     body: {
-      adminStudentId: '20240001',
+      adminUsername: 'admin2024',
       adminPassword: 'AdminPassword123!',
       siteName: '手机号验证测试墙',
       loginWall: 'none',
@@ -87,7 +87,7 @@ async function createHarness(smsSenderOverride?: { send: (input: { phone: string
   expect(setup.status).toBe(200);
 
   const login = await json<{ user: { id: string } }>('/api/auth/login', {
-    body: { account: '20240001', password: 'AdminPassword123!' },
+    body: { account: 'admin2024', password: 'AdminPassword123!' },
   });
   expect(login.status).toBe(200);
   const adminCookie = extractSessionCookie(login.res);
@@ -149,7 +149,7 @@ describe('registration phone verification', () => {
     const wrongCode = code === '000000' ? '111111' : '000000';
     const wrong = await h.json('/api/auth/register', {
       body: {
-        account: '20268001',
+        username: '20268001',
         nickname: '验证码测试',
         phone,
         smsCode: wrongCode,
@@ -169,7 +169,7 @@ describe('registration phone verification', () => {
 
     const registered = await h.json<{ user: { id: string } }>('/api/auth/register', {
       body: {
-        account: '20268001',
+        username: '20268001',
         nickname: '验证码测试',
         phone,
         smsCode: code,
@@ -209,7 +209,7 @@ describe('registration phone verification', () => {
 
     const expired = await h.json('/api/auth/register', {
       body: {
-        account: '20268002',
+        username: '20268002',
         nickname: '过期验证码',
         phone,
         smsCode: code,

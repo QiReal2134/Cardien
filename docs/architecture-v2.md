@@ -222,7 +222,6 @@ TRUSTED_ORIGINS=               # 逗号分隔的额外可信来源
 
 # 注册与限流
 REGISTER_INVITE_CODE=          # 已声明但当前未被任何代码读取（死配置）
-ALLOWED_EMAIL_DOMAINS=
 IP_RATE_LIMIT=10
 IP_RATE_WINDOW_MS=1000
 

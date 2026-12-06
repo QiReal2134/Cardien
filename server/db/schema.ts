@@ -69,8 +69,7 @@ export const users = pgTable(
   'users',
   {
     id: varchar('id', { length: 64 }).primaryKey(),
-    studentId: varchar('student_id', { length: 64 }).notNull().unique(),
-    email: varchar('email', { length: 191 }).notNull().unique(),
+    username: varchar('username', { length: 32 }).notNull().unique(),
     phone: varchar('phone', { length: 20 }).unique(),
     name: varchar('name', { length: 128 }).notNull(),
     passwordHash: text('password_hash').notNull(),

@@ -26,7 +26,7 @@ import {
 } from '../db/queries/config';
 import { listActivePinned } from '../db/queries/pinned';
 import { blockMembers, directMessages, notifications, siteConfig, users } from '../db/schema';
-import { normalizeStudentEmail, toPublicAuthUser } from '../middleware/auth';
+import { toPublicAuthUser } from '../middleware/auth';
 import { invalidateLoginWallCache } from '../middleware/login-wall';
 import { checkRouteRateLimit } from '../middleware/rate-limit';
 import { isLoopbackIp, sanitizeTextInput } from '../middleware/security';
@@ -126,17 +126,7 @@ export function createSystemRoutes(deps: AppDeps) {
         }
       }
 
-      const normalized = normalizeStudentEmail(body.adminStudentId);
-      if (!normalized.valid) {
-        return fail(
-          c,
-          ERROR_CODES.INVALID_INPUT,
-          '管理员账号需为 4–32 位学号或有效校园邮箱',
-          400
-        );
-      }
-
-      const { studentId, email } = normalized;
+      const username = body.adminUsername;
       const pwdHash = await hashPassword(body.adminPassword);
       const now = new Date(nowMs);
       const uid = randomId('u');
@@ -146,10 +136,6 @@ export function createSystemRoutes(deps: AppDeps) {
         siteName:
           sanitizeTextInput(body.siteName || '三初校园墙', { singleLine: true }) || '三初校园墙',
         siteTheme: body.siteTheme ?? 'light',
-        studentIdPattern:
-          body.studentIdPattern !== undefined
-            ? body.studentIdPattern
-            : current.config.studentIdPattern,
         /* 初始化向导未显式指定登录墙时沿用 'none'（与 setupInitializeSchema 及既有初始化流程保持一致） */
         loginWall: body.loginWall ?? 'none',
       });
@@ -172,11 +158,11 @@ export function createSystemRoutes(deps: AppDeps) {
           const dupAdmin = await tx
             .select({ id: users.id })
             .from(users)
-            .where(or(eq(users.studentId, studentId), eq(users.email, email)))
+            .where(eq(users.username, username))
             .limit(1);
 
           if (dupAdmin.length > 0) {
-            throw new SetupConflictError(ERROR_CODES.ACCOUNT_EXISTS, '该管理员学号或邮箱已存在');
+            throw new SetupConflictError(ERROR_CODES.ACCOUNT_EXISTS, '该管理员用户名已存在');
           }
 
           await tx
@@ -206,8 +192,7 @@ export function createSystemRoutes(deps: AppDeps) {
           if (existingSuperAdmin.length === 0) {
             await tx.insert(users).values({
               id: uid,
-              studentId,
-              email,
+              username,
               name: '站长',
               passwordHash: pwdHash,
               role: 'super_admin',
@@ -230,7 +215,7 @@ export function createSystemRoutes(deps: AppDeps) {
             'setup_initialize',
             'site_config',
             SITE_CONFIG_KEY,
-            { message: `完成站点首次初始化（站长学号：${studentId}）`, studentId },
+            { message: `完成站点首次初始化（站长用户名：${username}）`, username },
             now
           );
         });
@@ -239,7 +224,7 @@ export function createSystemRoutes(deps: AppDeps) {
           return fail(c, err.code, err.message, 409);
         }
         if (isPgUniqueViolation(err)) {
-          return fail(c, ERROR_CODES.ACCOUNT_EXISTS, '该管理员学号或邮箱已存在', 409);
+          return fail(c, ERROR_CODES.ACCOUNT_EXISTS, '该管理员用户名已存在', 409);
         }
         throw err;
       }

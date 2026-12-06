@@ -17,6 +17,7 @@ import {
   markNotificationsReadSchema,
 } from '../../shared/schemas/chat';
 import { directMessages, notifications, users } from '../db/schema';
+import { findUsersByIdentifier } from '../db/queries/user-lookup';
 import { randomId } from '../services/password';
 import { checkRouteRateLimit } from '../middleware/rate-limit';
 import { sanitizeTextInput } from '../middleware/security';
@@ -108,7 +109,7 @@ export function createMessageRoutes(deps: AppDeps) {
             .select({
               id: users.id,
               name: users.name,
-              studentId: users.studentId,
+              username: users.username,
               role: users.role,
               level: users.level,
               nameColor: users.nameColor,
@@ -126,7 +127,7 @@ export function createMessageRoutes(deps: AppDeps) {
           return {
             peerId: conv.peerId,
             peerName: peer.name || '校园同学',
-            ...(canManageUsers ? { peerStudentId: peer.studentId || '' } : {}),
+            ...(canManageUsers ? { peerUsername: peer.username || '' } : {}),
             ...(canSeeRole || conv.peerId === user.id ? { peerRole: peer.role || 'user' } : {}),
             peerLevel: peer.level || 1,
             peerNameColor: peer.nameColor || null,
@@ -157,7 +158,7 @@ export function createMessageRoutes(deps: AppDeps) {
         .select({
           id: users.id,
           name: users.name,
-          studentId: users.studentId,
+          username: users.username,
           role: users.role,
           level: users.level,
           nameColor: users.nameColor,
@@ -173,7 +174,7 @@ export function createMessageRoutes(deps: AppDeps) {
       const peer = {
         id: peerRow.id,
         name: peerRow.name,
-        ...(canManageUsers ? { studentId: peerRow.studentId } : {}),
+        ...(canManageUsers ? { username: peerRow.username } : {}),
         ...(canSeeRole || peerRow.id === user.id ? { role: peerRow.role } : {}),
         level: peerRow.level,
         nameColor: peerRow.nameColor,
@@ -326,20 +327,27 @@ export function createMessageRoutes(deps: AppDeps) {
           .limit(1);
         recipient = u;
       } else if (toAccount) {
-        const matches = await deps.db
-          .select({ id: users.id, name: users.name })
-          .from(users)
-          .where(
-            and(
-              eq(users.isBanned, false),
-              or(eq(users.studentId, toAccount), eq(users.email, toAccount))
-            )
-          )
-          .limit(2);
-        if (matches.length > 1) {
-          return apiErr(c, ERROR_CODES.VALIDATION_ERROR, '该账号对应多个用户，请选择具体收件人', 400);
+        const candidates = await findUsersByIdentifier(deps.db, toAccount);
+        if (candidates.length === 0) {
+          return apiErr(c, ERROR_CODES.NOT_FOUND, '未找到收件人', 404);
         }
-        recipient = matches[0];
+        if (candidates.length > 1) {
+          /* 昵称重名：把候选全部列出，由用户自行选择 */
+          return apiErr(
+            c,
+            ERROR_CODES.VALIDATION_ERROR,
+            `「${toAccount}」对应 ${candidates.length} 位用户，请选择具体收件人`,
+            409,
+            {
+              candidates: candidates.map((item) => ({
+                id: item.id,
+                name: item.name,
+                username: item.username,
+              })),
+            }
+          );
+        }
+        recipient = { id: candidates[0]!.id, name: candidates[0]!.name };
       }
 
       if (!recipient) {

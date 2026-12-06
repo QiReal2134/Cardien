@@ -10,8 +10,14 @@ import {
   SITE_THEMES,
 } from '../constants';
 
+export const usernameSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .regex(/^[a-z0-9_]{3,32}$/, '用户名需为 3–32 位小写字母、数字或下划线');
+
 export const loginSchema = z.object({
-  account: z.string().trim().min(1, '请输入学号/工号或校园邮箱').max(64, '账号长度不能超过 64 位'),
+  account: z.string().trim().min(1, '请输入手机号或用户名').max(64, '账号长度不能超过 64 位'),
   password: z.string().min(1, '请输入密码').max(MAX_PASSWORD_LENGTH, '密码长度超出上限'),
   remember: z.boolean().optional(),
 });
@@ -27,7 +33,7 @@ export const sendPhoneCodeSchema = z.object({
 
 export const registerSchema = z
   .object({
-    account: z.string().trim().min(1, '请输入学号或校园邮箱').max(64, '账号长度不能超过 64 位'),
+    username: usernameSchema,
     phone: phoneSchema,
     smsCode: z.string().trim().regex(/^\d{6}$/, '请输入 6 位短信验证码'),
     password: z
@@ -64,14 +70,13 @@ export const changePasswordSchema = z
 
 export const setupInitializeSchema = z.object({
   setupToken: z.string().trim().max(256).optional(),
-  adminStudentId: z.string().trim().min(1, '管理员学号不能为空').max(64, '管理员学号不能超过 64 位'),
+  adminUsername: usernameSchema,
   adminPassword: z
     .string()
     .min(MIN_PASSWORD_LENGTH, `管理员密码需为 ${MIN_PASSWORD_LENGTH}–${MAX_PASSWORD_LENGTH} 位`)
     .max(MAX_PASSWORD_LENGTH, `管理员密码需为 ${MIN_PASSWORD_LENGTH}–${MAX_PASSWORD_LENGTH} 位`),
   siteName: z.string().trim().min(1).max(40).optional(),
   siteTheme: z.enum(SITE_THEMES).optional(),
-  studentIdPattern: z.string().trim().max(120).optional(),
   loginWall: z.enum(LOGIN_WALL_MODES).optional(),
 });
 

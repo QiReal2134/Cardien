@@ -77,6 +77,14 @@ body {
   box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.24), 0 2px 10px rgba(0, 0, 0, 0.18);
   color: #ffffff;
 }
+/* Popovers/menus: same liquid glass, but opaque enough to stay readable over photos */
+.ds-popover {
+  background: color-mix(in srgb, var(--ds-color-surface) 94%, transparent);
+  -webkit-backdrop-filter: saturate(var(--ds-glass-sat, 1.55)) blur(var(--ds-glass-blur, 24px));
+  backdrop-filter: saturate(var(--ds-glass-sat, 1.55)) blur(var(--ds-glass-blur, 24px));
+  border: 1px solid var(--ds-glass-border);
+  box-shadow: inset 0 0.5px 0 var(--ds-glass-highlight), var(--ds-shadow-float);
+}
 .ds-glass-clear:hover:not(:disabled) {
   background: var(--ds-glass-clear-bg-hover);
 }
@@ -88,6 +96,13 @@ body {
   border-radius: var(--ds-radius-pill);
   background: var(--ds-topbar-pill-bg);
   box-shadow: inset 0 0 0 0.5px var(--ds-topbar-glass-border);
+}
+/* Tailwind utilities are layered, this component class is not — hide it explicitly on phones
+   so the top tab group never doubles up with the bottom tab bar. */
+@media (max-width: 767px) {
+  .ds-toptab-group {
+    display: none;
+  }
 }
 .ds-toptab {
   display: inline-flex;
@@ -485,11 +500,13 @@ body {
     left: 0;
     bottom: 0;
     width: 100%;
-    height: calc(60px + env(safe-area-inset-bottom));
+    height: calc(var(--ds-tabbar, 60px) + env(safe-area-inset-bottom));
     flex-direction: row;
     align-items: center;
-    justify-content: space-around;
-    padding: 4px 8px env(safe-area-inset-bottom);
+    justify-content: space-between;
+    gap: 2px;
+    padding: 6px calc(6px + env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom))
+      calc(6px + env(safe-area-inset-left));
     border-right: 0;
     border-top: 1px solid var(--ds-color-border);
   }
@@ -502,12 +519,12 @@ body {
   .rail-btn {
     flex: 1 1 0;
     width: auto;
-    min-width: 44px;
+    min-width: 0;
     height: 48px;
-    padding: 4px 4px;
+    padding: 2px 0;
     border-radius: var(--ds-radius-md);
     flex-direction: column;
-    gap: 2px;
+    gap: 3px;
   }
   .rail-indicator::before {
     display: none;
@@ -517,12 +534,55 @@ body {
     font-size: 0.6875rem;
     font-weight: 500;
     line-height: 1.1;
+    white-space: nowrap;
   }
   .app-page {
     margin-left: 0;
-    padding-bottom: calc(68px + env(safe-area-inset-bottom));
+    padding-bottom: calc(var(--ds-tabbar, 60px) + 12px + env(safe-area-inset-bottom));
   }
 }
+
+/* ---------- Mobile Layout Primitives ---------- */
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Full-height workspace card (chat / DM): fills the viewport minus chrome */
+.ds-viewport-card {
+  height: calc(100dvh - var(--ds-topbar, 56px) - 48px);
+  min-height: 420px;
+}
+@media (max-width: 767px) {
+  .ds-viewport-card {
+    height: calc(
+      100dvh - var(--ds-topbar, 56px) - var(--ds-tabbar, 60px) - 32px - env(safe-area-inset-bottom)
+    );
+    min-height: 320px;
+  }
+}
+
+/* Comfortable touch targets on phones */
+@media (max-width: 767px) {
+  .ds-btn--sm {
+    height: 34px;
+    padding: 0 12px;
+  }
+  .ds-input,
+  .ds-select {
+    height: 42px;
+  }
+  /* Prevent iOS auto-zoom on focus (inputs below 16px trigger page zoom) */
+  .ds-input,
+  .ds-textarea,
+  .ds-select {
+    font-size: 16px;
+  }
+}
+
 
 /* ---------- Floating Circular '+' Compose FAB ---------- */
 .fab-compose {
@@ -552,7 +612,7 @@ body {
 @media (max-width: 767px) {
   .fab-compose {
     right: 16px;
-    bottom: calc(70px + env(safe-area-inset-bottom));
+    bottom: calc(var(--ds-tabbar, 60px) + 12px + env(safe-area-inset-bottom));
     width: 48px;
     height: 48px;
   }
@@ -691,6 +751,23 @@ mark.search-hl {
   border-color: rgba(255, 255, 255, 0.1);
 }
 
+/* Mobile bottom-sheet variant for every .ds-modal */
+@media (max-width: 767px) {
+  .ds-modal-backdrop {
+    align-items: flex-end;
+    padding: 0;
+  }
+  .ds-modal {
+    max-width: none;
+    max-height: 90dvh;
+    border-radius: var(--ds-radius-xl) var(--ds-radius-xl) 0 0;
+    padding: 20px 16px calc(20px + env(safe-area-inset-bottom));
+  }
+  .ds-modal-enter-from .ds-modal {
+    transform: translateY(28px);
+  }
+}
+
 /* ---------- Mobile Typography Readability Bump ---------- */
 @media (max-width: 767px) {
   body {
@@ -710,6 +787,7 @@ mark.search-hl {
   }
   .ds-topbar-glass,
   .ds-glass,
+  .ds-popover,
   .ds-glass-clear,
   .rail,
   .ds-modal,
@@ -749,6 +827,7 @@ mark.search-hl {
   }
   .ds-topbar-glass,
   .ds-glass,
+  .ds-popover,
   .ds-glass-clear,
   .rail,
   .ds-modal,
@@ -974,6 +1053,7 @@ mark.search-hl {
 
 :root[data-glass='off'] .ds-topbar-glass,
 :root[data-glass='off'] .ds-glass,
+:root[data-glass='off'] .ds-popover,
 :root[data-glass='off'] .rail,
 :root[data-glass='off'] .ds-modal,
 :root[data-glass='off'] .ds-modal-backdrop,
@@ -989,6 +1069,7 @@ mark.search-hl {
   background: var(--ds-color-surface) !important;
 }
 :root[data-glass='off'] .ds-glass,
+:root[data-glass='off'] .ds-popover,
 :root[data-glass='off'] .ds-modal {
   background: var(--ds-color-surface-elevated) !important;
 }

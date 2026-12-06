@@ -26,8 +26,7 @@ const adminId = 'u_perf_admin';
 async function addUser(id: string, permissions: bigint, role: 'user' | 'super_admin' = 'user') {
   await handle.db.insert(users).values({
     id,
-    studentId: id,
-    email: `${id}@school.test`,
+    username: id.replace(/[^a-z0-9_]/g, '_').slice(0, 32),
     name: id,
     passwordHash: 'unused',
     permissions,
@@ -85,7 +84,7 @@ beforeAll(async () => {
     headers: { 'x-setup-token': SETUP_TOKEN },
     body: {
       siteName: '性能优化测试墙',
-      adminStudentId: '20269999',
+      adminUsername: 'admin_perf',
       adminPassword: 'AdminPassword123!',
       loginWall: 'none',
     },

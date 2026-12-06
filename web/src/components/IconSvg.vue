@@ -43,7 +43,8 @@ export type IconName =
   | 'chevron-left'
   | 'chevron-right'
   | 'award'
-  | 'bug';
+  | 'bug'
+  | 'more';
 
 withDefaults(defineProps<{ name: IconName; size?: number }>(), {
   size: 18,
@@ -239,6 +240,11 @@ withDefaults(defineProps<{ name: IconName; size?: number }>(), {
       <path d="M20.97 5c0 2.1-1.6 3.8-3.5 4" />
       <path d="M22 13h-4" />
       <path d="M17.2 17c2.1.1 3.8 1.9 3.8 4" />
+    </template>
+    <template v-else-if="name === 'more'">
+      <circle cx="5" cy="12" r="1.7" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none" />
+      <circle cx="19" cy="12" r="1.7" fill="currentColor" stroke="none" />
     </template>
   </svg>
 </template>

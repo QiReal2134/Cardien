@@ -47,8 +47,7 @@ async function addUser(
 ): Promise<string> {
   await handle.db.insert(users).values({
     id,
-    studentId: id,
-    email: `${id}@school.test`,
+    username: id.replace(/[^a-z0-9_]/g, '_').slice(0, 32),
     name: id,
     passwordHash: 'unused-hash',
     permissions,
@@ -144,7 +143,7 @@ beforeAll(async () => {
       'x-setup-token': SETUP_TOKEN,
     },
     body: JSON.stringify({
-      adminStudentId: 'bootstrap-admin',
+      adminUsername: 'bootstrap_admin',
       adminPassword: 'AdminPassword123!',
       loginWall: 'none',
     }),
@@ -469,14 +468,14 @@ describe('私信链路 · 发送 / 会话 / 已读 / 隐私', () => {
     expect(r.status).toBe(403);
   });
 
-  it('普通用户读取他人资料不得泄露学号与角色，封禁用户不可见', async () => {
+  it('普通用户读取他人资料不得泄露用户名与角色，封禁用户不可见', async () => {
     const peer = await addUser('dm-privacy-peer', DEFAULT_USER_PERMISSIONS);
     const reader = await addUser('dm-privacy-reader', DEFAULT_USER_PERMISSIONS);
 
     const r = await req('/api/messages/with/dm-privacy-peer', { cookie: reader });
     expect(r.status).toBe(200);
     const peerDto = r.body.data?.peer as Record<string, unknown>;
-    expect(peerDto.studentId).toBeUndefined();
+    expect(peerDto.username).toBeUndefined();
     expect(peerDto.role).toBeUndefined();
     expect(peerDto.name).toBe('dm-privacy-peer');
 

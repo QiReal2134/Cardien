@@ -214,11 +214,13 @@ onUnmounted(() => {
     <!-- Filter Bar -->
     <t-card :bordered="true">
       <div class="flex items-center justify-between gap-3 flex-wrap">
-        <t-radio-group v-model="statusFilter" variant="default-filled">
-          <t-radio-button value="pending">待审核</t-radio-button>
-          <t-radio-button value="folded">已折叠</t-radio-button>
-          <t-radio-button value="rejected">已驳回</t-radio-button>
-        </t-radio-group>
+        <div class="max-w-full overflow-x-auto no-scrollbar">
+          <t-radio-group v-model="statusFilter" variant="default-filled">
+            <t-radio-button value="pending">待审核</t-radio-button>
+            <t-radio-button value="folded">已折叠</t-radio-button>
+            <t-radio-button value="rejected">已驳回</t-radio-button>
+          </t-radio-group>
+        </div>
 
         <div class="flex items-center gap-3">
           <t-button size="small" variant="outline" :loading="loading" @click="loadQueue(true)">刷新</t-button>
@@ -243,7 +245,7 @@ onUnmounted(() => {
       <!-- Split Review Workbench -->
       <div v-else key="workbench" class="grid grid-cols-1 lg:grid-cols-[320px_minmax(0,1fr)] gap-4 items-start">
         <!-- Queue List -->
-        <div class="ds-card p-2 flex flex-col gap-1 max-h-[70dvh] overflow-y-auto relative">
+        <div class="ds-card p-2 flex flex-col gap-1 max-h-[40dvh] lg:max-h-[70dvh] overflow-y-auto relative">
           <TransitionGroup name="ds-list" tag="div" class="flex flex-col gap-1 relative">
             <button
               v-for="(item, idx) in items"
@@ -283,7 +285,7 @@ onUnmounted(() => {
                 <div>
                   <h2 class="text-[1.125rem] font-semibold">{{ currentItem.title || '无标题帖子' }}</h2>
                   <div class="text-[0.75rem] text-[var(--ds-color-text-3)] mt-1 flex items-center gap-2 flex-wrap">
-                    <span>实名作者：<strong>{{ currentItem.authorName || '未知' }}</strong> ({{ currentItem.authorStudentId || currentItem.authorId || '—' }})</span>
+                    <span>实名作者：<strong>{{ currentItem.authorName || '未知' }}</strong> ({{ currentItem.authorUsername || currentItem.authorId || '—' }})</span>
                     <t-tag v-if="currentItem.isAnonymous" size="small" theme="warning" variant="light">前端匿名</t-tag>
                     <span v-if="currentItem.blockName">板块：{{ currentItem.blockName }}</span>
                     <span>{{ formatShanghaiFull(currentItem.createdAt) }}</span>

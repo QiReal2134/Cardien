@@ -47,8 +47,8 @@ export class ApiError extends Error {
 export interface SessionUser {
   id: string;
   name: string;
-  studentId?: string | null;
-  email?: string | null;
+  username?: string | null;
+  phone?: string | null;
   role: UserRole;
   permissions: string;
   exp: number;
@@ -288,7 +288,7 @@ export interface ReviewQueueItem {
   blockSlug?: string | null;
   authorId?: string | null;
   authorName?: string | null;
-  authorStudentId?: string | null;
+  authorUsername?: string | null;
   isAnonymous?: boolean;
   status: PostStatus;
   reportCount?: number;
@@ -312,8 +312,8 @@ export interface ForbiddenWordItem {
 export interface AdminUserItem {
   id: string;
   name: string;
-  studentId?: string | null;
-  email?: string | null;
+  username?: string | null;
+  phone?: string | null;
   role: UserRole;
   permissions: string;
   exp: number;
@@ -620,7 +620,7 @@ export const api = {
   setupInitialize: (payload: {
     setupToken?: string;
     siteName?: string;
-    adminStudentId: string;
+    adminUsername: string;
     adminPassword: string;
     loginWall?: 'none' | 'soft' | 'hard';
   }) => apiRequest<{ initialized: boolean }>('/api/setup/initialize', { method: 'POST', body: payload, silentAuth: true }),
@@ -646,7 +646,7 @@ export const api = {
     ),
   register: (payload: {
     name: string;
-    studentId: string;
+    username: string;
     phone: string;
     smsCode: string;
     password: string;
@@ -656,7 +656,7 @@ export const api = {
     apiRequest<{ user: SessionUser; permissions?: string }>('/api/auth/register', {
       method: 'POST',
       body: {
-        account: payload.studentId,
+        username: payload.username,
         nickname: payload.name,
         name: payload.name,
         phone: payload.phone,
@@ -967,7 +967,7 @@ export const api = {
       items: Array<{
         peerId: string;
         peerName: string;
-        peerStudentId: string;
+        peerUsername: string;
         peerRole: UserRole;
         peerLevel: number;
         peerNameColor: string | null;
@@ -981,7 +981,7 @@ export const api = {
       peer: {
         id: string;
         name: string;
-        studentId: string;
+        username: string;
         role: UserRole;
         level: number;
         nameColor: string | null;

@@ -111,179 +111,6 @@ export function normalizeTypeBonus(raw: unknown): RecommendTypeBonus {
   };
 }
 
-const MAX_REGEX_QUANTIFIER_BOUND = 64;
-const MAX_REGEX_QUANTIFIER_COUNT = 10;
-const REGEX_OVERLAP_PROBES: readonly string[] = [
-  ...Array.from({ length: 128 }, (_, code) => String.fromCharCode(code)),
-  '中',
-];
-
-function regexAtomsOverlap(atomA: string, atomB: string): boolean {
-  try {
-    const reA = new RegExp(`^(?:${atomA})$`);
-    const reB = new RegExp(`^(?:${atomB})$`);
-    for (const ch of REGEX_OVERLAP_PROBES) {
-      if (reA.test(ch) && reB.test(ch)) return true;
-    }
-    return false;
-  } catch {
-    return true;
-  }
-}
-
-/**
- * Validates studentIdPattern rejecting nested groups, quantified groups, backreferences,
- * lookarounds, excessive quantifier bounds, and consecutive overlapping quantified atoms
- * (e.g. `\w+\w+`, `[a-z]+[a-z]+`, `.*.*`) to prevent ReDoS.
- */
-export function sanitizeRegexPattern(raw: unknown, fallback: string = DEFAULT_SITE_CONFIG.studentIdPattern): string {
-  const s = String(raw ?? '').trim();
-  if (!s || s.length > 120) return fallback;
-
-  let depth = 0;
-  let inCharClass = false;
-  let charClassStart = -1;
-  let prevWasQuantifier = false;
-  let quantifierCount = 0;
-  let curAtom: string | null = null;
-  let prevQuantifiedAtom: string | null = null;
-  let prevQuantifiedVariable = false;
-
-  const resetChain = () => {
-    prevWasQuantifier = false;
-    curAtom = null;
-    prevQuantifiedAtom = null;
-    prevQuantifiedVariable = false;
-  };
-
-  for (let i = 0; i < s.length; i += 1) {
-    const ch = s[i]!;
-    if (ch === '\\') {
-      if (i + 1 >= s.length) return fallback;
-      const next = s[i + 1]!;
-      if (!inCharClass && next >= '1' && next <= '9') return fallback;
-      if (!inCharClass) {
-        if (next === 'b' || next === 'B') {
-          resetChain();
-        } else {
-          prevWasQuantifier = false;
-          curAtom = `\\${next}`;
-        }
-      }
-      i += 1;
-      continue;
-    }
-
-    if (inCharClass) {
-      if (ch === ']') {
-        inCharClass = false;
-        prevWasQuantifier = false;
-        curAtom = s.slice(charClassStart, i + 1);
-      }
-      continue;
-    }
-
-    if (ch === '[') {
-      inCharClass = true;
-      charClassStart = i;
-      prevWasQuantifier = false;
-      curAtom = null;
-      continue;
-    }
-
-    if (ch === '(') {
-      if (s[i + 1] === '?' && (s[i + 2] === '=' || s[i + 2] === '!' || s[i + 2] === '<')) {
-        return fallback;
-      }
-      depth += 1;
-      if (depth > 1) return fallback;
-      resetChain();
-      continue;
-    }
-
-    if (ch === ')') {
-      depth -= 1;
-      if (depth < 0) return fallback;
-      const next = s[i + 1];
-      if (
-        next === '*' ||
-        next === '+' ||
-        next === '?' ||
-        (next === '{' && /^\{\d+(?:,\d*)?\}/.test(s.slice(i + 1)))
-      ) {
-        return fallback;
-      }
-      resetChain();
-      continue;
-    }
-
-    if (ch === '|' || ch === '^' || ch === '$') {
-      resetChain();
-      continue;
-    }
-
-    let isQuantifier = false;
-    let isVariableQuantifier = false;
-    if (ch === '*' || ch === '+' || ch === '?') {
-      isQuantifier = true;
-      isVariableQuantifier = true;
-    } else if (ch === '{') {
-      const m = /^\{(\d+)(?:,(\d*))?\}/.exec(s.slice(i));
-      if (m) {
-        const minBound = Number(m[1]);
-        const hasComma = m[0].includes(',');
-        const hasMax = m[2] !== undefined && m[2] !== '';
-        const maxBound = hasMax ? Number(m[2]) : minBound;
-        if (
-          !Number.isInteger(minBound) ||
-          minBound > MAX_REGEX_QUANTIFIER_BOUND ||
-          (hasMax && (!Number.isInteger(maxBound) || maxBound > MAX_REGEX_QUANTIFIER_BOUND || maxBound < minBound))
-        ) {
-          return fallback;
-        }
-        isQuantifier = true;
-        isVariableQuantifier = hasComma ? !hasMax || maxBound !== minBound : false;
-        i += m[0].length - 1;
-      }
-    }
-
-    if (isQuantifier) {
-      if (prevWasQuantifier || curAtom === null) return fallback;
-      quantifierCount += 1;
-      if (quantifierCount > MAX_REGEX_QUANTIFIER_COUNT) return fallback;
-      if (
-        prevQuantifiedAtom !== null &&
-        prevQuantifiedVariable &&
-        isVariableQuantifier &&
-        regexAtomsOverlap(prevQuantifiedAtom, curAtom)
-      ) {
-        return fallback;
-      }
-      prevWasQuantifier = true;
-      prevQuantifiedAtom = curAtom;
-      prevQuantifiedVariable = isVariableQuantifier;
-      curAtom = null;
-      continue;
-    }
-
-    // Unquantified literal or wildcard atom breaks any immediately preceding quantified chain
-    if (curAtom !== null) {
-      prevQuantifiedAtom = null;
-      prevQuantifiedVariable = false;
-    }
-    prevWasQuantifier = false;
-    curAtom = ch === '.' ? '.' : ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  }
-
-  if (depth !== 0 || inCharClass) return fallback;
-  try {
-    new RegExp(s);
-    return s;
-  } catch {
-    return fallback;
-  }
-}
-
 export function normalizeNightGuardWindow(raw: unknown): string {
   const s = String(raw ?? '').trim();
   return NIGHT_GUARD_WINDOW_RE.test(s) ? s : DEFAULT_NIGHT_GUARD_WINDOW;
@@ -388,7 +215,6 @@ export function normalizeConfig(raw: unknown): SiteConfig {
     src.siteIntro !== undefined && src.siteIntro !== null
       ? sanitizeText(src.siteIntro, false)
       : DEFAULT_SITE_CONFIG.siteIntro;
-  const cleanHint = sanitizeText(src.studentIdHint ?? '', true);
   const posterSlides = normalizePosterSlides(src.posterSlides, src.posterUrl, src.posterLink);
   const cleanChatRoomName = sanitizeText(src.chatRoomName ?? '', true);
 
@@ -401,8 +227,6 @@ export function normalizeConfig(raw: unknown): SiteConfig {
     perPage,
     posterEnabled: src.posterEnabled !== false,
     posterSlides,
-    studentIdPattern: sanitizeRegexPattern(src.studentIdPattern, DEFAULT_SITE_CONFIG.studentIdPattern),
-    studentIdHint: (cleanHint || DEFAULT_SITE_CONFIG.studentIdHint).slice(0, 120),
     archiveDays: Math.floor(clampNum(src.archiveDays, 365, 7, 3650)),
     moderationMode,
     nightGuardWindow: normalizeNightGuardWindow(src.nightGuardWindow),

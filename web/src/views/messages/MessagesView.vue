@@ -11,7 +11,7 @@ import IconSvg from '@web/components/IconSvg.vue';
 interface ConvItem {
   peerId: string;
   peerName: string;
-  peerStudentId: string;
+  peerUsername: string;
   peerRole: string;
   peerLevel: number;
   peerNameColor: string | null;
@@ -36,7 +36,7 @@ const site = useSiteStore();
 
 const conversations = ref<ConvItem[]>([]);
 const activePeerId = ref<string>(typeof route.query.peer === 'string' ? route.query.peer : '');
-const activePeer = ref<{ id: string; name: string; studentId: string; role: string; level: number; nameColor: string | null } | null>(null);
+const activePeer = ref<{ id: string; name: string; username: string; role: string; level: number; nameColor: string | null } | null>(null);
 const messages = ref<DmItem[]>([]);
 const loadingList = ref(false);
 const loadingThread = ref(false);
@@ -47,6 +47,7 @@ const listError = ref('');
 const threadError = ref('');
 
 const newPeerAccount = ref('');
+const peerCandidates = ref<Array<{ id: string; name: string; username: string }>>([]);
 const newModalOpen = ref(false);
 const threadEl = ref<HTMLElement | null>(null);
 const msgInputEl = ref<HTMLInputElement | null>(null);
@@ -143,14 +144,19 @@ async function sendThreadMessage() {
   }
 }
 
-async function sendNewMessage() {
-  const account = newPeerAccount.value.trim();
+async function sendNewMessage(forcedUserId?: string) {
+  const account = (forcedUserId ?? newPeerAccount.value).trim();
   const text = newMessageDraft.value.trim();
   if (!account || !text || sending.value) return;
 
   sending.value = true;
   try {
-    const res = await api.sendDirectMessage({ toAccount: account, content: text });
+    const res = await api.sendDirectMessage(
+      forcedUserId
+        ? { toUserId: forcedUserId, content: text }
+        : { toAccount: account, content: text }
+    );
+    peerCandidates.value = [];
     newMessageDraft.value = '';
     newModalOpen.value = false;
     newPeerAccount.value = '';
@@ -165,6 +171,13 @@ async function sendNewMessage() {
     }
     void loadConversations();
   } catch (err) {
+    if (err instanceof ApiError && err.status === 409) {
+      const details = err.details as { candidates?: Array<{ id: string; name: string; username: string }> } | undefined;
+      if (details?.candidates?.length) {
+        peerCandidates.value = details.candidates;
+        return;
+      }
+    }
     site.notify(err instanceof ApiError ? err.message : '发送失败', 'error');
   } finally {
     sending.value = false;
@@ -333,7 +346,7 @@ onUnmounted(() => {
         <button type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">登录</button>
       </div>
 
-      <div v-else key="msg-main" class="ds-card overflow-hidden grid grid-cols-1 md:grid-cols-[280px_minmax(0,1fr)] h-[calc(100dvh-148px)] md:h-[calc(100dvh-112px)] min-h-[460px]">
+      <div v-else key="msg-main" class="ds-card overflow-hidden grid grid-cols-1 md:grid-cols-[280px_minmax(0,1fr)] ds-viewport-card">
       <!-- Conversation List -->
       <aside
         class="border-b md:border-b-0 md:border-r border-[var(--ds-color-border)] flex flex-col min-h-0"
@@ -350,9 +363,22 @@ onUnmounted(() => {
         </div>
 
         <Transition name="ds-expand">
-          <form v-if="newModalOpen" class="p-3 border-b border-[var(--ds-color-border)] flex flex-col gap-2" @submit.prevent="sendNewMessage">
-            <input v-model="newPeerAccount" type="text" class="ds-input !h-8 text-[0.8125rem]" placeholder="对方学号或邮箱" aria-label="对方学号或邮箱" required />
-            <input v-model="newMessageDraft" type="text" class="ds-input !h-8 text-[0.8125rem]" placeholder="输入消息…" aria-label="新私信内容" maxlength="2000" required />
+          <form v-if="newModalOpen" class="p-3 border-b border-[var(--ds-color-border)] flex flex-col gap-2" @submit.prevent="sendNewMessage()">
+            <input v-model="newPeerAccount" type="text" class="ds-input !h-10 sm:!h-8 text-[0.8125rem]" placeholder="对方手机号或昵称" aria-label="对方手机号或昵称" required />
+            <input v-model="newMessageDraft" type="text" class="ds-input !h-10 sm:!h-8 text-[0.8125rem]" placeholder="输入消息…" aria-label="新私信内容" maxlength="2000" required />
+            <div v-if="peerCandidates.length" class="flex flex-col gap-1.5">
+              <span class="text-[0.75rem] text-[var(--ds-color-text-3)]">该昵称对应多位用户，请选择：</span>
+              <button
+                v-for="candidate in peerCandidates"
+                :key="candidate.id"
+                type="button"
+                class="ds-btn ds-btn--sm justify-start"
+                :disabled="sending"
+                @click="sendNewMessage(candidate.id)"
+              >
+                {{ candidate.name }} · @{{ candidate.username }}
+              </button>
+            </div>
             <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm" :disabled="sending || !newPeerAccount.trim() || !newMessageDraft.trim()">发送</button>
           </form>
         </Transition>
@@ -499,8 +525,8 @@ onUnmounted(() => {
               placeholder="输入私信内容…"
               maxlength="2000"
             />
-            <button type="submit" class="ds-btn ds-btn--primary" :disabled="sending || !threadDraft.trim()">
-              <IconSvg name="send" :size="15" /> 发送
+            <button type="submit" class="ds-btn ds-btn--primary shrink-0" :disabled="sending || !threadDraft.trim()" aria-label="发送">
+              <IconSvg name="send" :size="15" /> <span class="hidden sm:inline">发送</span>
             </button>
           </form>
         </Transition>

@@ -286,8 +286,6 @@ export interface SiteConfig {
   perPage: number;
   posterEnabled: boolean;
   posterSlides: PosterSlide[];
-  studentIdPattern: string;
-  studentIdHint: string;
   archiveDays: number;
   moderationMode: ModerationMode;
   nightGuardWindow: string;
@@ -332,8 +330,6 @@ export const DEFAULT_SITE_CONFIG: Readonly<SiteConfig> = {
   perPage: 20,
   posterEnabled: true,
   posterSlides: [{ url: '/poster-default.png', link: '' }],
-  studentIdPattern: '^[A-Za-z0-9._@-]{4,32}$',
-  studentIdHint: '请输入 4–32 位学号、工号或校园邮箱',
   archiveDays: 365,
   moderationMode: DEFAULT_MODERATION_MODE,
   nightGuardWindow: DEFAULT_NIGHT_GUARD_WINDOW,
@@ -364,8 +360,6 @@ export const ERROR_CODES = {
   SMS_SEND_FAILED: 'SMS_SEND_FAILED',
   INVALID_INVITE_CODE: 'INVALID_INVITE_CODE',
   INVITE_QUOTA_EXCEEDED: 'INVITE_QUOTA_EXCEEDED',
-  INVALID_EMAIL_DOMAIN: 'INVALID_EMAIL_DOMAIN',
-  INVALID_STUDENT_ID: 'INVALID_STUDENT_ID',
   INVALID_PASSWORD: 'INVALID_PASSWORD',
   WEAK_PASSWORD: 'WEAK_PASSWORD',
   SAME_PASSWORD: 'SAME_PASSWORD',
@@ -421,7 +415,7 @@ export const ERROR_CODE_MESSAGES: Readonly<Record<ErrorCode, string>> = {
   LOGIN_WALL_REQUIRED: '请先登录校园账号后继续浏览',
   INVALID_CREDENTIALS: '账号或密码不正确，请核对后重试',
   USER_BANNED: '该账号已被限制登录',
-  ACCOUNT_EXISTS: '该学号或邮箱已注册，请直接登录',
+  ACCOUNT_EXISTS: '该用户名或手机号已被占用，请更换',
   INVALID_PHONE: '请输入有效的 11 位手机号',
   PHONE_ALREADY_REGISTERED: '该手机号已注册，请直接登录',
   INVALID_PHONE_CODE: '短信验证码不正确或已使用',
@@ -429,8 +423,6 @@ export const ERROR_CODE_MESSAGES: Readonly<Record<ErrorCode, string>> = {
   SMS_SEND_FAILED: '短信发送失败，请稍后重试',
   INVALID_INVITE_CODE: '注册邀请码无效或缺失',
   INVITE_QUOTA_EXCEEDED: '邀请次数已用尽或超出可用额度',
-  INVALID_EMAIL_DOMAIN: '仅支持指定校园邮箱域名注册',
-  INVALID_STUDENT_ID: '学号格式不符合学校规则',
   INVALID_PASSWORD: '当前密码不正确',
   WEAK_PASSWORD: '密码长度需为 8–128 位',
   SAME_PASSWORD: '新密码不能与当前密码相同',

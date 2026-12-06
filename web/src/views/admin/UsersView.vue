@@ -42,7 +42,7 @@ const PERM_LABELS: Array<{ key: PermKey; label: string }> = [
 
 const columns = [
   { colKey: 'user', title: '用户', width: 220 },
-  { colKey: 'studentId', title: '学号 / 邮箱', width: 160, ellipsis: true },
+  { colKey: 'username', title: '用户名 / 手机号', width: 160, ellipsis: true },
   { colKey: 'role', title: '角色与称号', width: 150 },
   { colKey: 'level', title: '等级 / EXP', width: 130 },
   { colKey: 'isBanned', title: '封禁', width: 90 },
@@ -142,12 +142,12 @@ onMounted(loadUsers);
   <div class="flex flex-col gap-4">
     <t-card title="用户管理" :bordered="true">
       <template #actions>
-        <div class="flex items-center gap-2">
+        <div class="flex items-center gap-2 flex-wrap">
           <t-input
             v-model="searchQ"
-            placeholder="昵称 / 学号"
+            placeholder="昵称 / 用户名 / 手机号"
             size="small"
-            style="width: 200px"
+            class="!w-[132px] sm:!w-[200px]"
             clearable
             @enter="loadUsers"
           />
@@ -178,6 +178,12 @@ onMounted(loadUsers);
             <div class="flex items-center gap-2">
               <AvatarBadge :name="row.name" :role="row.role" :level="row.level" size="sm" />
               <span class="font-semibold truncate">{{ row.name }}</span>
+            </div>
+          </template>
+          <template #username="{ row }">
+            <div class="flex flex-col leading-tight">
+              <span class="truncate">@{{ row.username || '—' }}</span>
+              <span v-if="row.phone" class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">{{ row.phone }}</span>
             </div>
           </template>
           <template #role="{ row }">

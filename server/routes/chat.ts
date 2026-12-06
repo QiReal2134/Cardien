@@ -46,7 +46,7 @@ interface ChatRowWithAuthor {
   isDeleted: boolean;
   createdAt: Date;
   authorName: string | null;
-  authorStudentId: string | null;
+  authorUsername: string | null;
   authorColor: string | null;
   authorBadge: string | null;
   authorRole: string | null;
@@ -66,7 +66,7 @@ interface ReplyPreviewInfo {
 function serializeChatMessage(
   row: ChatRowWithAuthor,
   replyMap: Map<string, ReplyPreviewInfo>,
-  includeStudentId = false
+  includeUsername = false
 ) {
   const titleInfo = resolveUserTitles({
     level: row.authorLevel ?? 1,
@@ -110,7 +110,7 @@ function serializeChatMessage(
     moderationStatus: row.moderationStatus,
     isDeleted: row.isDeleted,
     createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
-    ...(includeStudentId ? { authorStudentId: row.authorStudentId || '' } : {}),
+    ...(includeUsername ? { authorUsername: row.authorUsername || '' } : {}),
   };
 }
 
@@ -269,7 +269,7 @@ export function createChatRoutes(deps: AppDeps) {
           isDeleted: chatMessages.isDeleted,
           createdAt: chatMessages.createdAt,
           authorName: users.name,
-          authorStudentId: users.studentId,
+          authorUsername: users.username,
           authorColor: users.nameColor,
           authorBadge: users.badge,
           authorRole: users.role,
@@ -491,7 +491,7 @@ export function createChatRoutes(deps: AppDeps) {
           isDeleted: chatMessages.isDeleted,
           createdAt: chatMessages.createdAt,
           authorName: users.name,
-          authorStudentId: users.studentId,
+          authorUsername: users.username,
           authorColor: users.nameColor,
           authorBadge: users.badge,
           authorRole: users.role,

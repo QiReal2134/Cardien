@@ -9,9 +9,9 @@ let h: PgliteDbHandle;
 
 async function insertUser(id: string, exp = 0, level = 1, role = 'user') {
   await h.client.query(
-    `INSERT INTO users (id, student_id, email, name, password_hash, role, exp, level)
-     VALUES ($1, $2, $3, $4, 'x', $5, $6, $7)`,
-    [id, `sid_${id}`, `${id}@t.test`, `name_${id}`, role, exp, level],
+    `INSERT INTO users (id, username, name, password_hash, role, exp, level)
+     VALUES ($1, $2, $3, 'x', $4, $5, $6)`,
+    [id, `u_${id}`.toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 32), `name_${id}`, role, exp, level],
   );
 }
 

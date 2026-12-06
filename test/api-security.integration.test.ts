@@ -183,7 +183,7 @@ describe('P0-4: production startup fail-fast & setup lifecycle', () => {
       // Pre-setup registration must be blocked (403 NOT_INITIALIZED)
       const reg = await h.json('/api/auth/register', {
         body: {
-          account: '20260001',
+          username: '20260001',
           nickname: '抢注者',
           phone: '13820260001',
           smsCode: '123456',
@@ -198,7 +198,7 @@ describe('P0-4: production startup fail-fast & setup lifecycle', () => {
       const init = await h.json('/api/setup/initialize', {
         ip: '127.0.0.1',
         headers: { 'x-rippling-client-ip': '127.0.0.1', 'x-forwarded-for': '127.0.0.1' },
-        body: { adminStudentId: '20240001', adminPassword: 'AdminPassword123!' },
+        body: { adminUsername: 'admin2024', adminPassword: 'AdminPassword123!' },
       });
       expect(init.status).toBe(403);
       expect(init.body.error?.code).toBe('SETUP_TOKEN_REQUIRED');
@@ -212,7 +212,7 @@ describe('P0-4: production startup fail-fast & setup lifecycle', () => {
     try {
       const badTok = await h.json('/api/setup/initialize', {
         headers: { 'x-setup-token': 'wrong-token' },
-        body: { adminStudentId: '20240001', adminPassword: 'AdminPassword123!' },
+        body: { adminUsername: 'admin2024', adminPassword: 'AdminPassword123!' },
       });
       expect(badTok.status).toBe(403);
 
@@ -220,7 +220,7 @@ describe('P0-4: production startup fail-fast & setup lifecycle', () => {
         headers: { 'x-setup-token': SETUP_TOKEN },
         body: {
           siteName: '三初校园墙 v2',
-          adminStudentId: '20240001',
+          adminUsername: 'admin2024',
           adminPassword: 'AdminPassword123!',
           loginWall: 'none',
         },
@@ -230,7 +230,7 @@ describe('P0-4: production startup fail-fast & setup lifecycle', () => {
 
       const again = await h.json('/api/setup/initialize', {
         headers: { 'x-setup-token': SETUP_TOKEN },
-        body: { adminStudentId: '20240002', adminPassword: 'AdminPassword123!' },
+        body: { adminUsername: 'admin2024b', adminPassword: 'AdminPassword123!' },
       });
       expect(again.status).toBe(409);
       expect(again.body.error?.code).toBe('ALREADY_INITIALIZED');
@@ -261,7 +261,7 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
       headers: { 'x-setup-token': SETUP_TOKEN },
       body: {
         siteName: '三初测试墙',
-        adminStudentId: 'admin2024',
+        adminUsername: 'admin2024',
         adminPassword: 'SuperAdminPassword123!',
         loginWall: 'none',
       },
@@ -305,7 +305,7 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
       const r = await h.json<{ user: { id: string } }>('/api/auth/register', {
         ip,
         body: {
-          account,
+          username: account,
           nickname,
           phone,
           smsCode,
@@ -333,8 +333,7 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
       const legacyUid = 'u_legacy_v1';
       await h.db.insert(users).values({
         id: legacyUid,
-        studentId: '20230099',
-        email: '20230099@rippling.local',
+        username: '20230099',
         name: '老学长',
         passwordHash: legacyHash,
         role: 'user',
@@ -1023,7 +1022,7 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
       const noCode = await h.json('/api/auth/register', {
         ip: '203.0.113.80',
         body: {
-          account: '20269001',
+          username: '20269001',
           nickname: '无码同学',
           phone: '13820269001',
           smsCode: '123456',
@@ -1035,7 +1034,7 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
       const badCode = await h.json('/api/auth/register', {
         ip: '203.0.113.80',
         body: {
-          account: '20269001',
+          username: '20269001',
           nickname: '错码同学',
           phone: '13820269001',
           smsCode: '123456',
@@ -1059,7 +1058,7 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
       const freshReg = await h.json<{ user: { id: string } }>('/api/auth/register', {
         ip: '203.0.113.79',
         body: {
-          account: '20269010',
+          username: '20269010',
           nickname: '新生Lv1',
           phone: freshPhone,
           smsCode: freshSmsCode,
@@ -1103,7 +1102,7 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
       const r1 = await h.json<{ user: { id: string } }>('/api/auth/register', {
         ip: '203.0.113.81',
         body: {
-          account: '20269011',
+          username: '20269011',
           nickname: '受邀一',
           phone: phone1,
           smsCode: smsCode1,
@@ -1117,7 +1116,7 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
       const r2 = await h.json<{ user: { id: string } }>('/api/auth/register', {
         ip: '203.0.113.82',
         body: {
-          account: '20269012',
+          username: '20269012',
           nickname: '受邀二',
           phone: phone2,
           smsCode: smsCode2,
@@ -1167,7 +1166,7 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
       const rRev = await h.json('/api/auth/register', {
         ip: '203.0.113.83',
         body: {
-          account: '20269013',
+          username: '20269013',
           nickname: '作废码',
           phone: '13820269013',
           smsCode: '123456',

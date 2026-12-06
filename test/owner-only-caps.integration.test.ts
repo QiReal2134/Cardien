@@ -36,8 +36,7 @@ async function req(path: string, opts: { method?: string; cookie?: string; body?
 async function addUser(id: string, permissions: bigint, role: 'user' | 'admin' | 'super_admin') {
   await handle.db.insert(users).values({
     id,
-    studentId: id,
-    email: `${id}@school.test`,
+    username: id.replace(/[^a-z0-9_]/g, '_').slice(0, 32),
     name: id,
     passwordHash: 'unused',
     permissions,
@@ -73,7 +72,7 @@ beforeAll(async () => {
       'Content-Type': 'application/json',
       'x-setup-token': TOKEN,
     },
-    body: JSON.stringify({ adminStudentId: 'owner', adminPassword: 'OwnerPassword123!' }),
+    body: JSON.stringify({ adminUsername: 'owner', adminPassword: 'OwnerPassword123!' }),
   });
   expect(init.status).toBe(200);
 

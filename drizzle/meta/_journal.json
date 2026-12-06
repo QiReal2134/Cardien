@@ -43,6 +43,13 @@
       "when": 1741219200000,
       "tag": "0005_poll_vote_option",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1741305600000,
+      "tag": "0006_drop_student_identity",
+      "breakpoints": true
     }
   ]
 }

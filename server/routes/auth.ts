@@ -30,7 +30,7 @@ import {
   clearSessionCookie,
   hashSessionToken,
   makeSessionCookie,
-  normalizeStudentEmail,
+  normalizeAccount,
   serializeAuthUser,
   toPublicAuthUser,
 } from '../middleware/auth';
@@ -189,7 +189,7 @@ export function createAuthRoutes(deps: AppDeps) {
       if (!parsed.ok) return parsed.response;
       const { account: rawAcc, password, remember } = parsed.data;
 
-      const normalized = normalizeStudentEmail(rawAcc);
+      const normalized = normalizeAccount(rawAcc);
       const isDemoAdminAlias =
         env.AUTO_SEED &&
         env.NODE_ENV !== 'production' &&
@@ -197,9 +197,11 @@ export function createAuthRoutes(deps: AppDeps) {
         isLoopbackIp(clientIp);
 
       const lockAccount = isDemoAdminAlias
-        ? '20240001'
+        ? 'admin'
         : normalized.valid
-          ? normalized.studentId
+          ? normalized.isPhone
+            ? normalized.phone
+            : normalized.username
           : rawAcc.toLowerCase();
 
       const lockState = await getAuthLockoutState(db, kv, 'login', lockAccount, clientIp, nowMs);
@@ -224,9 +226,9 @@ export function createAuthRoutes(deps: AppDeps) {
           .select()
           .from(users)
           .where(
-            normalized.isEmail
-              ? eq(users.email, normalized.email)
-              : eq(users.studentId, normalized.studentId)
+            normalized.isPhone
+              ? eq(users.phone, normalized.phone)
+              : eq(users.username, normalized.username)
           )
           .limit(1);
         row = found[0];
@@ -235,7 +237,7 @@ export function createAuthRoutes(deps: AppDeps) {
         const found = await db
           .select()
           .from(users)
-          .where(and(eq(users.studentId, '20240001'), eq(users.role, 'super_admin')))
+          .where(and(eq(users.username, 'admin'), eq(users.role, 'super_admin')))
           .limit(1);
         row = found[0];
       }
@@ -495,53 +497,15 @@ export function createAuthRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.INVALID_INVITE_CODE, '请输入有效邀请码', 403);
       }
 
-      const normalized = normalizeStudentEmail(body.account);
-      if (!normalized.valid) {
-        return fail(
-          c,
-          ERROR_CODES.INVALID_INPUT,
-          '请输入 4–32 位学号，或格式正确的校园邮箱（前缀 4–32 位）',
-          400
-        );
-      }
-      const { studentId, email, isEmail } = normalized;
-
-      if (env.ALLOWED_EMAIL_DOMAINS) {
-        const allowed = env.ALLOWED_EMAIL_DOMAINS.split(',')
-          .map((d) => d.trim().toLowerCase())
-          .filter(Boolean);
-        if (allowed.length > 0) {
-          if (!isEmail) {
-            return fail(c, ERROR_CODES.INVALID_EMAIL_DOMAIN, '仅支持指定校园邮箱域名注册', 400);
-          }
-          const domain = email.split('@')[1] || '';
-          if (!allowed.some((d) => domain === d || domain.endsWith(`.${d}`))) {
-            return fail(c, ERROR_CODES.INVALID_EMAIL_DOMAIN, '仅支持指定校园邮箱域名注册', 400);
-          }
-        }
-      }
-
-      try {
-        const re = new RegExp(config.studentIdPattern);
-        if (!isEmail && !re.test(body.account)) {
-          return fail(
-            c,
-            ERROR_CODES.INVALID_STUDENT_ID,
-            config.studentIdHint || '学号格式不符合学校规则',
-            400
-          );
-        }
-      } catch {
-        /* 跳过非法正则 */
-      }
+      const username = body.username;
 
       const dup = await db
         .select({ id: users.id })
         .from(users)
-        .where(or(eq(users.studentId, studentId), eq(users.email, email)))
+        .where(eq(users.username, username))
         .limit(1);
       if (dup.length > 0) {
-        return fail(c, ERROR_CODES.ACCOUNT_EXISTS, '该学号或邮箱已注册，请直接登录', 409);
+        return fail(c, ERROR_CODES.ACCOUNT_EXISTS, '该用户名已被占用，请更换', 409);
       }
 
       const phoneDup = await db
@@ -651,8 +615,7 @@ export function createAuthRoutes(deps: AppDeps) {
 
           await tx.insert(users).values({
             id: uid,
-            studentId,
-            email,
+            username,
             phone: body.phone,
             name,
             passwordHash: pwdHash,
@@ -686,8 +649,8 @@ export function createAuthRoutes(deps: AppDeps) {
             'user',
             uid,
             {
-              message: `新用户通过邀请码注册：${name} (${studentId})`,
-              studentId,
+              message: `新用户通过邀请码注册：${name} (@${username})`,
+              username,
               invitedBy: inviter.id,
               inviteCode: invite.code,
             },
@@ -722,15 +685,14 @@ export function createAuthRoutes(deps: AppDeps) {
           return fail(c, err.code, err.message, err.status);
         }
         if (isPgUniqueViolation(err)) {
-          return fail(c, ERROR_CODES.ACCOUNT_EXISTS, '该学号、邮箱或手机号已注册，请直接登录', 409);
+          return fail(c, ERROR_CODES.ACCOUNT_EXISTS, '该用户名或手机号已被占用，请更换', 409);
         }
         throw err;
       }
 
       const authUser = serializeAuthUser({
         id: uid,
-        studentId,
-        email,
+        username,
         name,
         role: 'user',
         level: 1,

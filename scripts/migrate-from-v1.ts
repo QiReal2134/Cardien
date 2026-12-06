@@ -537,6 +537,25 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
       }
 
       /* 2. users (preserves legacy `pbkdf2$` password_hash verbatim!) */
+      const usedUsernames = new Set<string>();
+      const deriveUsername = (rawStudentId: unknown, id: string): string => {
+        let base = String(rawStudentId ?? '')
+          .toLowerCase()
+          .replace(/[^a-z0-9_]/g, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 32);
+        if (base.length < 3) base = `u_${id}`.toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 32);
+        let candidate = base;
+        let n = 1;
+        while (usedUsernames.has(candidate)) {
+          const suffix = `_${n}`;
+          candidate = `${base.slice(0, 32 - suffix.length)}${suffix}`;
+          n += 1;
+        }
+        usedUsernames.add(candidate);
+        return candidate;
+      };
+
       for (const u of rawUsers) {
         const id = String(u.id ?? '');
         if (!id) continue;
@@ -550,8 +569,8 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
           .insert(users)
           .values({
             id,
-            studentId: String(u.student_id ?? id),
-            email: String(u.email ?? `${id}@rippling.local`),
+            /* v1 学号仅用于派生初始用户名，迁移后系统不再有学号概念 */
+            username: deriveUsername(u.student_id, id),
             name: String(u.name ?? '校园用户'),
             passwordHash: String(u.password_hash ?? ''),
             role,

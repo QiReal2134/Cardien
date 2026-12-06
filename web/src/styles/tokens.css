@@ -109,6 +109,7 @@
 
   --ds-rail: 56px;
   --ds-topbar: 56px;
+  --ds-tabbar: 60px;
   --ds-sidebar: 232px;
   --ds-gap: 16px;
   --dur-fast: var(--td-anim-duration-fast);

@@ -1,4 +1,5 @@
 import { fileURLToPath, URL } from 'node:url';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { defineConfig } from 'vite';
 import vue from '@vitejs/plugin-vue';
@@ -29,6 +30,8 @@ const baseTDesignResolver = TDesignResolver({
 
 export default defineConfig({
   root: webDir,
+  // Keep dependency optimizer artifacts out of the project tree and package output.
+  cacheDir: process.env.VITE_CACHE_DIR || path.join(tmpdir(), 'rippling-vite-cache'),
   publicDir: path.resolve(webDir, 'public'),
   plugins: [
     vue(),

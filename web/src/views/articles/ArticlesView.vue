@@ -326,9 +326,9 @@ onUnmounted(() => {
 <template>
   <div class="max-w-[920px] mx-auto flex flex-col gap-5">
     <!-- Page Header -->
-    <div class="flex items-end justify-between gap-4 flex-wrap px-1">
-      <div>
-        <h1 class="text-[1.375rem] font-semibold tracking-[-0.02em] text-[var(--ds-color-text)] leading-tight">
+    <div class="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3 px-1">
+      <div class="min-w-0">
+        <h1 class="text-[1.25rem] sm:text-[1.375rem] font-semibold tracking-[-0.02em] text-[var(--ds-color-text)] leading-tight">
           {{ activeBlockInfo ? activeBlockInfo.name : '文章' }}
         </h1>
         <p v-if="activeBlockInfo?.description" class="mt-1 text-[0.875rem] text-[var(--ds-color-text-3)]">
@@ -336,7 +336,7 @@ onUnmounted(() => {
         </p>
       </div>
 
-      <div class="flex items-center gap-2.5">
+      <div class="flex items-center justify-between sm:justify-end gap-2.5">
         <div
           ref="sortListRef"
           class="relative inline-flex items-center p-0.5 rounded-[9px]"
@@ -382,7 +382,7 @@ onUnmounted(() => {
           </button>
         </div>
 
-        <RouterLink to="/compose" class="ds-btn ds-btn--primary ds-btn--sm no-underline">
+        <RouterLink to="/compose" class="ds-btn ds-btn--primary ds-btn--sm no-underline !hidden sm:!inline-flex">
           <IconSvg name="pen" :size="14" />
           <span>写文章</span>
         </RouterLink>
@@ -392,8 +392,8 @@ onUnmounted(() => {
     <!-- Main Articles Card -->
     <section class="ds-card overflow-hidden">
       <!-- Block Filter Bar -->
-      <div class="px-5 sm:px-6 border-b border-[var(--ds-color-border)] flex items-center justify-between gap-3 flex-wrap">
-        <div ref="blockListRef" class="relative flex items-center gap-5 overflow-x-auto no-scrollbar -mb-px">
+      <div class="px-4 sm:px-6 border-b border-[var(--ds-color-border)] flex items-center justify-between gap-3 flex-wrap">
+        <div ref="blockListRef" class="relative flex items-center gap-5 overflow-x-auto no-scrollbar -mb-px max-w-full">
           <button
             type="button"
             :data-active="!activeBlock ? 'true' : 'false'"
@@ -459,7 +459,7 @@ onUnmounted(() => {
           </button>
         </div>
 
-        <div v-else-if="loading" key="loading" class="px-5 sm:px-6 py-2">
+        <div v-else-if="loading" key="loading" class="px-4 sm:px-6 py-2">
           <div v-for="i in 5" :key="i" class="py-5 animate-pulse flex flex-col gap-2.5 border-b border-[var(--ds-color-border)] last:border-b-0">
             <div class="h-4.5 w-2/5 rounded" style="background: var(--ds-color-surface-sink)" />
             <div class="h-3.5 w-4/5 rounded" style="background: var(--ds-color-surface-soft)" />
@@ -481,13 +481,13 @@ onUnmounted(() => {
         <article
           v-for="(post, idx) in displayItems"
           :key="post.id"
-          class="group/row relative px-5 sm:px-6 py-5 flex items-start justify-between gap-5 cursor-pointer transition-colors hover:bg-[var(--td-bg-color-container-hover)]"
+          class="group/row relative px-4 sm:px-6 py-4 sm:py-5 flex items-start justify-between gap-3 sm:gap-5 cursor-pointer transition-colors hover:bg-[var(--td-bg-color-container-hover)]"
           @click="onRowClick($event, post.id)"
         >
           <div
             v-if="idx > 0"
             aria-hidden="true"
-            class="pointer-events-none absolute top-0 left-5 right-5 sm:left-6 sm:right-6 h-px"
+            class="pointer-events-none absolute top-0 left-4 right-4 sm:left-6 sm:right-6 h-px"
             style="background: var(--ds-color-border)"
           />
           <div class="flex-1 min-w-0 flex flex-col">
@@ -497,7 +497,7 @@ onUnmounted(() => {
               </span>
               <RouterLink
                 :to="`/post/${post.id}`"
-                class="text-[1.0625rem] font-semibold leading-[1.42] tracking-[-0.015em] text-[var(--ds-color-text)] hover:text-[var(--ds-color-brand-text)] no-underline break-words transition-colors"
+                class="text-[1rem] sm:text-[1.0625rem] font-semibold leading-[1.42] tracking-[-0.015em] text-[var(--ds-color-text)] hover:text-[var(--ds-color-brand-text)] no-underline break-words transition-colors"
                 v-html="titleHtml(post)"
               />
               <span v-if="post.status === 'pending'" class="ds-badge ds-badge--accent shrink-0">审核中</span>
@@ -513,7 +513,7 @@ onUnmounted(() => {
               v-html="excerptHtml(post)"
             />
 
-            <div class="mt-3 flex items-center justify-between gap-3 flex-wrap text-[0.8125rem] text-[var(--ds-color-muted)]">
+            <div class="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-3 text-[0.8125rem] text-[var(--ds-color-muted)]">
               <div class="flex items-center gap-1.5 flex-wrap min-w-0">
                 <AvatarBadge
                   :name="post.isAnonymous ? '匿名同学' : post.authorName"
@@ -524,12 +524,12 @@ onUnmounted(() => {
                   size="xs"
                 />
                 <span
-                  class="font-medium truncate text-[var(--ds-color-text-2)]"
+                  class="font-medium truncate max-w-[9em] sm:max-w-none text-[var(--ds-color-text-2)]"
                   :style="!post.isAnonymous && post.authorNameColor ? { color: resolveAdaptiveNameColor(post.authorNameColor, post.authorRole, post.authorLevel) } : undefined"
                 >
                   {{ post.isAnonymous ? '匿名同学' : post.authorName || '校园同学' }}
                 </span>
-                <span v-if="!post.isAnonymous && post.authorLevel" class="text-[0.75rem] opacity-75 tabular-nums">
+                <span v-if="!post.isAnonymous && post.authorLevel" class="hidden sm:inline text-[0.75rem] opacity-75 tabular-nums">
                   Lv{{ post.authorLevel }}
                 </span>
                 <span v-if="authorSpecialTitle(post)" class="ds-badge ds-badge--accent !h-[18px] !text-[0.6875rem]">
@@ -549,7 +549,7 @@ onUnmounted(() => {
                 </template>
               </div>
 
-              <div class="flex items-center gap-1.5 sm:gap-1">
+              <div class="flex items-center gap-1 sm:gap-1 self-end sm:self-auto -mr-1.5 sm:mr-0">
                 <span
                   v-if="(post.viewCount ?? 0) > 0"
                   class="hidden sm:inline-flex items-center gap-1 px-1.5 text-[0.8125rem] text-[var(--ds-color-muted)] tabular-nums"
@@ -604,7 +604,7 @@ onUnmounted(() => {
           <button
             v-if="post.media?.[0]?.url"
             type="button"
-            class="hidden sm:block w-[120px] h-[80px] shrink-0 rounded-[var(--ds-radius-md)] overflow-hidden border border-[var(--ds-color-border)] p-0 bg-[var(--ds-color-surface-soft)] cursor-zoom-in"
+            class="block w-[84px] h-[58px] sm:w-[120px] sm:h-[80px] shrink-0 rounded-[var(--ds-radius-md)] overflow-hidden border border-[var(--ds-color-border)] p-0 bg-[var(--ds-color-surface-soft)] cursor-zoom-in"
             @click="lightboxSrc = post.media[0].url!"
           >
             <img
@@ -624,7 +624,7 @@ onUnmounted(() => {
         <div
           v-if="displayItems.length"
           ref="loadSentinel"
-          class="px-5 py-4 flex justify-center"
+          class="px-4 sm:px-5 py-4 flex justify-center"
         >
           <Transition name="ds-fade" mode="out-in">
             <button

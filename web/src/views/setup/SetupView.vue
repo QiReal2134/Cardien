@@ -17,7 +17,7 @@ const guidance = ref('');
 
 const setupToken = ref('');
 const siteName = ref('三初校园墙');
-const adminStudentId = ref('admin');
+const adminUsername = ref('admin');
 const adminPassword = ref('');
 const loginWall = ref<'none' | 'soft' | 'hard'>('hard');
 const submitting = ref(false);
@@ -61,12 +61,16 @@ async function submit() {
     errorMsg.value = '站长密码至少 8 位';
     return;
   }
+  if (!/^[a-zA-Z0-9_]{3,32}$/.test(adminUsername.value.trim())) {
+    errorMsg.value = '站长用户名需为 3–32 位字母、数字或下划线';
+    return;
+  }
   submitting.value = true;
   try {
     await api.setupInitialize({
       setupToken: setupTokenRequired.value ? setupToken.value.trim() || undefined : undefined,
       siteName: siteName.value.trim() || '三初校园墙',
-      adminStudentId: adminStudentId.value.trim(),
+      adminUsername: adminUsername.value.trim().toLowerCase(),
       adminPassword: adminPassword.value,
       loginWall: loginWall.value,
     });
@@ -132,8 +136,8 @@ async function submit() {
             </div>
 
             <div class="flex flex-col gap-1">
-              <label class="text-[0.8125rem] font-semibold" for="setup-admin-id">站长账号 / 学号</label>
-              <input id="setup-admin-id" v-model="adminStudentId" type="text" maxlength="64" class="ds-input" required />
+              <label class="text-[0.8125rem] font-semibold" for="setup-admin-id">站长用户名</label>
+              <input id="setup-admin-id" v-model="adminUsername" type="text" maxlength="32" class="ds-input" required />
             </div>
 
             <div class="flex flex-col gap-1">

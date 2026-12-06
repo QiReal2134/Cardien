@@ -235,6 +235,17 @@ onMounted(() => {
   line-height: 1;
   letter-spacing: -0.03em;
 }
+@media (max-width: 767px) {
+  .cal-display {
+    gap: 0.5rem;
+  }
+  .cal-vertical {
+    font-size: 0.875rem;
+  }
+  .cal-day {
+    font-size: 3.5rem;
+  }
+}
 .checkin-cta {
   height: 38px;
   padding: 0 28px;

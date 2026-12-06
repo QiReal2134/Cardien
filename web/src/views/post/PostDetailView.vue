@@ -432,7 +432,7 @@ onUnmounted(() => {
       <div v-else key="content" class="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_280px] gap-5 items-start">
       <!-- Main Article + Comments -->
       <div class="min-w-0 flex flex-col gap-4">
-        <article class="ds-card p-5 sm:p-6 flex flex-col gap-4">
+        <article class="ds-card p-4 sm:p-6 flex flex-col gap-4">
           <div
             v-if="post.status && post.status !== 'published'"
             class="px-3.5 py-2 rounded-[var(--ds-radius-md)] text-[0.8125rem]"
@@ -491,7 +491,7 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <h1 class="text-[1.5rem] font-semibold leading-[1.45] text-[var(--ds-color-text)] break-words pt-1">
+          <h1 class="text-[1.25rem] sm:text-[1.5rem] font-semibold leading-[1.45] text-[var(--ds-color-text)] break-words pt-1">
             {{ post.title || '无标题' }}
           </h1>
 
@@ -553,7 +553,7 @@ onUnmounted(() => {
                   background: myPollVote === idx ? 'var(--ds-color-brand-soft)' : 'var(--ds-color-surface-sink)',
                 }"
               />
-              <span class="relative z-10 text-[0.875rem]">{{ opt.text || opt.label }}</span>
+              <span class="relative z-10 text-[0.875rem] min-w-0 break-words text-left">{{ opt.text || opt.label }}</span>
               <Transition name="ds-fade">
                 <span
                   v-if="hasVoted || myPollVote !== null || post.poll.expired"
@@ -612,7 +612,7 @@ onUnmounted(() => {
         </article>
 
         <!-- Comments Section -->
-        <section id="comments" class="ds-card p-5 flex flex-col gap-4">
+        <section id="comments" class="ds-card p-4 sm:p-5 flex flex-col gap-4">
           <h2 class="text-[1rem] font-semibold tabular-nums">全部评论（{{ post.commentCount ?? comments.length }}）</h2>
 
           <!-- Comment Composer -->

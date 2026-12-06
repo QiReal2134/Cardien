@@ -194,10 +194,11 @@ watch(
     <!-- Main Admin Area -->
     <div ref="mobileMenuRef" class="flex-1 min-w-0 flex flex-col">
       <header
-        class="ds-topbar-glass sticky top-0 z-20 h-14 px-4 sm:px-6 flex items-center justify-between gap-3"
+        class="ds-topbar-glass sticky top-0 z-20 h-14 px-3 sm:px-6 flex items-center justify-between gap-2"
       >
-        <div class="flex items-center gap-3 min-w-0">
+        <div class="flex items-center gap-2.5 min-w-0">
           <t-button
+            v-if="visibleTabs.length"
             class="md:!hidden"
             variant="outline"
             size="small"
@@ -214,7 +215,7 @@ watch(
 
         <div class="flex items-center gap-2 shrink-0">
           <t-button variant="outline" size="small" @click="prefs.cycleTheme($event)">
-            主题：{{ prefs.themePref === 'dark' ? '深色' : '浅色' }}
+            <span class="hidden sm:inline">主题：</span>{{ prefs.themePref === 'dark' ? '深色' : '浅色' }}
           </t-button>
           <t-button class="md:!hidden" variant="text" size="small" @click="router.push('/')">
             前台
@@ -226,13 +227,14 @@ watch(
       <Transition name="ds-slide-down">
         <div
           v-if="mobileMenuOpen"
-          class="md:hidden border-b border-[var(--ds-color-border)] p-3 flex flex-wrap gap-2"
+          class="md:hidden border-b border-[var(--ds-color-border)] p-3 grid grid-cols-2 gap-2"
           style="background: var(--ds-color-surface)"
         >
           <t-button
             v-for="tab in visibleTabs"
             :key="tab.to"
             size="small"
+            block
             :theme="route.path.startsWith(tab.to) ? 'primary' : 'default'"
             :variant="route.path.startsWith(tab.to) ? 'base' : 'outline'"
             @click="mobileMenuOpen = false; router.push(tab.to)"
@@ -243,7 +245,7 @@ watch(
       </Transition>
 
       <!-- Access Denied Guard Fallback -->
-      <main class="p-4 sm:p-6 max-w-[1360px] w-full mx-auto flex-1">
+      <main class="p-3 sm:p-6 max-w-[1360px] w-full mx-auto flex-1">
         <Transition name="ds-fade" mode="out-in">
           <t-alert
             v-if="!auth.isLoggedIn"

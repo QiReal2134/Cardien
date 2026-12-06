@@ -26,8 +26,7 @@ export const SESSION_COOKIE = SESSION_COOKIE_NAME;
 
 export interface AuthUser {
   id: string;
-  studentId: string;
-  email: string;
+  username: string;
   name: string;
   role: UserRole;
   level: number;
@@ -124,43 +123,39 @@ export function clearSessionCookie(isSecure = false): string {
 }
 
 export interface NormalizedAccount {
-  studentId: string;
-  email: string;
-  isEmail: boolean;
+  username: string;
+  phone: string;
+  isPhone: boolean;
   valid: boolean;
 }
 
-export function normalizeStudentEmail(account: string): NormalizedAccount {
+const PHONE_RE = /^1[3-9]\d{9}$/;
+const USERNAME_RE = /^[a-z0-9_]{3,32}$/;
+
+export function isPhoneAccount(raw: string): boolean {
+  return PHONE_RE.test(String(raw || '').trim());
+}
+
+export function isValidUsername(raw: string): boolean {
+  return USERNAME_RE.test(String(raw || '').trim().toLowerCase());
+}
+
+/**
+ * 登录标识归一：手机号 或 用户名（统一小写）。
+ * 学号 / 校园邮箱已从系统移除。
+ */
+export function normalizeAccount(account: string): NormalizedAccount {
   const clean = String(account || '').trim().toLowerCase();
-  if (!clean) return { studentId: '', email: '', isEmail: false, valid: false };
-  if (clean.includes('@')) {
-    const m =
-      /^([a-z0-9._-]{4,32})@([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)$/.exec(
-        clean
-      );
-    if (!m) {
-      return { studentId: '', email: '', isEmail: true, valid: false };
-    }
-    return {
-      studentId: m[1]!,
-      email: clean,
-      isEmail: true,
-      valid: true,
-    };
+  if (!clean) return { username: '', phone: '', isPhone: false, valid: false };
+  if (PHONE_RE.test(clean)) {
+    return { username: '', phone: clean, isPhone: true, valid: true };
   }
-  const validId = /^[a-z0-9._-]{4,32}$/.test(clean);
-  return {
-    studentId: clean,
-    email: `${clean}@rippling.local`,
-    isEmail: false,
-    valid: validId,
-  };
+  return { username: clean, phone: '', isPhone: false, valid: USERNAME_RE.test(clean) };
 }
 
 export interface AuthUserSourceRow {
   id: string;
-  studentId: string;
-  email: string;
+  username: string;
   name: string;
   role: UserRole;
   level: number;
@@ -230,8 +225,7 @@ export function serializeAuthUser(
 
   return {
     id: row.id,
-    studentId: row.studentId,
-    email: row.email,
+    username: row.username,
     name: row.name,
     role: row.role,
     level: levelInfo.level,
@@ -301,8 +295,7 @@ export async function resolveSession(
       sessionId: sessions.id,
       expiresAt: sessions.expiresAt,
       id: users.id,
-      studentId: users.studentId,
-      email: users.email,
+      username: users.username,
       name: users.name,
       role: users.role,
       level: users.level,

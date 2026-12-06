@@ -41,6 +41,7 @@ import {
 import { isPgUniqueViolation, type DbExecutor } from '../db/client';
 import { ilikeEscaped } from '../db/escape';
 import { getCachedSiteConfigRow } from '../db/queries/config';
+import { resolveUserIdentifiers } from '../db/queries/user-lookup';
 import { bumpUserExp } from '../db/queries/exp';
 import {
   canUserSeePost,
@@ -880,13 +881,42 @@ export function createPostRoutes(deps: AppDeps) {
         : [];
       let allowedUserIds: string[] = [];
       if (requestedTargets.length > 0) {
-        const targets = await db.select({ id: users.id }).from(users)
-          .where(or(inArray(users.id, requestedTargets), inArray(users.studentId, requestedTargets), inArray(users.email, requestedTargets)))
-          .limit(requestedTargets.length);
-        if (targets.length !== requestedTargets.length) {
-          return fail(c, ERROR_CODES.VALIDATION_ERROR, '指定可见范围包含无效的用户学号或 ID', 400);
+        const resolved = await resolveUserIdentifiers(db, requestedTargets);
+        const ambiguous: string[] = [];
+        const unresolved: string[] = [];
+        const ids: string[] = [];
+        for (const key of requestedTargets) {
+          const candidates = resolved.get(key) ?? [];
+          if (candidates.length === 0) unresolved.push(key);
+          else if (candidates.length > 1) ambiguous.push(key);
+          else ids.push(candidates[0]!.id);
         }
-        allowedUserIds = targets.map((target) => target.id).filter((id) => id !== user.id);
+        if (unresolved.length > 0) {
+          return fail(
+            c,
+            ERROR_CODES.VALIDATION_ERROR,
+            `指定可见范围包含无效的用户：${unresolved.slice(0, 5).join('、')}`,
+            400
+          );
+        }
+        if (ambiguous.length > 0) {
+          const detail = ambiguous.slice(0, 5).map((key) => ({
+            input: key,
+            candidates: (resolved.get(key) ?? []).map((item) => ({
+              id: item.id,
+              name: item.name,
+              username: item.username,
+            })),
+          }));
+          return fail(
+            c,
+            ERROR_CODES.VALIDATION_ERROR,
+            `以下昵称对应多位用户，请改用用户名或手机号：${ambiguous.slice(0, 5).join('、')}`,
+            409,
+            { ambiguous: detail }
+          );
+        }
+        allowedUserIds = ids.filter((id) => id !== user.id);
         if (allowedUserIds.length === 0) {
           return fail(c, ERROR_CODES.VALIDATION_ERROR, '指定可见范围内没有有效的其他用户', 400);
         }

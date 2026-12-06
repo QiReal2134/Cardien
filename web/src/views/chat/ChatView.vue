@@ -420,7 +420,7 @@ onUnmounted(() => {
 
 <template>
   <div class="max-w-[880px] mx-auto">
-    <section class="ds-card flex flex-col h-[calc(100dvh-148px)] md:h-[calc(100dvh-112px)] min-h-[460px] overflow-hidden">
+    <section class="ds-card ds-viewport-card flex flex-col overflow-hidden">
       <div class="px-4 py-3 border-b border-[var(--ds-color-border)] flex items-center justify-between gap-2">
         <h1 class="text-[1rem] font-semibold tracking-[-0.015em]">{{ site.config.chatRoomName }}</h1>
         <span class="inline-flex items-center gap-1.5 text-[0.75rem] text-[var(--ds-color-text-3)]">
@@ -488,7 +488,7 @@ onUnmounted(() => {
                   {{ formatShanghaiTime(msg.createdAt) }}
                 </span>
 
-                <div v-if="!msg.isDeleted" class="opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100 flex items-center gap-1 ml-auto transition-opacity">
+                <div v-if="!msg.isDeleted" class="opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100 flex items-center gap-1 w-full sm:w-auto justify-end sm:justify-start sm:ml-auto transition-opacity">
                   <button
                     type="button"
                     class="text-[0.6875rem] px-1.5 py-0.5 rounded border-0 bg-transparent text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-brand-text)] cursor-pointer inline-flex items-center gap-0.5"
@@ -593,9 +593,10 @@ onUnmounted(() => {
             type="submit"
             class="ds-btn ds-btn--primary shrink-0"
             :disabled="sending || !draftText.trim()"
+            aria-label="发送"
           >
             <IconSvg name="send" :size="15" />
-            <span>发送</span>
+            <span class="hidden sm:inline">发送</span>
           </button>
         </form>
       </div>

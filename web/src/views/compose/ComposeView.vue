@@ -403,7 +403,7 @@ async function submitPost() {
       : undefined;
 
   if (visibility.value === 'selected' && (!allowedUserIds || allowedUserIds.length === 0)) {
-    submitError.value = '请填写至少一位用户的学号或 ID';
+    submitError.value = '请填写至少一位用户的手机号、昵称或 ID';
     return;
   }
 
@@ -508,7 +508,7 @@ onUnmounted(() => {
 
 <template>
   <div class="max-w-[920px] mx-auto flex flex-col gap-4">
-    <div class="ds-card p-5 sm:p-6 flex flex-col gap-5">
+    <div class="ds-card p-4 sm:p-6 flex flex-col gap-5">
       <!-- Header + Draft Status Pill -->
       <div class="flex items-center justify-between gap-3 flex-wrap">
         <div class="flex items-center gap-2">
@@ -607,7 +607,7 @@ onUnmounted(() => {
       <!-- Visibility & Anonymous Options -->
       <div class="flex flex-col gap-3">
         <div class="flex items-center justify-between gap-3 flex-wrap">
-          <div class="flex items-center gap-2 flex-wrap">
+          <div class="grid grid-cols-1 sm:flex sm:items-center sm:flex-wrap gap-2 w-full sm:w-auto">
             <span class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]">可见范围：</span>
             <label
               v-for="opt in [
@@ -616,7 +616,7 @@ onUnmounted(() => {
                 { val: 'selected', label: '指定同学可见' },
               ] as const"
               :key="opt.val"
-              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[var(--ds-radius-md)] border text-[0.8125rem] cursor-pointer transition-colors"
+              class="inline-flex items-center gap-1.5 px-3 py-2 sm:py-1.5 rounded-[var(--ds-radius-md)] border text-[0.8125rem] cursor-pointer transition-colors"
               :style="
                 visibility === opt.val
                   ? { background: 'var(--ds-color-brand-soft)', borderColor: 'var(--ds-color-brand)', color: 'var(--ds-color-brand-text)' }
@@ -640,14 +640,14 @@ onUnmounted(() => {
         <Transition name="ds-expand">
           <div v-if="visibility === 'selected'" class="flex flex-col gap-1">
             <label class="text-[0.75rem] text-[var(--ds-color-text-3)]" for="compose-allow">
-              可见用户 ID
+              可见用户
             </label>
             <input
               id="compose-allow"
               v-model="allowedUserIdsText"
               type="text"
               class="ds-input"
-              placeholder="用户 ID"
+              placeholder="手机号 / 昵称 / 用户 ID"
             />
           </div>
         </Transition>
@@ -656,7 +656,7 @@ onUnmounted(() => {
       <!-- Markdown Editor + Live Sanitized Preview -->
       <div class="flex flex-col gap-2">
         <div class="flex items-center justify-between gap-2 flex-wrap">
-          <div class="flex items-center gap-1 flex-wrap">
+          <div class="flex items-center gap-1 overflow-x-auto no-scrollbar sm:flex-wrap max-w-full">
             <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="insertMarkdown('**', '**', '加粗文本')"><strong>B</strong></button>
             <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="insertMarkdown('*', '*', '斜体文本')"><em>I</em></button>
             <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="insertMarkdown('\n## ', '', '小标题')">H2</button>
@@ -705,7 +705,7 @@ onUnmounted(() => {
               v-model="content"
               rows="11"
               maxlength="20000"
-              class="ds-textarea font-mono text-[0.875rem] leading-relaxed min-h-[260px]"
+              class="ds-textarea font-mono text-[0.875rem] leading-relaxed min-h-[200px] sm:min-h-[260px]"
               aria-label="帖子正文"
               placeholder="正文…"
               @keydown="onEditorKeydown"
@@ -713,7 +713,7 @@ onUnmounted(() => {
 
             <div
               v-if="editorMode !== 'write'"
-              class="min-h-[260px] max-h-[420px] overflow-y-auto p-4 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)]"
+              class="min-h-[200px] sm:min-h-[260px] max-h-[420px] overflow-y-auto p-4 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)]"
               style="background: var(--ds-color-surface-soft)"
             >
               <Transition name="ds-fade" mode="out-in">
