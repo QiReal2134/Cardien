@@ -130,6 +130,7 @@ const topLinks: Array<{ label: string; to: string; match: (p: string) => boolean
   { label: '文章', to: '/articles', match: (p) => p === '/articles' || p.startsWith('/post/') },
   { label: '板块', to: '/boards', match: (p) => p === '/boards' },
   { label: '聊天室', to: '/chat', match: (p) => p === '/chat' },
+  { label: '鸣谢', to: '/credits', match: (p) => p === '/credits' },
 ];
 
 const primaryRailItems: NavItem[] = [
@@ -143,6 +144,7 @@ const primaryRailItems: NavItem[] = [
 const secondaryRailItems = computed<NavItem[]>(() => {
   const list: NavItem[] = [
     { id: 'chat', label: '聊天室', to: '/chat', icon: 'chat', match: (p) => p === '/chat' },
+    { id: 'credits', label: '鸣谢', to: '/credits', icon: 'award', match: (p) => p === '/credits' },
     { id: 'messages', label: '私信', to: '/messages', icon: 'mail', match: (p) => p.startsWith('/messages') },
   ];
   if (auth.canAdmin('overview')) {
@@ -627,7 +629,7 @@ onUnmounted(() => {
           :key="item.id"
           :to="item.to"
           class="rail-btn"
-          :class="item.id === 'chat' ? '' : '!hidden md:!inline-flex'"
+          :class="item.id === 'chat' || item.id === 'credits' ? '' : '!hidden md:!inline-flex'"
           :title="item.label"
           :aria-label="item.label"
           :aria-current="item.match(route.path) ? 'page' : undefined"

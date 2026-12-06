@@ -65,6 +65,12 @@ const routes: RouteRecordRaw[] = [
     meta: { layout: 'app', title: '校园聊天室' },
   },
   {
+    path: '/credits',
+    name: 'credits',
+    component: () => import('@web/views/credits/CreditsView.vue'),
+    meta: { layout: 'app', title: '鸣谢' },
+  },
+  {
     path: '/messages',
     name: 'messages',
     component: () => import('@web/views/messages/MessagesView.vue'),

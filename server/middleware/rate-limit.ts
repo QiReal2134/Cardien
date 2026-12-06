@@ -579,7 +579,7 @@ export function createIpRateLimitMiddleware(deps: IpRateLimitMiddlewareDeps): Mi
           requestWaitUntil = (p) => execCtx.waitUntil(p);
         }
       } catch {
-        /* 非 Workers/EdgeOne 运行时访问 executionCtx 会抛出异常，安全忽略 */
+        /* 非 Workers 运行时访问 executionCtx 会抛出异常，安全忽略 */
       }
     }
 

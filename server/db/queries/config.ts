@@ -12,8 +12,12 @@ import {
   DEFAULT_SITE_CONFIG,
   FEEDBACK_CATEGORIES,
   LOGIN_WALL_MODES,
+  MAX_CREDIT_DESCRIPTION_LENGTH,
+  MAX_CREDIT_ENTRIES,
+  MAX_CREDIT_NAME_LENGTH,
   MODERATION_MODES,
   REPORT_REASON_CODES,
+  type CreditEntry,
   type FeedbackCategory,
   type LoginWallMode,
   type ModerationMode,
@@ -37,6 +41,7 @@ export {
   DEFAULT_SITE_CONFIG,
 };
 export type {
+  CreditEntry,
   LoginWallMode,
   ModerationMode,
   PosterSlide,
@@ -52,12 +57,13 @@ export interface SiteConfigRow {
 }
 
 export type SiteConfigPatch = Partial<
-  Omit<SiteConfig, 'recommendWeights' | 'recommendTypeBonus' | 'reportReasonLabels' | 'feedbackCategoryLabels'>
+  Omit<SiteConfig, 'recommendWeights' | 'recommendTypeBonus' | 'reportReasonLabels' | 'feedbackCategoryLabels' | 'credits'>
 > & {
   recommendWeights?: Partial<RecommendWeights>;
   recommendTypeBonus?: Partial<RecommendTypeBonus>;
   reportReasonLabels?: Partial<Record<ReportReasonCode, string>>;
   feedbackCategoryLabels?: Partial<Record<FeedbackCategory, string>>;
+  credits?: CreditEntry[];
   /** Legacy v1.x single poster fields (auto-converted to posterSlides). */
   posterUrl?: string;
   posterLink?: string;
@@ -342,6 +348,24 @@ function normalizePosterSlides(rawSlides: unknown, legacyUrl: unknown, legacyLin
   return DEFAULT_SITE_CONFIG.posterSlides.map((s) => ({ ...s }));
 }
 
+function normalizeCredits(raw: unknown): CreditEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CreditEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const name = sanitizeText(rec.name ?? '', true).slice(0, MAX_CREDIT_NAME_LENGTH);
+    if (!name) continue;
+    out.push({
+      name,
+      description: sanitizeText(rec.description ?? '', false).slice(0, MAX_CREDIT_DESCRIPTION_LENGTH),
+      avatarUrl: sanitizePosterUrl(rec.avatarUrl, ''),
+    });
+    if (out.length >= MAX_CREDIT_ENTRIES) break;
+  }
+  return out;
+}
+
 export function normalizeConfig(raw: unknown): SiteConfig {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
 
@@ -387,6 +411,10 @@ export function normalizeConfig(raw: unknown): SiteConfig {
     chatRoomName: (cleanChatRoomName || DEFAULT_SITE_CONFIG.chatRoomName).slice(0, 24),
     reportReasonLabels: normalizeReportReasonLabels(src.reportReasonLabels),
     feedbackCategoryLabels: normalizeFeedbackCategoryLabels(src.feedbackCategoryLabels),
+    creditsEnabled: src.creditsEnabled === true,
+    creditsTitle:
+      sanitizeText(src.creditsTitle ?? '', true).slice(0, 24) || DEFAULT_SITE_CONFIG.creditsTitle,
+    credits: normalizeCredits(src.credits),
   };
 }
 

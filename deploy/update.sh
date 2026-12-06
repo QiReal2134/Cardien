@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Cardien / Rippling v2.0 · 一键更新脚本（单机部署）
+#
+# 用法：
+#   sudo -u cardien /var/www/cardien/deploy/update.sh
+#   或在后台管理页触发（见 README「一键更新」）
+#
+# 流程：拉取最新代码 → 装运行时依赖(--omit=dev) → 下载 Release 预编译产物并原子替换
+#       → 应用幂等迁移 → 重启 API
+#
+# 重要：本脚本【不在服务器上编译前端】。前端产物由发布方在本地/CI 编译后
+#       随 GitHub Release 上传（tar.gz，顶层目录 dist/）。详见 RELEASE.md。
+#       服务器只做解压 + 重启，避免 548MB 依赖与 Vite 编译峰值内存
+#       （systemd MemoryMax=1G 下编译会 OOM）。
+#
+# 数据安全保证：
+#   - 数据库迁移全部幂等（IF NOT EXISTS / ON CONFLICT / DO $$ EXCEPTION），
+#     只新增结构与索引，绝不删除或截断既有表数据；
+#   - 站点自定义内容（板块、聊天室名、举报理由、违禁词、轮播图等）存于
+#     site_config 表，更新过程不触碰；
+#   - 图片对象在 R2，更新过程不触碰；
+#   - .env / /etc/cardien/api.env 不在版本控制内，不会被覆盖。
+# =============================================================================
+
+set -Eeuo pipefail
+
+APP_DIR="${APP_DIR:-/var/www/cardien}"
+BRANCH="${BRANCH:-main}"
+SERVICE="${SERVICE:-cardien-api}"
+ENV_FILE="${ENV_FILE:-/etc/cardien/api.env}"
+REPO="${REPO:-QiReal2134/Cardien}"
+# 留空则自动取远端最新 release tag
+RELEASE_TAG="${RELEASE_TAG:-}"
+# 产物文件名模板，%s 会被替换为版本号（去掉前缀 v）
+ASSET_TEMPLATE="${ASSET_TEMPLATE:-cardien-web-dist-v%s.tar.gz}"
+
+log() { printf '[update] %s\n' "$*"; }
+fail() { printf '[update][FATAL] %s\n' "$*" >&2; exit 1; }
+
+cd "$APP_DIR" || fail "应用目录不存在：$APP_DIR"
+
+# ---- 0. 前置检查 ------------------------------------------------------------
+command -v git >/dev/null || fail "缺少 git"
+command -v npm >/dev/null || fail "缺少 npm"
+command -v tar >/dev/null || fail "缺少 tar"
+command -v curl >/dev/null || fail "缺少 curl"
+[ -d .git ] || fail "$APP_DIR 不是 git 仓库"
+[ -f "$ENV_FILE" ] || fail "缺少环境变量文件：$ENV_FILE"
+
+PREV_SHA="$(git rev-parse --short HEAD)"
+
+# ---- 1. 拉取最新代码 --------------------------------------------------------
+log "拉取 origin/$BRANCH …"
+git fetch --prune origin "$BRANCH"
+TARGET_SHA="$(git rev-parse --short "origin/$BRANCH")"
+
+if [ "$PREV_SHA" = "$TARGET_SHA" ]; then
+  log "已是最新版本（$PREV_SHA），无需更新"
+  exit 0
+fi
+
+log "发现新版本：$PREV_SHA -> $TARGET_SHA"
+git reset --hard "origin/$BRANCH"
+
+# ---- 2. 安装运行时依赖（跳过 devDependencies）-------------------------------
+# 前端已在本地编译好，服务器不需要 vite / tsc / vitest
+log "安装运行时依赖（--omit=dev）…"
+[ -f package-lock.json ] || fail "缺少 package-lock.json，无法锁定依赖版本"
+npm ci --omit=dev --no-audit --no-fund
+
+# ---- 3. 下载 Release 预编译前端产物并原子替换 -------------------------------
+if [ -z "$RELEASE_TAG" ]; then
+  log "查询 $REPO 最新 release …"
+  RELEASE_TAG="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" \
+    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
+fi
+[ -n "$RELEASE_TAG" ] || fail "无法确定 release tag，请显式传入 RELEASE_TAG=vX.Y.Z"
+
+VERSION="${RELEASE_TAG#v}"
+ASSET_NAME="$(printf "$ASSET_TEMPLATE" "$VERSION")"
+ASSET_URL="https://github.com/$REPO/releases/download/$RELEASE_TAG/$ASSET_NAME"
+
+log "下载前端产物：$ASSET_NAME（$RELEASE_TAG）"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+curl -fsSL --retry 3 --retry-delay 2 -o "$TMP_DIR/dist.tar.gz" "$ASSET_URL" \
+  || fail "下载失败：$ASSET_URL"
+
+# 校验：条目必须是正斜杠，且含入口与 assets 目录
+tar -tzf "$TMP_DIR/dist.tar.gz" > "$TMP_DIR/entries.txt" \
+  || fail "产物不是有效的 tar.gz"
+grep -qx 'dist/index.html' "$TMP_DIR/entries.txt" \
+  || fail "产物缺少 dist/index.html（打包方式错误？详见 RELEASE.md）"
+grep -q '^dist/assets/' "$TMP_DIR/entries.txt" \
+  || fail "产物缺少 dist/assets/ 目录"
+
+tar -xzf "$TMP_DIR/dist.tar.gz" -C "$TMP_DIR"
+[ -f "$TMP_DIR/dist/index.html" ] || fail "解压结果异常：未找到 dist/index.html"
+
+# 原子替换：先整体移动，再删旧目录，避免 Nginx 读到半成品
+log "替换 web/dist …"
+OLD_DIR="$APP_DIR/web/dist.old.$$"
+if [ -d "$APP_DIR/web/dist" ]; then
+  mv "$APP_DIR/web/dist" "$OLD_DIR"
+fi
+if ! mv "$TMP_DIR/dist" "$APP_DIR/web/dist"; then
+  # 回滚：恢复旧产物
+  [ -d "$OLD_DIR" ] && mv "$OLD_DIR" "$APP_DIR/web/dist"
+  fail "替换 web/dist 失败，已回滚"
+fi
+rm -rf "$OLD_DIR"
+
+# ---- 4. 应用数据库迁移（幂等，不动既有数据）---------------------------------
+log "应用数据库迁移 …"
+set -a
+# shellcheck disable=SC1090
+. "$ENV_FILE"
+set +a
+# db:migrate 依赖 drizzle-kit（devDependency）；--omit=dev 后不可用时给出明确指引
+if [ -x node_modules/.bin/drizzle-kit ]; then
+  npm run db:migrate
+else
+  fail "缺少 drizzle-kit（devDependency），无法执行迁移。请二选一：\n  1) 将 drizzle-kit 移入 dependencies\n  2) 改用 server/db/client.ts 的 applyInitialSchemaToPg 执行幂等迁移\n  详见 RELEASE.md「已知的坑」"
+fi
+
+# ---- 5. 重启 API ------------------------------------------------------------
+log "重启 $SERVICE …"
+if command -v systemctl >/dev/null; then
+  systemctl restart "$SERVICE"
+  systemctl is-active --quiet "$SERVICE" || fail "$SERVICE 启动失败，请查看 journalctl -u $SERVICE"
+else
+  log "未检测到 systemd，请手动重启 Node 进程"
+fi
+
+log "更新完成：$PREV_SHA -> $TARGET_SHA（前端产物 $RELEASE_TAG）"

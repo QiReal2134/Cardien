@@ -51,7 +51,7 @@ export interface R2StorageConfig {
   bucket: string;
   accessKeyId: string;
   secretAccessKey: string;
-  /** Optional EdgeOne public CDN origin (e.g. `https://img.yourdomain.com`) serving `approved/public/*`. */
+  /** 可选的公开 CDN 源（如 `https://img.yourdomain.com`） (e.g. `https://img.yourdomain.com`) serving `approved/public/*`. */
   publicCdnOrigin?: string;
   /** Maximum permitted single-object size in bytes (default 5 MiB). */
   maxUploadBytes?: number;

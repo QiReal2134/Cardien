@@ -210,7 +210,7 @@ describe('API client', () => {
   });
 });
 
-/* ======================= Markdown URL Sanitizer, Image Validation & edgeone.json ======================= */
+/* ======================= Markdown URL Sanitizer, Image Validation & Nginx 安全头 ======================= */
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -258,37 +258,41 @@ describe('frontend URL sanitizer & image upload gate', () => {
   });
 });
 
-describe('edgeone.json security headers & SPA rewrites', () => {
-  it('is valid JSON with strict CSP, HSTS, X-Frame-Options, nosniff, and immutable /assets/', () => {
-    const raw = readFileSync(resolve(process.cwd(), 'edgeone.json'), 'utf8');
-    const cfg = JSON.parse(raw) as {
-      outputDirectory: string;
-      rewrites: Array<{ source: string; destination: string }>;
-      headers: Array<{ source: string; headers: Array<{ key: string; value: string }> }>;
-    };
-    expect(cfg.outputDirectory).toBe('./web/dist');
-    expect(cfg.rewrites.some((r) => r.source.includes('/api/'))).toBe(true);
-    expect(cfg.rewrites.some((r) => r.destination === '/index.html')).toBe(true);
+describe('deploy/nginx.conf security headers & SPA fallback', () => {
+  it('下发严格 CSP / HSTS / X-Frame-Options / nosniff，并对 /assets 启用 immutable 缓存', () => {
+    const conf = readFileSync(resolve(process.cwd(), 'deploy/nginx.conf'), 'utf8');
 
-    // 全局安全头规则：覆盖除 /api/* 外的所有页面（CSP 不应下发到 JSON 接口）
-    const globalRule = cfg.headers.find((h) => h.source === '/(.*)' || h.source === '/((?!api/).*)');
-    expect(globalRule).toBeDefined();
-    const hdr = Object.fromEntries(globalRule!.headers.map((h) => [h.key.toLowerCase(), h.value]));
-    expect(hdr['strict-transport-security']).toContain('max-age=31536000');
-    expect(hdr['x-content-type-options']).toBe('nosniff');
-    expect(hdr['x-frame-options']).toBe('DENY');
-    expect(hdr['referrer-policy']).toBe('strict-origin-when-cross-origin');
-    expect(hdr['permissions-policy']).toContain('camera=()');
-    const csp = hdr['content-security-policy'] || '';
+    /* 全局安全响应头 */
+    expect(conf).toContain('Strict-Transport-Security "max-age=31536000; includeSubDomains"');
+    expect(conf).toContain('X-Content-Type-Options "nosniff"');
+    expect(conf).toContain('X-Frame-Options "DENY"');
+    expect(conf).toContain('Referrer-Policy "strict-origin-when-cross-origin"');
+    expect(conf).toContain('Permissions-Policy "camera=(), microphone=(), geolocation=()"');
+
+    /* CSP：禁止内联/eval 脚本、禁止对象与内嵌框架，且不得残留占位 CDN 域名 */
+    const cspMatch = conf.match(/Content-Security-Policy\s+"([^"]+)"/);
+    expect(cspMatch).toBeTruthy();
+    const csp = cspMatch![1];
     expect(csp).toContain("script-src 'self'");
     expect(csp).not.toMatch(/script-src[^;]*'unsafe-inline'/);
     expect(csp).not.toMatch(/script-src[^;]*'unsafe-eval'/);
     expect(csp).toContain("object-src 'none'");
     expect(csp).toContain("frame-ancestors 'none'");
-    // 不得残留占位 CDN 域名（真实图床域名由 IMG_CDN_ORIGIN 注入）
     expect(csp).not.toContain('yourdomain');
 
-    const assetsRule = cfg.headers.find((h) => h.source.includes('/assets/'));
-    expect(assetsRule?.headers.some((h) => h.key.toLowerCase() === 'cache-control' && h.value.includes('immutable'))).toBe(true);
+    /* 静态资源长期不可变缓存；入口 HTML 必须协商缓存，避免发版后命中陈旧页面 */
+    expect(conf).toMatch(/location\s+\/assets\/\s*\{[^}]*immutable/s);
+    expect(conf).toMatch(/location\s+=\s+\/index\.html\s*\{[^}]*must-revalidate/s);
+
+    /* SPA 回退与 API 反代 */
+    expect(conf).toContain('try_files $uri $uri/ /index.html');
+    expect(conf).toMatch(/location\s+\/api\/\s*\{[^}]*proxy_pass\s+http:\/\/127\.0\.0\.1:8788/s);
+
+    /* 关键安全项：客户端真实 IP 必须由 Nginx 强制覆写，防止伪造 EO-Connecting-IP */
+    expect(conf).toContain('proxy_set_header EO-Connecting-IP $remote_addr');
+
+    /* TLS 基线 */
+    expect(conf).toContain('ssl_protocols       TLSv1.2 TLSv1.3');
+    expect(conf).toContain('return 301 https://$host$request_uri');
   });
 });

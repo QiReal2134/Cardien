@@ -262,6 +262,21 @@ export interface PosterSlide {
   link: string;
 }
 
+/* ---------- 鸣谢（站长在后台自行填写） ---------- */
+
+export interface CreditEntry {
+  /** 姓名 / 昵称 */
+  name: string;
+  /** 说明文字，支持多行 */
+  description: string;
+  /** 头像地址（https:// 或站内相对路径，留空则显示占位头像） */
+  avatarUrl: string;
+}
+
+export const MAX_CREDIT_ENTRIES = 20;
+export const MAX_CREDIT_NAME_LENGTH = 24;
+export const MAX_CREDIT_DESCRIPTION_LENGTH = 300;
+
 export interface SiteConfig {
   siteName: string;
   siteIntro: string;
@@ -284,6 +299,12 @@ export interface SiteConfig {
   reportReasonLabels: Record<ReportReasonCode, string>;
   /** 反馈分类文案（键为固定分类码，文案由站长维护） */
   feedbackCategoryLabels: Record<FeedbackCategory, string>;
+  /** 鸣谢开关（关闭后前台不展示） */
+  creditsEnabled: boolean;
+  /** 鸣谢标题 */
+  creditsTitle: string;
+  /** 鸣谢名单（站长在后台自行填写） */
+  credits: CreditEntry[];
 }
 
 export const DEFAULT_RECOMMEND_WEIGHTS: Readonly<RecommendWeights> = {
@@ -321,6 +342,9 @@ export const DEFAULT_SITE_CONFIG: Readonly<SiteConfig> = {
   chatRoomName: '公共聊天室',
   reportReasonLabels: { ...REPORT_REASON_LABELS },
   feedbackCategoryLabels: { ...FEEDBACK_CATEGORY_LABELS },
+  creditsEnabled: false,
+  creditsTitle: '鸣谢',
+  credits: [],
 };
 
 /* ---------- 统一错误码 ---------- */

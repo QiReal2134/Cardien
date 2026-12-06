@@ -111,7 +111,8 @@ export function normalizeValidIp(candidate: unknown): string {
 
 /**
  * 可信客户端真实 IP 提取（根治 CODE-REVIEW P1-5）：
- * - 生产环境仅信任 EdgeOne 边缘层覆写的 `EO-Connecting-IP`；
+ * - 生产环境仅信任受信任反向代理覆写的 `EO-Connecting-IP`（单机部署由 Nginx 用
+ *   `proxy_set_header EO-Connecting-IP $remote_addr` 强制覆写，客户端无法伪造）；
  * - 全环境绝不信任可伪造的 X-Forwarded-For / X-Real-IP / CF-Connecting-IP / X-Rippling-Client-IP；
  * - 绝不回退至 127.0.0.1（非法或缺失统一返回 'unknown' 且无回环特权）。
  */

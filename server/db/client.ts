@@ -35,7 +35,7 @@ export interface PgliteDbHandle {
 export type DbHandle = PgDbHandle | PgliteDbHandle;
 
 export interface CreatePgDbOptions {
-  /** Max pooled connections; tune for Supabase Transaction Pooler / EdgeOne Node Functions (default: 10). */
+  /** Max pooled connections; tune for Supabase Transaction Pooler / 单机长驻进程（默认 10）. */
   max?: number;
   /** Idle timeout in seconds (default: 20). */
   idleTimeoutSec?: number;

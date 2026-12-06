@@ -20,3 +20,7 @@ Thumbs.db
 .pglite-data/
 .edgeone/
 .workbuddy/
+
+# 发布产物（随 GitHub Release 上传，不入库）
+cardien-web-dist-*.tar.gz
+cardien-web-dist-*.zip

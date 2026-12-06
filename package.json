@@ -1,13 +1,14 @@
 {
   "name": "rippling-v2",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "type": "module",
-  "description": "三初校园墙（Rippling）v2.0 — EdgeOne Pages + Vue 3 + Hono + Drizzle PostgreSQL",
+  "description": "三初校园墙（Rippling）v2.0 — 单机部署（Nginx + Node/Hono + 自建 PostgreSQL）+ Vue 3 + Drizzle ORM",
   "engines": {
     "node": ">=22.9.0"
   },
   "scripts": {
+    "start": "tsx server/prod-server.ts",
     "dev:api": "tsx watch server/local-dev.ts",
     "dev:web": "vite --config web/vite.config.ts web",
     "build": "vite build --config web/vite.config.ts web",
@@ -21,6 +22,7 @@
   "dependencies": {
     "@aws-sdk/client-s3": "^3.758.0",
     "@aws-sdk/s3-request-presigner": "^3.758.0",
+    "@hono/node-server": "^1.13.8",
     "@hono/zod-validator": "^0.4.3",
     "@supabase/supabase-js": "^2.49.1",
     "dompurify": "^3.2.4",
@@ -31,20 +33,19 @@
     "postgres": "^3.4.5",
     "tdesign-icons-vue-next": "^0.3.3",
     "tdesign-vue-next": "^1.12.0",
+    "tsx": "^4.19.3",
     "vue": "^3.5.13",
     "vue-router": "^4.5.0",
     "zod": "^3.24.2"
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.2.17",
-    "@hono/node-server": "^1.13.8",
     "@tailwindcss/vite": "^4.0.14",
     "@types/dompurify": "^3.0.5",
     "@types/node": "^22.13.10",
     "@vitejs/plugin-vue": "^5.2.1",
     "drizzle-kit": "^0.30.5",
     "tailwindcss": "^4.0.14",
-    "tsx": "^4.19.3",
     "typescript": "^5.8.2",
     "unplugin-auto-import": "^19.1.2",
     "unplugin-vue-components": "^28.4.0",

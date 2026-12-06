@@ -1,12 +1,11 @@
 # Rippling v2.0（三初校园墙）
 
-> 基于 **EdgeOne Pages + Vite 6 / Vue 3 + Hono / Zod / Drizzle ORM + Supabase PostgreSQL & Realtime + Cloudflare R2** 的校园墙。架构说明见 [docs/architecture-v2.md](docs/architecture-v2.md)。
+> 单机部署的校园墙：**Nginx（TLS / 静态资源 / 反代）+ Node.js 22 常驻进程（Hono / Zod / Drizzle ORM）+ 自建 PostgreSQL + Cloudflare R2**，前端为 Vite 6 / Vue 3。架构说明见 [docs/architecture-v2.md](docs/architecture-v2.md)。
 
 ## 目录结构
 
 ```text
 .
-├── edgeone.json          # EdgeOne Pages 构建、SPA 路由重写与安全响应头
 ├── package.json          # 统一脚本与依赖
 ├── tsconfig.json         # 严格 TypeScript 与路径别名（@shared / @server / @web）
 ├── drizzle.config.ts     # Drizzle Kit PostgreSQL 迁移配置
@@ -16,11 +15,16 @@
 ├── server/               # Hono 后端应用、Drizzle 数据层与四层内容审查服务
 │   ├── app.ts            # 7 层中间件 + 12 组路由挂载
 │   ├── env.ts            # 环境变量 Zod 启动期校验
+│   ├── prod-server.ts    # 生产常驻入口（systemd 守护，只监听回环）
+│   ├── local-dev.ts      # 本地开发入口（可回退 PGlite）
 │   ├── db/               # client.ts / schema.ts（26 张表）/ queries/
 │   ├── middleware/       # security / rate-limit / csrf / auth / login-wall / etag
 │   ├── routes/           # 12 组业务路由模块
 │   └── services/         # password / storage-r2 / cache-kv / sms / notify / moderation
-├── node-functions/api/   # EdgeOne Pages Node Functions 适配入口（[[default]].ts）
+├── deploy/               # 单机部署产物
+│   ├── nginx.conf        # TLS、静态资源、安全响应头、/api 反代
+│   ├── cardien-api.service  # systemd 服务单元（含安全加固）
+│   └── update.sh         # 一键更新脚本
 ├── drizzle/              # 版本化 PostgreSQL DDL 迁移 SQL + meta/_journal.json
 ├── scripts/              # v1.x -> v2.0 数据迁移脚本
 ├── web/                  # Vite 6 + Vue 3 前端（前台轻量分包，/admin 懒加载 TDesign）
@@ -28,28 +32,143 @@
 └── test/                 # Vitest 单元、安全回归与 PGlite 全栈集成测试
 ```
 
-## 快速开始
+## 部署架构
+
+```text
+客户端 ──HTTPS──> Nginx（443）
+                    ├─ /assets/*、根级静态文件 ──> web/dist（直接返回）
+                    ├─ /api/*  ──反代──> Node 127.0.0.1:8788（Hono）
+                    └─ 其余路径 ──> index.html（SPA 回退）
+```
+
+Node 进程只监听 `127.0.0.1`，不直接暴露公网；TLS、静态资源与安全响应头（含 CSP）全部由 Nginx 承担。
+
+## 快速开始（本地开发）
 
 ```bash
 npm install
 cp .env.example .env
 
-# 启动本地后端 API（默认监听 127.0.0.1:8788）
+# 启动本地后端 API（默认监听 127.0.0.1:8788；未配 DATABASE_URL 时自动启用 PGlite）
 npm run dev:api
 
 # 启动前端开发服务器（代理 /api -> 127.0.0.1:8788）
 npm run dev:web
 ```
 
+## 生产部署
+
+### 1. 准备服务器
+
+```bash
+# Node.js 22、PostgreSQL、Nginx、certbot
+sudo apt update && sudo apt install -y nginx postgresql certbot python3-certbot-nginx
+
+# 创建运行账号与目录
+sudo useradd --system --home /var/www/cardien --shell /usr/sbin/nologin cardien
+sudo mkdir -p /var/www/cardien /etc/cardien
+```
+
+### 2. 部署代码与依赖
+
+```bash
+sudo git clone https://github.com/QiReal2134/Cardien.git /var/www/cardien
+cd /var/www/cardien
+sudo npm ci --omit=dev      # 仅运行时依赖，不需要 vite / tsc / vitest
+
+# 前端产物不在服务器编译：从 Release 下载预编译包并解压
+sudo mkdir -p /tmp/dist-new
+sudo curl -fsSL -o /tmp/dist-new/dist.tar.gz \
+  https://github.com/QiReal2134/Cardien/releases/latest/download/cardien-web-dist-v2.0.0.tar.gz
+sudo tar -xzf /tmp/dist-new/dist.tar.gz -C /tmp/dist-new
+sudo rm -rf web/dist && sudo mv /tmp/dist-new/dist web/dist
+
+sudo chown -R cardien:cardien /var/www/cardien
+```
+
+> 首次部署同样**不在服务器编译前端**：产物由发布方在本地/CI 编译后随 Release 上传。
+> 完整发布流程与打包规范见 [`RELEASE.md`](./RELEASE.md)。
+
+### 3. 配置环境变量
+
+```bash
+sudo cp .env.example /etc/cardien/api.env
+sudo chmod 600 /etc/cardien/api.env
+sudo chown cardien:cardien /etc/cardien/api.env
+sudo nano /etc/cardien/api.env
+```
+
+生产至少需要填写：
+
+| 变量 | 说明 |
+| :--- | :--- |
+| `NODE_ENV=production` | 启用生产校验 |
+| `DATABASE_URL` | 本机 PostgreSQL 连接串，如 `postgresql://rippling:<密码>@127.0.0.1:5432/rippling` |
+| `SITE_ORIGIN` | 完整 `https://` 站点地址（CSRF 同源判定必需，缺失则启动失败） |
+| `SETUP_TOKEN` | 首次初始化令牌，建议 `openssl rand -hex 24`；初始化完成后可移除 |
+| `R2_ENDPOINT` / `R2_BUCKET` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` | 图片对象存储，四项必须齐全（生产缺失会启动失败） |
+
+### 4. 初始化数据库
+
+```bash
+cd /var/www/cardien
+set -a && . /etc/cardien/api.env && set +a
+npm run db:migrate
+```
+
+### 5. 启动 API 服务
+
+```bash
+sudo cp deploy/cardien-api.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now cardien-api
+sudo systemctl status cardien-api
+journalctl -u cardien-api -f      # 查看日志
+```
+
+### 6. 配置 Nginx 与证书
+
+```bash
+# 将 deploy/nginx.conf 中的 your-domain.example 与证书路径替换为实际值
+sudo cp deploy/nginx.conf /etc/nginx/sites-available/cardien.conf
+sudo ln -s /etc/nginx/sites-available/cardien.conf /etc/nginx/sites-enabled/
+sudo certbot --nginx -d your-domain.example
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+> **关键安全项**：`deploy/nginx.conf` 中的 `proxy_set_header EO-Connecting-IP $remote_addr` 必须保留。应用在生产环境只信任该头获取客户端 IP，若反代未覆写，客户端可伪造 IP 绕过限流。
+
+### 7. 完成站点初始化
+
+浏览器访问站点，按引导创建站长账号（需提供 `SETUP_TOKEN`）。初始化完成后可从环境变量中移除 `SETUP_TOKEN` 并重启服务。
+
+## 更新
+
+```bash
+sudo -u cardien /var/www/cardien/deploy/update.sh
+```
+
+脚本依次执行：拉取 `origin/main` → `npm ci --omit=dev` → 从 GitHub Release 下载**预编译**前端产物并原子替换 `web/dist` → `npm run db:migrate` → 重启 `cardien-api`。
+
+**服务器不编译前端**：产物由发布方在本地/CI 编译后随 Release 上传（`cardien-web-dist-v<版本>.tar.gz`，顶层目录 `dist/`）。
+全量 `node_modules` 实测 548 MB，而产物仅 1.6 MB；且 `cardien-api.service` 的 `MemoryMax=1G` 撑不住 Vite 编译峰值。
+
+> 注意：`db:migrate` 依赖 `drizzle-kit`（devDependency），`--omit=dev` 后不可用。
+> 需将 `drizzle-kit` 移入 `dependencies`，或改用 `server/db/client.ts` 的 `applyInitialSchemaToPg`。
+> 详见 [`RELEASE.md`](./RELEASE.md)「已知的坑」。
+
+**数据安全**：迁移全部幂等，只新增结构与索引，不删除既有数据；站点自定义内容（板块、聊天室名、举报理由、违禁词、轮播图）存于数据库 `site_config`，图片存于 R2，环境变量文件不在仓库内——更新过程均不触碰。
+
 ## 常用脚本
 
 | 命令 | 说明 |
 | :--- | :--- |
+| `npm start` | 启动生产 API 服务（`server/prod-server.ts`） |
 | `npm run dev:api` | 启动本地 Hono API 开发服务（`server/local-dev.ts`） |
 | `npm run dev:web` | 启动 Vite 前端开发服务器 |
-| `npm run build` | 构建前端产物至 `web/dist` |
-| `npm run typecheck` | 全仓执行 `tsc --noEmit` 类型检查（不含 `.vue`） |
-| `npm test` | 运行全部 Vitest 单元与 PGlite 集成测试 |
+| `npm run build` | 构建前端产物至 `web/dist`（**仅本地/CI，服务器禁止执行**） |
+| `npm run typecheck` | 全仓执行 `tsc --noEmit` 类型检查（不含 `.vue`；仅本地） |
+| `npm test` | 运行全部 Vitest 单元与 PGlite 集成测试（仅本地） |
 | `npm run db:generate` | 根据 `server/db/schema.ts` 生成 Drizzle 迁移 |
 | `npm run db:migrate` | 按 `drizzle/meta/_journal.json` 顺序执行 `drizzle/*.sql` |
 | `npm run db:migrate-v1` | 从 v1.x 迁移历史数据至 v2.0 PostgreSQL |
@@ -57,6 +176,13 @@ npm run dev:web
 ## 数据库迁移说明
 
 - `drizzle/` 下的 SQL 全部**幂等**（`IF NOT EXISTS` / `ON CONFLICT` / `DO $$ ... EXCEPTION`），可重复执行。
-- 应用启动与测试使用 `server/db/client.ts` 的 `applyInitialSchemaToPglite()` / `applyInitialSchemaToPg()`，按文件名排序拼接全部迁移；
+- 本地开发与测试使用 `server/db/client.ts` 的 `applyInitialSchemaToPglite()` / `applyInitialSchemaToPg()`，按文件名排序拼接全部迁移；
   `npm run db:migrate` 则通过 `drizzle-kit` 读取 `drizzle/meta/_journal.json` 逐个执行并记录哈希到 `drizzle.__drizzle_migrations`。
-- 新增索引/约束请**追加新的迁移文件**（如 `0005_xxx.sql`）并在 `meta/_journal.json` 追加对应条目，不要修改历史迁移文件内容。
+- 生产环境**不会在启动时自动应用迁移**，必须显式执行 `npm run db:migrate`（`deploy/update.sh` 已内置该步骤）。
+- 新增索引/约束请**追加新的迁移文件**（如 `0006_xxx.sql`）并在 `meta/_journal.json` 追加对应条目，不要修改历史迁移文件内容。
+
+## 运行时说明
+
+- **KV**：单机部署不注入外部 KV 绑定，`server/services/cache-kv.ts` 使用进程内内存 LRU；限流与锁定计数在进程重启后重置。如需多实例部署，需自行接入外部 KV 或改为 PostgreSQL 计数表。
+- **聊天室实时性**：默认通过增量轮询同步消息；仅在配置了 `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` 时才启用 Realtime 广播，自建 PostgreSQL 场景通常不配置。
+- **对象存储**：R2 为生产必需依赖。图片走预签名直传，不经过应用服务器，因此不占用服务器带宽。

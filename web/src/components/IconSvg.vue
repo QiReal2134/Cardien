@@ -42,6 +42,7 @@ export type IconName =
   | 'logout'
   | 'chevron-left'
   | 'chevron-right'
+  | 'award'
   | 'bug';
 
 withDefaults(defineProps<{ name: IconName; size?: number }>(), {
@@ -222,6 +223,10 @@ withDefaults(defineProps<{ name: IconName; size?: number }>(), {
     </template>
     <template v-else-if="name === 'chevron-right'">
       <path d="m9 18 6-6-6-6" />
+    </template>
+    <template v-else-if="name === 'award'">
+      <circle cx="12" cy="9" r="6" />
+      <path d="m8.2 14.3-1.7 7L12 18.6l5.5 2.7-1.7-7" />
     </template>
     <template v-else-if="name === 'bug'">
       <path d="m8 2 1.88 1.88M14.12 3.88 16 2" />

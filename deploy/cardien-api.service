@@ -1,0 +1,71 @@
+# =============================================================================
+# Cardien / Rippling v2.0 · systemd 服务单元（单机部署）
+#
+# 部署位置：/etc/systemd/system/cardien-api.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now cardien-api
+#   sudo systemctl status cardien-api
+#   journalctl -u cardien-api -f
+#
+# 运行账号 cardien 需对代码目录有读权限、对 /var/www/cardien/web/dist 有写权限（构建产物）。
+#   sudo useradd --system --home /var/www/cardien --shell /usr/sbin/nologin cardien
+# =============================================================================
+
+[Unit]
+Description=Cardien / Rippling v2.0 API (Hono on Node.js)
+Documentation=https://github.com/QiReal2134/Cardien
+After=network-online.target postgresql.service
+Wants=network-online.target
+Requires=postgresql.service
+
+[Service]
+Type=simple
+User=cardien
+Group=cardien
+WorkingDirectory=/var/www/cardien
+
+# 环境变量从独立文件加载（权限建议 600，属主 cardien）
+EnvironmentFile=/etc/cardien/api.env
+Environment=NODE_ENV=production
+Environment=HOST=127.0.0.1
+Environment=PORT=8788
+
+ExecStart=/usr/bin/npm run start
+Restart=on-failure
+RestartSec=5s
+
+# 优雅关闭：与 server/prod-server.ts 的 SIGTERM 处理配合，等待在途请求与 IP 日志落库
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# ---- 安全加固 ---------------------------------------------------------------
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=false
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# 仅放开必需的写入路径（构建产物、运行期临时目录）
+ReadWritePaths=/var/www/cardien/web/dist
+ReadWritePaths=/var/www/cardien/.pglite-data
+
+# ---- 资源限制 ---------------------------------------------------------------
+LimitNOFILE=65535
+MemoryMax=1G
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cardien-api
+
+[Install]
+WantedBy=multi-user.target

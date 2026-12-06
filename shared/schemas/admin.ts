@@ -9,6 +9,9 @@ import {
   FORBIDDEN_WORD_ACTIONS,
   FORBIDDEN_WORD_CATEGORIES,
   LOGIN_WALL_MODES,
+  MAX_CREDIT_DESCRIPTION_LENGTH,
+  MAX_CREDIT_ENTRIES,
+  MAX_CREDIT_NAME_LENGTH,
   MODERATION_MODES,
   REPORT_REASON_CODES,
   SITE_THEMES,
@@ -24,6 +27,12 @@ const optionalIntParam = (min: number, max: number) =>
 export const posterSlideSchema = z.object({
   url: z.string().trim().min(1).max(500),
   link: z.string().trim().max(500).default(''),
+});
+
+export const creditEntrySchema = z.object({
+  name: z.string().trim().min(1).max(MAX_CREDIT_NAME_LENGTH),
+  description: z.string().trim().max(MAX_CREDIT_DESCRIPTION_LENGTH).default(''),
+  avatarUrl: z.string().trim().max(500).default(''),
 });
 
 export const recommendWeightsSchema = z.object({
@@ -66,6 +75,9 @@ export const siteConfigSchema = z.object({
   chatRoomName: z.string().trim().min(1).max(24),
   reportReasonLabels: z.record(z.enum(REPORT_REASON_CODES), z.string().trim().min(1).max(40)),
   feedbackCategoryLabels: z.record(z.enum(FEEDBACK_CATEGORIES), z.string().trim().min(1).max(40)),
+  creditsEnabled: z.boolean(),
+  creditsTitle: z.string().trim().min(1).max(24),
+  credits: z.array(creditEntrySchema).max(MAX_CREDIT_ENTRIES),
 });
 
 export const adminUpdateConfigSchema = z.object({
@@ -89,6 +101,9 @@ export const adminUpdateConfigSchema = z.object({
   chatRoomName: z.string().trim().min(1).max(24).optional(),
   reportReasonLabels: z.record(z.enum(REPORT_REASON_CODES), z.string().trim().min(1).max(40)).optional(),
   feedbackCategoryLabels: z.record(z.enum(FEEDBACK_CATEGORIES), z.string().trim().min(1).max(40)).optional(),
+  creditsEnabled: z.boolean().optional(),
+  creditsTitle: z.string().trim().min(1).max(24).optional(),
+  credits: z.array(creditEntrySchema).max(MAX_CREDIT_ENTRIES).optional(),
 });
 
 export const commentIdSchema = z

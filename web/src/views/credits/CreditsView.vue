@@ -1,0 +1,20 @@
+<script setup lang="ts">
+import { computed } from 'vue';
+import { useSiteStore } from '@web/stores/site';
+import CreditsSection from '@web/components/CreditsSection.vue';
+
+const site = useSiteStore();
+
+const enabled = computed(() => site.config.creditsEnabled === true);
+const title = computed(() => site.config.creditsTitle || '鸣谢');
+const entries = computed(() => site.config.credits || []);
+</script>
+
+<template>
+  <div class="max-w-[860px] mx-auto flex flex-col gap-4">
+    <CreditsSection v-if="enabled" :title="title" :entries="entries" />
+    <div v-else class="ds-card p-10 text-center text-[0.9375rem] text-[var(--ds-color-text-3)]">
+      暂无鸣谢
+    </div>
+  </div>
+</template>

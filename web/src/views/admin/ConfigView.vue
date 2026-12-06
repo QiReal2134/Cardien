@@ -4,7 +4,11 @@ import {
   DEFAULT_NIGHT_GUARD_WINDOW,
   DEFAULT_SITE_CONFIG,
   FEEDBACK_CATEGORIES,
+  MAX_CREDIT_DESCRIPTION_LENGTH,
+  MAX_CREDIT_ENTRIES,
+  MAX_CREDIT_NAME_LENGTH,
   REPORT_REASON_CODES,
+  type CreditEntry,
   type FeedbackCategory,
   type LoginWallMode,
   type ModerationMode,
@@ -12,7 +16,8 @@ import {
   type ReportReasonCode,
   type SiteConfig,
 } from '@shared/constants';
-import { api, ApiError } from '@web/api/client';
+import { api, ApiError, uploadFileToPresignedUrl } from '@web/api/client';
+import { compressImageForUpload } from '@web/utils/image-compress';
 import { useSiteStore } from '@web/stores/site';
 
 const MAX_POSTER_SLIDES = 10;
@@ -27,6 +32,7 @@ function cloneConfig(cfg: SiteConfig): SiteConfig {
     posterSlides: (cfg.posterSlides || []).map((s) => ({ ...s })),
     reportReasonLabels: { ...cfg.reportReasonLabels },
     feedbackCategoryLabels: { ...cfg.feedbackCategoryLabels },
+    credits: (cfg.credits || []).map((c) => ({ ...c })),
   };
 }
 
@@ -83,6 +89,13 @@ function hydrateFormConfig(cfg: Partial<SiteConfig>): SiteConfig {
       ...DEFAULT_SITE_CONFIG.feedbackCategoryLabels,
       ...(cfg.feedbackCategoryLabels || {}),
     },
+    credits: Array.isArray(cfg.credits)
+      ? cfg.credits.map((c) => ({
+          name: String(c?.name || ''),
+          description: String(c?.description || ''),
+          avatarUrl: String(c?.avatarUrl || ''),
+        }))
+      : [],
   });
 }
 
@@ -105,6 +118,89 @@ function addPosterSlide() {
 
 function removePosterSlide(idx: number) {
   form.value.posterSlides.splice(idx, 1);
+}
+
+/* ---------- 鸣谢名单 ---------- */
+
+let nextCreditUid = 1;
+const creditUidMap = new WeakMap<CreditEntry, number>();
+function getCreditKey(entry: CreditEntry): number {
+  const raw = toRaw(entry);
+  let uid = creditUidMap.get(raw);
+  if (uid === undefined) {
+    uid = nextCreditUid++;
+    creditUidMap.set(raw, uid);
+  }
+  return uid;
+}
+
+function addCredit() {
+  if (form.value.credits.length >= MAX_CREDIT_ENTRIES) return;
+  form.value.credits.push({ name: '', description: '', avatarUrl: '' });
+}
+
+function removeCredit(idx: number) {
+  form.value.credits.splice(idx, 1);
+}
+
+const creditUploading = ref<Set<number>>(new Set());
+
+async function uploadCreditAvatar(idx: number, file: File) {
+  if (creditUploading.value.has(idx)) return;
+  creditUploading.value.add(idx);
+  try {
+    const compressed = await compressImageForUpload(file, {
+      targetMaxBytes: 120 * 1024,
+      maxDimension: 640,
+    });
+    const presign = await api.presignUpload({
+      sha256: compressed.sha256,
+      sizeBytes: compressed.sizeBytes,
+      mimeType: compressed.mimeType,
+      visibility: 'public',
+      filename: `${compressed.sha256.slice(0, 12)}.${compressed.extension}`,
+    });
+    if (!presign.deduplicated) {
+      if (!presign.uploadUrl) throw new Error('服务端未返回上传地址');
+      await uploadFileToPresignedUrl(
+        presign.uploadUrl,
+        compressed.blob,
+        compressed.mimeType,
+        undefined,
+        presign.requiredHeaders
+      );
+      const done = await api.completeUpload({ mediaId: presign.mediaId });
+      if (done.status === 'blocked') {
+        site.notify(done.message || '图片未通过安全审核', 'error');
+        return;
+      }
+      if (done.url) {
+        form.value.credits[idx].avatarUrl = done.url;
+        site.notify('头像已上传', 'success');
+        return;
+      }
+      site.notify('图片已提交审核，通过后请重新上传', 'warning');
+      return;
+    }
+    if (presign.url) {
+      form.value.credits[idx].avatarUrl = presign.url;
+      site.notify('头像已上传', 'success');
+    } else {
+      site.notify('图片已存在但尚未公开，请稍后重试', 'warning');
+    }
+  } catch (err) {
+    site.notify(err instanceof Error ? err.message : '头像上传失败', 'error');
+  } finally {
+    creditUploading.value.delete(idx);
+  }
+}
+
+function onCreditAvatarChange(idx: number, e: Event) {
+  const input = e.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  void uploadCreditAvatar(idx, file);
 }
 
 const loadError = ref('');
@@ -150,6 +246,22 @@ async function saveConfig() {
     }
   }
 
+  const cleanedCredits: CreditEntry[] = form.value.credits
+    .map((c) => ({
+      name: c.name.trim().slice(0, MAX_CREDIT_NAME_LENGTH),
+      description: c.description.trim().slice(0, MAX_CREDIT_DESCRIPTION_LENGTH),
+      avatarUrl: c.avatarUrl.trim(),
+    }))
+    .filter((c) => c.name.length > 0)
+    .slice(0, MAX_CREDIT_ENTRIES);
+
+  for (const credit of cleanedCredits) {
+    if (credit.avatarUrl && !isSafePosterUrl(credit.avatarUrl)) {
+      site.notify('鸣谢头像地址须为 https:// 或站内相对路径', 'warning');
+      return;
+    }
+  }
+
   saving.value = true;
   try {
     const res = await api.adminUpdateConfig({
@@ -167,13 +279,17 @@ async function saveConfig() {
       chatRoomName: form.value.chatRoomName,
       reportReasonLabels: { ...form.value.reportReasonLabels },
       feedbackCategoryLabels: { ...form.value.feedbackCategoryLabels },
+      creditsEnabled: form.value.creditsEnabled,
+      creditsTitle: form.value.creditsTitle.trim() || '鸣谢',
+      credits: cleanedCredits,
     });
     if (res.config) {
       form.value = hydrateFormConfig(res.config);
       site.applyConfig(res.config);
     } else {
       form.value.posterSlides = cleanedSlides;
-      site.applyConfig({ ...form.value, posterSlides: cleanedSlides });
+      form.value.credits = cleanedCredits;
+      site.applyConfig({ ...form.value, posterSlides: cleanedSlides, credits: cleanedCredits });
     }
     site.notify('已保存', 'success');
   } catch (err) {
@@ -270,6 +386,90 @@ onMounted(loadConfig);
             @click="addPosterSlide"
           >
             添加海报
+          </t-button>
+        </div>
+      </div>
+    </t-card>
+
+    <t-card title="鸣谢" :bordered="true" :loading="loading">
+      <template #actions>
+        <div class="flex items-center gap-3">
+          <t-tag size="small" variant="light" class="tabular-nums">
+            {{ form.credits.length }}/{{ MAX_CREDIT_ENTRIES }}
+          </t-tag>
+          <t-switch v-model="form.creditsEnabled" />
+        </div>
+      </template>
+
+      <div class="flex flex-col gap-3">
+        <div class="max-w-[320px]">
+          <div class="text-[0.8125rem] font-semibold mb-1.5">标题</div>
+          <t-input v-model="form.creditsTitle" :maxlength="24" placeholder="鸣谢" />
+        </div>
+
+        <TransitionGroup name="ds-list" tag="div" class="flex flex-col gap-3 relative">
+          <div
+            v-for="(credit, idx) in form.credits"
+            :key="getCreditKey(credit)"
+            class="p-3 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] flex flex-col sm:flex-row gap-3"
+          >
+            <div class="flex-1 min-w-0 flex flex-col gap-2">
+              <t-input
+                v-model="credit.name"
+                :maxlength="MAX_CREDIT_NAME_LENGTH"
+                placeholder="姓名"
+              />
+              <t-textarea
+                v-model="credit.description"
+                :maxlength="MAX_CREDIT_DESCRIPTION_LENGTH"
+                :autosize="{ minRows: 2, maxRows: 6 }"
+                placeholder="说明"
+              />
+              <div class="flex items-center gap-2">
+                <t-input
+                  v-model="credit.avatarUrl"
+                  :maxlength="500"
+                  placeholder="头像地址"
+                  class="flex-1"
+                />
+                <label class="ds-btn ds-btn--sm cursor-pointer shrink-0">
+                  {{ creditUploading.has(idx) ? '上传中…' : '上传' }}
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,image/gif"
+                    class="hidden"
+                    :disabled="creditUploading.has(idx)"
+                    @change="onCreditAvatarChange(idx, $event)"
+                  />
+                </label>
+              </div>
+            </div>
+
+            <div class="flex sm:flex-col items-center justify-between sm:justify-start gap-2 shrink-0">
+              <div class="w-20 h-20 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] overflow-hidden flex items-center justify-center" style="background: var(--ds-color-surface-soft)">
+                <img
+                  v-if="credit.avatarUrl"
+                  :src="credit.avatarUrl"
+                  alt=""
+                  class="w-full h-full object-cover block"
+                />
+                <span v-else class="text-[0.6875rem] text-[var(--ds-color-text-3)]">无头像</span>
+              </div>
+              <t-button size="small" variant="text" theme="danger" @click="removeCredit(idx)">
+                删除
+              </t-button>
+            </div>
+          </div>
+        </TransitionGroup>
+
+        <div>
+          <t-button
+            size="small"
+            variant="outline"
+            :disabled="form.credits.length >= MAX_CREDIT_ENTRIES"
+            @click="addCredit"
+          >
+            添加鸣谢
           </t-button>
         </div>
       </div>

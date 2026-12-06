@@ -565,7 +565,7 @@ export async function apiRequest<T>(path: string, opts: RequestOptions = {}): Pr
 }
 
 /**
- * Direct PUT upload to R2 presigned URL (bypasses EdgeOne Functions completely).
+ * Direct PUT upload to R2 presigned URL (完全绕过应用服务器，不经过 Node 进程).
  */
 export function uploadFileToPresignedUrl(
   uploadUrl: string,

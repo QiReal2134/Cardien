@@ -1,8 +1,8 @@
 # 三初校园墙（Rippling）v2.0 架构说明
 
 > **文档状态**：实现现状说明（以当前代码为准，非设计蓝图）
-> **部署栈**：EdgeOne Pages（Node Functions）+ Vite 6 / Vue 3 + Hono / Zod / Drizzle ORM + Supabase（PostgreSQL + Realtime）+ EdgeOne KV + Cloudflare R2
-> **代码入口**：`server/app.ts`（Hono 应用工厂）、`node-functions/api/[[default]].ts`（EdgeOne 适配层）、`web/src/api/client.ts`（前端请求客户端）
+> **部署栈**：单机部署 — Nginx（TLS / 静态资源 / `/api` 反代）+ Node.js 22 常驻进程（Hono）+ 自建 PostgreSQL + Cloudflare R2；前端 Vite 6 / Vue 3，ORM 为 Drizzle
+> **代码入口**：`server/prod-server.ts`（生产常驻入口）、`server/app.ts`（Hono 应用工厂）、`web/src/api/client.ts`（前端请求客户端）
 
 ---
 
@@ -12,16 +12,14 @@
 flowchart TB
     User["同学 / 管理员（微信 / QQ WebView / 手机 / PC）"]
 
-    subgraph EdgeOne["EdgeOne 边缘层"]
-        WAF["WAF + 防盗刷 + 速率限制"]
-        Static["Pages 静态资源（web/dist，Vite 分包）"]
-        NodeFn["Node Functions：Hono API（/api/*）"]
-        KV["EdgeOne Pages KV（配置 / 词库 / 限流计数）"]
+    subgraph Server["单台服务器"]
+        Nginx["Nginx：TLS 终止 / 静态资源 / 安全响应头 / /api 反代"]
+        Node["Node.js 22 常驻进程：Hono API（127.0.0.1:8788，systemd 守护）"]
+        MemKV["进程内内存 KV（配置 / 词库 / 限流计数，单实例）"]
+        PG["自建 PostgreSQL（26 张业务表）"]
     end
 
-    subgraph Data["持久化与实时服务"]
-        PG["Supabase PostgreSQL（26 张业务表）"]
-        RT["Supabase Realtime（聊天室广播）"]
+    subgraph External["外部服务"]
         R2["Cloudflare R2 私有桶（quarantine/ + approved/）"]
     end
 
@@ -32,23 +30,23 @@ flowchart TB
         Hook["管理员 Webhook（企微 / 飞书 / 钉钉）"]
     end
 
-    User -->|"同源 HTTPS"| WAF
-    WAF --> Static
-    WAF -->|"/api/*"| NodeFn
+    User -->|"同源 HTTPS"| Nginx
+    Nginx -->|"静态文件"| Nginx
+    Nginx -->|"/api/*（注入 EO-Connecting-IP）"| Node
     User -->|"预签名直传"| R2
-    User <-->|"Realtime 订阅"| RT
 
-    NodeFn <--> KV
-    NodeFn <-->|"Drizzle ORM"| PG
-    NodeFn -->|"签发上传/查看 URL、隔离区转正"| R2
-    NodeFn --> AC
-    NodeFn --> TMS
-    NodeFn --> LLM
-    NodeFn --> Hook
-    NodeFn -->|"realtimeBroadcast"| RT
+    Node <--> MemKV
+    Node <-->|"Drizzle ORM"| PG
+    Node -->|"签发上传/查看 URL、隔离区转正"| R2
+    Node --> AC
+    Node --> TMS
+    Node --> LLM
+    Node --> Hook
 ```
 
-- 页面与 `/api/*` 共用同一主域名，属 **100% 同源**：无需 CORS，`HttpOnly; Secure; SameSite=Lax` 会话 Cookie 在 iOS Safari 与微信/QQ 内置浏览器中稳定。
+- 页面与 `/api/*` 共用同一主域名（同一 Nginx `server` 块），属 **100% 同源**：无需 CORS，`HttpOnly; Secure; SameSite=Lax` 会话 Cookie 在 iOS Safari 与微信/QQ 内置浏览器中稳定。
+- Node 进程**只监听回环地址**，不直接暴露公网；TLS、静态资源与安全响应头全部由 Nginx 承担（配置见 `deploy/nginx.conf`）。
+- 客户端真实 IP 由 Nginx 以 `proxy_set_header EO-Connecting-IP $remote_addr` **强制覆写**传入；应用侧生产环境只信任该头，忽略其他可伪造的转发头。
 - 前端**不使用 Hono RPC**：`web/src/api/client.ts` 是手写 `fetch` 封装（统一信封解析、401 会话过期处理、CSRF 同源头），`server/app.ts` 仍导出 `AppType` 供类型参考，但未被 `hono/client` 消费。
 
 ---
@@ -57,7 +55,6 @@ flowchart TB
 
 ```text
 .
-├── edgeone.json                     # 构建命令、SPA 重写、安全响应头与缓存规则
 ├── drizzle.config.ts                # Drizzle Kit（PostgreSQL）配置
 ├── tsconfig.json                    # 严格模式 + @shared / @server / @web 别名 + typeRoots
 ├── vitest.config.ts                 # node 环境 + 别名
@@ -72,7 +69,8 @@ flowchart TB
 ├── server/
 │   ├── app.ts                       # 7 层中间件 + 12 组路由挂载 + notFound / onError
 │   ├── env.ts                       # 环境变量 Zod 校验、resolveTrustedOrigins、启动校验
-│   ├── local-dev.ts                 # 本地 Node 开发服务器
+│   ├── local-dev.ts                 # 本地 Node 开发服务器（可回退 PGlite）
+│   ├── prod-server.ts               # 生产常驻入口（强制 DATABASE_URL、严格启动校验、优雅关闭）
 │   ├── db/
 │   │   ├── client.ts                # postgres.js / PGlite 双驱动 Drizzle 客户端、迁移 SQL 读取与幂等应用
 │   │   ├── schema.ts                # 26 张表定义（含 CHECK 约束与索引声明）
@@ -84,12 +82,15 @@ flowchart TB
 │   └── services/
 │       ├── password.ts              # scrypt 新哈希 + pbkdf2 旧哈希兼容与升级
 │       ├── storage-r2.ts            # R2 预签名直传、隔离区转正、私密图读取
-│       ├── cache-kv.ts              # KV 封装（内存降级、原子计数）
+│       ├── cache-kv.ts              # KV 封装（外部绑定可选，单机默认进程内内存 LRU）
 │       ├── sms.ts                   # 短信 Webhook 发送
 │       ├── notify.ts                # 管理员 Webhook 告警
 │       └── moderation/              # ac-filter / tencent-cms / llm-judge / pipeline
 │
-├── node-functions/api/[[default]].ts # EdgeOne Node Functions 桥接入口
+├── deploy/                           # 单机部署产物
+│   ├── nginx.conf                   # TLS、静态资源、安全响应头、/api 反代与 EO-Connecting-IP 覆写
+│   ├── cardien-api.service          # systemd 服务单元（含安全加固与资源限制）
+│   └── update.sh                    # 一键更新：拉取代码 → 装依赖 → 编译前端 → 幂等迁移 → 重启
 ├── drizzle/                          # 版本化幂等迁移 SQL + meta/_journal.json
 ├── scripts/migrate-from-v1.ts        # v1.x 数据迁移脚本
 ├── web/                              # Vite 6 + Vue 3 前端
@@ -112,8 +113,8 @@ flowchart TB
 - **请求层**：`web/src/api/client.ts` 统一处理 `{ success, data }` / `{ success: false, error }` 信封、401 会话过期回调、静默鉴权（`silentAuth`）与查询参数序列化。
 - **权限门禁**：前端 `canAdmin()` 与后端 `canAdminCap()` 共用 `shared/permissions.ts` 的 `ADMIN_CAPS`；站长专属能力（`manageBlocks` / `manageConfig`）在**未显式传入 `role === 'super_admin'` 时一律拒绝**（fail-closed）。
 - **Markdown 渲染**：`marked` → `DOMPurify` 白名单（`web/src/utils/markdown.ts`）；钩子会剥离所有非 `<code>` 元素的 `class`（`<code>` 仅保留 `language-*`），并清洗 `href`/`src` 协议，阻断 CSS 类注入与钓鱼浮层。
-- **图片**：`utils/image-compress.ts` 在浏览器端压 WebP 并剥离 EXIF；上传走 R2 预签名直传，不经过 EdgeOne 函数。
-- **聊天室**：优先 Supabase Realtime 订阅，失败或被拦截时降级为增量轮询（`GET /api/chat/messages?after=…`）。
+- **图片**：`utils/image-compress.ts` 在浏览器端压 WebP 并剥离 EXIF；上传走 R2 预签名直传，不经过应用服务器。
+- **聊天室**：增量轮询（`GET /api/chat/messages?after=…`）为默认通道；Supabase Realtime 广播仅在配置了 `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` 时启用，单机自建 PostgreSQL 场景下通常不配置。
 
 ---
 
@@ -183,11 +184,11 @@ flowchart TB
 | 会话 | Cookie `rippling_session`（`HttpOnly` + `Secure` + `SameSite=Lax`），服务端仅存 `SHA-256(token)`；单用户最多保留 `MAX_SESSIONS_PER_USER = 5` 个会话；改密/封禁立即清空该用户全部会话。 |
 | 权限 | 38 位 BigInt 掩码；`canAdminCap(perm, cap, role)` 对 `OWNER_ONLY_CAPS`（`manageBlocks`、`manageConfig`）**无条件要求 `role === 'super_admin'`**。 |
 | 登录锁定 | `auth_lockout` 以 `account_hash:ip_hash` 为键，记录 `failures` / `lock_until` / `reset_at`。 |
-| 限流 | IP 级 KV 滑动窗口 + 路由级 `checkRouteRateLimit`（投票、搜索、私信、置顶、短信等）。 |
+| 限流 | IP 级 KV 滑动窗口 + 路由级 `checkRouteRateLimit`（投票、搜索、私信、置顶、短信等）。单机部署无外部 KV 绑定时使用进程内内存 LRU，计数在进程重启后重置。 |
 | IP 访问日志 | 请求路径只做**内存聚合**，达到阈值或时间间隔后通过 `waitUntil` 批量 `INSERT … ON CONFLICT` 写入 `ip_access_logs`（不是每请求同步写 PG，也不是 KV 聚合）。 |
 | CSRF | 写请求要求正向同源信号（`Sec-Fetch-Site: same-origin` 或合法 `Origin`/`Referer`）与 JSON Content-Type；可信来源来自 `SITE_ORIGIN` + `TRUSTED_ORIGINS`（生产仅接受 `https://`）。 |
 | 上传 | R2 预签名直传 `quarantine/` → `complete` 校验 Magic Bytes（禁 SVG）与 SHA-256 去重 → 机审 → 转正 `approved/` 或转 `review`/`blocked`；私密图通过 `GET /api/upload/private/:id` 鉴权读取。 |
-| 安全响应头 | `edgeone.json` 下发 HSTS、`X-Content-Type-Options`、`X-Frame-Options: DENY`、`Referrer-Policy`、`Permissions-Policy` 与 CSP（`script-src 'self'`、`object-src 'none'`、`frame-ancestors 'none'`），作用域为 `/((?!api/).*)`。 |
+| 安全响应头 | 由 Nginx（`deploy/nginx.conf`）下发 HSTS、`X-Content-Type-Options`、`X-Frame-Options: DENY`、`Referrer-Policy`、`Permissions-Policy` 与 CSP（`script-src 'self'`、`object-src 'none'`、`frame-ancestors 'none'`）；`/assets/*` 走 `immutable` 长缓存，`index.html` 走 `must-revalidate`。 |
 
 ---
 
@@ -232,10 +233,10 @@ SMS_CODE_TTL_SEC=300
 SMS_RESEND_COOLDOWN_SEC=60
 SMS_DEV_ECHO=                  # 已声明但当前未被读取；开发态验证码回显由 NODE_ENV !== 'production' 决定
 
-# 数据库与实时通道
-DATABASE_URL=postgresql://…?pgbouncer=true
+# 数据库（本机自建 PostgreSQL）
+DATABASE_URL=postgresql://rippling:<密码>@127.0.0.1:5432/rippling
 DB_POOL_MAX=10
-SUPABASE_URL=
+SUPABASE_URL=                  # 可选：仅用于聊天室 Realtime 广播，单机自建场景通常留空
 SUPABASE_SERVICE_ROLE_KEY=
 
 # 对象存储（R2）
@@ -278,3 +279,44 @@ SEED_USER_PASSWORD=
 - `npm test`（Vitest，node 环境）：`test/` 下包含权限/等级、密码与存储、审核管线、中间件、前端 store，以及基于 PGlite 的全栈集成与安全回归套件（`api-security`、`owner-only-caps`、`review-fixes`、`security-regression` 等）。
 - 集成测试通过 `createApp({ db, kv, storage, env, … })` 依赖注入，使用内存 KV / 存储与 PGlite 数据库，不触达任何外部服务。
 - `npm run typecheck` 仅执行 `tsc --noEmit`（不覆盖 `.vue` 文件）。
+
+---
+
+## 10. 单机部署
+
+### 10.1 请求链路
+
+```text
+客户端 ──HTTPS──> Nginx（443）
+                    ├─ /assets/*、根级静态文件 ──> web/dist（直接返回，不进 Node）
+                    ├─ /api/*  ──反代──> Node 127.0.0.1:8788（Hono）
+                    └─ 其余路径 ──> index.html（SPA 回退）
+```
+
+Node 进程只监听 `127.0.0.1`，公网无法直连；`systemd` 负责守护与开机自启。
+
+### 10.2 部署产物
+
+| 文件 | 作用 |
+| :--- | :--- |
+| `deploy/nginx.conf` | TLS 1.2/1.3、HTTP→HTTPS 跳转、安全响应头与 CSP、`/assets` immutable 缓存、`index.html` 协商缓存、`/api` 反代与 `EO-Connecting-IP` 覆写 |
+| `deploy/cardien-api.service` | systemd 单元：`NoNewPrivileges`、`ProtectSystem=strict`、系统调用白名单、1G 内存上限、优雅关闭（`SIGTERM` 30s） |
+| `deploy/update.sh` | 一键更新：拉取代码 → `npm ci` → `npm run build` → `npm run db:migrate` → 重启服务 |
+
+### 10.3 关键安全约束
+
+1. **`EO-Connecting-IP` 必须由 Nginx 覆写**。应用在生产环境只信任该头获取客户端 IP；若反代未覆写，客户端可伪造 IP 绕过限流，或使全部流量落入 `unknown` 桶。
+2. **`.env` / `/etc/cardien/api.env` 权限设为 `600`，属主 `cardien`**，且不在版本控制内。
+3. **生产必须配置 `SITE_ORIGIN`（`https://`）**，否则启动 Fail-Fast（CSRF 同源判定依赖它）。
+4. **未初始化前必须配置 `SETUP_TOKEN`**（建议 `openssl rand -hex 24`），初始化完成后可移除。
+5. **PostgreSQL 只监听回环**（`listen_addresses = 'localhost'`），不暴露公网。
+6. **R2 为生产必需**：`R2_ENDPOINT` / `R2_BUCKET` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` 四项必须齐全，否则启动即报错。图片预签名直传依赖 S3 协议，这是当前唯一保留的外部服务。
+
+### 10.4 更新与数据安全
+
+- `deploy/update.sh` 只做「拉代码 → 装依赖 → 编译 → 幂等迁移 → 重启」，**不触碰任何业务数据**：
+  - `drizzle/*.sql` 全部幂等（`IF NOT EXISTS` / `ON CONFLICT` / `DO $$ … EXCEPTION`），只新增结构与索引，不删除或截断既有表；
+  - 站点自定义内容（板块、聊天室名、举报理由、反馈分类、违禁词、轮播图）存于 `site_config`，更新过程不覆盖；
+  - 图片对象在 R2，更新过程不触碰；
+  - 环境变量文件不在仓库内，不会被 `git reset --hard` 覆盖。
+- 更新失败时服务由 systemd 按 `Restart=on-failure` 拉起；如需回滚，`git reset --hard <上一 SHA>` 后重新执行脚本即可（已应用的迁移均为新增结构，回滚代码不需要回滚数据库）。

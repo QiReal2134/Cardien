@@ -2,7 +2,7 @@
  * Key-Value Cache & Counter Store (Rippling v2.0)
  *
  * Provides a unified `KvStore` interface supporting:
- * - EdgeOne Pages KV bindings injected from Node Functions runtime context
+ * - 外部 KV 命名空间绑定（由宿主运行时注入，可选）
  * - A bounded in-memory LRU fallback (`MemoryKvStore`) for local dev & tests (prevents OOM)
  */
 
@@ -26,9 +26,9 @@ export interface KvStore {
 }
 
 /**
- * Minimal runtime contract for an EdgeOne Pages KV (or Workers-compatible KV) namespace binding.
+ * 外部 KV 命名空间绑定的最小运行时契约（Workers 兼容 KV）。
  */
-export interface EdgeOneKvBinding {
+export interface ExternalKvBinding {
   get(key: string): Promise<string | null | undefined>;
   put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
   delete(key: string): Promise<void>;
@@ -201,7 +201,7 @@ export class MemoryKvStore implements KvStore {
 }
 
 /**
- * Adapter wrapping an EdgeOne Pages KV namespace binding behind `KvStore`.
+ * Adapter wrapping an external KV namespace binding behind `KvStore`.
  * Includes a bounded L1 micro-cache for read-heavy cache keys (excluding rate-limit/lockout/sms keys)
  * to minimize KV network round-trips under high concurrency.
  */
@@ -214,8 +214,8 @@ function isL1CacheableKey(key: string): boolean {
   return true;
 }
 
-export class EdgeOneKvStore implements KvStore {
-  private readonly binding: EdgeOneKvBinding;
+export class ExternalKvStore implements KvStore {
+  private readonly binding: ExternalKvBinding;
   private readonly now: () => number;
   private readonly pendingIncr = new Map<string, Promise<unknown>>();
   private readonly l1 = new Map<string, { value: string | null; expiresAt: number }>();
@@ -223,7 +223,7 @@ export class EdgeOneKvStore implements KvStore {
   private readonly l1MaxEntries: number;
 
   constructor(
-    binding: EdgeOneKvBinding,
+    binding: ExternalKvBinding,
     now: () => number = Date.now,
     opts: { l1TtlMs?: number; l1MaxEntries?: number } = {}
   ) {
@@ -372,7 +372,7 @@ function isKvStore(candidate: unknown): candidate is KvStore {
   );
 }
 
-function isEdgeOneKvBinding(candidate: unknown): candidate is EdgeOneKvBinding {
+function isExternalKvBinding(candidate: unknown): candidate is ExternalKvBinding {
   if (!candidate || typeof candidate !== 'object') return false;
   const obj = candidate as Record<string, unknown>;
   return (
@@ -385,24 +385,24 @@ function isEdgeOneKvBinding(candidate: unknown): candidate is EdgeOneKvBinding {
 let warnedProdMemoryKv = false;
 
 /**
- * Creates a `KvStore` from an EdgeOne KV binding (if provided) or falls back to
+ * Creates a `KvStore` from an 外部 KV 命名空间绑定 (if provided) or falls back to
  * a bounded in-memory LRU store for local development and tests.
  */
 export function createKvStore(
-  binding?: EdgeOneKvBinding | KvStore | null,
+  binding?: ExternalKvBinding | KvStore | null,
   memoryOptions?: MemoryKvOptions,
   db?: DbClient,
 ): KvStore {
   let store: KvStore;
   if (isKvStore(binding)) {
     store = binding;
-  } else if (isEdgeOneKvBinding(binding)) {
-    store = new EdgeOneKvStore(binding, memoryOptions?.now);
+  } else if (isExternalKvBinding(binding)) {
+    store = new ExternalKvStore(binding, memoryOptions?.now);
   } else {
     if (!warnedProdMemoryKv && typeof process !== 'undefined' && process.env?.NODE_ENV === 'production') {
       warnedProdMemoryKv = true;
       console.warn(
-        '[cache-kv] No EdgeOne KV binding provided in production; falling back to per-instance MemoryKvStore.',
+        '[cache-kv] No 外部 KV 命名空间绑定 provided in production; falling back to per-instance MemoryKvStore.',
       );
     }
     store = new MemoryKvStore(memoryOptions);

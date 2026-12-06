@@ -19,7 +19,7 @@ import {
 } from './middleware';
 import {
   createKvStore,
-  type EdgeOneKvBinding,
+  type ExternalKvBinding,
   type KvStore,
 } from './services/cache-kv';
 import {
@@ -49,7 +49,7 @@ import {
 
 export interface CreateAppOptions {
   db: DbClient;
-  kv?: KvStore | EdgeOneKvBinding | null;
+  kv?: KvStore | ExternalKvBinding | null;
   storage?: StorageService | null;
   smsSender?: SmsSender;
   env?: AppEnv | RawEnvInput;
