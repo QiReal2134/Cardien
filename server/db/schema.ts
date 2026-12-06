@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Rippling v2.0 · PostgreSQL Schema (Drizzle ORM)
+   Cardien v2.0 · PostgreSQL Schema (Drizzle ORM)
    All 26 tables: campus domain, media governance, and authentication helpers.
    Native PostgreSQL types: BIGINT (38-bit permissions), TIMESTAMPTZ, BOOLEAN, JSONB.
    ========================================================================== */

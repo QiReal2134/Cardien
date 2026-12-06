@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Rippling v2.0 · Database Layer Public Barrel Export
+   Cardien v2.0 · Database Layer Public Barrel Export
    ========================================================================== */
 
 export * from './schema.js';

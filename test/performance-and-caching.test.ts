@@ -42,7 +42,7 @@ async function addUser(id: string, permissions: bigint, role: 'user' | 'super_ad
     expiresAt: new Date(Date.now() + 3600_000),
     createdAt: new Date(),
   });
-  return `rippling_session=${token}`;
+  return `cardien_session=${token}`;
 }
 
 async function req(

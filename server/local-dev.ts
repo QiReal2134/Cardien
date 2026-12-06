@@ -77,7 +77,7 @@ async function startLocalServer(): Promise<void> {
     },
     (info) => {
       console.info(
-        `[dev:api] Rippling v2.0 Hono API listening on http://${info.address}:${info.port}/api/health (${env.NODE_ENV}, driver=${dbHandle.driver})`
+        `[dev:api] Cardien v2.0 Hono API listening on http://${info.address}:${info.port}/api/health (${env.NODE_ENV}, driver=${dbHandle.driver})`
       );
     }
   );

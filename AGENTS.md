@@ -1,5 +1,5 @@
 ---
-description: Workspace guidelines for Cardien (Rippling v2.0)
+description: Workspace guidelines for Cardien v2.0
 ---
 
 # UI Copy Guidelines

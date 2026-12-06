@@ -20,7 +20,7 @@ async function startProdServer(): Promise<void> {
   if (!env.DATABASE_URL) {
     console.error(
       '[prod] 未配置 DATABASE_URL。单机部署需要指向本机 PostgreSQL，例如：\n' +
-        '  postgresql://rippling:<密码>@127.0.0.1:5432/rippling'
+        '  postgresql://cardien:<密码>@127.0.0.1:5432/cardien'
     );
     process.exit(1);
   }
@@ -68,7 +68,7 @@ async function startProdServer(): Promise<void> {
     },
     (info) => {
       console.info(
-        `[prod] Rippling v2.0 API listening on http://${info.address}:${info.port} (${env.NODE_ENV}, pool=${env.DB_POOL_MAX})`
+        `[prod] Cardien v2.0 API listening on http://${info.address}:${info.port} (${env.NODE_ENV}, pool=${env.DB_POOL_MAX})`
       );
     }
   );

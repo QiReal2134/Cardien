@@ -202,7 +202,7 @@ describe('site_config, blocks, and v1 SQLite -> v2 PostgreSQL migration', () => 
   });
 
   it('migrateSqliteToPg imports v1 SQLite into PGlite preserving legacy pbkdf2$ hashes', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'rippling-v1-mig-'));
+    const tmp = mkdtempSync(join(tmpdir(), 'cardien-v1-mig-'));
     const sqlitePath = join(tmp, 'v1.sqlite');
     const target = await createPgliteDb({ applySchema: true });
     try {
@@ -246,7 +246,7 @@ describe('site_config, blocks, and v1 SQLite -> v2 PostgreSQL migration', () => 
   });
 
   it('imports legacy media URLs as real media IDs and is idempotent', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'rippling-v1-media-'));
+    const tmp = mkdtempSync(join(tmpdir(), 'cardien-v1-media-'));
     const sqlitePath = join(tmp, 'v1.sqlite');
     const target = await createPgliteDb({ applySchema: true });
     try {

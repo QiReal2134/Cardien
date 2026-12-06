@@ -1,5 +1,5 @@
 # =============================================================================
-# Cardien / Rippling v2.0 · systemd 服务单元（单机部署）
+# Cardien v2.0 · systemd 服务单元（单机部署）
 #
 # 部署位置：/etc/systemd/system/cardien-api.service
 #   sudo systemctl daemon-reload
@@ -12,7 +12,7 @@
 # =============================================================================
 
 [Unit]
-Description=Cardien / Rippling v2.0 API (Hono on Node.js)
+Description=Cardien v2.0 API (Hono on Node.js)
 Documentation=https://github.com/QiReal2134/Cardien
 After=network-online.target postgresql.service
 Wants=network-online.target

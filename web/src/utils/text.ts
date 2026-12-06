@@ -5,7 +5,7 @@
    ========================================================================== */
 
 const UNSAFE_URL_CHARS = /[\\\x00-\x20\x7F<>"'`]/;
-const SENTINEL_ORIGIN = 'https://rippling.invalid';
+const SENTINEL_ORIGIN = 'https://cardien.invalid';
 
 function isSafeRelativePath(url: string, blockApi: boolean): boolean {
   if (!url.startsWith('/') || url.startsWith('//')) return false;

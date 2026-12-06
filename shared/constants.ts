@@ -75,7 +75,7 @@ export function isValidPostId(raw: unknown): boolean {
 
 /* ---------- 认证与会话常量 ---------- */
 
-export const SESSION_COOKIE_NAME = 'rippling_session';
+export const SESSION_COOKIE_NAME = 'cardien_session';
 export const MIN_PASSWORD_LENGTH = 8;
 export const MAX_PASSWORD_LENGTH = 128;
 export const MAX_SESSIONS_PER_USER = 5;

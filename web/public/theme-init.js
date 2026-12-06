@@ -1,6 +1,6 @@
 (function () {
   try {
-    var raw = localStorage.getItem('rippling.theme.v2') || localStorage.getItem('rippling.theme.v1');
+    var raw = localStorage.getItem('cardien.theme.v2') || localStorage.getItem('cardien.theme.v1');
     var resolved = raw === 'dark' ? 'dark' : 'light';
     var root = document.documentElement;
     root.classList.toggle('dark', resolved === 'dark');
@@ -13,7 +13,7 @@
       (CSS.supports('backdrop-filter', 'blur(1px)') ||
         CSS.supports('-webkit-backdrop-filter', 'blur(1px)'));
 
-    var perfPref = localStorage.getItem('rippling.perf.v2') || 'auto';
+    var perfPref = localStorage.getItem('cardien.perf.v2') || 'auto';
     var tier = 'high';
     if (perfPref === 'high' || perfPref === 'low') {
       tier = perfPref;
@@ -34,7 +34,7 @@
       (window.matchMedia('(prefers-reduced-transparency: reduce)').matches ||
         window.matchMedia('(prefers-contrast: more)').matches);
     var reduceMotion =
-      localStorage.getItem('rippling.motion.v2') === 'reduce' ||
+      localStorage.getItem('cardien.motion.v2') === 'reduce' ||
       (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ||
       tier === 'low';
 

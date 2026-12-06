@@ -1,4 +1,4 @@
-# Rippling v2.0（三初校园墙）
+# Cardien v2.0（三初校园墙）
 
 > 单机部署的校园墙：**Nginx（TLS / 静态资源 / 反代）+ Node.js 22 常驻进程（Hono / Zod / Drizzle ORM）+ 自建 PostgreSQL + Cloudflare R2**，前端为 Vite 6 / Vue 3。架构说明见 [docs/architecture-v2.md](docs/architecture-v2.md)。
 
@@ -103,7 +103,7 @@ sudo nano /etc/cardien/api.env
 | 变量 | 说明 |
 | :--- | :--- |
 | `NODE_ENV=production` | 启用生产校验 |
-| `DATABASE_URL` | 本机 PostgreSQL 连接串，如 `postgresql://rippling:<密码>@127.0.0.1:5432/rippling` |
+| `DATABASE_URL` | 本机 PostgreSQL 连接串，如 `postgresql://cardien:<密码>@127.0.0.1:5432/cardien` |
 | `SITE_ORIGIN` | 完整 `https://` 站点地址（CSRF 同源判定必需，缺失则启动失败） |
 | `SETUP_TOKEN` | 首次初始化令牌，建议 `openssl rand -hex 24`；初始化完成后可移除 |
 | `R2_ENDPOINT` / `R2_BUCKET` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` | 图片对象存储，四项必须齐全（生产缺失会启动失败） |

@@ -1,4 +1,4 @@
-# 三初校园墙（Rippling）v2.0 架构说明
+# 三初校园墙（Cardien）v2.0 架构说明
 
 > **文档状态**：实现现状说明（以当前代码为准，非设计蓝图）
 > **部署栈**：单机部署 — Nginx（TLS / 静态资源 / `/api` 反代）+ Node.js 22 常驻进程（Hono）+ 自建 PostgreSQL + Cloudflare R2；前端 Vite 6 / Vue 3，ORM 为 Drizzle
@@ -181,7 +181,7 @@ flowchart TB
 | 领域 | 实际实现 |
 | :--- | :--- |
 | 密码哈希 | 新哈希 `crypto.scrypt`（`N=16384, r=8, p=1, keylen=32`，16B 随机盐，格式 `scrypt$16384$8$1$salt$hash`）；兼容 v1.x `pbkdf2$`（≥100,000 次）并在登录成功后无感升级；恒定时间 `timingSafeEqual`。**未使用 Argon2id**。 |
-| 会话 | Cookie `rippling_session`（`HttpOnly` + `Secure` + `SameSite=Lax`），服务端仅存 `SHA-256(token)`；单用户最多保留 `MAX_SESSIONS_PER_USER = 5` 个会话；改密/封禁立即清空该用户全部会话。 |
+| 会话 | Cookie `cardien_session`（`HttpOnly` + `Secure` + `SameSite=Lax`），服务端仅存 `SHA-256(token)`；单用户最多保留 `MAX_SESSIONS_PER_USER = 5` 个会话；改密/封禁立即清空该用户全部会话。 |
 | 权限 | 38 位 BigInt 掩码；`canAdminCap(perm, cap, role)` 对 `OWNER_ONLY_CAPS`（`manageBlocks`、`manageConfig`）**无条件要求 `role === 'super_admin'`**。 |
 | 登录锁定 | `auth_lockout` 以 `account_hash:ip_hash` 为键，记录 `failures` / `lock_until` / `reset_at`。 |
 | 限流 | IP 级 KV 滑动窗口 + 路由级 `checkRouteRateLimit`（投票、搜索、私信、置顶、短信等）。单机部署无外部 KV 绑定时使用进程内内存 LRU，计数在进程重启后重置。 |
@@ -233,7 +233,7 @@ SMS_RESEND_COOLDOWN_SEC=60
 SMS_DEV_ECHO=                  # 已声明但当前未被读取；开发态验证码回显由 NODE_ENV !== 'production' 决定
 
 # 数据库（本机自建 PostgreSQL）
-DATABASE_URL=postgresql://rippling:<密码>@127.0.0.1:5432/rippling
+DATABASE_URL=postgresql://cardien:<密码>@127.0.0.1:5432/cardien
 DB_POOL_MAX=10
 SUPABASE_URL=                  # 可选：仅用于聊天室 Realtime 广播，单机自建场景通常留空
 SUPABASE_SERVICE_ROLE_KEY=

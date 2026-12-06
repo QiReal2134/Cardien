@@ -44,9 +44,9 @@ interface Envelope<T = Record<string, unknown>> {
 
 function extractSessionCookie(res: Response): string {
   const sc = res.headers.get('set-cookie') || '';
-  const m = /rippling_session=([^;]+)/.exec(sc);
-  if (!m) throw new Error(`Missing rippling_session cookie in Set-Cookie: ${sc}`);
-  return `rippling_session=${m[1]}`;
+  const m = /cardien_session=([^;]+)/.exec(sc);
+  if (!m) throw new Error(`Missing cardien_session cookie in Set-Cookie: ${sc}`);
+  return `cardien_session=${m[1]}`;
 }
 
 async function createTestHarness(envOverrides: Record<string, string | number | boolean> = {}) {
@@ -197,7 +197,7 @@ describe('P0-4: production startup fail-fast & setup lifecycle', () => {
       // Tokenless setup in production is rejected 403 SETUP_TOKEN_REQUIRED even with spoofed loopback IP
       const init = await h.json('/api/setup/initialize', {
         ip: '127.0.0.1',
-        headers: { 'x-rippling-client-ip': '127.0.0.1', 'x-forwarded-for': '127.0.0.1' },
+        headers: { 'x-cardien-client-ip': '127.0.0.1', 'x-forwarded-for': '127.0.0.1' },
         body: { adminUsername: 'admin2024', adminPassword: 'AdminPassword123!' },
       });
       expect(init.status).toBe(403);
@@ -392,7 +392,7 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
 
       // Duplicate Cookie header injection rejected
       const dupCookie = await h.json<{ user: unknown }>('/api/auth/get-session', {
-        cookie: `${aliceCookie}; rippling_session=evil_fixed_token`,
+        cookie: `${aliceCookie}; cardien_session=evil_fixed_token`,
       });
       expect(dupCookie.body.data?.user).toBeNull();
     });
@@ -464,7 +464,7 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
       try {
         const realIp = '203.0.113.99';
         const r1 = await tight.req('/api/health', { ip: realIp, headers: { 'x-forwarded-for': '1.1.1.1' } });
-        const r2 = await tight.req('/api/health', { ip: realIp, headers: { 'x-forwarded-for': '2.2.2.2', 'x-rippling-client-ip': '127.0.0.1' } });
+        const r2 = await tight.req('/api/health', { ip: realIp, headers: { 'x-forwarded-for': '2.2.2.2', 'x-cardien-client-ip': '127.0.0.1' } });
         const r3 = await tight.req('/api/health', { ip: realIp, headers: { 'x-real-ip': '3.3.3.3', 'cf-connecting-ip': '4.4.4.4' } });
         expect(r1.status).toBe(200);
         expect(r2.status).toBe(200);

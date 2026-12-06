@@ -173,7 +173,7 @@ router.beforeEach(async (to) => {
 router.afterEach((to) => {
   if (typeof document === 'undefined') return;
   const site = useSiteStore();
-  const siteName = site.config.siteName || 'Rippling';
+  const siteName = site.config.siteName || 'Cardien';
   const pageTitle = to.meta.title;
   document.title = pageTitle ? `${pageTitle} · ${siteName}` : siteName;
 });

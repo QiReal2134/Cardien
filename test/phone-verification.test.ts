@@ -18,9 +18,9 @@ interface Envelope<T = Record<string, unknown>> {
 }
 
 function extractSessionCookie(res: Response): string {
-  const match = /rippling_session=([^;]+)/.exec(res.headers.get('set-cookie') || '');
+  const match = /cardien_session=([^;]+)/.exec(res.headers.get('set-cookie') || '');
   if (!match) throw new Error('Missing session cookie');
-  return `rippling_session=${match[1]}`;
+  return `cardien_session=${match[1]}`;
 }
 
 async function createHarness(smsSenderOverride?: { send: (input: { phone: string; code: string }) => Promise<object> }) {

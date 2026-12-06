@@ -75,7 +75,7 @@ export const useSiteStore = defineStore('site', () => {
       },
     };
     if (typeof document !== 'undefined' && config.value.siteName) {
-      document.title = `${config.value.siteName} · Rippling`;
+      document.title = `${config.value.siteName} · Cardien`;
     }
     usePrefsStore().syncSiteDefaultTheme(config.value.siteTheme);
   }

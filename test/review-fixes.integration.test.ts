@@ -30,7 +30,7 @@ async function addUser(id: string, permissions: bigint, role: 'user' | 'admin' =
     id: randomId('s'), tokenHash: sha256Hex(token), userId: id,
     expiresAt: new Date(Date.now() + 3600_000), createdAt: new Date(),
   });
-  return `rippling_session=${token}`;
+  return `cardien_session=${token}`;
 }
 
 async function req(path: string, cookie: string, body?: unknown) {

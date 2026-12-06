@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Cardien / Rippling v2.0 · 一键更新脚本（单机部署）
+# Cardien v2.0 · 一键更新脚本（单机部署）
 #
 # 用法：
 #   sudo -u cardien /var/www/cardien/deploy/update.sh

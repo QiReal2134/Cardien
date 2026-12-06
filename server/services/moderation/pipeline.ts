@@ -1,5 +1,5 @@
 /**
- * Four-Layer Content Moderation Pipeline & Site Policy Orchestrator (Rippling v2.0)
+ * Four-Layer Content Moderation Pipeline & Site Policy Orchestrator (Cardien v2.0)
  *
  * Orchestrates:
  * - Layer 1: Local deterministic defense (< 3ms): Aho-Corasick forbidden words,

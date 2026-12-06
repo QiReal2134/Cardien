@@ -104,9 +104,9 @@ describe('P1-7 user-isolated compose drafts', () => {
   });
 
   it('legacy un-namespaced v1 draft is always removed', () => {
-    storage.setItem('rippling.compose.draft.v1', JSON.stringify({ title: 'old' }));
+    storage.setItem('cardien.compose.draft.v1', JSON.stringify({ title: 'old' }));
     readIsolatedComposeDraft(null, storage);
-    expect(storage.getItem('rippling.compose.draft.v1')).toBeNull();
+    expect(storage.getItem('cardien.compose.draft.v1')).toBeNull();
   });
 
   it('guest cannot write a draft', () => {
@@ -117,11 +117,11 @@ describe('P1-7 user-isolated compose drafts', () => {
   it('purgeForeignComposeDrafts keeps only the given uid', () => {
     writeIsolatedComposeDraft('u_A', draft, storage);
     writeIsolatedComposeDraft('u_B', draft, storage);
-    storage.setItem('rippling.theme.v2', 'dark');
+    storage.setItem('cardien.theme.v2', 'dark');
     purgeForeignComposeDrafts('u_B', storage);
     expect(storage.getItem(composeDraftKeyForUid('u_A'))).toBeNull();
     expect(storage.getItem(composeDraftKeyForUid('u_B'))).not.toBeNull();
-    expect(storage.getItem('rippling.theme.v2')).toBe('dark');
+    expect(storage.getItem('cardien.theme.v2')).toBe('dark');
   });
 });
 

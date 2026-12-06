@@ -1,5 +1,5 @@
 -- ============================================================================
--- 0001_initial_pg.sql · Rippling v2.0 PostgreSQL Initial DDL Migration
+-- 0001_initial_pg.sql · Cardien v2.0 PostgreSQL Initial DDL Migration
 -- Idempotent, transaction-safe schema matching server/db/schema.ts
 -- Supports Supabase PostgreSQL (with pg_trgm GIN indexes) AND PGlite tests.
 -- ============================================================================

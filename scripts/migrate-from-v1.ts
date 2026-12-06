@@ -1,12 +1,12 @@
 /* ==========================================================================
-   Rippling v1.x (SQLite) -> v2.0 (PostgreSQL) Transactional Migration Script
+   Cardien v1.x (SQLite) -> v2.0 (PostgreSQL) Transactional Migration Script
    - Reads a v1.x SQLite database via Node built-in `node:sqlite` (`DatabaseSync`)
    - Preserves legacy `pbkdf2$` password hashes verbatim for seamless login upgrade
    - Converts booleans, TIMESTAMPTZ, 38-bit BIGINT permissions, and JSONB columns
    - Imports everything inside a single atomic PostgreSQL transaction (idempotent via ON CONFLICT DO NOTHING)
 
    Usage:
-     npx tsx scripts/migrate-from-v1.ts --sqlite ../data/rippling.sqlite --pg "$DATABASE_URL" [--dry-run] [--migrate-sessions]
+     npx tsx scripts/migrate-from-v1.ts --sqlite ../data/cardien.sqlite --pg "$DATABASE_URL" [--dry-run] [--migrate-sessions]
    ========================================================================== */
 
 import { createHash } from 'node:crypto';

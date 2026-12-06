@@ -14,12 +14,12 @@ import {
 export type ThemePreference = 'light' | 'dark';
 export type { PerfMode, PerfTier };
 
-const THEME_STORAGE_KEY = 'rippling.theme.v2';
-const LEGACY_THEME_STORAGE_KEY = 'rippling.theme.v1';
-const MOTION_STORAGE_KEY = 'rippling.motion.v2';
-const PERF_STORAGE_KEY = 'rippling.perf.v2';
-const DRAFT_KEY_PREFIX = 'rippling.compose.draft.v2:';
-const LEGACY_DRAFT_KEY = 'rippling.compose.draft.v1';
+const THEME_STORAGE_KEY = 'cardien.theme.v2';
+const LEGACY_THEME_STORAGE_KEY = 'cardien.theme.v1';
+const MOTION_STORAGE_KEY = 'cardien.motion.v2';
+const PERF_STORAGE_KEY = 'cardien.perf.v2';
+const DRAFT_KEY_PREFIX = 'cardien.compose.draft.v2:';
+const LEGACY_DRAFT_KEY = 'cardien.compose.draft.v1';
 const DRAFT_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 export interface ComposeDraftData {

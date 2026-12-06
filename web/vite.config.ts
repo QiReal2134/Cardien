@@ -31,7 +31,7 @@ const baseTDesignResolver = TDesignResolver({
 export default defineConfig({
   root: webDir,
   // Keep dependency optimizer artifacts out of the project tree and package output.
-  cacheDir: process.env.VITE_CACHE_DIR || path.join(tmpdir(), 'rippling-vite-cache'),
+  cacheDir: process.env.VITE_CACHE_DIR || path.join(tmpdir(), 'cardien-vite-cache'),
   publicDir: path.resolve(webDir, 'public'),
   plugins: [
     vue(),

@@ -1,5 +1,5 @@
 /**
- * Admin Webhook Notification Service (Rippling v2.0)
+ * Admin Webhook Notification Service (Cardien v2.0)
  *
  * Sends structured Markdown/text alert payloads compatible with:
  * - WeCom (企业微信机器人)
@@ -152,7 +152,7 @@ function buildMarkdownLines(event: AdminWebhookEvent): string {
   const ts = escapeMarkdownText(event.timestamp ?? new Date().toISOString());
 
   const lines: string[] = [
-    `### [Rippling ${severityTag}] ${escapeMarkdownText(event.title)}`,
+    `### [Cardien ${severityTag}] ${escapeMarkdownText(event.title)}`,
     `> **事件类型**：${escapeMarkdownText(event.type)}`,
     `> **说明**：${escapeMarkdownText(event.summary)}`,
   ];
@@ -192,7 +192,7 @@ function buildPlainText(event: AdminWebhookEvent): string {
   const ts = event.timestamp ?? new Date().toISOString();
 
   const lines: string[] = [
-    `[Rippling ${severityTag}] ${event.title}`,
+    `[Cardien ${severityTag}] ${event.title}`,
     `事件类型：${event.type}`,
     `说明：${event.summary}`,
   ];
@@ -242,7 +242,7 @@ export function formatWebhookPayload(
       return {
         msgtype: 'markdown',
         markdown: {
-          title: `[Rippling] ${String(event.title ?? '').replace(/[\r\n]+/g, ' ')}`,
+          title: `[Cardien] ${String(event.title ?? '').replace(/[\r\n]+/g, ' ')}`,
           text: markdown,
         },
       };
@@ -337,7 +337,7 @@ export async function sendAdminWebhook(
       method: 'POST',
       headers: {
         'Content-Type': 'application/json; charset=utf-8',
-        'User-Agent': 'Rippling-v2-Notifier/1.0',
+        'User-Agent': 'Cardien-v2-Notifier/1.0',
       },
       body: JSON.stringify(payload),
       redirect: 'error',

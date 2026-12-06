@@ -64,7 +64,7 @@ describe('trusted client IP (P1-5)', () => {
     ['x-forwarded-for', '1.2.3.4'],
     ['x-real-ip', '1.2.3.4'],
     ['cf-connecting-ip', '1.2.3.4'],
-    ['x-rippling-client-ip', '127.0.0.1'],
+    ['x-cardien-client-ip', '127.0.0.1'],
     ['true-client-ip', '1.2.3.4'],
     ['forwarded', 'for=1.2.3.4'],
   ])('ignores spoofable %s in production', (h, v) => {
@@ -73,7 +73,7 @@ describe('trusted client IP (P1-5)', () => {
 
   it('spoofed headers never override EO-Connecting-IP', () => {
     expect(
-      getClientIp(req({ 'EO-Connecting-IP': '198.51.100.2', 'x-forwarded-for': '127.0.0.1', 'x-rippling-client-ip': '127.0.0.1' }), prod),
+      getClientIp(req({ 'EO-Connecting-IP': '198.51.100.2', 'x-forwarded-for': '127.0.0.1', 'x-cardien-client-ip': '127.0.0.1' }), prod),
     ).toBe('198.51.100.2');
   });
 

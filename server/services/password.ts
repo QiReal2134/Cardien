@@ -1,5 +1,5 @@
 /**
- * Password Hashing & Cryptographic Utilities (Rippling v2.0)
+ * Password Hashing & Cryptographic Utilities (Cardien v2.0)
  *
  * - New hashes use Node native `crypto.scrypt` (N=16384, r=8, p=1, keylen=32, 16B random salt)
  *   formatted as `scrypt$16384$8$1$<saltHex>$<hashHex>`.

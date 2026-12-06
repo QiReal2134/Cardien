@@ -1,5 +1,5 @@
 /**
- * S3-Compatible Cloudflare R2 Object Storage Service (Rippling v2.0)
+ * S3-Compatible Cloudflare R2 Object Storage Service (Cardien v2.0)
  *
  * Implements the quarantine-first upload lifecycle:
  * 1. `createPresignedUploadUrl()` -> short-lived (60s) PUT URL into `quarantine/{yyyy}/{mm}/{uuid}.{ext}`

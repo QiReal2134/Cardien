@@ -63,7 +63,7 @@ async function addUser(
     expiresAt: new Date(Date.now() + 3_600_000),
     createdAt: new Date(),
   });
-  return `rippling_session=${token}`;
+  return `cardien_session=${token}`;
 }
 
 async function addPost(

@@ -1,5 +1,5 @@
 /**
- * Key-Value Cache & Counter Store (Rippling v2.0)
+ * Key-Value Cache & Counter Store (Cardien v2.0)
  *
  * Provides a unified `KvStore` interface supporting:
  * - 外部 KV 命名空间绑定（由宿主运行时注入，可选）
