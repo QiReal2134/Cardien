@@ -5,11 +5,13 @@ import { api } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
+import { useDmStore } from '@web/stores/dm';
 import { useMediaQuery } from '@web/composables/useMediaQuery';
 import { formatRelativeTime } from '@web/utils/format';
 import IconSvg, { type IconName } from '@web/components/IconSvg.vue';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
 import ToastHost from '@web/components/ToastHost.vue';
+import DmPopupHost from '@web/components/DmPopupHost.vue';
 
 const AuthModal = defineAsyncComponent(() => import('@web/components/AuthModal.vue'));
 const FeedbackModal = defineAsyncComponent(() => import('@web/components/FeedbackModal.vue'));
@@ -19,6 +21,7 @@ const router = useRouter();
 const auth = useAuthStore();
 const prefs = usePrefsStore();
 const site = useSiteStore();
+const dm = useDmStore();
 
 const searchOpen = ref(Boolean(route.query.q));
 const searchInput = ref<HTMLInputElement | null>(null);
@@ -380,11 +383,25 @@ watch(isMobile, () => {
 
 let navResizeObserver: ResizeObserver | null = null;
 
+/* 正在浏览某个会话时不再弹窗打扰 */
+dm.setSuppress(
+  (peerId: string) => route.path.startsWith('/messages') && String(route.query.peer || '') === peerId
+);
+
+watch(
+  () => auth.isLoggedIn,
+  (loggedIn) => {
+    if (loggedIn) dm.start();
+    else dm.stop();
+  }
+);
+
 onMounted(() => {
   window.addEventListener('keydown', onGlobalKeydown);
   window.addEventListener('pointerdown', onGlobalPointerDown);
   window.addEventListener('scroll', onWindowScroll, { passive: true });
   window.addEventListener('resize', updateNavIndicators, { passive: true });
+  document.addEventListener('visibilitychange', dm.onVisibilityChange);
   onWindowScroll();
   void nextTick(updateNavIndicators);
   if (typeof ResizeObserver !== 'undefined') {
@@ -392,14 +409,18 @@ onMounted(() => {
     if (railRef.value) navResizeObserver.observe(railRef.value);
     if (topNavRef.value) navResizeObserver.observe(topNavRef.value);
   }
+  if (auth.isLoggedIn) dm.start();
 });
 onUnmounted(() => {
   window.removeEventListener('keydown', onGlobalKeydown);
   window.removeEventListener('pointerdown', onGlobalPointerDown);
   window.removeEventListener('scroll', onWindowScroll);
   window.removeEventListener('resize', updateNavIndicators);
+  document.removeEventListener('visibilitychange', dm.onVisibilityChange);
   navResizeObserver?.disconnect();
   navResizeObserver = null;
+  dm.setSuppress(null);
+  dm.stop();
 });
 </script>
 
@@ -763,6 +784,12 @@ onUnmounted(() => {
           >
             <IconSvg :name="item.icon" :size="20" />
             <span class="rail-label">{{ item.label }}</span>
+            <span
+              v-if="item.id === 'messages' && unreadMessages > 0"
+              aria-hidden="true"
+              class="absolute top-1.5 left-1/2 ml-[6px] w-2 h-2 rounded-full"
+              style="background: var(--ds-color-danger-solid)"
+            />
           </RouterLink>
         </nav>
       </template>
@@ -863,6 +890,7 @@ onUnmounted(() => {
 
     <AuthModal v-if="auth.authModalOpen" />
     <FeedbackModal v-if="feedbackOpen" :open="feedbackOpen" @close="feedbackOpen = false" />
+    <DmPopupHost />
     <ToastHost />
   </div>
 </template>
