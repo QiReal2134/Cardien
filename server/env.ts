@@ -106,6 +106,9 @@ export const envSchema = z.object({
 
   /* 手动检查更新：GitHub 仓库（owner/repo），留空则用内置默认仓库 */
   UPDATE_CHECK_REPO: optionalTrimmedString(''),
+
+  /* 后台一键更新：状态/触发目录（需可写），留空则用 /var/lib/cardien/update */
+  UPDATE_STATE_DIR: optionalTrimmedString(''),
 });
 
 export type AppEnv = z.infer<typeof envSchema>;

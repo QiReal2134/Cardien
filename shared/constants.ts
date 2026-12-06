@@ -411,6 +411,10 @@ export const ERROR_CODES = {
   MEDIA_NOT_READY: 'MEDIA_NOT_READY',
   STORAGE_UNAVAILABLE: 'STORAGE_UNAVAILABLE',
 
+  // 自动更新
+  UPDATE_UNAVAILABLE: 'UPDATE_UNAVAILABLE',
+  UPDATE_IN_PROGRESS: 'UPDATE_IN_PROGRESS',
+
   // 服务端内部错误
   INTERNAL_ERROR: 'INTERNAL_ERROR',
 } as const;
@@ -470,6 +474,9 @@ export const ERROR_CODE_MESSAGES: Readonly<Record<ErrorCode, string>> = {
   QUOTA_EXCEEDED: '上传配额已达上限，请稍后再试',
   MEDIA_NOT_READY: '图片尚未完成上传或安全校验',
   STORAGE_UNAVAILABLE: '图片存储服务暂未配置或不可用',
+
+  UPDATE_UNAVAILABLE: '自动更新尚未部署，请先在服务器安装 cardien-update 单元',
+  UPDATE_IN_PROGRESS: '已有更新任务正在执行',
 
   INTERNAL_ERROR: '服务暂时开小差，请稍后再试',
 };

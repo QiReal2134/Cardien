@@ -159,6 +159,31 @@ sudo -u cardien /var/www/cardien/deploy/update.sh
 
 **数据安全**：迁移全部幂等，只新增结构与索引，不删除既有数据；站点自定义内容（板块、聊天室名、举报理由、违禁词、轮播图）存于数据库 `site_config`，图片存于 R2，环境变量文件不在仓库内——更新过程均不触碰。
 
+### 后台一键更新（可选，需一次性安装触发单元）
+
+管理后台 → 概览 → 「系统更新」卡片：点「检查更新」比对版本，有新版本时点「立即更新」即可自动完成上面的整套流程，并在卡片上展示进度与日志。
+
+API 进程运行在 `NoNewPrivileges=true` + `ProtectSystem=strict` 下，**不能**自己 git / 装依赖 / 重启，所以采用「触发文件 + systemd path 单元」：
+
+```
+后台点「立即更新」→ API 原子写 /var/lib/cardien/update/request.json
+  → cardien-update.path（PathChanged）命中
+  → cardien-update.service（root）→ 以 cardien 身份跑 deploy/update.sh
+  → root 重启 cardien-api → 进度全程写回 status.json 供后台轮询
+```
+
+首次安装（只需一次，需 root）：
+
+```bash
+sudo bash /var/www/cardien/deploy/install-update-units.sh
+```
+
+脚本会创建状态目录、安装 `cardien-update.service` / `cardien-update.path`、给 `cardien-api.service` 追加 `StateDirectory=cardien`（否则 `ProtectSystem=strict` 下 API 写不了状态目录）、`daemon-reload` 并启用 path 单元。
+
+未安装时后台会显示「自动更新未部署」，此时「立即更新」按钮禁用，仍可手动执行 `deploy/update.sh`。
+
+自定义状态目录：设置 `UPDATE_STATE_DIR` 后，必须同步修改 `deploy/cardien-update.path` 的 `PathChanged` 与 `cardien-update.service` 的 `Environment=UPDATE_STATE_DIR=…`。
+
 ## 常用脚本
 
 | 命令 | 说明 |

@@ -1,0 +1,35 @@
+# =============================================================================
+# Cardien · 后台一键更新执行单元（root，oneshot）
+#
+# 部署位置：/etc/systemd/system/cardien-update.service
+# 由 cardien-update.path 触发，勿手动 enable（用 path 单元驱动）
+#
+# 注意：本单元【不】加 ProtectSystem / NoNewPrivileges 等加固——
+#       它要以 cardien 身份改代码目录、装依赖，并 root 重启 cardien-api。
+#       提权边界靠「API 只写触发文件」保证，而不是靠本单元的沙箱。
+# =============================================================================
+
+[Unit]
+Description=Cardien 一键更新执行器（由后台按钮触发）
+Documentation=https://github.com/QiReal2134/Cardien
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/var/www/cardien
+
+Environment=APP_DIR=/var/www/cardien
+Environment=UPDATE_STATE_DIR=/var/lib/cardien/update
+Environment=SERVICE=cardien-api
+Environment=RUN_AS=cardien
+
+ExecStart=/var/www/cardien/deploy/update-runner.sh
+
+# 装依赖 + 下载产物 + 迁移可能较慢，留足超时
+TimeoutStartSec=900
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cardien-update

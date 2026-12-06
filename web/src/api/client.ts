@@ -293,6 +293,28 @@ export interface UpdateCheckResult {
   assetUrl: string | null;
 }
 
+export type UpdateState = 'idle' | 'queued' | 'running' | 'success' | 'failed';
+
+export interface UpdateStatusPayload {
+  state: UpdateState;
+  step: string | null;
+  message: string | null;
+  requestId: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  updatedAt: string | null;
+  fromVersion: string | null;
+  toVersion: string | null;
+  logTail: string | null;
+  stale: boolean;
+}
+
+export interface UpdateStatusResponse {
+  /** 状态目录可写＝自动更新单元已部署 */
+  configured: boolean;
+  status: UpdateStatusPayload;
+}
+
 export interface ReviewQueueItem {
   id: string;
   targetType?: 'post' | 'comment';
@@ -887,6 +909,18 @@ export const api = {
   // Admin
   adminOverview: () => apiRequest<AdminOverviewData>('/api/admin/overview'),
   adminCheckUpdate: () => apiRequest<UpdateCheckResult>('/api/admin/update-check', { fresh: true }),
+  adminUpdateStatus: () =>
+    apiRequest<UpdateStatusResponse>('/api/admin/update-status', { fresh: true }),
+  adminApplyUpdate: (payload: { targetTag?: string } = {}) =>
+    apiRequest<{
+      triggered: boolean;
+      request: {
+        id: string;
+        requestedAt: string;
+        requestedBy: string;
+        targetTag: string | null;
+      };
+    }>('/api/admin/update-apply', { method: 'POST', body: payload }),
   adminIpLogs: (params: { limit?: number; blockedOnly?: boolean } = {}) =>
     apiRequest<{ items: IpAccessLogItem[]; logs?: IpAccessLogItem[] }>('/api/admin/ip-logs', { query: params }),
   adminReviewQueue: (params: { status?: PostStatus | 'all'; cursor?: string; limit?: number } = {}) =>

@@ -59,6 +59,10 @@ SystemCallErrorNumber=EPERM
 ReadWritePaths=/var/www/cardien/web/dist
 ReadWritePaths=/var/www/cardien/.pglite-data
 
+# 后台一键更新的状态/触发目录：systemd 自动创建 /var/lib/cardien 并放开写入
+# （ProtectSystem=strict 下必须显式放行，否则 API 写不了 request.json）
+StateDirectory=cardien
+
 # ---- 资源限制 ---------------------------------------------------------------
 LimitNOFILE=65535
 MemoryMax=1G

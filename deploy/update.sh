@@ -38,6 +38,38 @@ ASSET_TEMPLATE="${ASSET_TEMPLATE:-cardien-web-dist-v%s.tar.gz}"
 log() { printf '[update] %s\n' "$*"; }
 fail() { printf '[update][FATAL] %s\n' "$*" >&2; exit 1; }
 
+# ---- 状态回写（仅当后台一键更新触发时由 update-runner.sh 传入 UPDATE_STATUS_FILE）----
+# 用 node 写而不是 printf：保留已有字段（requestId/fromVersion/startedAt），
+# 且 JSON 转义由 JSON.stringify 负责，杜绝引号/换行把 status.json 写成非法 JSON。
+STATUS_FILE="${UPDATE_STATUS_FILE:-}"
+status_step() {
+  [ -n "$STATUS_FILE" ] || return 0
+  S_FILE="$STATUS_FILE" S_STATE="${3:-running}" S_STEP="$1" S_MSG="$2" node -e '
+    const fs = require("fs");
+    const p = process.env.S_FILE;
+    let cur = {};
+    try { cur = JSON.parse(fs.readFileSync(p, "utf8")); } catch { cur = {}; }
+    const next = {
+      ...cur,
+      state: process.env.S_STATE,
+      step: process.env.S_STEP,
+      message: process.env.S_MSG,
+      updatedAt: new Date().toISOString(),
+    };
+    const tmp = `${p}.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, `${JSON.stringify(next)}\n`);
+    fs.renameSync(tmp, p);
+  ' 2>/dev/null || true
+}
+# 退出时兜底：fail() 走的是 exit，ERR trap 抓不到，必须用 EXIT trap 才能覆盖
+on_exit() {
+  local code=$?
+  if [ "$code" -ne 0 ]; then
+    status_step "failed" "更新失败（退出码 $code）" "failed"
+  fi
+}
+trap on_exit EXIT
+
 cd "$APP_DIR" || fail "应用目录不存在：$APP_DIR"
 
 # ---- 0. 前置检查 ------------------------------------------------------------
@@ -51,6 +83,7 @@ command -v curl >/dev/null || fail "缺少 curl"
 PREV_SHA="$(git rev-parse --short HEAD)"
 
 # ---- 1. 拉取最新代码 --------------------------------------------------------
+status_step "fetch" "拉取最新代码"
 log "拉取 origin/$BRANCH …"
 git fetch --prune origin "$BRANCH"
 TARGET_SHA="$(git rev-parse --short "origin/$BRANCH")"
@@ -65,11 +98,13 @@ git reset --hard "origin/$BRANCH"
 
 # ---- 2. 安装运行时依赖（跳过 devDependencies）-------------------------------
 # 前端已在本地编译好，服务器不需要 vite / tsc / vitest
+status_step "deps" "安装运行时依赖"
 log "安装运行时依赖（--omit=dev）…"
 [ -f package-lock.json ] || fail "缺少 package-lock.json，无法锁定依赖版本"
 npm ci --omit=dev --no-audit --no-fund
 
 # ---- 3. 下载 Release 预编译前端产物并原子替换 -------------------------------
+status_step "dist" "下载并替换前端产物"
 if [ -z "$RELEASE_TAG" ]; then
   log "查询 $REPO 最新 release …"
   RELEASE_TAG="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" \
@@ -113,6 +148,7 @@ fi
 rm -rf "$OLD_DIR"
 
 # ---- 4. 应用数据库迁移（幂等，不动既有数据）---------------------------------
+status_step "migrate" "应用数据库迁移"
 log "应用数据库迁移 …"
 set -a
 # shellcheck disable=SC1090
@@ -126,12 +162,19 @@ else
 fi
 
 # ---- 5. 重启 API ------------------------------------------------------------
-log "重启 $SERVICE …"
-if command -v systemctl >/dev/null; then
-  systemctl restart "$SERVICE"
-  systemctl is-active --quiet "$SERVICE" || fail "$SERVICE 启动失败，请查看 journalctl -u $SERVICE"
+# 由后台一键更新触发时（update-runner.sh 以 root 运行）传 SKIP_RESTART=1，
+# 重启动作交给 runner 执行：runner 需要 root 权限，且要在重启前写完状态。
+if [ "${SKIP_RESTART:-0}" = "1" ]; then
+  log "SKIP_RESTART=1：重启由 update-runner.sh 接管"
 else
-  log "未检测到 systemd，请手动重启 Node 进程"
+  status_step "restart" "重启 API"
+  log "重启 $SERVICE …"
+  if command -v systemctl >/dev/null; then
+    systemctl restart "$SERVICE"
+    systemctl is-active --quiet "$SERVICE" || fail "$SERVICE 启动失败，请查看 journalctl -u $SERVICE"
+  else
+    log "未检测到 systemd，请手动重启 Node 进程"
+  fi
 fi
 
 log "更新完成：$PREV_SHA -> $TARGET_SHA（前端产物 $RELEASE_TAG）"

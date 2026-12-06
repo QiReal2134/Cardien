@@ -92,6 +92,12 @@ import {
 import { randomId } from '../services/password';
 import { checkForUpdate } from '../services/update-check';
 import {
+  isUpdateDirWritable,
+  readUpdateStatus,
+  requestUpdate,
+  resolveUpdateStateDir,
+} from '../services/update-apply';
+import {
   cleanupExpiredSessions,
   fail,
   invalidateBlocksCache,
@@ -1542,6 +1548,85 @@ export function createAdminRoutes(deps: AppDeps) {
 
       c.header('Cache-Control', 'no-store');
       return ok(c, result);
+    })
+
+    /* 一键更新状态：站长专属，只读（进度由 update-runner.sh 写入 status.json） */
+    .get('/update-status', async (c) => {
+      const gate = requireAdminCap(c, 'manageConfig');
+      if (!gate.ok) return gate.response;
+
+      const dir = resolveUpdateStateDir(env.UPDATE_STATE_DIR);
+      const [status, configured] = await Promise.all([
+        readUpdateStatus(dir, deps.now ? deps.now() : Date.now()),
+        isUpdateDirWritable(dir),
+      ]);
+
+      c.header('Cache-Control', 'no-store');
+      return ok(c, { configured, status });
+    })
+
+    /* 触发一键更新：站长专属。仅写触发文件，真正的更新由 systemd cardien-update.path 接管 */
+    .post('/update-apply', async (c) => {
+      const gate = requireAdminCap(c, 'manageConfig');
+      if (!gate.ok) return gate.response;
+      const { user } = gate;
+
+      const clientIp = c.get('clientIp') || 'unknown';
+      const nowMs = deps.now ? deps.now() : Date.now();
+      const rl = await checkRouteRateLimit(kv, 'admin-update-apply', clientIp, 3, 300_000, nowMs);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSec));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '触发更新过于频繁，请稍后再试', 429);
+      }
+
+      const body = await readSafeJsonBody(c);
+      if (body === null) {
+        return fail(c, ERROR_CODES.VALIDATION_ERROR, '请求体 JSON 格式非法', 400);
+      }
+      const targetTag = typeof body.targetTag === 'string' ? body.targetTag.trim() : '';
+      if (targetTag && !/^v?\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(targetTag)) {
+        return fail(c, ERROR_CODES.VALIDATION_ERROR, '目标版本号格式非法', 400);
+      }
+
+      const dir = resolveUpdateStateDir(env.UPDATE_STATE_DIR);
+      const result = await requestUpdate({
+        dir,
+        requestedBy: user.name || user.id,
+        targetTag: targetTag || null,
+        now: deps.now,
+      });
+
+      if (!result.ok) {
+        if (result.reason === 'in_progress') {
+          return fail(c, ERROR_CODES.UPDATE_IN_PROGRESS, result.message, 409, {
+            status: result.status,
+          });
+        }
+        const status = result.reason === 'not_configured' ? 503 : 500;
+        return fail(
+          c,
+          result.reason === 'not_configured'
+            ? ERROR_CODES.UPDATE_UNAVAILABLE
+            : ERROR_CODES.INTERNAL_ERROR,
+          result.message,
+          status
+        );
+      }
+
+      await writeAudit(
+        db,
+        { id: user.id, name: user.name },
+        'trigger_update',
+        'system',
+        null,
+        {
+          message: `触发一键更新${targetTag ? `（目标 ${targetTag}）` : ''}`,
+          requestId: result.request.id,
+        },
+        new Date(nowMs)
+      );
+
+      return ok(c, { triggered: true, request: result.request }, 202);
     });
 }
 
