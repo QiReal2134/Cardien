@@ -40,14 +40,14 @@ const PERM_LABELS: Array<{ key: PermKey; label: string }> = [
   { key: 'MANAGE_CONFIG', label: '修改站点配置' },
 ];
 
-const columns = [
+const columns = computed(() => [
   { colKey: 'user', title: '用户', width: 220 },
-  { colKey: 'username', title: '用户名 / 手机号', width: 160, ellipsis: true },
+  { colKey: 'username', title: canManageIdentity.value ? '用户名 / 手机号' : '用户名', width: 160, ellipsis: true },
   { colKey: 'role', title: '角色与称号', width: 150 },
   { colKey: 'level', title: '等级 / EXP', width: 130 },
   { colKey: 'isBanned', title: '封禁', width: 90 },
   { colKey: 'ops', title: '操作', width: 100 },
-];
+]);
 
 const loadError = ref('');
 
@@ -145,7 +145,7 @@ onMounted(loadUsers);
         <div class="flex items-center gap-2 flex-wrap">
           <t-input
             v-model="searchQ"
-            placeholder="昵称 / 用户名 / 手机号"
+            :placeholder="canManageIdentity ? '昵称 / 用户名 / 手机号' : '昵称 / 用户名'"
             size="small"
             class="!w-[132px] sm:!w-[200px]"
             clearable

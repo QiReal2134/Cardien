@@ -1293,11 +1293,14 @@ export function createAdminRoutes(deps: AppDeps) {
       const q = (parsed.data.q || '').trim();
       const limit = parsed.data.limit ?? 100;
 
+      /* 手机号属站长（super_admin）专属可见字段：非站长既不能读取，也不能用手机号检索反推 */
+      const isSuperAdmin = user.role === 'super_admin';
+
       const whereCond = q
         ? or(
             ilikeEscaped(users.name, q),
             ilikeEscaped(users.username, q),
-            ilikeEscaped(users.phone, q)
+            ...(isSuperAdmin ? [ilikeEscaped(users.phone, q)] : [])
           )
         : undefined;
 
@@ -1325,7 +1328,6 @@ export function createAdminRoutes(deps: AppDeps) {
         .orderBy(desc(users.createdAt))
         .limit(limit);
 
-      const isSuperAdmin = user.role === 'super_admin';
       const items = rows.map((u) => {
         const levelInfo = computeLevelInfo(u.exp, u.level);
         const titleInfo = resolveUserTitles({
@@ -1343,7 +1345,7 @@ export function createAdminRoutes(deps: AppDeps) {
         return {
           id: u.id,
           username: u.username,
-          phone: u.phone,
+          phone: isSuperAdmin ? u.phone : null,
           name: u.name,
           role: u.role,
           permissions: u.permissions.toString(),
@@ -1690,7 +1692,7 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
   const updatedDto = {
     id: target.id,
     username: target.username,
-    phone: target.phone,
+    phone: user.role === 'super_admin' ? target.phone : null,
     name: target.name,
     role: nextRole,
     permissions: nextPermBig.toString(),
