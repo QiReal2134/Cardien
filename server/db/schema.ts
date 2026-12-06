@@ -37,7 +37,15 @@ export type MediaAssetStatus = 'quarantine' | 'approved' | 'review' | 'blocked';
 export type ReportTargetType = 'post' | 'comment' | 'chat_message';
 export type ReportStatus = 'open' | 'resolved' | 'dismissed';
 export type ModerationTargetType = 'post' | 'comment' | 'chat_message' | 'media' | 'user';
-export type ModerationStage = 'local_ac' | 'tms' | 'ims' | 'llm' | 'human' | 'report_fold';
+export type ModerationStage =
+  | 'local_ac'
+  | 'tms'
+  | 'ims'
+  | 'aliyun_text'
+  | 'aliyun_image'
+  | 'llm'
+  | 'human'
+  | 'report_fold';
 export type ModerationDecision = 'pass' | 'review' | 'block' | 'replace' | 'fold' | 'approve' | 'reject';
 
 export interface PostPollJson {

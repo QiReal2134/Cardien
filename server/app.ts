@@ -77,9 +77,26 @@ function buildDefaultModeration(env: AppEnv, kv: KvStore, fetchFn?: typeof fetch
             fetchFn,
           }
         : null,
-    llm:
-      env.LLM_MOD_API_URL && env.LLM_MOD_API_KEY
+    aliyun:
+      env.GREEN_ACCESS_KEY_ID && env.GREEN_ACCESS_KEY_SECRET
         ? {
+            accessKeyId: env.GREEN_ACCESS_KEY_ID,
+            accessKeySecret: env.GREEN_ACCESS_KEY_SECRET,
+            ...(env.GREEN_ENDPOINT ? { endpoint: env.GREEN_ENDPOINT } : {}),
+            ...(env.GREEN_TEXT_SERVICE_COMMENT ? { textService: env.GREEN_TEXT_SERVICE_COMMENT } : {}),
+            ...(env.GREEN_TEXT_SERVICE_CHAT ? { chatService: env.GREEN_TEXT_SERVICE_CHAT } : {}),
+            ...(env.GREEN_IMAGE_SERVICE ? { imageService: env.GREEN_IMAGE_SERVICE } : {}),
+            dailyTextLimit: env.GREEN_DAILY_TEXT_LIMIT,
+            dailyImageLimit: env.GREEN_DAILY_IMAGE_LIMIT,
+            ...(env.GREEN_FAIL_POLICY === 'pass' || env.GREEN_FAIL_POLICY === 'review'
+              ? { failPolicy: env.GREEN_FAIL_POLICY }
+              : {}),
+            kv,
+            fetchFn,
+          }
+        : null,
+    llm:
+      env.LLM_MOD_API_URL && env.LLM_MOD_API_KEY        ? {
             apiUrl: env.LLM_MOD_API_URL,
             apiKey: env.LLM_MOD_API_KEY,
             model: env.LLM_MOD_MODEL || 'qwen-turbo',

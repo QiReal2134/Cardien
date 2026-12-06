@@ -24,7 +24,15 @@ export const STRICT_ANON_NEW_USER_POST_THRESHOLD = 3;
 export const MODERATION_DECISIONS = ['pass', 'replace', 'review', 'block'] as const;
 export type ModerationDecision = (typeof MODERATION_DECISIONS)[number];
 
-export const MODERATION_STAGES = ['local_ac', 'tms', 'ims', 'llm', 'human'] as const;
+export const MODERATION_STAGES = [
+  'local_ac',
+  'tms',
+  'ims',
+  'aliyun_text',
+  'aliyun_image',
+  'llm',
+  'human',
+] as const;
 export type ModerationStage = (typeof MODERATION_STAGES)[number];
 
 export const MODERATION_RISK_TAGS = [

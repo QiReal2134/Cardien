@@ -48,6 +48,14 @@ import {
   type ForbiddenWordRule,
 } from './ac-filter.js';
 import {
+  moderateImageWithAliyun,
+  moderateTextWithAliyun,
+  type AliyunGreenConfig,
+  type AliyunImageInput,
+  type AliyunImageResult,
+  type AliyunTextResult,
+} from './aliyun-green.js';
+import {
   judgeContentWithLlm,
   type LlmJudgeConfig,
   type LlmJudgeResult,
@@ -83,6 +91,10 @@ export interface ModerationInternalDetail {
   duplicateSpam: DuplicateSpamResult | null;
   tmsResult: TencentTmsResult | null;
   imsResults: TencentImsResult[];
+  /** Alibaba Cloud Green enhanced-edition text result (Layer 2C). */
+  aliyunTextResult: AliyunTextResult | null;
+  /** Alibaba Cloud Green enhanced-edition image results (Layer 2D). */
+  aliyunImageResults: AliyunImageResult[];
   llmResult: LlmJudgeResult | null;
   riskTags: ModerationRiskTag[];
   appliedMode: ModerationMode;
@@ -128,6 +140,8 @@ export interface ModerationPipelineInput {
   llmTrigger?: 'auto' | 'always' | 'never';
   /** Tencent Cloud TMS/IMS configuration. */
   tencent?: TencentCmsConfig | null;
+  /** Alibaba Cloud Content Moderation Enhanced Edition (Green) configuration. */
+  aliyun?: AliyunGreenConfig | null;
   /** OpenAI-compatible LLM judge configuration. */
   llm?: LlmJudgeConfig | null;
   /** Current clock override for deterministic `night_guard` testing. */
@@ -168,6 +182,10 @@ const LLM_AUTO_CUE_RE =
 
 const TMS_WINDOW_CHARS = 10_000;
 const TMS_MAX_CHUNKS = 5;
+/** Alibaba Cloud TextModeration caps a single request at 600 characters. */
+const ALIYUN_TEXT_WINDOW_CHARS = 600;
+const ALIYUN_TEXT_MAX_CHUNKS = 8;
+const ALIYUN_IMAGE_CONCURRENCY = 3;
 const LLM_WINDOW_CHARS = 4_000;
 const LLM_MAX_CHUNKS = 3;
 const WINDOW_OVERLAP_CHARS = 200;
@@ -250,6 +268,76 @@ function mergeTmsResult(
     riskTags,
     error: prev.error ?? res.error,
   };
+}
+
+async function runChunkedAliyunText(
+  config: AliyunGreenConfig,
+  text: string,
+  userId?: string,
+  isChat = false,
+): Promise<{ result: AliyunTextResult; hasUninspectedTail: boolean }> {
+  const { chunks, hasUninspectedTail } = sliceOverlappingChunks(
+    text,
+    ALIYUN_TEXT_WINDOW_CHARS,
+    WINDOW_OVERLAP_CHARS,
+    ALIYUN_TEXT_MAX_CHUNKS,
+  );
+
+  let aggregate: AliyunTextResult | null = null;
+  const wordSet = new Set<string>();
+  const tagSet = new Set<ModerationRiskTag>();
+
+  for (const chunk of chunks) {
+    const res = await moderateTextWithAliyun(config, { content: chunk, userId, isChat });
+    if (res.skipped) {
+      // Quota guard or missing credentials: stop immediately, never keep spending.
+      if (res.quotaExceeded) break;
+      continue;
+    }
+    for (const w of res.riskWords) wordSet.add(w);
+    for (const tag of res.riskTags) tagSet.add(tag);
+
+    if (!aggregate) {
+      aggregate = { ...res, riskWords: [...wordSet], riskTags: [...tagSet] };
+    } else {
+      const prev: AliyunTextResult = aggregate;
+      const upgraded = upgradeDecision(prev.decision, res.decision);
+      aggregate = {
+        ...prev,
+        failed: Boolean(prev.failed || res.failed),
+        decision: upgraded === 'block' ? 'block' : upgraded === 'review' ? 'review' : 'pass',
+        label: res.decision !== 'pass' ? (res.label ?? prev.label) : prev.label,
+        riskLevel: res.decision !== 'pass' ? (res.riskLevel ?? prev.riskLevel) : prev.riskLevel,
+        riskTips: res.decision !== 'pass' ? (res.riskTips ?? prev.riskTips) : prev.riskTips,
+        score: Math.max(prev.score, res.score),
+        riskWords: [...wordSet],
+        riskTags: [...tagSet],
+        error: prev.error ?? res.error,
+      };
+    }
+    if (aggregate.decision === 'block') {
+      return { result: aggregate, hasUninspectedTail: false };
+    }
+  }
+
+  if (!aggregate) {
+    return {
+      result: {
+        skipped: true,
+        provider: 'aliyun-green-text',
+        decision: 'pass',
+        riskWords: [],
+        score: 0,
+        riskTags: [],
+      },
+      hasUninspectedTail,
+    };
+  }
+
+  if (hasUninspectedTail && aggregate.decision === 'pass') {
+    return { result: { ...aggregate, decision: 'review' }, hasUninspectedTail: true };
+  }
+  return { result: aggregate, hasUninspectedTail };
 }
 
 async function runChunkedTms(
@@ -625,6 +713,8 @@ export async function runModerationPipeline(
   /* -------------------- Layer 2: AI Text / Image / LLM Judge -------------------- */
   let tmsResult: TencentTmsResult | null = null;
   const imsResults: TencentImsResult[] = [];
+  let aliyunTextResult: AliyunTextResult | null = null;
+  const aliyunImageResults: AliyunImageResult[] = [];
   let llmResult: LlmJudgeResult | null = null;
 
   // Short-circuit AI calls when Layer 1 already blocked (0 external cost)
@@ -745,7 +835,99 @@ export async function runModerationPipeline(
       await Promise.all(Array.from({ length: concurrency }, () => worker()));
     }
 
-    // 2C. Lightweight LLM semantic judge (uses original unmasked text with overlapping windowing)
+    // 2C. Alibaba Cloud Green TextModeration (enhanced edition, 600-char windows)
+    if (
+      decision !== 'block' &&
+      input.aliyun?.accessKeyId &&
+      input.aliyun?.accessKeySecret &&
+      combinedOrig.trim()
+    ) {
+      const aliyunRun = await runChunkedAliyunText(
+        input.aliyun,
+        combinedOrig,
+        input.userId,
+        targetType === 'chat',
+      );
+      aliyunTextResult = aliyunRun.result;
+      if (!aliyunTextResult.skipped) {
+        decision = upgradeDecision(decision, aliyunTextResult.decision);
+        for (const tag of aliyunTextResult.riskTags) riskTagSet.add(tag);
+        stages.push({
+          stage: 'aliyun_text',
+          decision: aliyunTextResult.decision,
+          riskTags: aliyunTextResult.riskTags.length > 0 ? aliyunTextResult.riskTags : ['none'],
+          detail: {
+            label: aliyunTextResult.label ?? null,
+            riskLevel: aliyunTextResult.riskLevel ?? null,
+            riskTips: aliyunTextResult.riskTips ?? null,
+            riskWords: aliyunTextResult.riskWords,
+            failed: aliyunTextResult.failed ?? false,
+            error: aliyunTextResult.error ?? null,
+            quotaExceeded: aliyunTextResult.quotaExceeded ?? false,
+            uninspectedTail: aliyunRun.hasUninspectedTail,
+          },
+        });
+      }
+    }
+
+    // 2D. Alibaba Cloud Green ImageModeration (synchronous, bounded concurrency)
+    if (
+      decision !== 'block' &&
+      input.aliyun?.accessKeyId &&
+      input.aliyun?.accessKeySecret &&
+      Array.isArray(input.images) &&
+      input.images.length > 0
+    ) {
+      const aliyunCfg = input.aliyun;
+      const imageInputs: AliyunImageInput[] = input.images.map((img) => ({
+        imageUrl: img.fileUrl,
+        imageContentBase64: img.fileContentBase64,
+        dataId: img.dataId,
+      }));
+      const deadlineAt = Date.now() + 10_000;
+      let nextIdx = 0;
+      let blockedEarly = false;
+
+      const worker = async (): Promise<void> => {
+        while (true) {
+          if (blockedEarly) return;
+          const idx = nextIdx;
+          if (idx >= imageInputs.length) return;
+          nextIdx += 1;
+          if (deadlineAt - Date.now() < 500) return;
+
+          const res = await moderateImageWithAliyun(aliyunCfg, imageInputs[idx]);
+          aliyunImageResults.push(res);
+          if (res.skipped) {
+            if (res.quotaExceeded) blockedEarly = true;
+            continue;
+          }
+          decision = upgradeDecision(decision, res.decision);
+          for (const tag of res.riskTags) riskTagSet.add(tag);
+          stages.push({
+            stage: 'aliyun_image',
+            decision: res.decision,
+            riskTags: res.riskTags.length > 0 ? res.riskTags : ['none'],
+            detail: {
+              label: res.label ?? null,
+              score: res.score,
+              failed: res.failed ?? false,
+              error: res.error ?? null,
+              quotaExceeded: res.quotaExceeded ?? false,
+            },
+          });
+          if (decision === 'block') {
+            blockedEarly = true;
+            return;
+          }
+        }
+      };
+
+      const concurrency = Math.min(ALIYUN_IMAGE_CONCURRENCY, imageInputs.length);
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    }
+
+    // 2E. Lightweight LLM semantic judge (uses original unmasked text with overlapping windowing)
     const llmTrigger = input.llmTrigger ?? 'auto';
     const llmConfigured = Boolean(input.llm?.apiUrl && input.llm?.apiKey);
     const shouldInvokeLlm =
@@ -878,6 +1060,8 @@ export async function runModerationPipeline(
       duplicateSpam,
       tmsResult,
       imsResults,
+      aliyunTextResult,
+      aliyunImageResults,
       llmResult,
       riskTags,
       appliedMode: mode,
@@ -963,6 +1147,7 @@ export interface AsyncChatModerationResult {
   decision: ModerationDecision;
   riskTags: ModerationRiskTag[];
   tmsResult: TencentTmsResult | null;
+  aliyunTextResult: AliyunTextResult | null;
   llmResult: LlmJudgeResult | null;
 }
 
@@ -974,6 +1159,7 @@ export async function runAsyncChatLayer2Moderation(params: {
   content: string;
   userId?: string;
   tencent?: TencentCmsConfig | null;
+  aliyun?: AliyunGreenConfig | null;
   llm?: LlmJudgeConfig | null;
 }): Promise<AsyncChatModerationResult> {
   const text = String(params.content ?? '').trim();
@@ -984,6 +1170,7 @@ export async function runAsyncChatLayer2Moderation(params: {
       decision: 'pass',
       riskTags: ['none'],
       tmsResult: null,
+      aliyunTextResult: null,
       llmResult: null,
     };
   }
@@ -998,6 +1185,20 @@ export async function runAsyncChatLayer2Moderation(params: {
     if (!tmsResult.skipped) {
       decision = upgradeDecision(decision, tmsResult.decision);
       for (const tag of tmsResult.riskTags) tagSet.add(tag);
+    }
+  }
+
+  let aliyunTextResult: AliyunTextResult | null = null;
+  if (
+    decision !== 'block' &&
+    params.aliyun?.accessKeyId &&
+    params.aliyun?.accessKeySecret
+  ) {
+    const aliyunRun = await runChunkedAliyunText(params.aliyun, text, params.userId, true);
+    aliyunTextResult = aliyunRun.result;
+    if (!aliyunTextResult.skipped) {
+      decision = upgradeDecision(decision, aliyunTextResult.decision);
+      for (const tag of aliyunTextResult.riskTags) tagSet.add(tag);
     }
   }
 
@@ -1033,6 +1234,7 @@ export async function runAsyncChatLayer2Moderation(params: {
     decision,
     riskTags,
     tmsResult,
+    aliyunTextResult,
     llmResult,
   };
 }
@@ -1040,6 +1242,7 @@ export async function runAsyncChatLayer2Moderation(params: {
 export interface ModerationServiceConfig {
   kv?: KvStore | null;
   tencent?: TencentCmsConfig | null;
+  aliyun?: AliyunGreenConfig | null;
   llm?: LlmJudgeConfig | null;
   adminWebhookUrl?: string | null;
   ownSiteHostname?: string;
@@ -1048,9 +1251,10 @@ export interface ModerationServiceConfig {
 
 export interface ModerationService {
   moderateContent(
-    input: Omit<ModerationPipelineInput, 'kv' | 'tencent' | 'llm' | 'ownSiteHostname'> & {
+    input: Omit<ModerationPipelineInput, 'kv' | 'tencent' | 'aliyun' | 'llm' | 'ownSiteHostname'> & {
       kv?: KvStore | null;
       tencent?: TencentCmsConfig | null;
+      aliyun?: AliyunGreenConfig | null;
       llm?: LlmJudgeConfig | null;
       ownSiteHostname?: string;
     },
@@ -1062,6 +1266,7 @@ export interface ModerationService {
   ): Promise<{
     decision: ModerationDecision;
     ims: TencentImsResult;
+    aliyun: AliyunImageResult | null;
     ocrAcHits: AcMatchHit[];
     ocrPatternHits: CampusPatternHit[];
     riskTags: ModerationRiskTag[];
@@ -1096,6 +1301,7 @@ export function createModerationService(config: ModerationServiceConfig = {}): M
         ...input,
         kv: input.kv !== undefined ? input.kv : config.kv,
         tencent: input.tencent !== undefined ? input.tencent : config.tencent,
+        aliyun: input.aliyun !== undefined ? input.aliyun : config.aliyun,
         llm: input.llm !== undefined ? input.llm : config.llm,
         ownSiteHostname: input.ownSiteHostname ?? config.ownSiteHostname,
       });
@@ -1107,6 +1313,20 @@ export function createModerationService(config: ModerationServiceConfig = {}): M
       const tagSet = new Set<ModerationRiskTag>(ims.riskTags);
       let ocrAcHits: AcMatchHit[] = [];
       let ocrPatternHits: CampusPatternHit[] = [];
+
+      // Alibaba Cloud Green fallback: only when Tencent IMS produced no verdict.
+      let aliyun: AliyunImageResult | null = null;
+      if (ims.skipped && config.aliyun?.accessKeyId && config.aliyun?.accessKeySecret) {
+        aliyun = await moderateImageWithAliyun(config.aliyun, {
+          imageUrl: input.fileUrl,
+          imageContentBase64: input.fileContentBase64,
+          dataId: input.dataId,
+        });
+        if (!aliyun.skipped) {
+          decision = upgradeDecision(decision, aliyun.decision);
+          for (const tag of aliyun.riskTags) tagSet.add(tag);
+        }
+      }
 
       if (ims.ocrTexts.length > 0) {
         const ocrCombined = ims.ocrTexts.join('\n');
@@ -1135,6 +1355,7 @@ export function createModerationService(config: ModerationServiceConfig = {}): M
       return {
         decision,
         ims,
+        aliyun,
         ocrAcHits,
         ocrPatternHits,
         riskTags,
@@ -1146,6 +1367,7 @@ export function createModerationService(config: ModerationServiceConfig = {}): M
       return runAsyncChatLayer2Moderation({
         ...params,
         tencent: config.tencent,
+        aliyun: config.aliyun,
         llm: config.llm,
       });
     },

@@ -87,6 +87,18 @@ export const envSchema = z.object({
   TENCENT_CMS_REGION: optionalTrimmedString(''),
   TENCENT_TMS_BIZ_TYPE: optionalTrimmedString(''),
   TENCENT_IMS_BIZ_TYPE: optionalTrimmedString(''),
+  /* 阿里云内容安全增强版（Green 2022-03-02）· 未配置时该 provider 自动跳过 */
+  GREEN_ACCESS_KEY_ID: optionalTrimmedString(''),
+  GREEN_ACCESS_KEY_SECRET: optionalTrimmedString(''),
+  GREEN_ENDPOINT: optionalTrimmedString(''),
+  GREEN_TEXT_SERVICE_COMMENT: optionalTrimmedString(''),
+  GREEN_TEXT_SERVICE_CHAT: optionalTrimmedString(''),
+  GREEN_IMAGE_SERVICE: optionalTrimmedString(''),
+  /** 文本日调用硬上限（0 = 禁用该 provider），防止资源包耗尽后转按量付费 */
+  GREEN_DAILY_TEXT_LIMIT: numberWithDefault(20_000, 0, 10_000_000),
+  /** 图片日调用硬上限（0 = 禁用该 provider） */
+  GREEN_DAILY_IMAGE_LIMIT: numberWithDefault(5_000, 0, 10_000_000),
+  GREEN_FAIL_POLICY: optionalTrimmedString('review'),
   LLM_MOD_API_URL: optionalTrimmedString(''),
   LLM_MOD_API_KEY: optionalTrimmedString(''),
   LLM_MOD_MODEL: optionalTrimmedString('qwen-turbo'),
