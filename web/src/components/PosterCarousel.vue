@@ -137,11 +137,16 @@ onUnmounted(() => {
 <template>
   <div
     v-if="safeSlides.length"
-    class="home-poster flex flex-col"
+    tabindex="0"
+    aria-roledescription="carousel"
+    aria-label="校园精选海报"
+    class="home-poster flex flex-col outline-none"
     @mouseenter="onMouseEnter"
     @mouseleave="onMouseLeave"
     @focusin="stopTimer"
     @focusout="startTimer"
+    @keydown.left.prevent="onPrev"
+    @keydown.right.prevent="onNext"
     @touchstart.passive="onTouchStart"
     @touchend.passive="onTouchEnd"
   >
@@ -183,13 +188,13 @@ onUnmounted(() => {
       </div>
 
       <template v-if="multi">
-        <button type="button" class="home-poster-nav left-3" aria-label="上一张" @click="onPrev">
+        <button type="button" class="home-poster-nav ds-glass-clear left-3" aria-label="上一张" @click="onPrev">
           <svg viewBox="0 0 24 24" fill="none" width="16" height="16" aria-hidden="true">
             <path stroke="currentColor" stroke-linecap="square" stroke-width="2" d="M14.5 17.5 9 12l5.5-5.5" />
           </svg>
         </button>
 
-        <button type="button" class="home-poster-nav right-3" aria-label="下一张" @click="onNext">
+        <button type="button" class="home-poster-nav ds-glass-clear right-3" aria-label="下一张" @click="onNext">
           <svg viewBox="0 0 24 24" fill="none" width="16" height="16" aria-hidden="true">
             <path stroke="currentColor" stroke-linecap="square" stroke-width="2" d="M9.5 17.5 15 12 9.5 6.5" />
           </svg>
@@ -203,14 +208,14 @@ onUnmounted(() => {
         v-for="(_, idx) in safeSlides"
         :key="idx"
         type="button"
-        class="w-7 h-7 p-0 border-0 bg-transparent rounded-full cursor-pointer inline-flex items-center justify-center"
+        class="group w-7 h-7 p-0 border-0 bg-transparent rounded-full cursor-pointer inline-flex items-center justify-center active:scale-90 transition-transform"
         :aria-label="`切换到第 ${idx + 1} 张海报`"
         :aria-current="idx === activeIndex ? 'true' : 'false'"
         @click="onSelectDot(idx)"
       >
         <span
-          class="h-2 rounded-full transition-all duration-200"
-          :class="idx === activeIndex ? 'w-5' : 'w-2'"
+          class="h-2 rounded-full transition-[width,background-color,opacity] duration-200 ease-out"
+          :class="idx === activeIndex ? 'w-5 opacity-100' : 'w-2 opacity-60 group-hover:opacity-90'"
           :style="{
             background: idx === activeIndex ? 'var(--ds-color-brand)' : 'var(--td-gray-color-5)',
           }"
@@ -227,26 +232,25 @@ onUnmounted(() => {
   transform: translateY(-50%);
   width: 36px;
   height: 36px;
-  border: 1px solid rgba(255, 255, 255, 0.22);
   border-radius: 999px;
-  background: rgba(0, 0, 0, 0.38);
-  -webkit-backdrop-filter: blur(12px) saturate(140%);
-  backdrop-filter: blur(12px) saturate(140%);
-  color: #ffffff;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  opacity: 0.88;
+  opacity: 0.9;
   transition: opacity var(--dur-fast) var(--ds-ease), background-color var(--dur-fast) var(--ds-ease), transform var(--dur-fast) var(--ease-out);
 }
 .home-poster-nav:active {
-  transform: translateY(-50%) scale(0.94);
+  transform: translateY(-50%) scale(0.93);
 }
 @media (hover: hover) {
   .home-poster-nav:hover {
     opacity: 1;
     background: rgba(0, 0, 0, 0.56);
+    transform: translateY(-50%) scale(1.06);
+  }
+  .home-poster-nav:hover:active {
+    transform: translateY(-50%) scale(0.93);
   }
 }
 @media (prefers-reduced-transparency: reduce) {

@@ -28,23 +28,30 @@ const ipColumns = [
   { colKey: 'createdAt', title: '时间（东八区）', width: 165 },
 ];
 
+const overviewError = ref('');
+const ipError = ref('');
+
 async function loadData() {
   loading.value = true;
+  overviewError.value = '';
   try {
     overview.value = await api.adminOverview();
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '加载后台概览失败', 'error');
+    const msg = err instanceof ApiError ? err.message : '加载后台概览失败';
+    overviewError.value = msg;
+    site.notify(msg, 'error');
   } finally {
     loading.value = false;
   }
 
   if (canViewIpLogs.value) {
     ipLoading.value = true;
+    ipError.value = '';
     try {
       const res = await api.adminIpLogs({ limit: 50 });
       ipLogs.value = res.items || res.logs || [];
-    } catch {
-      // ignore
+    } catch (err) {
+      ipError.value = err instanceof ApiError ? err.message : '加载 IP 日志失败';
     } finally {
       ipLoading.value = false;
     }
@@ -56,6 +63,14 @@ onMounted(loadData);
 
 <template>
   <div class="flex flex-col gap-5">
+    <Transition name="ds-expand">
+      <t-alert v-if="overviewError" theme="error" :message="overviewError">
+        <template #operation>
+          <t-button size="small" variant="outline" @click="loadData">重试</t-button>
+        </template>
+      </t-alert>
+    </Transition>
+
     <!-- 4 KPI Cards -->
     <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
       <t-card :bordered="true" shadow="hover">
@@ -93,43 +108,48 @@ onMounted(loadData);
     <!-- 7-Day Trend + Audit Feed -->
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
       <t-card title="7 日趋势" :bordered="true">
-        <div
-          v-if="overview?.trend?.length"
-          class="h-[200px] pt-4 pb-1 px-2 flex items-end justify-between gap-2 border-b border-[var(--ds-color-border)]"
-        >
+        <Transition name="ds-fade" mode="out-in">
           <div
-            v-for="bar in overview.trend"
-            :key="bar.date"
-            class="flex-1 h-full flex flex-col justify-end items-center gap-1.5"
+            v-if="overview?.trend?.length"
+            key="trend-bars"
+            class="h-[200px] pt-4 pb-1 px-2 flex items-end justify-between gap-2 border-b border-[var(--ds-color-border)]"
           >
-            <span class="text-[0.6875rem] tabular-nums text-[var(--ds-color-text-3)]">{{ bar.count }}</span>
             <div
-              class="w-full max-w-[30px] rounded-t-[3px] transition-all duration-300"
-              style="background: var(--ds-color-brand)"
-              :style="{ height: `${Math.max(4, Math.round((bar.count / trendMax) * 100))}%` }"
-            />
-            <span class="text-[0.6875rem] tabular-nums text-[var(--ds-color-text-3)]">{{ bar.date.slice(5) }}</span>
+              v-for="bar in overview.trend"
+              :key="bar.date"
+              class="flex-1 h-full flex flex-col justify-end items-center gap-1.5"
+            >
+              <span class="text-[0.6875rem] tabular-nums text-[var(--ds-color-text-3)]">{{ bar.count }}</span>
+              <div
+                class="w-full max-w-[30px] rounded-t-[3px] transition-[height] duration-300 ease-out"
+                style="background: var(--ds-color-brand)"
+                :style="{ height: `${Math.max(4, Math.round((bar.count / trendMax) * 100))}%` }"
+              />
+              <span class="text-[0.6875rem] tabular-nums text-[var(--ds-color-text-3)]">{{ bar.date.slice(5) }}</span>
+            </div>
           </div>
-        </div>
-        <div v-else class="py-10 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">暂无趋势统计</div>
+          <div v-else key="trend-empty" class="py-10 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">暂无趋势统计</div>
+        </Transition>
       </t-card>
 
       <t-card title="审计日志" :bordered="true">
-        <div v-if="overview?.auditLogs?.length" class="flex flex-col divide-y divide-[var(--ds-color-border)] max-h-[220px] overflow-y-auto">
-          <div v-for="log in overview.auditLogs.slice(0, 12)" :key="log.id" class="py-2.5 flex items-center justify-between gap-2 text-[0.8125rem]">
-            <div class="min-w-0">
-              <div class="font-semibold truncate">{{ log.action }}</div>
-              <div class="text-[0.75rem] text-[var(--ds-color-text-3)] truncate">
-                操作者：{{ log.operatorName || '系统' }}
-                <span v-if="log.targetId"> · 目标 #{{ log.targetId }}</span>
+        <Transition name="ds-fade" mode="out-in">
+          <div v-if="overview?.auditLogs?.length" key="audit-list" class="flex flex-col divide-y divide-[var(--ds-color-border)] max-h-[220px] overflow-y-auto">
+            <div v-for="log in overview.auditLogs.slice(0, 12)" :key="log.id" class="py-2.5 flex items-center justify-between gap-2 text-[0.8125rem]">
+              <div class="min-w-0">
+                <div class="font-semibold truncate">{{ log.action }}</div>
+                <div class="text-[0.75rem] text-[var(--ds-color-text-3)] truncate">
+                  操作者：{{ log.operatorName || '系统' }}
+                  <span v-if="log.targetId"> · 目标 #{{ log.targetId }}</span>
+                </div>
               </div>
+              <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums shrink-0">
+                {{ formatShanghaiFull(log.createdAt) }}
+              </span>
             </div>
-            <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums shrink-0">
-              {{ formatShanghaiFull(log.createdAt) }}
-            </span>
           </div>
-        </div>
-        <div v-else class="py-10 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">暂无审计日志</div>
+          <div v-else key="audit-empty" class="py-10 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">暂无审计日志</div>
+        </Transition>
       </t-card>
     </div>
 
@@ -139,25 +159,35 @@ onMounted(loadData);
         <t-button size="small" variant="outline" :loading="ipLoading" @click="loadData">刷新</t-button>
       </template>
 
-      <t-table
-        row-key="id"
-        :data="ipLogs"
-        :columns="ipColumns"
-        :loading="ipLoading"
-        size="small"
-        stripe
-        hover
-        empty="暂无 IP 日志记录"
-      >
-        <template #status="{ row }">
-          <t-tag :theme="row.blocked || (row.status && row.status >= 400) ? 'danger' : 'success'" variant="light" size="small">
-            {{ row.status ?? (row.blocked ? '已拦截' : '200') }}
-          </t-tag>
-        </template>
-        <template #createdAt="{ row }">
-          <span class="tabular-nums text-[0.75rem]">{{ formatShanghaiFull(row.createdAt || row.lastSeenAt) }}</span>
-        </template>
-      </t-table>
+      <Transition name="ds-expand">
+        <t-alert v-if="ipError" theme="error" :message="ipError" class="mb-3">
+          <template #operation>
+            <t-button size="small" variant="outline" @click="loadData">重试</t-button>
+          </template>
+        </t-alert>
+      </Transition>
+
+      <div class="overflow-x-auto">
+        <t-table
+          row-key="id"
+          :data="ipLogs"
+          :columns="ipColumns"
+          :loading="ipLoading"
+          size="small"
+          stripe
+          hover
+          empty="暂无 IP 日志记录"
+        >
+          <template #status="{ row }">
+            <t-tag :theme="row.blocked || (row.status && row.status >= 400) ? 'danger' : 'success'" variant="light" size="small">
+              {{ row.status ?? (row.blocked ? '已拦截' : '200') }}
+            </t-tag>
+          </template>
+          <template #createdAt="{ row }">
+            <span class="tabular-nums text-[0.75rem]">{{ formatShanghaiFull(row.createdAt || row.lastSeenAt) }}</span>
+          </template>
+        </t-table>
+      </div>
     </t-card>
   </div>
 </template>

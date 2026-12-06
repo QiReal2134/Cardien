@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
+import { useModalA11y } from '@web/composables/useModalA11y';
 import { ApiError } from '@web/api/client';
 import IconSvg from './IconSvg.vue';
 
@@ -15,8 +16,13 @@ const inviteCode = ref('');
 const remember = ref(true);
 const showPassword = ref(false);
 const errorMsg = ref('');
+const dialogRef = ref<HTMLElement | null>(null);
 const accountInputEl = ref<HTMLInputElement | null>(null);
 const nicknameInputEl = ref<HTMLInputElement | null>(null);
+
+useModalA11y(computed(() => auth.authModalOpen), dialogRef, {
+  onClose: () => auth.closeAuthModal(),
+});
 
 watch(
   () => [auth.authModalOpen, auth.authModalTab] as const,
@@ -35,14 +41,6 @@ watch(
   }
 );
 
-function onKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && auth.authModalOpen) {
-    auth.closeAuthModal();
-  }
-}
-onMounted(() => window.addEventListener('keydown', onKeydown));
-onUnmounted(() => window.removeEventListener('keydown', onKeydown));
-
 async function submit() {
   errorMsg.value = '';
   try {
@@ -56,6 +54,10 @@ async function submit() {
     } else {
       if (!nickname.value.trim() || !account.value.trim() || password.value.length < 8) {
         errorMsg.value = '请填写昵称、学号/邮箱与至少 8 位密码';
+        return;
+      }
+      if (!inviteCode.value.trim()) {
+        errorMsg.value = '请输入有效的用户邀请码';
         return;
       }
       await auth.register({
@@ -80,15 +82,16 @@ async function submit() {
 
 <template>
   <Teleport to="body">
-    <div
-      v-if="auth.authModalOpen"
-      class="ds-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="账号认证"
-      @click.self="auth.closeAuthModal()"
-    >
-      <div class="ds-modal">
+    <Transition name="ds-modal">
+      <div
+        v-if="auth.authModalOpen"
+        class="ds-modal-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-label="账号认证"
+        @click.self="auth.closeAuthModal()"
+      >
+      <div ref="dialogRef" tabindex="-1" class="ds-modal outline-none">
         <div class="flex items-center justify-between gap-3 mb-4">
           <div class="flex items-center gap-2.5">
             <img src="/logo.svg" alt="" width="28" height="28" class="rounded-[6px]" />
@@ -106,35 +109,43 @@ async function submit() {
           </button>
         </div>
 
-        <div
-          v-if="auth.sessionExpired || auth.sessionExpiredNotice"
-          class="mb-4 px-3 py-2.5 rounded-[var(--ds-radius-md)] text-[0.8125rem] leading-relaxed"
-          style="background: var(--ds-color-warning-soft); color: var(--ds-color-warning)"
-        >
-          {{ auth.sessionExpiredNotice || '登录已过期，请重新登录' }}
-        </div>
+        <Transition name="ds-expand">
+          <div
+            v-if="auth.sessionExpired || auth.sessionExpiredNotice"
+            class="mb-4 px-3 py-2.5 rounded-[var(--ds-radius-md)] text-[0.8125rem] leading-relaxed"
+            style="background: var(--ds-color-warning-soft); color: var(--ds-color-warning)"
+          >
+            {{ auth.sessionExpiredNotice || '登录已过期，请重新登录' }}
+          </div>
+        </Transition>
 
-        <div class="grid grid-cols-2 gap-1 p-1 rounded-[var(--ds-radius-md)] mb-4" style="background: var(--ds-color-surface-sink)">
+        <div
+          class="relative grid grid-cols-2 gap-1 p-1 rounded-[var(--ds-radius-md)] mb-4"
+          style="background: var(--ds-color-surface-sink)"
+        >
+          <div
+            aria-hidden="true"
+            class="auth-tab-indicator"
+            :style="{
+              transform: auth.authModalTab === 'register' ? 'translate3d(calc(100% + 4px), 0, 0)' : 'translate3d(0, 0, 0)',
+            }"
+          />
           <button
             type="button"
-            class="h-9 rounded-[8px] text-[0.8125rem] font-semibold border-0 cursor-pointer transition-all"
-            :style="
-              auth.authModalTab === 'login'
-                ? { background: 'var(--ds-color-surface)', color: 'var(--ds-color-text)', boxShadow: '0 1px 3px rgba(0,0,0,0.08)' }
-                : { background: 'transparent', color: 'var(--ds-color-text-3)' }
-            "
+            class="relative z-10 h-9 rounded-[8px] text-[0.8125rem] font-semibold border-0 bg-transparent cursor-pointer transition-colors"
+            :style="{
+              color: auth.authModalTab === 'login' ? 'var(--ds-color-text)' : 'var(--ds-color-text-3)',
+            }"
             @click="auth.authModalTab = 'login'; errorMsg = ''"
           >
             登录
           </button>
           <button
             type="button"
-            class="h-9 rounded-[8px] text-[0.8125rem] font-semibold border-0 cursor-pointer transition-all"
-            :style="
-              auth.authModalTab === 'register'
-                ? { background: 'var(--ds-color-surface)', color: 'var(--ds-color-text)', boxShadow: '0 1px 3px rgba(0,0,0,0.08)' }
-                : { background: 'transparent', color: 'var(--ds-color-text-3)' }
-            "
+            class="relative z-10 h-9 rounded-[8px] text-[0.8125rem] font-semibold border-0 bg-transparent cursor-pointer transition-colors"
+            :style="{
+              color: auth.authModalTab === 'register' ? 'var(--ds-color-text)' : 'var(--ds-color-text-3)',
+            }"
             @click="auth.authModalTab = 'register'; errorMsg = ''"
           >
             注册新号
@@ -142,20 +153,22 @@ async function submit() {
         </div>
 
         <form class="flex flex-col gap-3.5" @submit.prevent="submit">
-          <div v-if="auth.authModalTab === 'register'" class="flex flex-col gap-1.5">
-            <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-nickname">昵称</label>
-            <input
-              id="auth-nickname"
-              ref="nicknameInputEl"
-              v-model="nickname"
-              type="text"
-              maxlength="24"
-              autocomplete="nickname"
-              class="ds-input"
-              placeholder="昵称"
-              required
-            />
-          </div>
+          <Transition name="ds-expand">
+            <div v-if="auth.authModalTab === 'register'" class="flex flex-col gap-1.5">
+              <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-nickname">昵称</label>
+              <input
+                id="auth-nickname"
+                ref="nicknameInputEl"
+                v-model="nickname"
+                type="text"
+                maxlength="24"
+                autocomplete="nickname"
+                class="ds-input"
+                placeholder="昵称"
+                required
+              />
+            </div>
+          </Transition>
 
           <div class="flex flex-col gap-1.5">
             <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-account">学号 / 校园邮箱</label>
@@ -191,43 +204,69 @@ async function submit() {
                 :aria-label="showPassword ? '隐藏密码' : '显示密码'"
                 @click="showPassword = !showPassword"
               >
-                <IconSvg :name="showPassword ? 'eye-off' : 'eye'" :size="16" />
+                <Transition name="ds-icon-swap" mode="out-in">
+                  <IconSvg :key="showPassword ? 'eye-off' : 'eye'" :name="showPassword ? 'eye-off' : 'eye'" :size="16" />
+                </Transition>
               </button>
             </div>
           </div>
 
-          <div v-if="auth.authModalTab === 'register'" class="flex flex-col gap-1.5">
-            <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-invite">
-              邀请码 <span class="font-normal text-[var(--ds-color-text-3)]">（选填）</span>
+          <Transition name="ds-expand">
+            <div v-if="auth.authModalTab === 'register'" class="flex flex-col gap-1.5">
+              <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-invite">
+                邀请码 <span class="font-normal text-[var(--ds-color-danger)]">*</span>
+              </label>
+              <input
+                id="auth-invite"
+                v-model="inviteCode"
+                type="text"
+                maxlength="128"
+                class="ds-input"
+                placeholder="邀请码"
+                required
+              />
+            </div>
+          </Transition>
+
+          <Transition name="ds-fade">
+            <label v-if="auth.authModalTab === 'login'" class="inline-flex items-center gap-2 text-[0.8125rem] text-[var(--ds-color-text-3)] cursor-pointer select-none">
+              <input v-model="remember" type="checkbox" class="accent-[var(--ds-color-brand)]" />
+              保持登录
             </label>
-            <input
-              id="auth-invite"
-              v-model="inviteCode"
-              type="text"
-              maxlength="128"
-              class="ds-input"
-              placeholder="选填"
-            />
-          </div>
+          </Transition>
 
-          <label v-if="auth.authModalTab === 'login'" class="inline-flex items-center gap-2 text-[0.8125rem] text-[var(--ds-color-text-3)] cursor-pointer select-none">
-            <input v-model="remember" type="checkbox" class="accent-[var(--ds-color-brand)]" />
-            保持登录
-          </label>
-
-          <p
-            v-if="errorMsg"
-            class="px-3 py-2 rounded-[var(--ds-radius-sm)] text-[0.8125rem]"
-            style="background: var(--ds-color-danger-soft); color: var(--ds-color-danger)"
-          >
-            {{ errorMsg }}
-          </p>
+          <Transition name="ds-expand">
+            <p
+              v-if="errorMsg"
+              class="px-3 py-2 rounded-[var(--ds-radius-sm)] text-[0.8125rem]"
+              style="background: var(--ds-color-danger-soft); color: var(--ds-color-danger)"
+            >
+              {{ errorMsg }}
+            </p>
+          </Transition>
 
           <button type="submit" class="ds-btn ds-btn--primary ds-btn--lg w-full mt-1" :disabled="auth.loading">
             {{ auth.loading ? '提交中…' : auth.authModalTab === 'login' ? '登录' : '注册' }}
           </button>
         </form>
       </div>
-    </div>
+      </div>
+    </Transition>
   </Teleport>
 </template>
+
+<style scoped>
+.auth-tab-indicator {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 4px;
+  width: calc(50% - 6px);
+  border-radius: 8px;
+  background: var(--ds-color-surface);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+  pointer-events: none;
+  transition: transform 240ms var(--ds-ease);
+  will-change: transform;
+}
+</style>

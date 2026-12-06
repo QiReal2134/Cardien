@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { api, ApiError, type PostItem } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
+import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
 import { computeLevelInfo, resolveUserTitles } from '@shared/levels';
 import { extractPlainExcerpt, highlightSearchHtml } from '@web/utils/markdown';
@@ -12,6 +13,7 @@ import CheckinHeroWidget from '@web/components/CheckinHeroWidget.vue';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
 import ReportModal from '@web/components/ReportModal.vue';
 import ImageLightbox from '@web/components/ImageLightbox.vue';
+import InviteCodesPanel from '@web/components/InviteCodesPanel.vue';
 import IconSvg from '@web/components/IconSvg.vue';
 
 const props = withDefaults(
@@ -24,7 +26,16 @@ const props = withDefaults(
 const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
+const prefs = usePrefsStore();
 const site = useSiteStore();
+
+const perfLabel = computed(() => {
+  const tierMap = { high: '高', balanced: '均衡', low: '流畅' } as const;
+  if (prefs.perfMode === 'auto') {
+    return `视效：自动(${tierMap[prefs.resolvedPerfTier]})`;
+  }
+  return prefs.perfMode === 'high' ? '视效：极致' : '视效：流畅';
+});
 
 const items = ref<PostItem[]>([]);
 const nextCursor = ref<string | null>(null);
@@ -32,6 +43,8 @@ const hasMore = ref(false);
 const loading = ref(false);
 const loadingMore = ref(false);
 const errorMsg = ref('');
+const boardsLoading = ref(false);
+const boardsError = ref('');
 
 const reportTargetId = ref('');
 const reportOpen = ref(false);
@@ -90,6 +103,39 @@ const userTitles = computed(() =>
 
 const loadSentinel = ref<HTMLElement | null>(null);
 let observer: IntersectionObserver | null = null;
+
+// Sliding underline indicator for /me tabs
+const meTabListRef = ref<HTMLElement | null>(null);
+const meIndicator = ref({ left: 0, width: 0, ready: false, animated: false });
+
+function updateMeIndicator() {
+  const container = meTabListRef.value;
+  if (!container) {
+    meIndicator.value.ready = false;
+    return;
+  }
+  const activeEl = container.querySelector<HTMLElement>('button[aria-selected="true"]');
+  if (!activeEl) {
+    meIndicator.value.ready = false;
+    return;
+  }
+  const wasReady = meIndicator.value.ready;
+  meIndicator.value = {
+    left: activeEl.offsetLeft,
+    width: activeEl.offsetWidth,
+    ready: true,
+    animated: wasReady,
+  };
+  if (!wasReady && typeof requestAnimationFrame !== 'undefined') {
+    requestAnimationFrame(() => {
+      meIndicator.value.animated = true;
+    });
+  }
+}
+
+function onWindowResize() {
+  updateMeIndicator();
+}
 
 function selectBlock(slug: string) {
   router.push({
@@ -162,9 +208,22 @@ async function onBookmark(post: PostItem) {
   }
 }
 
+async function loadBoards() {
+  boardsLoading.value = true;
+  boardsError.value = '';
+  try {
+    const res = await api.listBlocks();
+    site.blocks = res.blocks || [];
+  } catch (err) {
+    boardsError.value = err instanceof ApiError ? err.message : '加载板块失败';
+  } finally {
+    boardsLoading.value = false;
+  }
+}
+
 async function loadFeed(reset = true) {
   if (props.mode === 'boards') {
-    await site.refreshBlocks();
+    await loadBoards();
     return;
   }
   if ((props.mode === 'saved' || props.mode === 'me') && !auth.isLoggedIn) {
@@ -193,19 +252,25 @@ async function loadFeed(reset = true) {
       hasMore.value = false;
       nextCursor.value = null;
     } else if (props.mode === 'saved') {
-      const res = await api.listPosts({ saved: 1, limit: 30 });
-      items.value = res.items || res.posts || [];
-      hasMore.value = false;
+      const res = await api.listPosts({
+        saved: 1,
+        limit: 30,
+        offset: reset ? 0 : items.value.length,
+      });
+      const fetched = res.items || res.posts || [];
+      items.value = reset ? fetched : [...items.value, ...fetched];
+      hasMore.value = Boolean(res.hasMore && fetched.length > 0);
     } else if (props.mode === 'me') {
       const query =
         meTab.value === 'saved'
-          ? { saved: 1, limit: 30 }
+          ? { saved: 1, limit: 30, offset: reset ? 0 : items.value.length }
           : meTab.value === 'liked'
-            ? { liked: 1, limit: 30 }
-            : { mine: 1, limit: 30 };
+            ? { liked: 1, limit: 30, offset: reset ? 0 : items.value.length }
+            : { mine: 1, limit: 30, offset: reset ? 0 : items.value.length };
       const res = await api.listPosts(query);
-      items.value = res.items || res.posts || [];
-      hasMore.value = false;
+      const fetched = res.items || res.posts || [];
+      items.value = reset ? fetched : [...items.value, ...fetched];
+      hasMore.value = Boolean(res.hasMore && fetched.length > 0);
     } else {
       const res = await api.getRecommend({
         block: activeBlock.value || undefined,
@@ -241,9 +306,12 @@ function onRowClick(e: MouseEvent, postId: string) {
   void router.push(`/post/${postId}`);
 }
 
+const pwdError = ref('');
+
 async function handleChangePassword() {
+  pwdError.value = '';
   if (newPassword.value.length < 8) {
-    site.notify('新密码至少 8 位', 'warning');
+    pwdError.value = '新密码至少 8 位';
     return;
   }
   pwdSubmitting.value = true;
@@ -257,7 +325,7 @@ async function handleChangePassword() {
     pwdFormOpen.value = false;
     site.notify('密码已修改', 'success');
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '修改失败', 'error');
+    pwdError.value = err instanceof ApiError ? err.message : '修改失败，请检查当前密码';
   } finally {
     pwdSubmitting.value = false;
   }
@@ -278,7 +346,17 @@ watch(
   { immediate: true }
 );
 
+watch(
+  () => [meTab.value, props.mode, auth.isLoggedIn],
+  () => {
+    void nextTick(() => updateMeIndicator());
+  },
+  { immediate: true }
+);
+
 onMounted(() => {
+  void nextTick(() => updateMeIndicator());
+  window.addEventListener('resize', onWindowResize, { passive: true });
   if (typeof IntersectionObserver !== 'undefined') {
     observer = new IntersectionObserver(
       (entries) => {
@@ -298,15 +376,16 @@ watch(loadSentinel, (el) => {
 });
 
 onUnmounted(() => {
+  window.removeEventListener('resize', onWindowResize);
   observer?.disconnect();
 });
 </script>
 
 <template>
   <div class="max-w-[1160px] mx-auto flex flex-col gap-4">
-    <!-- Mode: Boards Directory -->
-    <template v-if="mode === 'boards'">
-      <div class="ds-card p-5 flex flex-col gap-4">
+    <!-- Mode: Boards Directory / Profile / Saved / Homepage Hero -->
+    <Transition name="ds-fade" mode="out-in">
+      <div v-if="mode === 'boards'" key="mode-boards" class="ds-card p-5 flex flex-col gap-4">
         <div class="flex items-center justify-between gap-3">
           <h1 class="text-[1.0625rem] font-semibold">板块</h1>
           <RouterLink to="/compose" class="ds-btn ds-btn--primary ds-btn--sm no-underline">
@@ -314,140 +393,203 @@ onUnmounted(() => {
           </RouterLink>
         </div>
 
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-          <button
-            v-for="b in site.blocks"
-            :key="b.id"
-            type="button"
-            class="p-4 rounded-[var(--ds-radius-lg)] border border-[var(--ds-color-border)] text-left w-full flex flex-col gap-2 cursor-pointer transition-all hover:border-[var(--ds-color-brand)] hover:shadow-[var(--ds-shadow-card-hover)]"
-            style="background: var(--ds-color-surface)"
-            @click="selectBlock(b.slug)"
-          >
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)]">{{ b.name }}</span>
-              <div class="flex items-center gap-1.5">
-                <span v-if="b.isPrivate" class="ds-badge ds-badge--accent">
-                  <IconSvg name="lock" :size="12" /> 私密
-                </span>
-                <span v-if="b.isAnonymous" class="ds-badge ds-badge--brand">匿名</span>
-              </div>
-            </div>
-            <p v-if="b.description" class="text-[0.8125rem] text-[var(--ds-color-text-3)] leading-relaxed">
-              {{ b.description }}
-            </p>
-            <div class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums mt-auto pt-1">
-              {{ b.postCount ?? 0 }} 篇
-            </div>
-          </button>
-        </div>
-      </div>
-    </template>
+        <Transition name="ds-fade" mode="out-in">
+          <div v-if="boardsError" key="boards-error" class="p-8 text-center flex flex-col items-center gap-3">
+            <p class="text-[0.875rem] text-[var(--ds-color-danger)]">{{ boardsError }}</p>
+            <button type="button" class="ds-btn ds-btn--sm" @click="loadBoards">
+              <IconSvg name="refresh" :size="14" /> 重试
+            </button>
+          </div>
 
-    <!-- Mode: Profile (/me) -->
-    <template v-else-if="mode === 'me'">
-      <div v-if="!auth.isLoggedIn || !auth.user" class="ds-card p-8 text-center flex flex-col items-center gap-3">
-        <AvatarBadge ghost size="xl" />
-        <h2 class="text-[1rem] font-semibold">未登录</h2>
-        <button type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">
-          登录
-        </button>
-      </div>
+          <div v-else-if="boardsLoading && !site.blocks.length" key="boards-loading" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            <div v-for="i in 6" :key="i" class="p-4 rounded-[var(--ds-radius-lg)] border border-[var(--ds-color-border)] animate-pulse flex flex-col gap-2">
+              <div class="h-4 w-1/2 rounded" style="background: var(--ds-color-surface-sink)" />
+              <div class="h-3.5 w-4/5 rounded" style="background: var(--ds-color-surface-soft)" />
+              <div class="h-3 w-1/4 rounded mt-2" style="background: var(--ds-color-surface-soft)" />
+            </div>
+          </div>
 
-      <template v-else>
-        <section class="ds-card p-5 flex flex-col gap-4">
-          <div class="flex items-start justify-between gap-4 flex-wrap">
-            <div class="flex items-center gap-3.5">
-              <AvatarBadge
-                :name="auth.user.name"
-                :role="auth.user.role"
-                :level="auth.user.level"
-                :name-color="auth.user.nameColor"
-                size="xl"
-                show-level
-              />
-              <div>
-                <div class="flex items-center gap-2 flex-wrap">
-                  <h1 class="text-[1.125rem] font-semibold">{{ auth.user.name }}</h1>
-                  <span v-if="userTitles?.specialTitle" class="ds-badge ds-badge--accent">
-                    {{ userTitles.specialTitle }}
+          <div v-else-if="!site.blocks.length" key="boards-empty" class="p-8 text-center text-[0.875rem] text-[var(--ds-color-text-3)]">
+            暂无可用板块
+          </div>
+
+          <div v-else key="boards-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            <button
+              v-for="b in site.blocks"
+              :key="b.id"
+              type="button"
+              class="p-4 rounded-[var(--ds-radius-lg)] border border-[var(--ds-color-border)] text-left w-full flex flex-col gap-2 cursor-pointer transition-[border-color,box-shadow] duration-200 hover:border-[var(--ds-color-brand)] hover:shadow-[var(--ds-shadow-card-hover)]"
+              style="background: var(--ds-color-surface)"
+              @click="selectBlock(b.slug)"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)]">{{ b.name }}</span>
+                <div class="flex items-center gap-1.5">
+                  <span v-if="b.isPrivate" class="ds-badge ds-badge--accent">
+                    <IconSvg name="lock" :size="12" /> 私密
                   </span>
+                  <span v-if="b.isAnonymous" class="ds-badge ds-badge--brand">匿名</span>
                 </div>
-                <p class="text-[0.8125rem] text-[var(--ds-color-text-3)] mt-0.5 tabular-nums flex items-center gap-3">
-                  <span>{{ auth.user.studentId || '已绑定' }}</span>
-                  <span>连续打卡 {{ auth.user.checkinStreak ?? 0 }} 天</span>
-                </p>
               </div>
-            </div>
+              <p v-if="b.description" class="text-[0.8125rem] text-[var(--ds-color-text-3)] leading-relaxed">
+                {{ b.description }}
+              </p>
+              <div class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums mt-auto pt-1">
+                {{ b.postCount ?? 0 }} 篇
+              </div>
+            </button>
+          </div>
+        </Transition>
+      </div>
 
-            <div class="flex items-center gap-2 flex-wrap">
-              <button type="button" class="ds-btn ds-btn--sm" @click="pwdFormOpen = !pwdFormOpen">
-                修改密码
-              </button>
-              <button type="button" class="ds-btn ds-btn--danger ds-btn--sm" @click="handleLogout">
-                <IconSvg name="logout" :size="14" /> 退出登录
-              </button>
-            </div>
+      <!-- Mode: Profile (/me) -->
+      <div v-else-if="mode === 'me'" key="mode-me" class="flex flex-col gap-4">
+        <Transition name="ds-fade" mode="out-in">
+          <div v-if="!auth.isLoggedIn || !auth.user" key="me-guest" class="ds-card p-8 text-center flex flex-col items-center gap-3">
+            <AvatarBadge ghost size="xl" />
+            <h2 class="text-[1rem] font-semibold">未登录</h2>
+            <button type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">
+              登录
+            </button>
           </div>
 
-          <div v-if="levelInfo" class="flex flex-col gap-1.5">
-            <div class="flex items-center justify-between text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
-              <span>{{ levelInfo.levelTitle }} {{ levelInfo.exp }} EXP</span>
-              <span v-if="!levelInfo.isMax">距下一级 {{ Math.max(0, levelInfo.nextLevelExp - levelInfo.exp) }} EXP</span>
-              <span v-else>MAX</span>
-            </div>
-            <div class="h-2 rounded-full overflow-hidden" style="background: var(--ds-color-surface-sink)">
-              <div
-                class="h-full rounded-full transition-all duration-300"
-                style="background: var(--ds-color-brand)"
-                :style="{ width: `${levelInfo.progressPct}%` }"
-              />
-            </div>
+          <div v-else key="me-user" class="flex flex-col gap-4">
+            <section class="ds-card p-5 flex flex-col gap-4">
+              <div class="flex items-start justify-between gap-4 flex-wrap">
+                <div class="flex items-center gap-3.5">
+                  <AvatarBadge
+                    :name="auth.user.name"
+                    :role="auth.user.role"
+                    :level="auth.user.level"
+                    :name-color="auth.user.nameColor"
+                    size="xl"
+                    show-level
+                  />
+                  <div>
+                    <div class="flex items-center gap-2 flex-wrap">
+                      <h1 class="text-[1.125rem] font-semibold">{{ auth.user.name }}</h1>
+                      <span v-if="userTitles?.specialTitle" class="ds-badge ds-badge--accent">
+                        {{ userTitles.specialTitle }}
+                      </span>
+                    </div>
+                    <p class="text-[0.8125rem] text-[var(--ds-color-text-3)] mt-0.5 tabular-nums flex items-center gap-3">
+                      <span>{{ auth.user.studentId || '已绑定' }}</span>
+                      <span>连续打卡 {{ auth.user.checkinStreak ?? 0 }} 天</span>
+                    </p>
+                  </div>
+                </div>
+
+                <div class="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    class="ds-btn ds-btn--sm"
+                    title="切换性能档位"
+                    @click="prefs.cyclePerfMode()"
+                  >
+                    {{ perfLabel }}
+                  </button>
+                  <button type="button" class="ds-btn ds-btn--sm" @click="pwdFormOpen = !pwdFormOpen">
+                    修改密码
+                  </button>
+                  <button type="button" class="ds-btn ds-btn--danger ds-btn--sm" @click="handleLogout">
+                    <IconSvg name="logout" :size="14" /> 退出登录
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="levelInfo" class="flex flex-col gap-1.5">
+                <div class="flex items-center justify-between text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
+                  <span>{{ levelInfo.levelTitle }} {{ levelInfo.exp }} EXP</span>
+                  <span v-if="!levelInfo.isMax">距下一级 {{ Math.max(0, levelInfo.nextLevelExp - levelInfo.exp) }} EXP</span>
+                  <span v-else>MAX</span>
+                </div>
+                <div class="h-2 rounded-full overflow-hidden" style="background: var(--ds-color-surface-sink)">
+                  <div
+                    class="h-full rounded-full transition-[width] duration-300 ease-out"
+                    style="background: var(--ds-color-brand)"
+                    :style="{ width: `${levelInfo.progressPct}%` }"
+                  />
+                </div>
+              </div>
+
+              <Transition name="ds-expand">
+                <form
+                  v-if="pwdFormOpen"
+                  class="pt-4 border-t border-[var(--ds-color-border)] grid grid-cols-1 sm:grid-cols-2 gap-3"
+                  @submit.prevent="handleChangePassword"
+                >
+                  <input
+                    v-model="currentPassword"
+                    type="password"
+                    autocomplete="current-password"
+                    class="ds-input"
+                    placeholder="当前密码"
+                    aria-label="当前密码"
+                    required
+                  />
+                  <input
+                    v-model="newPassword"
+                    type="password"
+                    autocomplete="new-password"
+                    minlength="8"
+                    maxlength="128"
+                    class="ds-input"
+                    placeholder="新密码（8–128 位）"
+                    aria-label="新密码"
+                    required
+                  />
+                  <Transition name="ds-expand">
+                    <p
+                      v-if="pwdError"
+                      class="sm:col-span-2 px-3 py-2 rounded-[var(--ds-radius-sm)] text-[0.8125rem]"
+                      style="background: var(--ds-color-danger-soft); color: var(--ds-color-danger)"
+                    >
+                      {{ pwdError }}
+                    </p>
+                  </Transition>
+                  <div class="sm:col-span-2 flex justify-end gap-2">
+                    <button type="button" class="ds-btn ds-btn--sm" @click="pwdFormOpen = false; pwdError = ''">取消</button>
+                    <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm" :disabled="pwdSubmitting">
+                      {{ pwdSubmitting ? '保存中…' : '保存' }}
+                    </button>
+                  </div>
+                </form>
+              </Transition>
+            </section>
+
+            <InviteCodesPanel />
           </div>
+        </Transition>
+      </div>
 
-          <form
-            v-if="pwdFormOpen"
-            class="pt-4 border-t border-[var(--ds-color-border)] grid grid-cols-1 sm:grid-cols-2 gap-3"
-            @submit.prevent="handleChangePassword"
-          >
-            <input v-model="currentPassword" type="password" class="ds-input" placeholder="当前密码" required />
-            <input v-model="newPassword" type="password" class="ds-input" placeholder="新密码（8–128 位）" required />
-            <div class="sm:col-span-2 flex justify-end gap-2">
-              <button type="button" class="ds-btn ds-btn--sm" @click="pwdFormOpen = false">取消</button>
-              <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm" :disabled="pwdSubmitting">
-                {{ pwdSubmitting ? '保存中…' : '保存' }}
-              </button>
-            </div>
-          </form>
-        </section>
-      </template>
-    </template>
-
-    <!-- Mode: Saved (/saved) -->
-    <template v-else-if="mode === 'saved'">
-      <div v-if="!auth.isLoggedIn" class="ds-card p-8 text-center flex flex-col items-center gap-3">
+      <!-- Mode: Saved (/saved) -->
+      <div v-else-if="mode === 'saved' && !auth.isLoggedIn" key="mode-saved-guest" class="ds-card p-8 text-center flex flex-col items-center gap-3">
         <p class="text-[0.875rem] text-[var(--ds-color-text-3)]">请先登录</p>
         <button type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">登录</button>
       </div>
-    </template>
 
-    <!-- Mode: Main Homepage (Luogu-style Unified Hero Card: Poster + Big Calendar Check-in, NO Pinned Posts) -->
-    <template v-else>
-      <section
-        v-if="!searchQuery"
-        class="ds-card p-5 sm:p-6"
-      >
-        <div
-          class="grid grid-cols-1 gap-6 items-center"
-          :class="showHeroPoster ? 'lg:grid-cols-[minmax(0,1fr)_300px]' : ''"
-        >
-          <PosterCarousel v-if="showHeroPoster" :slides="site.config.posterSlides" />
-          <CheckinHeroWidget />
-        </div>
-      </section>
-    </template>
+      <!-- Mode: Main Homepage (Luogu-style Unified Hero Card: Poster + Big Calendar Check-in, NO Pinned Posts) -->
+      <div v-else-if="mode === 'feed'" key="mode-feed">
+        <Transition name="ds-expand">
+          <section
+            v-if="!searchQuery"
+            class="ds-card p-5 sm:p-6"
+          >
+            <div
+              class="grid grid-cols-1 gap-6 items-center"
+              :class="showHeroPoster ? 'lg:grid-cols-[minmax(0,1fr)_300px]' : ''"
+            >
+              <PosterCarousel v-if="showHeroPoster" :slides="site.config.posterSlides" />
+              <CheckinHeroWidget />
+            </div>
+          </section>
+        </Transition>
+      </div>
+    </Transition>
 
     <!-- Articles Section: Homepage shows curated Hot Articles; /me & /saved show user lists -->
-    <div v-if="mode !== 'boards' && (mode === 'feed' || auth.isLoggedIn)">
+    <Transition name="ds-fade">
+      <div v-if="mode !== 'boards' && (mode === 'feed' || auth.isLoggedIn)">
       <section class="ds-card overflow-hidden min-w-0">
       <!-- Header -->
       <div class="px-5 sm:px-6 border-b border-[var(--ds-color-border)] flex items-center justify-between gap-3 flex-wrap">
@@ -458,7 +600,13 @@ onUnmounted(() => {
           <span class="text-[0.8125rem] text-[var(--ds-color-muted)]">按热度精选</span>
         </div>
 
-        <div v-else-if="mode === 'me'" class="flex items-center gap-5 -mb-px">
+        <div
+          v-else-if="mode === 'me'"
+          ref="meTabListRef"
+          role="tablist"
+          aria-label="我的内容分类"
+          class="relative flex items-center gap-5 -mb-px"
+        >
           <button
             v-for="tab in ([
               { key: 'mine', label: '我的文章' },
@@ -467,17 +615,27 @@ onUnmounted(() => {
             ] as const)"
             :key="tab.key"
             type="button"
-            class="relative py-3.5 px-0.5 text-[0.875rem] border-0 bg-transparent cursor-pointer transition-colors"
+            role="tab"
+            :aria-selected="meTab === tab.key"
+            class="relative py-3.5 px-0.5 text-[0.875rem] border-0 bg-transparent cursor-pointer transition-colors duration-200"
             :class="meTab === tab.key ? 'font-semibold text-[var(--ds-color-text)]' : 'font-normal text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)]'"
             @click="meTab = tab.key; loadFeed(true)"
           >
             {{ tab.label }}
-            <span
-              v-if="meTab === tab.key"
-              class="absolute left-0 right-0 bottom-0 h-[2px] rounded-full"
-              style="background: var(--ds-color-text)"
-            />
           </button>
+          <span
+            aria-hidden="true"
+            class="pointer-events-none absolute left-0 bottom-0 h-[2px] rounded-full will-change-transform"
+            :style="{
+              background: 'var(--ds-color-text)',
+              width: `${meIndicator.width}px`,
+              transform: `translate3d(${meIndicator.left}px, 0, 0)`,
+              opacity: meIndicator.ready ? 1 : 0,
+              transition: meIndicator.animated
+                ? 'transform 260ms var(--ds-ease), width 260ms var(--ds-ease), opacity 150ms var(--ds-ease)'
+                : 'none',
+            }"
+          />
           <span class="text-[0.8125rem] text-[var(--ds-color-muted)] tabular-nums">{{ visibleItems.length }}</span>
         </div>
 
@@ -494,51 +652,54 @@ onUnmounted(() => {
           >
             查看全部文章 →
           </RouterLink>
-          <div
-            v-if="searchQuery"
-            class="inline-flex items-center gap-1 pl-3 pr-1 h-8 rounded-full text-[0.75rem]"
-            style="background: var(--ds-color-surface-soft); border: 1px solid var(--ds-color-border)"
-          >
-            <span>“{{ searchQuery }}” {{ visibleItems.length }}</span>
-            <button
-              type="button"
-              class="w-6 h-6 rounded-full inline-flex items-center justify-center border-0 bg-transparent p-0 text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-sink)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
-              aria-label="清除搜索"
-              @click="clearSearch"
+          <Transition name="ds-pop">
+            <div
+              v-if="searchQuery"
+              class="inline-flex items-center gap-1 pl-3 pr-1 h-8 rounded-full text-[0.75rem]"
+              style="background: var(--ds-color-surface-soft); border: 1px solid var(--ds-color-border)"
             >
-              <IconSvg name="x" :size="12" />
-            </button>
+              <span>“{{ searchQuery }}” {{ visibleItems.length }}</span>
+              <button
+                type="button"
+                class="w-6 h-6 rounded-full inline-flex items-center justify-center border-0 bg-transparent p-0 text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-sink)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
+                aria-label="清除搜索"
+                @click="clearSearch"
+              >
+                <IconSvg name="x" :size="12" />
+              </button>
+            </div>
+          </Transition>
+        </div>
+      </div>
+
+      <!-- Error / Loading / Empty / List -->
+      <Transition name="ds-fade" mode="out-in">
+        <div v-if="errorMsg" key="error" class="p-8 text-center flex flex-col items-center gap-3">
+          <p class="text-[0.875rem] text-[var(--ds-color-danger)]">{{ errorMsg }}</p>
+          <button type="button" class="ds-btn ds-btn--sm" @click="loadFeed(true)">
+            <IconSvg name="refresh" :size="14" /> 重试
+          </button>
+        </div>
+
+        <div v-else-if="loading" key="loading" class="px-5 sm:px-6 py-2">
+          <div v-for="i in 4" :key="i" class="py-5 animate-pulse flex flex-col gap-2.5 border-b border-[var(--ds-color-border)] last:border-b-0">
+            <div class="h-4.5 w-2/5 rounded" style="background: var(--ds-color-surface-sink)" />
+            <div class="h-3.5 w-4/5 rounded" style="background: var(--ds-color-surface-soft)" />
+            <div class="h-3 w-1/4 rounded" style="background: var(--ds-color-surface-soft)" />
           </div>
         </div>
-      </div>
 
-      <!-- Error / Loading / Empty -->
-      <div v-if="errorMsg" class="p-8 text-center flex flex-col items-center gap-3">
-        <p class="text-[0.875rem] text-[var(--ds-color-danger)]">{{ errorMsg }}</p>
-        <button type="button" class="ds-btn ds-btn--sm" @click="loadFeed(true)">
-          <IconSvg name="refresh" :size="14" /> 重试
-        </button>
-      </div>
-
-      <div v-else-if="loading" class="px-5 sm:px-6 py-2">
-        <div v-for="i in 4" :key="i" class="py-5 animate-pulse flex flex-col gap-2.5 border-b border-[var(--ds-color-border)] last:border-b-0">
-          <div class="h-4.5 w-2/5 rounded" style="background: var(--ds-color-surface-sink)" />
-          <div class="h-3.5 w-4/5 rounded" style="background: var(--ds-color-surface-soft)" />
-          <div class="h-3 w-1/4 rounded" style="background: var(--ds-color-surface-soft)" />
+        <div v-else-if="!visibleItems.length" key="empty" class="p-10 text-center flex flex-col items-center gap-3">
+          <p class="text-[0.9375rem] text-[var(--ds-color-text-3)]">
+            {{ searchQuery ? '无匹配文章' : mode === 'saved' ? '暂无收藏' : '暂无文章' }}
+          </p>
+          <RouterLink v-if="!searchQuery" to="/compose" class="ds-btn ds-btn--primary ds-btn--sm no-underline">
+            发帖
+          </RouterLink>
         </div>
-      </div>
 
-      <div v-else-if="!visibleItems.length" class="p-10 text-center flex flex-col items-center gap-3">
-        <p class="text-[0.9375rem] text-[var(--ds-color-text-3)]">
-          {{ searchQuery ? '无匹配文章' : mode === 'saved' ? '暂无收藏' : '暂无文章' }}
-        </p>
-        <RouterLink v-if="!searchQuery" to="/compose" class="ds-btn ds-btn--primary ds-btn--sm no-underline">
-          发帖
-        </RouterLink>
-      </div>
-
-      <!-- Editorial Article Rows (Strict Left Alignment, Inset Dividers, Quiet Meta) -->
-      <div v-else>
+        <!-- Editorial Article Rows (Strict Left Alignment, Inset Dividers, Quiet Meta) -->
+        <TransitionGroup v-else key="list" name="ds-list" tag="div" class="relative">
         <article
           v-for="(post, idx) in visibleItems"
           :key="post.id"
@@ -577,10 +738,9 @@ onUnmounted(() => {
             </div>
 
             <!-- Concise Snippet -->
-            <RouterLink
+            <p
               v-if="post.content"
-              :to="`/post/${post.id}`"
-              class="mt-1.5 text-[0.9375rem] leading-[1.6] text-[var(--ds-color-text-2)] line-clamp-2 no-underline hover:no-underline break-words max-w-[68ch]"
+              class="mt-1.5 text-[0.9375rem] leading-[1.6] text-[var(--ds-color-text-2)] line-clamp-2 break-words max-w-[68ch]"
               v-html="excerptHtml(post)"
             />
 
@@ -636,7 +796,13 @@ onUnmounted(() => {
                   aria-label="点赞"
                   @click="onLike(post)"
                 >
-                  <IconSvg :name="post.liked ? 'heart-filled' : 'heart'" :size="14" />
+                  <Transition name="ds-icon-swap" mode="out-in">
+                    <IconSvg
+                      :key="post.liked ? 'liked' : 'unliked'"
+                      :name="post.liked ? 'heart-filled' : 'heart'"
+                      :size="14"
+                    />
+                  </Transition>
                   <span>{{ post.likeCount ?? 0 }}</span>
                 </button>
                 <RouterLink
@@ -654,11 +820,17 @@ onUnmounted(() => {
                   aria-label="收藏"
                   @click="onBookmark(post)"
                 >
-                  <IconSvg :name="post.bookmarked ? 'bookmark-filled' : 'bookmark'" :size="14" />
+                  <Transition name="ds-icon-swap" mode="out-in">
+                    <IconSvg
+                      :key="post.bookmarked ? 'saved' : 'unsaved'"
+                      :name="post.bookmarked ? 'bookmark-filled' : 'bookmark'"
+                      :size="14"
+                    />
+                  </Transition>
                 </button>
                 <button
                   type="button"
-                  class="ds-btn ds-btn--ghost ds-btn--sm !h-8 sm:!h-7 !px-1.5 sm:opacity-0 sm:group-hover/row:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
+                  class="ds-btn ds-btn--ghost ds-btn--sm !h-8 sm:!h-7 !px-1.5 sm:opacity-0 sm:group-hover/row:opacity-100 sm:group-focus-within/row:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
                   aria-label="举报"
                   title="举报"
                   @click="openReport(post.id)"
@@ -681,38 +853,46 @@ onUnmounted(() => {
               alt=""
               loading="lazy"
               decoding="async"
-              class="w-full h-full object-cover block"
+              class="w-full h-full object-cover block transition-transform duration-300 ease-out group-hover/row:scale-[1.03]"
             />
           </button>
         </article>
-      </div>
+        </TransitionGroup>
+      </Transition>
 
       <!-- Footer -->
-      <div
-        v-if="visibleItems.length"
-        ref="loadSentinel"
-        class="px-5 py-4 border-t border-[var(--ds-color-border)] flex justify-center"
-      >
-        <RouterLink
-          v-if="mode === 'feed' && !searchQuery"
-          to="/articles"
-          class="ds-btn ds-btn--sm no-underline"
+      <Transition name="ds-fade">
+        <div
+          v-if="visibleItems.length"
+          ref="loadSentinel"
+          class="px-5 py-4 border-t border-[var(--ds-color-border)] flex justify-center"
         >
-          进入文章页，查看全部内容 →
-        </RouterLink>
-        <button
-          v-else-if="hasMore"
-          type="button"
-          class="ds-btn ds-btn--sm"
-          :disabled="loadingMore"
-          @click="loadFeed(false)"
-        >
-          {{ loadingMore ? '加载中…' : '加载更多' }}
-        </button>
-        <span v-else class="text-[0.8125rem] text-[var(--ds-color-muted)] opacity-75">· 已显示全部 ·</span>
-      </div>
+          <Transition name="ds-fade" mode="out-in">
+            <RouterLink
+              v-if="mode === 'feed' && !searchQuery"
+              key="footer-all"
+              to="/articles"
+              class="ds-btn ds-btn--sm no-underline"
+            >
+              进入文章页，查看全部内容 →
+            </RouterLink>
+            <button
+              v-else-if="hasMore"
+              key="footer-more"
+              type="button"
+              class="ds-btn ds-btn--sm"
+              :disabled="loadingMore"
+              @click="loadFeed(false)"
+            >
+              {{ loadingMore ? '加载中…' : '加载更多' }}
+            </button>
+            <span v-else key="footer-end" class="text-[0.8125rem] text-[var(--ds-color-muted)] opacity-75">· 已显示全部 ·</span>
+          </Transition>
+        </div>
+      </Transition>
       </section>
     </div>
+    </Transition>
 
     <ReportModal
       :open="reportOpen"

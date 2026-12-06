@@ -1,0 +1,237 @@
+/* ==========================================================================
+   Feedback Routes · 快捷问题反馈 -> 统一私信通知所有 dev 标签用户 + 多层防 DoS 限流
+   ========================================================================== */
+
+import { Hono } from 'hono';
+import { and, eq, inArray, or } from 'drizzle-orm';
+import {
+  ERROR_CODES,
+  FEEDBACK_CATEGORY_LABELS,
+  FEEDBACK_LIMITS,
+} from '../../shared/constants';
+import { resolveUserTitles } from '../../shared/levels';
+import { createFeedbackSchema } from '../../shared/schemas/feedback';
+import { directMessages, notifications, users } from '../db/schema';
+import { checkRouteRateLimit } from '../middleware/rate-limit';
+import { sanitizeTextInput } from '../middleware/security';
+import { randomId, sha256Hex } from '../services/password';
+import {
+  fail,
+  ok,
+  parseJsonBody,
+  writeAudit,
+  type AppDeps,
+  type AppHonoEnv,
+} from './context';
+
+export function createFeedbackRoutes(deps: AppDeps) {
+  const { db, kv } = deps;
+
+  return new Hono<AppHonoEnv>().post('/feedback', async (c) => {
+    const user = c.get('user');
+    if (!user) {
+      return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录后再提交反馈', 401);
+    }
+
+    const nowMs = deps.now ? deps.now() : Date.now();
+    const clientIp = c.get('clientIp') || 'unknown';
+
+    /* 1. IP 维度短窗与日限流（防止多账号脚本刷爆接口） */
+    const ipBurst = await checkRouteRateLimit(
+      kv,
+      'feedback_ip_10m',
+      clientIp,
+      FEEDBACK_LIMITS.IP_10M_MAX,
+      10 * 60_000,
+      nowMs,
+    );
+    if (!ipBurst.allowed) {
+      c.header('Retry-After', String(ipBurst.retryAfterSec));
+      return fail(c, ERROR_CODES.RATE_LIMITED, '当前网络提交反馈过于频繁，请稍后再试', 429);
+    }
+
+    const ipDaily = await checkRouteRateLimit(
+      kv,
+      'feedback_ip_day',
+      clientIp,
+      FEEDBACK_LIMITS.IP_DAILY_MAX,
+      86_400_000,
+      nowMs,
+    );
+    if (!ipDaily.allowed) {
+      c.header('Retry-After', String(ipDaily.retryAfterSec));
+      return fail(c, ERROR_CODES.RATE_LIMITED, '当前网络今日反馈次数已达上限，请明天再试', 429);
+    }
+
+    /* 2. 校验与清洗请求体 */
+    const parsed = await parseJsonBody(c, createFeedbackSchema);
+    if (!parsed.ok) return parsed.response;
+
+    const category = parsed.data.category;
+    const title = sanitizeTextInput(parsed.data.title).slice(0, FEEDBACK_LIMITS.TITLE_MAX);
+    const content = sanitizeTextInput(parsed.data.content).slice(0, FEEDBACK_LIMITS.CONTENT_MAX);
+    const pageUrl = parsed.data.pageUrl
+      ? sanitizeTextInput(parsed.data.pageUrl).slice(0, FEEDBACK_LIMITS.PAGE_URL_MAX)
+      : '';
+    const contact = parsed.data.contact
+      ? sanitizeTextInput(parsed.data.contact).slice(0, FEEDBACK_LIMITS.CONTACT_MAX)
+      : '';
+
+    if (title.length < FEEDBACK_LIMITS.TITLE_MIN) {
+      return fail(c, ERROR_CODES.VALIDATION_ERROR, `标题至少 ${FEEDBACK_LIMITS.TITLE_MIN} 个有效字符`, 400);
+    }
+    if (content.length < FEEDBACK_LIMITS.CONTENT_MIN) {
+      return fail(c, ERROR_CODES.VALIDATION_ERROR, `问题描述至少 ${FEEDBACK_LIMITS.CONTENT_MIN} 个有效字符`, 400);
+    }
+
+    /* 3. 重复内容去重（同一用户短时间内不可重复提交相同 issue） */
+    const dupDigest = sha256Hex(`${user.id}:${category}:${title}:${content}`);
+    const dupKey = `feedback:dup:${dupDigest}`;
+    const alreadySubmitted = await kv.get(dupKey);
+    if (alreadySubmitted) {
+      return fail(c, ERROR_CODES.DUPLICATE_SPAM, '请勿重复提交相同的反馈内容', 429);
+    }
+
+    /* 4. 用户维度冷却期 + 每日配额 */
+    const userCooldown = await checkRouteRateLimit(
+      kv,
+      'feedback_user_cd',
+      user.id,
+      1,
+      FEEDBACK_LIMITS.USER_COOLDOWN_MS,
+      nowMs,
+    );
+    if (!userCooldown.allowed) {
+      c.header('Retry-After', String(userCooldown.retryAfterSec));
+      return fail(
+        c,
+        ERROR_CODES.RATE_LIMITED,
+        `反馈提交过于频繁，请 ${userCooldown.retryAfterSec} 秒后再试`,
+        429,
+      );
+    }
+
+    const userDaily = await checkRouteRateLimit(
+      kv,
+      'feedback_user_day',
+      user.id,
+      FEEDBACK_LIMITS.USER_DAILY_MAX,
+      86_400_000,
+      nowMs,
+    );
+    if (!userDaily.allowed) {
+      c.header('Retry-After', String(userDaily.retryAfterSec));
+      return fail(
+        c,
+        ERROR_CODES.RATE_LIMITED,
+        `今日反馈次数已达上限（${FEEDBACK_LIMITS.USER_DAILY_MAX} 次），请明天再试`,
+        429,
+      );
+    }
+
+    /* 5. 查找所有标签为 dev 的活跃用户（限制最大扇出数量防止放大攻击） */
+    const candidateDevs = await db
+      .select({
+        id: users.id,
+        name: users.name,
+        role: users.role,
+        level: users.level,
+        specialTitle: users.specialTitle,
+        badge: users.badge,
+      })
+      .from(users)
+      .where(
+        and(
+          eq(users.isBanned, false),
+          or(
+            inArray(users.specialTitle, ['dev', 'Dev', 'Ownner', 'Owner', 'ownner', 'owner']),
+            eq(users.role, 'super_admin'),
+            inArray(users.badge, ['dev', 'Dev', 'Ownner', 'Owner', 'ownner', 'owner']),
+          ),
+        ),
+      )
+      .limit(FEEDBACK_LIMITS.MAX_DEV_RECIPIENTS * 2);
+
+    const devRecipients = candidateDevs
+      .filter(
+        (u) =>
+          resolveUserTitles({
+            level: u.level,
+            role: u.role,
+            specialTitle: u.specialTitle,
+            badge: u.badge,
+          }).specialTitle === 'dev',
+      )
+      .slice(0, FEEDBACK_LIMITS.MAX_DEV_RECIPIENTS);
+
+    const issueId = randomId('fb');
+    const categoryLabel = FEEDBACK_CATEGORY_LABELS[category];
+    const now = new Date(nowMs);
+
+    const dmLines = [
+      `【问题反馈 #${issueId}】`,
+      `类型：${categoryLabel}`,
+      `标题：${title}`,
+    ];
+    if (pageUrl) dmLines.push(`页面：${pageUrl}`);
+    if (contact) dmLines.push(`联系：${contact}`);
+    dmLines.push(`详情：\n${content}`);
+    const dmContent = dmLines.join('\n').slice(0, 2000);
+
+    await db.transaction(async (tx) => {
+      if (devRecipients.length > 0) {
+        await tx.insert(directMessages).values(
+          devRecipients.map((devUser) => ({
+            id: randomId('dm'),
+            senderId: user.id,
+            recipientId: devUser.id,
+            content: dmContent,
+            isRead: false,
+            createdAt: now,
+          })),
+        );
+
+        await tx.insert(notifications).values(
+          devRecipients.map((devUser) => ({
+            id: randomId('ntf'),
+            userId: devUser.id,
+            actorId: user.id,
+            type: 'feedback',
+            title: `[Issue反馈] ${user.name}：${title.slice(0, 60)}`,
+            body: `${categoryLabel} · ${content.slice(0, 100)}`,
+            link: `/messages?peer=${encodeURIComponent(user.id)}`,
+            isRead: false,
+            createdAt: now,
+          })),
+        );
+      }
+
+      await writeAudit(
+        tx,
+        user,
+        'feedback_submit',
+        'feedback',
+        issueId,
+        {
+          category,
+          title,
+          pageUrl: pageUrl || null,
+          recipientCount: devRecipients.length,
+        },
+        now,
+      );
+    });
+
+    await kv.put(dupKey, '1', { expirationTtl: FEEDBACK_LIMITS.DUPLICATE_WINDOW_SEC });
+
+    return ok(
+      c,
+      {
+        issueId,
+        deliveredCount: devRecipients.length,
+        message: '反馈已发送至开发团队私信，感谢你的反馈！',
+      },
+      201,
+    );
+  });
+}

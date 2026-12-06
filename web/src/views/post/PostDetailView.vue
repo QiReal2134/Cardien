@@ -30,8 +30,38 @@ const reportTarget = ref<{ type: 'post' | 'comment'; id: string } | null>(null);
 const commentInput = ref('');
 const commentAnon = ref(false);
 const commentSubmitting = ref(false);
+const commentsHasMore = ref(false);
+const loadingMoreComments = ref(false);
 const votingIdx = ref<number | null>(null);
 
+async function loadMoreComments() {
+  if (!post.value || loadingMoreComments.value || !commentsHasMore.value) return;
+  loadingMoreComments.value = true;
+  try {
+    const res = await api.getComments(post.value.id, {
+      limit: 50,
+      offset: comments.value.length,
+    });
+    const more = res.items || res.comments || [];
+    const seen = new Set(comments.value.map((c) => c.id));
+    for (const c of more) {
+      if (!seen.has(c.id)) comments.value.push(c);
+    }
+    commentsHasMore.value = Boolean(res.hasMore && more.length > 0);
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '加载更多评论失败', 'error');
+  } finally {
+    loadingMoreComments.value = false;
+  }
+}
+
+function openReport(type: 'post' | 'comment', id: string) {
+  if (!auth.isLoggedIn) {
+    auth.openAuthModal('login', '登录后即可举报不当内容');
+    return;
+  }
+  reportTarget.value = { type, id };
+}
 // Reading progress (rAF-throttled, fixes P2 #39)
 const readProgress = ref(0);
 let rafPending = false;
@@ -92,6 +122,7 @@ async function loadPostAndComments() {
     ]);
     post.value = postRes.post;
     comments.value = commentRes.items || commentRes.comments || [];
+    commentsHasMore.value = Boolean(commentRes.hasMore);
     if (post.value) {
       void resolvePrivateMedia(post.value);
     }
@@ -263,7 +294,7 @@ onUnmounted(() => {
   <div class="max-w-[1120px] mx-auto">
     <!-- Reading Progress Bar -->
     <div
-      class="fixed top-14 left-0 right-0 h-[2px] z-20 origin-left pointer-events-none"
+      class="fixed top-14 left-0 md:left-[var(--ds-rail)] right-0 h-[2px] z-20 origin-left pointer-events-none"
       style="background: var(--ds-color-brand)"
       :style="{ transform: `scaleX(${readProgress})` }"
     />
@@ -279,51 +310,56 @@ onUnmounted(() => {
           :style="shareCopied ? { color: 'var(--ds-color-success)' } : undefined"
           @click="copyShareLink"
         >
-          <IconSvg :name="shareCopied ? 'check' : 'share'" :size="15" />
+          <Transition name="ds-icon-swap" mode="out-in">
+            <IconSvg :key="shareCopied ? 'copied' : 'share'" :name="shareCopied ? 'check' : 'share'" :size="15" />
+          </Transition>
           <span>{{ shareCopied ? '已复制' : '分享' }}</span>
         </button>
-        <button
-          v-if="post && canPin"
-          type="button"
-          class="ds-btn ds-btn--sm"
-          @click="onPin"
-        >
-          <IconSvg name="pin" :size="14" /> {{ post.isPinned ? '取消置顶' : '置顶' }}
-        </button>
+        <Transition name="ds-pop">
+          <button
+            v-if="post && canPin"
+            type="button"
+            class="ds-btn ds-btn--sm"
+            @click="onPin"
+          >
+            <IconSvg name="pin" :size="14" /> {{ post.isPinned ? '取消置顶' : '置顶' }}
+          </button>
+        </Transition>
       </div>
     </div>
 
-    <div v-if="loading" class="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_280px] gap-5 items-start">
-      <div class="ds-card p-6 animate-pulse flex flex-col gap-4">
-        <div class="flex items-center gap-3">
-          <div class="w-10 h-10 rounded-full" style="background: var(--ds-color-surface-sink)" />
-          <div class="flex flex-col gap-1.5 flex-1">
-            <div class="h-3.5 w-28 rounded" style="background: var(--ds-color-surface-sink)" />
-            <div class="h-3 w-40 rounded" style="background: var(--ds-color-surface-soft)" />
+    <Transition name="ds-fade" mode="out-in">
+      <div v-if="loading" key="loading" class="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_280px] gap-5 items-start">
+        <div class="ds-card p-6 animate-pulse flex flex-col gap-4">
+          <div class="flex items-center gap-3">
+            <div class="w-10 h-10 rounded-full" style="background: var(--ds-color-surface-sink)" />
+            <div class="flex flex-col gap-1.5 flex-1">
+              <div class="h-3.5 w-28 rounded" style="background: var(--ds-color-surface-sink)" />
+              <div class="h-3 w-40 rounded" style="background: var(--ds-color-surface-soft)" />
+            </div>
+          </div>
+          <div class="h-6 w-3/4 rounded" style="background: var(--ds-color-surface-sink)" />
+          <div class="flex flex-col gap-2.5 pt-2">
+            <div class="h-4 w-full rounded" style="background: var(--ds-color-surface-soft)" />
+            <div class="h-4 w-11/12 rounded" style="background: var(--ds-color-surface-soft)" />
+            <div class="h-4 w-2/3 rounded" style="background: var(--ds-color-surface-soft)" />
           </div>
         </div>
-        <div class="h-6 w-3/4 rounded" style="background: var(--ds-color-surface-sink)" />
-        <div class="flex flex-col gap-2.5 pt-2">
-          <div class="h-4 w-full rounded" style="background: var(--ds-color-surface-soft)" />
-          <div class="h-4 w-11/12 rounded" style="background: var(--ds-color-surface-soft)" />
-          <div class="h-4 w-2/3 rounded" style="background: var(--ds-color-surface-soft)" />
+        <div class="hidden lg:block ds-card p-4 animate-pulse">
+          <div class="h-4 w-20 rounded mb-3" style="background: var(--ds-color-surface-sink)" />
+          <div class="flex flex-col gap-2.5">
+            <div class="h-3.5 w-full rounded" style="background: var(--ds-color-surface-soft)" />
+            <div class="h-3.5 w-full rounded" style="background: var(--ds-color-surface-soft)" />
+          </div>
         </div>
       </div>
-      <div class="hidden lg:block ds-card p-4 animate-pulse">
-        <div class="h-4 w-20 rounded mb-3" style="background: var(--ds-color-surface-sink)" />
-        <div class="flex flex-col gap-2.5">
-          <div class="h-3.5 w-full rounded" style="background: var(--ds-color-surface-soft)" />
-          <div class="h-3.5 w-full rounded" style="background: var(--ds-color-surface-soft)" />
-        </div>
+
+      <div v-else-if="errorMsg || !post" key="error" class="ds-card p-8 text-center flex flex-col items-center gap-3">
+        <p class="text-[0.9375rem] text-[var(--ds-color-danger)]">{{ errorMsg || '帖子不存在或无权查看' }}</p>
+        <button type="button" class="ds-btn ds-btn--sm" @click="router.push('/')">返回首页</button>
       </div>
-    </div>
 
-    <div v-else-if="errorMsg || !post" class="ds-card p-8 text-center flex flex-col items-center gap-3">
-      <p class="text-[0.9375rem] text-[var(--ds-color-danger)]">{{ errorMsg || '帖子不存在或无权查看' }}</p>
-      <button type="button" class="ds-btn ds-btn--sm" @click="router.push('/')">返回首页</button>
-    </div>
-
-    <div v-else class="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_280px] gap-5 items-start">
+      <div v-else key="content" class="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_280px] gap-5 items-start">
       <!-- Main Article + Comments -->
       <div class="min-w-0 flex flex-col gap-4">
         <article class="ds-card p-5 sm:p-6 flex flex-col gap-4">
@@ -372,9 +408,11 @@ onUnmounted(() => {
             </div>
 
             <div class="flex items-center gap-2 flex-wrap">
-              <span v-if="post.isPinned" class="inline-flex items-center text-[var(--ds-color-accent-text)]" title="置顶" aria-label="置顶">
-                <IconSvg name="pin" :size="15" />
-              </span>
+              <Transition name="ds-pop">
+                <span v-if="post.isPinned" class="inline-flex items-center text-[var(--ds-color-accent-text)]" title="置顶" aria-label="置顶">
+                  <IconSvg name="pin" :size="15" />
+                </span>
+              </Transition>
               <span v-if="post.visibility === 'private'" class="inline-flex items-center text-[var(--ds-color-text-3)]" title="仅自己可见" aria-label="仅自己可见">
                 <IconSvg name="lock" :size="14" />
               </span>
@@ -430,7 +468,7 @@ onUnmounted(() => {
               v-for="(opt, idx) in post.poll.options"
               :key="idx"
               type="button"
-              class="relative w-full min-h-[40px] px-3.5 py-2 rounded-[var(--ds-radius-sm)] border text-left flex items-center justify-between gap-2 overflow-hidden cursor-pointer disabled:cursor-default"
+              class="relative w-full min-h-[40px] px-3.5 py-2 rounded-[var(--ds-radius-sm)] border text-left flex items-center justify-between gap-2 overflow-hidden cursor-pointer disabled:cursor-default transition-colors duration-200"
               :style="{
                 background: 'var(--ds-color-surface)',
                 borderColor: myPollVote === idx ? 'var(--ds-color-brand)' : 'var(--ds-color-border)',
@@ -439,20 +477,21 @@ onUnmounted(() => {
               @click="onVote(idx)"
             >
               <span
-                v-if="myPollVote !== null || post.poll.expired"
-                class="absolute inset-y-0 left-0 pointer-events-none transition-all duration-200"
+                class="absolute inset-0 origin-left pointer-events-none transition-transform duration-300 ease-[var(--ds-ease)]"
                 :style="{
-                  width: `${optionPct(Number(opt.votes ?? opt.count ?? 0))}%`,
+                  transform: `scaleX(${myPollVote !== null || post.poll.expired ? optionPct(Number(opt.votes ?? opt.count ?? 0)) / 100 : 0})`,
                   background: myPollVote === idx ? 'var(--ds-color-brand-soft)' : 'var(--ds-color-surface-sink)',
                 }"
               />
               <span class="relative z-10 text-[0.875rem]">{{ opt.text || opt.label }}</span>
-              <span
-                v-if="myPollVote !== null || post.poll.expired"
-                class="relative z-10 text-[0.75rem] font-semibold tabular-nums shrink-0"
-              >
-                {{ Number(opt.votes ?? opt.count ?? 0) }} 票 ({{ optionPct(Number(opt.votes ?? opt.count ?? 0)) }}%)
-              </span>
+              <Transition name="ds-fade">
+                <span
+                  v-if="myPollVote !== null || post.poll.expired"
+                  class="relative z-10 text-[0.75rem] font-semibold tabular-nums shrink-0"
+                >
+                  {{ Number(opt.votes ?? opt.count ?? 0) }} 票 ({{ optionPct(Number(opt.votes ?? opt.count ?? 0)) }}%)
+                </span>
+              </Transition>
             </button>
           </div>
 
@@ -465,7 +504,9 @@ onUnmounted(() => {
                 :style="post.liked ? { color: 'var(--ds-color-danger)', borderColor: 'var(--ds-color-danger)' } : undefined"
                 @click="onLike"
               >
-                <IconSvg :name="post.liked ? 'heart-filled' : 'heart'" :size="15" />
+                <Transition name="ds-icon-swap" mode="out-in">
+                  <IconSvg :key="post.liked ? 'liked' : 'unliked'" :name="post.liked ? 'heart-filled' : 'heart'" :size="15" />
+                </Transition>
                 赞 {{ post.likeCount ?? 0 }}
               </button>
               <button
@@ -474,18 +515,29 @@ onUnmounted(() => {
                 :style="post.bookmarked ? { color: 'var(--ds-color-brand-text)', borderColor: 'var(--ds-color-brand)' } : undefined"
                 @click="onBookmark"
               >
-                <IconSvg :name="post.bookmarked ? 'bookmark-filled' : 'bookmark'" :size="15" />
+                <Transition name="ds-icon-swap" mode="out-in">
+                  <IconSvg :key="post.bookmarked ? 'saved' : 'unsaved'" :name="post.bookmarked ? 'bookmark-filled' : 'bookmark'" :size="15" />
+                </Transition>
                 {{ post.bookmarked ? '已收藏' : '收藏' }}
               </button>
             </div>
 
-            <button
-              type="button"
-              class="ds-btn ds-btn--ghost ds-btn--sm"
-              @click="reportTarget = { type: 'post', id: post.id }"
-            >
-              <IconSvg name="flag" :size="15" /> 举报帖子
-            </button>
+            <div class="flex items-center gap-1.5">
+              <RouterLink
+                v-if="auth.isLoggedIn && !post.isAnonymous && post.authorId && post.authorId !== auth.user?.id"
+                :to="`/messages?peer=${encodeURIComponent(post.authorId)}`"
+                class="lg:hidden ds-btn ds-btn--sm no-underline"
+              >
+                <IconSvg name="mail" :size="14" /> 私信作者
+              </RouterLink>
+              <button
+                type="button"
+                class="ds-btn ds-btn--ghost ds-btn--sm"
+                @click="openReport('post', post.id)"
+              >
+                <IconSvg name="flag" :size="15" /> 举报帖子
+              </button>
+            </div>
           </div>
         </article>
 
@@ -500,7 +552,8 @@ onUnmounted(() => {
               rows="3"
               maxlength="1000"
               class="ds-textarea"
-              :placeholder="auth.isLoggedIn ? '写下你的想法…（Ctrl+Enter 快捷发送）' : '登录后即可参与评论'"
+              aria-label="评论内容"
+              :placeholder="auth.isLoggedIn ? '写下你的想法…' : '登录后即可参与评论'"
               @keydown="onCommentKeydown"
             />
             <div class="flex items-center justify-between gap-2 flex-wrap">
@@ -512,9 +565,11 @@ onUnmounted(() => {
                   <input v-model="commentAnon" type="checkbox" class="accent-[var(--ds-color-brand)]" />
                   匿名评论
                 </label>
-                <span v-if="commentInput.length > 0" class="text-[0.75rem] text-[var(--ds-color-muted)] tabular-nums">
-                  {{ commentInput.length }}/1000
-                </span>
+                <Transition name="ds-fade">
+                  <span v-if="commentInput.length > 0" class="text-[0.75rem] text-[var(--ds-color-muted)] tabular-nums">
+                    {{ commentInput.length }}/1000
+                  </span>
+                </Transition>
               </div>
               <button
                 type="submit"
@@ -527,46 +582,67 @@ onUnmounted(() => {
             </div>
           </form>
 
-          <div v-if="!comments.length" class="py-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
-            还没有评论，来发表第一条吧
-          </div>
-
-          <div v-else class="flex flex-col divide-y divide-[var(--ds-color-border)]">
-            <div v-for="c in comments" :key="c.id" class="group/c py-3.5 first:pt-1 last:pb-1 flex gap-3">
-              <AvatarBadge
-                :name="c.isAnonymous ? '匿名同学' : c.authorName"
-                :role="c.authorRole"
-                :level="c.authorLevel"
-                :name-color="c.authorNameColor"
-                :anonymous="Boolean(c.isAnonymous)"
-                size="sm"
-                :show-level="!c.isAnonymous"
-              />
-              <div class="flex-1 min-w-0 flex flex-col gap-1">
-                <div class="flex items-center justify-between gap-2 flex-wrap">
-                  <div class="flex items-center gap-1.5">
-                    <span
-                      class="text-[0.8125rem] font-semibold"
-                      :style="!c.isAnonymous && c.authorNameColor ? { color: resolveAdaptiveNameColor(c.authorNameColor, c.authorRole, c.authorLevel) } : undefined"
-                    >
-                      {{ c.isAnonymous ? '匿名同学' : c.authorName || '校园同学' }}
-                    </span>
-                    <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
-                      {{ formatRelativeTime(c.createdAt) }}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    class="text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] border-0 bg-transparent cursor-pointer sm:opacity-0 sm:group-hover/c:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
-                    @click="reportTarget = { type: 'comment', id: c.id }"
-                  >
-                    举报
-                  </button>
-                </div>
-                <div class="md-prose !text-[0.875rem]" v-html="renderSafeMarkdown(c.content)" />
-              </div>
+          <Transition name="ds-fade" mode="out-in">
+            <div v-if="!comments.length" key="comments-empty" class="py-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
+              还没有评论，来发表第一条吧
             </div>
-          </div>
+
+            <TransitionGroup
+              v-else
+              key="comments-list"
+              name="ds-list"
+              tag="div"
+              class="flex flex-col divide-y divide-[var(--ds-color-border)]"
+            >
+              <div v-for="c in comments" :key="c.id" class="group/c py-3.5 first:pt-1 last:pb-1 flex gap-3">
+                <AvatarBadge
+                  :name="c.isAnonymous ? '匿名同学' : c.authorName"
+                  :role="c.authorRole"
+                  :level="c.authorLevel"
+                  :name-color="c.authorNameColor"
+                  :anonymous="Boolean(c.isAnonymous)"
+                  size="sm"
+                  :show-level="!c.isAnonymous"
+                />
+                <div class="flex-1 min-w-0 flex flex-col gap-1">
+                  <div class="flex items-center justify-between gap-2 flex-wrap">
+                    <div class="flex items-center gap-1.5">
+                      <span
+                        class="text-[0.8125rem] font-semibold"
+                        :style="!c.isAnonymous && c.authorNameColor ? { color: resolveAdaptiveNameColor(c.authorNameColor, c.authorRole, c.authorLevel) } : undefined"
+                      >
+                        {{ c.isAnonymous ? '匿名同学' : c.authorName || '校园同学' }}
+                      </span>
+                      <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
+                        {{ formatRelativeTime(c.createdAt) }}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      class="text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] border-0 bg-transparent cursor-pointer sm:opacity-0 sm:group-hover/c:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
+                      @click="openReport('comment', c.id)"
+                    >
+                      举报
+                    </button>
+                  </div>
+                  <div class="md-prose !text-[0.875rem]" v-html="renderSafeMarkdown(c.content)" />
+                </div>
+              </div>
+            </TransitionGroup>
+          </Transition>
+
+          <Transition name="ds-fade">
+            <div v-if="commentsHasMore" class="flex justify-center pt-1">
+              <button
+                type="button"
+                class="ds-btn ds-btn--sm"
+                :disabled="loadingMoreComments"
+                @click="loadMoreComments"
+              >
+                {{ loadingMoreComments ? '加载中…' : '加载更多评论' }}
+              </button>
+            </div>
+          </Transition>
         </section>
       </div>
 
@@ -603,7 +679,8 @@ onUnmounted(() => {
           </RouterLink>
         </div>
       </aside>
-    </div>
+      </div>
+    </Transition>
 
     <ReportModal
       :open="Boolean(reportTarget)"

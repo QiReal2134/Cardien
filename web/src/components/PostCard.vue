@@ -27,6 +27,8 @@ const site = useSiteStore();
 const localLiked = ref(Boolean(props.post.liked));
 const localLikeCount = ref(Number(props.post.likeCount ?? 0));
 const localBookmarked = ref(Boolean(props.post.bookmarked));
+const likePop = ref(false);
+const bookmarkPop = ref(false);
 const localPoll = ref<PollData | null>(props.post.poll ? { ...props.post.poll } : null);
 const votingIdx = ref<number | null>(null);
 
@@ -69,6 +71,12 @@ async function onLike() {
   const prevCount = localLikeCount.value;
   localLiked.value = !prevLiked;
   localLikeCount.value = Math.max(0, prevCount + (localLiked.value ? 1 : -1));
+  if (localLiked.value) {
+    likePop.value = false;
+    requestAnimationFrame(() => {
+      likePop.value = true;
+    });
+  }
   try {
     const res = await api.toggleLike(props.post.id);
     localLiked.value = res.liked;
@@ -87,6 +95,12 @@ async function onBookmark() {
   }
   const prev = localBookmarked.value;
   localBookmarked.value = !prev;
+  if (localBookmarked.value) {
+    bookmarkPop.value = false;
+    requestAnimationFrame(() => {
+      bookmarkPop.value = true;
+    });
+  }
   try {
     const res = await api.toggleBookmark(props.post.id);
     localBookmarked.value = res.bookmarked;
@@ -169,9 +183,11 @@ function optionPct(votes: number): number {
       </div>
 
       <div class="flex items-center gap-1.5 flex-wrap">
-        <span v-if="post.isPinned" class="inline-flex items-center text-[var(--ds-color-accent-text)]" title="置顶" aria-label="置顶">
-          <IconSvg name="pin" :size="14" />
-        </span>
+        <Transition name="ds-pop">
+          <span v-if="post.isPinned" class="inline-flex items-center text-[var(--ds-color-accent-text)]" title="置顶" aria-label="置顶">
+            <IconSvg name="pin" :size="14" />
+          </span>
+        </Transition>
         <span v-if="post.status === 'pending'" class="ds-badge ds-badge--brand">审核中</span>
         <span v-else-if="post.status === 'folded'" class="ds-badge ds-badge--danger">已折叠</span>
         <span v-if="post.blockName" class="ds-badge">{{ post.blockName }}</span>
@@ -204,7 +220,7 @@ function optionPct(votes: number): number {
         v-for="img in post.media.slice(0, 6)"
         :key="img.id"
         type="button"
-        class="relative aspect-[16/10] overflow-hidden rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] bg-[var(--ds-color-surface-soft)] p-0 cursor-zoom-in"
+        class="group/thumb relative aspect-[16/10] overflow-hidden rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] bg-[var(--ds-color-surface-soft)] p-0 cursor-zoom-in transition-[border-color,transform] duration-150 hover:border-[var(--ds-color-border-hover)] active:scale-[0.985]"
         @click="img.url && emit('previewImage', img.url)"
       >
         <img
@@ -213,7 +229,7 @@ function optionPct(votes: number): number {
           alt="帖子附图"
           loading="lazy"
           decoding="async"
-          class="w-full h-full object-cover"
+          class="w-full h-full object-cover transition-transform duration-300 ease-out group-hover/thumb:scale-[1.03]"
         />
         <span v-else class="text-[0.75rem] text-[var(--ds-color-text-3)] flex items-center justify-center h-full">
           {{ img.status === 'review' ? '审核中' : '详情查看' }}
@@ -239,7 +255,7 @@ function optionPct(votes: number): number {
           v-for="(opt, idx) in localPoll.options"
           :key="idx"
           type="button"
-          class="relative w-full min-h-[36px] px-3 py-1.5 rounded-[var(--ds-radius-sm)] border text-left flex items-center justify-between gap-2 overflow-hidden cursor-pointer disabled:cursor-default transition-colors"
+          class="relative w-full min-h-[36px] px-3 py-1.5 rounded-[var(--ds-radius-sm)] border text-left flex items-center justify-between gap-2 overflow-hidden cursor-pointer disabled:cursor-default transition-[border-color,transform] duration-150 enabled:hover:border-[var(--ds-color-border-hover)] enabled:active:scale-[0.99]"
           :style="{
             background: 'var(--ds-color-surface)',
             borderColor: myPollVote === idx ? 'var(--ds-color-brand)' : 'var(--ds-color-border)',
@@ -248,23 +264,24 @@ function optionPct(votes: number): number {
           @click="onVote(idx)"
         >
           <span
-            v-if="myPollVote !== null || localPoll.expired"
-            class="absolute inset-y-0 left-0 pointer-events-none transition-all duration-200"
+            class="absolute inset-0 origin-left pointer-events-none transition-transform duration-300 ease-[var(--ds-ease)]"
             :style="{
-              width: `${optionPct(Number(opt.votes ?? opt.count ?? 0))}%`,
+              transform: `scaleX(${myPollVote !== null || localPoll.expired ? optionPct(Number(opt.votes ?? opt.count ?? 0)) / 100 : 0})`,
               background: myPollVote === idx ? 'var(--ds-color-brand-soft)' : 'var(--ds-color-surface-sink)',
             }"
           />
           <span class="relative z-10 text-[0.8125rem] text-[var(--ds-color-text)] break-words">
             {{ opt.text || opt.label }}
           </span>
-          <span
-            v-if="myPollVote !== null || localPoll.expired"
-            class="relative z-10 text-[0.75rem] font-semibold tabular-nums shrink-0"
-            :style="{ color: myPollVote === idx ? 'var(--ds-color-brand-text)' : 'var(--ds-color-text-3)' }"
-          >
-            {{ optionPct(Number(opt.votes ?? opt.count ?? 0)) }}%
-          </span>
+          <Transition name="ds-fade">
+            <span
+              v-if="myPollVote !== null || localPoll.expired"
+              class="relative z-10 text-[0.75rem] font-semibold tabular-nums shrink-0"
+              :style="{ color: myPollVote === idx ? 'var(--ds-color-brand-text)' : 'var(--ds-color-text-3)' }"
+            >
+              {{ optionPct(Number(opt.votes ?? opt.count ?? 0)) }}%
+            </span>
+          </Transition>
         </button>
       </div>
     </div>
@@ -278,7 +295,15 @@ function optionPct(votes: number): number {
           :style="localLiked ? { color: 'var(--ds-color-danger)' } : undefined"
           @click="onLike"
         >
-          <IconSvg :name="localLiked ? 'heart-filled' : 'heart'" :size="16" />
+          <span
+            class="inline-flex"
+            :class="{ 'ds-anim-pop': likePop }"
+            @animationend="likePop = false"
+          >
+            <Transition name="ds-icon-swap" mode="out-in">
+              <IconSvg :key="localLiked ? 'liked' : 'unliked'" :name="localLiked ? 'heart-filled' : 'heart'" :size="16" />
+            </Transition>
+          </span>
           <span>{{ localLikeCount }}</span>
         </button>
         <RouterLink
@@ -295,7 +320,15 @@ function optionPct(votes: number): number {
           :aria-label="localBookmarked ? '取消收藏' : '收藏'"
           @click="onBookmark"
         >
-          <IconSvg :name="localBookmarked ? 'bookmark-filled' : 'bookmark'" :size="16" />
+          <span
+            class="inline-flex"
+            :class="{ 'ds-anim-pop': bookmarkPop }"
+            @animationend="bookmarkPop = false"
+          >
+            <Transition name="ds-icon-swap" mode="out-in">
+              <IconSvg :key="localBookmarked ? 'saved' : 'unsaved'" :name="localBookmarked ? 'bookmark-filled' : 'bookmark'" :size="16" />
+            </Transition>
+          </span>
           <span class="hidden sm:inline">{{ localBookmarked ? '已收藏' : '收藏' }}</span>
         </button>
       </div>

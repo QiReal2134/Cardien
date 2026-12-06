@@ -147,7 +147,7 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
           exp: 1200,
           nameColor: computeNameColor('super_admin', 6),
           badge: '站长',
-          specialTitle: 'Ownner',
+          specialTitle: 'dev',
           permissions: ALL_PERMISSIONS,
           isBanned: false,
           createdAt: at(-300),

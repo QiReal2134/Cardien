@@ -1,11 +1,22 @@
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
 import type { PostVisibility, SiteTheme } from '@shared/constants';
+import {
+  detectHardwarePerfTier,
+  prefersReducedMotionMedia,
+  prefersReducedTransparencyMedia,
+  startRuntimeFpsProbe,
+  supportsBackdropFilter,
+  type PerfMode,
+  type PerfTier,
+} from '@web/utils/device-perf';
 
 export type ThemePreference = 'light' | 'dark';
+export type { PerfMode, PerfTier };
 
 const THEME_STORAGE_KEY = 'rippling.theme.v2';
 const MOTION_STORAGE_KEY = 'rippling.motion.v2';
+const PERF_STORAGE_KEY = 'rippling.perf.v2';
 const DRAFT_KEY_PREFIX = 'rippling.compose.draft.v2:';
 const LEGACY_DRAFT_KEY = 'rippling.compose.draft.v1';
 const DRAFT_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
@@ -199,35 +210,126 @@ export const usePrefsStore = defineStore('prefs', () => {
   const siteDefaultTheme = ref<SiteTheme>('light');
   const reduceMotion = ref<boolean>(storage?.getItem(MOTION_STORAGE_KEY) === 'reduce');
 
+  const savedPerf = storage?.getItem(PERF_STORAGE_KEY);
+  const perfMode = ref<PerfMode>(
+    savedPerf === 'high' || savedPerf === 'low' || savedPerf === 'auto' ? savedPerf : 'auto'
+  );
+  const detectedTier = ref<PerfTier>(detectHardwarePerfTier());
+  const fpsDowngraded = ref<boolean>(false);
+
   const resolvedTheme = computed<SiteTheme>(() => themePref.value);
+
+  const resolvedPerfTier = computed<PerfTier>(() => {
+    if (perfMode.value === 'high') return 'high';
+    if (perfMode.value === 'low') return 'low';
+    if (!fpsDowngraded.value) return detectedTier.value;
+    if (detectedTier.value === 'high') return 'balanced';
+    return 'low';
+  });
+
+  const glassEnabled = computed<boolean>(() => {
+    if (resolvedPerfTier.value === 'low') return false;
+    if (!supportsBackdropFilter()) return false;
+    if (prefersReducedTransparencyMedia()) return false;
+    return true;
+  });
+
+  const richMotionEnabled = computed<boolean>(() => {
+    if (reduceMotion.value || prefersReducedMotionMedia()) return false;
+    return resolvedPerfTier.value === 'high';
+  });
 
   function applyDomTheme(): void {
     if (typeof document === 'undefined') return;
     const mode = resolvedTheme.value;
+    const tier = resolvedPerfTier.value;
     const root = document.documentElement;
     root.classList.toggle('dark', mode === 'dark');
     root.setAttribute('data-theme', mode);
     root.setAttribute('theme-mode', mode);
-    if (reduceMotion.value) {
+    root.setAttribute('data-perf', tier);
+    root.setAttribute('data-glass', glassEnabled.value ? 'on' : 'off');
+    if (reduceMotion.value || prefersReducedMotionMedia() || tier === 'low') {
       root.setAttribute('data-motion', 'reduce');
+    } else if (tier === 'balanced') {
+      root.setAttribute('data-motion', 'reduced');
     } else {
       root.removeAttribute('data-motion');
     }
   }
 
-  function setTheme(pref: ThemePreference): void {
+  let themeTransitionTimer: number | null = null;
+
+  function setTheme(pref: ThemePreference, origin?: { x: number; y: number }): void {
     hasExplicitTheme.value = true;
+    const changed = themePref.value !== pref;
     themePref.value = pref;
     try {
       safeStorage()?.setItem(THEME_STORAGE_KEY, pref);
     } catch {
       // ignore
     }
+
+    if (typeof document === 'undefined' || !changed) {
+      applyDomTheme();
+      return;
+    }
+
+    const prefersReduce =
+      reduceMotion.value ||
+      prefersReducedMotionMedia() ||
+      resolvedPerfTier.value === 'low';
+
+    const docWithVT = document as Document & {
+      startViewTransition?: (cb: () => void) => { ready: Promise<void>; finished: Promise<void> };
+    };
+
+    if (!prefersReduce && richMotionEnabled.value && typeof docWithVT.startViewTransition === 'function') {
+      const root = document.documentElement;
+      const x = origin?.x ?? window.innerWidth / 2;
+      const y = origin?.y ?? window.innerHeight / 2;
+      const endRadius = Math.hypot(Math.max(x, window.innerWidth - x), Math.max(y, window.innerHeight - y));
+
+      const transition = docWithVT.startViewTransition(() => {
+        applyDomTheme();
+      });
+
+      transition.ready
+        .then(() => {
+          root.animate(
+            {
+              clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${endRadius}px at ${x}px ${y}px)`],
+            },
+            {
+              duration: 380,
+              easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+              pseudoElement: '::view-transition-new(root)',
+            }
+          );
+        })
+        .catch(() => {});
+      return;
+    }
+
+    if (!prefersReduce) {
+      const root = document.documentElement;
+      root.classList.add('ds-theme-transitioning');
+      if (themeTransitionTimer !== null) window.clearTimeout(themeTransitionTimer);
+      themeTransitionTimer = window.setTimeout(() => {
+        root.classList.remove('ds-theme-transitioning');
+        themeTransitionTimer = null;
+      }, 320);
+    }
+
     applyDomTheme();
   }
 
-  function cycleTheme(): void {
-    setTheme(themePref.value === 'dark' ? 'light' : 'dark');
+  function cycleTheme(event?: MouseEvent): void {
+    const origin =
+      event && typeof event.clientX === 'number' && typeof event.clientY === 'number'
+        ? { x: event.clientX, y: event.clientY }
+        : undefined;
+    setTheme(themePref.value === 'dark' ? 'light' : 'dark', origin);
   }
 
   function syncSiteDefaultTheme(theme: SiteTheme | undefined): void {
@@ -252,8 +354,56 @@ export const usePrefsStore = defineStore('prefs', () => {
     applyDomTheme();
   }
 
+  function setPerfMode(mode: PerfMode): void {
+    perfMode.value = mode;
+    if (mode !== 'auto') {
+      fpsDowngraded.value = false;
+    }
+    try {
+      const s = safeStorage();
+      if (mode === 'auto') s?.removeItem(PERF_STORAGE_KEY);
+      else s?.setItem(PERF_STORAGE_KEY, mode);
+    } catch {
+      // ignore
+    }
+    applyDomTheme();
+  }
+
+  function cyclePerfMode(): void {
+    const order: PerfMode[] = ['auto', 'high', 'low'];
+    const next = order[(order.indexOf(perfMode.value) + 1) % order.length] ?? 'auto';
+    setPerfMode(next);
+  }
+
+  let listenerInitialized = false;
+
   function initThemeListener(): void {
     applyDomTheme();
+    if (listenerInitialized || typeof window === 'undefined') return;
+    listenerInitialized = true;
+
+    const queries = [
+      '(prefers-reduced-motion: reduce)',
+      '(prefers-reduced-transparency: reduce)',
+      '(prefers-contrast: more)',
+    ];
+    for (const q of queries) {
+      try {
+        const mq = window.matchMedia(q);
+        mq.addEventListener?.('change', () => applyDomTheme());
+      } catch {
+        // ignore unsupported media query
+      }
+    }
+
+    if (perfMode.value === 'auto' && detectedTier.value !== 'low') {
+      startRuntimeFpsProbe(() => {
+        if (perfMode.value === 'auto' && !fpsDowngraded.value) {
+          fpsDowngraded.value = true;
+          applyDomTheme();
+        }
+      });
+    }
   }
 
   // Strict user-isolated compose draft API
@@ -281,10 +431,16 @@ export const usePrefsStore = defineStore('prefs', () => {
     siteDefaultTheme,
     resolvedTheme,
     reduceMotion,
+    perfMode,
+    resolvedPerfTier,
+    glassEnabled,
+    richMotionEnabled,
     setTheme,
     cycleTheme,
     syncSiteDefaultTheme,
     setReduceMotion,
+    setPerfMode,
+    cyclePerfMode,
     initThemeListener,
     readComposeDraft,
     saveComposeDraft,

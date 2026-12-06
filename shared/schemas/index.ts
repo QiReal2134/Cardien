@@ -7,6 +7,7 @@ export * from './post';
 export * from './chat';
 export * from './upload';
 export * from './report';
+export * from './feedback';
 export * from './admin';
 
 export interface ApiErrorBody {

@@ -8,6 +8,7 @@ import {
 } from '@shared/constants';
 import { api, ApiError, type ForbiddenWordItem } from '@web/api/client';
 import { useSiteStore } from '@web/stores/site';
+import { confirmAction } from '@web/composables/useConfirm';
 
 const site = useSiteStore();
 
@@ -56,8 +57,11 @@ const columns = [
   { colKey: 'ops', title: '操作', width: 100 },
 ];
 
+const loadError = ref('');
+
 async function loadWords() {
   loading.value = true;
+  loadError.value = '';
   try {
     const res = await api.adminListForbiddenWords({
       category: categoryFilter.value || undefined,
@@ -65,7 +69,9 @@ async function loadWords() {
     });
     words.value = res.items || res.words || [];
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '加载违禁词库失败', 'error');
+    const msg = err instanceof ApiError ? err.message : '加载违禁词库失败';
+    loadError.value = msg;
+    site.notify(msg, 'error');
   } finally {
     loading.value = false;
   }
@@ -103,6 +109,7 @@ async function toggleEnabled(row: ForbiddenWordItem, nextVal: boolean) {
   row.isEnabled = nextVal;
   try {
     await api.adminUpdateForbiddenWord({ id: row.id, isEnabled: nextVal });
+    site.notify(nextVal ? '已启用词条' : '已禁用词条', 'success', 1500);
   } catch (err) {
     row.isEnabled = prev;
     site.notify(err instanceof ApiError ? err.message : '更新状态失败', 'error');
@@ -121,10 +128,17 @@ async function updateAction(row: ForbiddenWordItem, action: ForbiddenWordAction)
   }
 }
 
-async function removeWord(id: string) {
+async function removeWord(row: ForbiddenWordItem) {
+  const ok = await confirmAction({
+    title: '删除违禁词',
+    message: `确定删除违禁词「${row.word}」吗？`,
+    confirmText: '删除',
+    danger: true,
+  });
+  if (!ok) return;
   try {
-    await api.adminDeleteForbiddenWord(id);
-    words.value = words.value.filter((w) => w.id !== id);
+    await api.adminDeleteForbiddenWord(row.id);
+    words.value = words.value.filter((w) => w.id !== row.id);
     site.notify('已删除词条', 'info', 2000);
   } catch (err) {
     site.notify(err instanceof ApiError ? err.message : '删除失败', 'error');
@@ -158,8 +172,8 @@ onMounted(loadWords);
     <t-card title="词库测试" :bordered="true">
       <div class="flex flex-col gap-3">
         <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-          <t-input v-model="testTitle" placeholder="标题（选填）" />
-          <t-input v-model="testContent" placeholder="待测文本" />
+          <t-input v-model="testTitle" placeholder="标题" @enter="runLiveTest" />
+          <t-input v-model="testContent" placeholder="待测文本" @enter="runLiveTest" />
         </div>
         <div class="flex justify-end">
           <t-button theme="primary" size="small" :loading="testing" @click="runLiveTest">
@@ -167,37 +181,39 @@ onMounted(loadWords);
           </t-button>
         </div>
 
-        <div
-          v-if="testResult"
-          class="p-3.5 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] flex flex-col gap-2 text-[0.8125rem]"
-          style="background: var(--ds-color-surface-soft)"
-        >
-          <div class="flex items-center gap-2 flex-wrap">
-            <span>判定结果：</span>
-            <t-tag
-              :theme="
-                testResult.decision === 'block'
-                  ? 'danger'
-                  : testResult.decision === 'review'
-                    ? 'warning'
-                    : testResult.decision === 'replace'
-                      ? 'primary'
-                      : 'success'
-              "
-            >
-              {{ testResult.decision }}
-            </t-tag>
-            <t-tag v-for="w in testResult.matchedWords || []" :key="w" theme="danger" variant="light" size="small">
-              {{ w }}
-            </t-tag>
-            <t-tag v-for="p in testResult.privacyHits || []" :key="p" theme="warning" variant="light" size="small">
-              隐私特征：{{ p }}
-            </t-tag>
+        <Transition name="ds-expand">
+          <div
+            v-if="testResult"
+            class="p-3.5 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] flex flex-col gap-2 text-[0.8125rem]"
+            style="background: var(--ds-color-surface-soft)"
+          >
+            <div class="flex items-center gap-2 flex-wrap">
+              <span>判定结果：</span>
+              <t-tag
+                :theme="
+                  testResult.decision === 'block'
+                    ? 'danger'
+                    : testResult.decision === 'review'
+                      ? 'warning'
+                      : testResult.decision === 'replace'
+                        ? 'primary'
+                        : 'success'
+                "
+              >
+                {{ testResult.decision }}
+              </t-tag>
+              <t-tag v-for="w in testResult.matchedWords || []" :key="w" theme="danger" variant="light" size="small">
+                {{ w }}
+              </t-tag>
+              <t-tag v-for="p in testResult.privacyHits || []" :key="p" theme="warning" variant="light" size="small">
+                隐私特征：{{ p }}
+              </t-tag>
+            </div>
+            <div v-if="testResult.sanitizedText" class="text-[0.75rem] text-[var(--ds-color-text-3)]">
+              脱敏输出：{{ testResult.sanitizedText }}
+            </div>
           </div>
-          <div v-if="testResult.sanitizedText" class="text-[0.75rem] text-[var(--ds-color-text-3)]">
-            脱敏输出：{{ testResult.sanitizedText }}
-          </div>
-        </div>
+        </Transition>
       </div>
     </t-card>
 
@@ -220,38 +236,48 @@ onMounted(loadWords);
         </div>
       </template>
 
-      <t-table
-        row-key="id"
-        :data="words"
-        :columns="columns"
-        :loading="loading"
-        size="small"
-        stripe
-        hover
-        empty="暂无违禁词规则"
-      >
-        <template #category="{ row }">
-          <t-tag variant="outline" size="small">
-            {{ CATEGORY_LABELS[row.category as ForbiddenWordCategory] || row.category }}
-          </t-tag>
-        </template>
-        <template #action="{ row }">
-          <t-select
-            :value="row.action"
-            size="small"
-            style="width: 112px"
-            @change="(val: unknown) => updateAction(row, val as ForbiddenWordAction)"
-          >
-            <t-option v-for="a in FORBIDDEN_WORD_ACTIONS" :key="a" :value="a" :label="ACTION_LABELS[a].label" />
-          </t-select>
-        </template>
-        <template #isEnabled="{ row }">
-          <t-switch :value="row.isEnabled" @change="(val: unknown) => toggleEnabled(row, Boolean(val))" />
-        </template>
-        <template #ops="{ row }">
-          <t-button size="small" variant="text" theme="danger" @click="removeWord(row.id)">删除</t-button>
-        </template>
-      </t-table>
+      <Transition name="ds-expand">
+        <t-alert v-if="loadError" theme="error" :message="loadError" class="mb-3">
+          <template #operation>
+            <t-button size="small" variant="outline" @click="loadWords">重试</t-button>
+          </template>
+        </t-alert>
+      </Transition>
+
+      <div class="overflow-x-auto">
+        <t-table
+          row-key="id"
+          :data="words"
+          :columns="columns"
+          :loading="loading"
+          size="small"
+          stripe
+          hover
+          empty="暂无违禁词规则"
+        >
+          <template #category="{ row }">
+            <t-tag variant="outline" size="small">
+              {{ CATEGORY_LABELS[row.category as ForbiddenWordCategory] || row.category }}
+            </t-tag>
+          </template>
+          <template #action="{ row }">
+            <t-select
+              :value="row.action"
+              size="small"
+              style="width: 112px"
+              @change="(val: unknown) => updateAction(row, val as ForbiddenWordAction)"
+            >
+              <t-option v-for="a in FORBIDDEN_WORD_ACTIONS" :key="a" :value="a" :label="ACTION_LABELS[a].label" />
+            </t-select>
+          </template>
+          <template #isEnabled="{ row }">
+            <t-switch :value="row.isEnabled" @change="(val: unknown) => toggleEnabled(row, Boolean(val))" />
+          </template>
+          <template #ops="{ row }">
+            <t-button size="small" variant="text" theme="danger" @click="removeWord(row)">删除</t-button>
+          </template>
+        </t-table>
+      </div>
     </t-card>
 
     <!-- Batch Add Dialog -->

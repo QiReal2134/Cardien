@@ -1486,8 +1486,9 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
   let nextSpecialTitle = target.specialTitle;
   if (body.specialTitle !== undefined) {
     if (body.specialTitle === null || body.specialTitle === '') {
+      const normalizedTarget = normalizeSpecialTitle(target.specialTitle);
       if (
-        (target.specialTitle === 'Ownner' || target.specialTitle === 'Admin') &&
+        (normalizedTarget === 'dev' || normalizedTarget === 'Admin') &&
         user.role !== 'super_admin'
       ) {
         return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可变更管理称号', 403);
@@ -1496,9 +1497,9 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
     } else {
       const normalized = normalizeSpecialTitle(body.specialTitle);
       if (!normalized) {
-        return fail(c, ERROR_CODES.INVALID_INPUT, '称号仅支持 Admin、Ownner 或清空', 400);
+        return fail(c, ERROR_CODES.INVALID_INPUT, '称号仅支持 Admin、dev 或清空', 400);
       }
-      if ((normalized === 'Ownner' || normalized === 'Admin') && user.role !== 'super_admin') {
+      if ((normalized === 'dev' || normalized === 'Admin') && user.role !== 'super_admin') {
         return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可授予管理称号', 403);
       }
       nextSpecialTitle = normalized;

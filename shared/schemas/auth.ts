@@ -25,7 +25,7 @@ export const registerSchema = z
       .max(MAX_PASSWORD_LENGTH, `密码长度需为 ${MIN_PASSWORD_LENGTH}–${MAX_PASSWORD_LENGTH} 位`),
     nickname: z.string().trim().min(1, '昵称不能为空').max(24, '昵称最多 24 个字符').optional(),
     name: z.string().trim().min(1, '昵称不能为空').max(24, '昵称最多 24 个字符').optional(),
-    inviteCode: z.string().trim().max(128).optional(),
+    inviteCode: z.string().trim().min(1, '请输入邀请码').max(128, '邀请码长度不能超过 128 位'),
     remember: z.boolean().optional(),
   })
   .refine((data) => Boolean(data.nickname || data.name), {
@@ -64,7 +64,19 @@ export const setupInitializeSchema = z.object({
   loginWall: z.enum(LOGIN_WALL_MODES).optional(),
 });
 
+export const createInviteCodeSchema = z.object({
+  maxUses: z
+    .number()
+    .int('有效人数须为整数')
+    .min(1, '有效人数至少为 1')
+    .max(100_000, '有效人数超出上限')
+    .default(1),
+  note: z.string().trim().max(64, '备注最多 64 个字符').optional(),
+  expiresInDays: z.number().int().min(1).max(365).optional(),
+});
+
 export type LoginInput = z.infer<typeof loginSchema>;
 export type RegisterInput = z.infer<typeof registerSchema>;
 export type ChangePasswordInput = z.infer<typeof changePasswordSchema>;
 export type SetupInitializeInput = z.infer<typeof setupInitializeSchema>;
+export type CreateInviteCodeInput = z.infer<typeof createInviteCodeSchema>;

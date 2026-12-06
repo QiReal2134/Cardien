@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Levels & Titles · 等级经验（Lv1~Lv6）、共存称号（Lv1~Lv6 + Admin/Ownner）与签到日期工具
+   Levels & Titles · 等级经验（Lv1~Lv6）、共存称号（Lv1~Lv6 + Admin/dev）与签到日期工具
    ========================================================================== */
 
 import { DAILY_QUOTES } from './daily-quotes';
@@ -11,7 +11,7 @@ export const MIN_LEVEL = 1;
 export const MAX_LEVEL = 6;
 export const LEVEL_THRESHOLDS = [0, 50, 150, 350, 700, 1200] as const;
 
-export const SPECIAL_TITLE_VALUES = ['Admin', 'Ownner'] as const;
+export const SPECIAL_TITLE_VALUES = ['Admin', 'dev'] as const;
 export type SpecialTitle = (typeof SPECIAL_TITLE_VALUES)[number];
 export const SPECIAL_TITLES: ReadonlySet<string> = new Set<string>(SPECIAL_TITLE_VALUES);
 
@@ -23,6 +23,38 @@ export const CHECKIN_MAX_STREAK_BONUS_DAYS = 7;
 
 export const POST_EXP_REWARD = 10;
 export const COMMENT_EXP_REWARD = 5;
+
+export const LEVEL_INVITE_QUOTAS: Readonly<Record<number, number>> = {
+  1: 2,
+  2: 5,
+  3: 15,
+  4: 30,
+  5: 40,
+  6: 70,
+};
+export const ADMIN_INVITE_QUOTA = 500;
+
+export interface InviteQuotaInput {
+  level?: number | null;
+  role?: string | null;
+  specialTitle?: string | null;
+}
+
+/**
+ * Returns total invite quota for a user, or `null` for unlimited (dev / super_admin).
+ */
+export function getUserInviteQuota(input: InviteQuotaInput = {}): number | null {
+  const role = input.role ?? 'user';
+  const special = normalizeSpecialTitle(input.specialTitle);
+  if (role === 'super_admin' || special === 'dev') {
+    return null;
+  }
+  if (role === 'admin' || special === 'Admin') {
+    return ADMIN_INVITE_QUOTA;
+  }
+  const lv = clampLevel(input.level);
+  return LEVEL_INVITE_QUOTAS[lv] ?? 2;
+}
 
 const TZ_OFFSET_MS = 8 * 3600_000;
 
@@ -101,7 +133,8 @@ export function computeLevelInfo(exp: unknown, minLevel: number = MIN_LEVEL): Le
 export function normalizeSpecialTitle(raw: unknown): SpecialTitle | null {
   if (raw === null || raw === undefined || raw === '') return null;
   const s = String(raw).trim();
-  if (s === 'Owner') return 'Ownner';
+  const lower = s.toLowerCase();
+  if (lower === 'owner' || lower === 'ownner' || lower === 'dev') return 'dev';
   return SPECIAL_TITLES.has(s) ? (s as SpecialTitle) : null;
 }
 
@@ -121,7 +154,7 @@ export interface UserTitlesResult {
 }
 
 /**
- * 解析用户的双称号结构：等级称号 (Lv1~Lv6) 与特殊称号 (Admin / Ownner) 可共存
+ * 解析用户的双称号结构：等级称号 (Lv1~Lv6) 与特殊称号 (Admin / dev) 可共存
  */
 export function resolveUserTitles(input: UserTitleInput = {}): UserTitlesResult {
   const { level = 1, role = 'user', specialTitle = null, badge = null } = input;
@@ -133,7 +166,7 @@ export function resolveUserTitles(input: UserTitleInput = {}): UserTitlesResult 
   if (explicit) {
     resolvedSpecial = explicit;
   } else if (role === 'super_admin') {
-    resolvedSpecial = 'Ownner';
+    resolvedSpecial = 'dev';
   } else if (role === 'admin') {
     resolvedSpecial = 'Admin';
   } else {

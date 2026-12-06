@@ -32,6 +32,7 @@ import {
   createBlockRoutes,
   createChatRoutes,
   createCheckinRoutes,
+  createFeedbackRoutes,
   createMessageRoutes,
   createPostRoutes,
   createRecommendRoutes,
@@ -165,6 +166,7 @@ export function createApp(options: CreateAppOptions) {
     .route('/api', createCheckinRoutes(deps))
     .route('/api/upload', createUploadRoutes(deps))
     .route('/api', createReportRoutes(deps))
+    .route('/api', createFeedbackRoutes(deps))
     .route('/api', createMessageRoutes(deps))
     .route('/api/admin', createAdminRoutes(deps));
 

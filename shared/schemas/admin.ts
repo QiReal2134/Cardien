@@ -144,7 +144,7 @@ export const adminUpdateUserSchema = z
   .object({
     id: z.string().trim().min(1).max(64).optional(),
     userId: z.string().trim().min(1).max(64).optional(),
-    specialTitle: z.union([z.enum(['Admin', 'Ownner', 'Owner']), z.literal(''), z.null()]).optional(),
+    specialTitle: z.union([z.enum(['Admin', 'dev', 'Ownner', 'Owner']), z.literal(''), z.null()]).optional(),
     isBanned: z.boolean().optional(),
     isMuted: z.boolean().optional(),
     exp: z.coerce.number().int().min(0).max(10_000_000).optional(),

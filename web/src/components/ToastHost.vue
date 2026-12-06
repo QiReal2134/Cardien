@@ -7,9 +7,10 @@ const site = useSiteStore();
 
 <template>
   <Teleport to="body">
-    <div
-      v-if="site.toasts.length"
-      class="fixed top-4 right-4 z-[80] flex flex-col gap-2 max-w-[min(360px,calc(100vw-32px))] pointer-events-none"
+    <TransitionGroup
+      name="ds-toast"
+      tag="div"
+      class="fixed top-[68px] right-4 z-[80] flex flex-col gap-2 max-w-[min(360px,calc(100vw-32px))] pointer-events-none"
       role="status"
       aria-live="polite"
     >
@@ -18,16 +19,16 @@ const site = useSiteStore();
         :key="t.id"
         :role="t.type === 'error' ? 'alert' : 'status'"
         :aria-live="t.type === 'error' ? 'assertive' : 'polite'"
-        class="pointer-events-auto flex items-center gap-2.5 px-3.5 py-2.5 rounded-[var(--ds-radius-lg)] border text-[0.8125rem] shadow-[var(--ds-shadow-pop)]"
+        class="ds-glass pointer-events-auto flex items-center gap-2.5 px-3.5 py-2.5 rounded-[var(--ds-radius-lg)] text-[0.8125rem]"
         :style="{
           background:
             t.type === 'error'
-              ? 'var(--ds-color-danger-soft)'
+              ? 'color-mix(in srgb, var(--ds-color-danger-soft) 84%, transparent)'
               : t.type === 'success'
-                ? 'var(--ds-color-success-soft)'
+                ? 'color-mix(in srgb, var(--ds-color-success-soft) 84%, transparent)'
                 : t.type === 'warning'
-                  ? 'var(--ds-color-warning-soft)'
-                  : 'var(--ds-color-surface)',
+                  ? 'color-mix(in srgb, var(--ds-color-warning-soft) 84%, transparent)'
+                  : undefined,
           borderColor:
             t.type === 'error'
               ? 'var(--ds-color-danger)'
@@ -35,7 +36,7 @@ const site = useSiteStore();
                 ? 'var(--ds-color-success)'
                 : t.type === 'warning'
                   ? 'var(--ds-color-warning)'
-                  : 'var(--ds-color-border)',
+                  : undefined,
           color:
             t.type === 'error'
               ? 'var(--ds-color-danger)'
@@ -60,6 +61,6 @@ const site = useSiteStore();
           <IconSvg name="x" :size="14" />
         </button>
       </div>
-    </div>
+    </TransitionGroup>
   </Teleport>
 </template>

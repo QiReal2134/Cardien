@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { api, ApiError, type PostItem } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
@@ -52,6 +52,69 @@ const displayItems = computed(() => {
 
 const loadSentinel = ref<HTMLElement | null>(null);
 let observer: IntersectionObserver | null = null;
+
+// Sliding pill indicator for sort segmented control (最新 / 热门)
+const sortListRef = ref<HTMLElement | null>(null);
+const sortPill = ref({ left: 0, width: 0, ready: false, animated: false });
+
+function updateSortPill() {
+  const container = sortListRef.value;
+  if (!container) {
+    sortPill.value.ready = false;
+    return;
+  }
+  const activeEl = container.querySelector<HTMLElement>('button[aria-selected="true"]');
+  if (!activeEl) {
+    sortPill.value.ready = false;
+    return;
+  }
+  const wasReady = sortPill.value.ready;
+  sortPill.value = {
+    left: activeEl.offsetLeft,
+    width: activeEl.offsetWidth,
+    ready: true,
+    animated: wasReady,
+  };
+  if (!wasReady && typeof requestAnimationFrame !== 'undefined') {
+    requestAnimationFrame(() => {
+      sortPill.value.animated = true;
+    });
+  }
+}
+
+// Sliding underline indicator for block filter bar
+const blockListRef = ref<HTMLElement | null>(null);
+const blockIndicator = ref({ left: 0, width: 0, ready: false, animated: false });
+
+function updateBlockIndicator() {
+  const container = blockListRef.value;
+  if (!container) {
+    blockIndicator.value.ready = false;
+    return;
+  }
+  const activeEl = container.querySelector<HTMLElement>('button[data-active="true"]');
+  if (!activeEl) {
+    blockIndicator.value.ready = false;
+    return;
+  }
+  const wasReady = blockIndicator.value.ready;
+  blockIndicator.value = {
+    left: activeEl.offsetLeft,
+    width: activeEl.offsetWidth,
+    ready: true,
+    animated: wasReady,
+  };
+  if (!wasReady && typeof requestAnimationFrame !== 'undefined') {
+    requestAnimationFrame(() => {
+      blockIndicator.value.animated = true;
+    });
+  }
+}
+
+function onWindowResize() {
+  updateSortPill();
+  updateBlockIndicator();
+}
 
 function selectBlock(slug: string) {
   router.push({
@@ -187,7 +250,28 @@ watch(
   { immediate: true }
 );
 
+watch(
+  sortBy,
+  () => {
+    void nextTick(() => updateSortPill());
+  },
+  { immediate: true }
+);
+
+watch(
+  () => [activeBlock.value, site.blocks.length],
+  () => {
+    void nextTick(() => updateBlockIndicator());
+  },
+  { immediate: true }
+);
+
 onMounted(() => {
+  void nextTick(() => {
+    updateSortPill();
+    updateBlockIndicator();
+  });
+  window.addEventListener('resize', onWindowResize, { passive: true });
   if (typeof IntersectionObserver !== 'undefined') {
     observer = new IntersectionObserver(
       (entries) => {
@@ -207,6 +291,7 @@ watch(loadSentinel, (el) => {
 });
 
 onUnmounted(() => {
+  window.removeEventListener('resize', onWindowResize);
   observer?.disconnect();
 });
 </script>
@@ -226,21 +311,34 @@ onUnmounted(() => {
 
       <div class="flex items-center gap-2.5">
         <div
-          class="inline-flex items-center p-0.5 rounded-[9px]"
+          ref="sortListRef"
+          class="relative inline-flex items-center p-0.5 rounded-[9px]"
           style="background: var(--ds-color-surface-sink)"
           role="tablist"
           aria-label="排序方式"
+          @keydown.left.prevent="sortBy = 'latest'"
+          @keydown.right.prevent="sortBy = 'hot'"
         >
+          <span
+            aria-hidden="true"
+            class="pointer-events-none absolute top-0.5 bottom-0.5 left-0 rounded-[7px] will-change-transform"
+            :style="{
+              background: 'var(--ds-color-surface)',
+              boxShadow: '0 1px 2px rgba(0, 0, 0, 0.08)',
+              width: `${sortPill.width}px`,
+              transform: `translate3d(${sortPill.left}px, 0, 0)`,
+              opacity: sortPill.ready ? 1 : 0,
+              transition: sortPill.animated
+                ? 'transform 240ms var(--ds-ease), width 240ms var(--ds-ease), opacity 150ms var(--ds-ease)'
+                : 'none',
+            }"
+          />
           <button
             type="button"
             role="tab"
             :aria-selected="sortBy === 'latest'"
-            class="h-7 px-3 rounded-[7px] text-[0.8125rem] border-0 cursor-pointer transition-all"
-            :style="
-              sortBy === 'latest'
-                ? { background: 'var(--ds-color-surface)', color: 'var(--ds-color-text)', fontWeight: 500, boxShadow: '0 1px 2px rgba(0,0,0,0.06)' }
-                : { background: 'transparent', color: 'var(--ds-color-text-3)' }
-            "
+            class="relative z-10 h-7 px-3 rounded-[7px] text-[0.8125rem] border-0 bg-transparent cursor-pointer transition-colors duration-200"
+            :class="sortBy === 'latest' ? 'font-medium text-[var(--ds-color-text)]' : 'font-normal text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)]'"
             @click="sortBy = 'latest'"
           >
             最新
@@ -249,12 +347,9 @@ onUnmounted(() => {
             type="button"
             role="tab"
             :aria-selected="sortBy === 'hot'"
-            class="h-7 px-3 rounded-[7px] text-[0.8125rem] border-0 cursor-pointer transition-all"
-            :style="
-              sortBy === 'hot'
-                ? { background: 'var(--ds-color-surface)', color: 'var(--ds-color-text)', fontWeight: 500, boxShadow: '0 1px 2px rgba(0,0,0,0.06)' }
-                : { background: 'transparent', color: 'var(--ds-color-text-3)' }
-            "
+            title="按当前已加载文章的赞评热度重排"
+            class="relative z-10 h-7 px-3 rounded-[7px] text-[0.8125rem] border-0 bg-transparent cursor-pointer transition-colors duration-200"
+            :class="sortBy === 'hot' ? 'font-medium text-[var(--ds-color-text)]' : 'font-normal text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)]'"
             @click="sortBy = 'hot'"
           >
             热门
@@ -272,83 +367,91 @@ onUnmounted(() => {
     <section class="ds-card overflow-hidden">
       <!-- Block Filter Bar -->
       <div class="px-5 sm:px-6 border-b border-[var(--ds-color-border)] flex items-center justify-between gap-3 flex-wrap">
-        <div class="flex items-center gap-5 overflow-x-auto no-scrollbar -mb-px">
+        <div ref="blockListRef" class="relative flex items-center gap-5 overflow-x-auto no-scrollbar -mb-px">
           <button
             type="button"
-            class="relative py-3.5 px-0.5 text-[0.875rem] border-0 bg-transparent cursor-pointer whitespace-nowrap transition-colors"
+            :data-active="!activeBlock ? 'true' : 'false'"
+            class="relative py-3.5 px-0.5 text-[0.875rem] border-0 bg-transparent cursor-pointer whitespace-nowrap transition-all duration-200"
             :class="!activeBlock ? 'font-semibold text-[var(--ds-color-text)]' : 'font-normal text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)]'"
             @click="selectBlock('')"
           >
             全部
-            <span
-              v-if="!activeBlock"
-              class="absolute left-0 right-0 bottom-0 h-[2px] rounded-full"
-              style="background: var(--ds-color-text)"
-            />
           </button>
           <button
             v-for="b in site.blocks"
             :key="b.id"
             type="button"
-            class="relative py-3.5 px-0.5 text-[0.875rem] border-0 bg-transparent cursor-pointer whitespace-nowrap inline-flex items-center gap-1 transition-colors"
+            :data-active="activeBlock === b.slug ? 'true' : 'false'"
+            class="relative py-3.5 px-0.5 text-[0.875rem] border-0 bg-transparent cursor-pointer whitespace-nowrap inline-flex items-center gap-1 transition-all duration-200"
             :class="activeBlock === b.slug ? 'font-semibold text-[var(--ds-color-text)]' : 'font-normal text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)]'"
             @click="selectBlock(b.slug)"
           >
             <IconSvg v-if="b.isPrivate" name="lock" :size="12" />
             <span>{{ b.name }}</span>
-            <span
-              v-if="activeBlock === b.slug"
-              class="absolute left-0 right-0 bottom-0 h-[2px] rounded-full"
-              style="background: var(--ds-color-text)"
-            />
+          </button>
+          <span
+            aria-hidden="true"
+            class="pointer-events-none absolute left-0 bottom-0 h-[2px] rounded-full will-change-transform"
+            :style="{
+              background: 'var(--ds-color-text)',
+              width: `${blockIndicator.width}px`,
+              transform: `translate3d(${blockIndicator.left}px, 0, 0)`,
+              opacity: blockIndicator.ready ? 1 : 0,
+              transition: blockIndicator.animated
+                ? 'transform 260ms var(--ds-ease), width 260ms var(--ds-ease), opacity 150ms var(--ds-ease)'
+                : 'none',
+            }"
+          />
+        </div>
+
+        <Transition name="ds-pop">
+          <div v-if="searchQuery" class="flex items-center gap-2 py-2">
+            <div
+              class="inline-flex items-center gap-1 pl-3 pr-1 h-7 rounded-full text-[0.75rem]"
+              style="background: var(--ds-color-surface-soft); border: 1px solid var(--ds-color-border)"
+            >
+              <span>“{{ searchQuery }}” · {{ displayItems.length }} 篇</span>
+              <button
+                type="button"
+                class="w-5 h-5 rounded-full inline-flex items-center justify-center border-0 bg-transparent p-0 text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
+                aria-label="清除搜索"
+                @click="clearSearch"
+              >
+                <IconSvg name="x" :size="12" />
+              </button>
+            </div>
+          </div>
+        </Transition>
+      </div>
+
+      <!-- Error / Loading / Empty / List -->
+      <Transition name="ds-fade" mode="out-in">
+        <div v-if="errorMsg" key="error" class="p-10 text-center flex flex-col items-center gap-3">
+          <p class="text-[0.875rem] text-[var(--ds-color-danger)]">{{ errorMsg }}</p>
+          <button type="button" class="ds-btn ds-btn--sm" @click="loadArticles(true)">
+            <IconSvg name="refresh" :size="14" /> 重试
           </button>
         </div>
 
-        <div v-if="searchQuery" class="flex items-center gap-2 py-2">
-          <div
-            class="inline-flex items-center gap-1 pl-3 pr-1 h-7 rounded-full text-[0.75rem]"
-            style="background: var(--ds-color-surface-soft); border: 1px solid var(--ds-color-border)"
-          >
-            <span>“{{ searchQuery }}” · {{ displayItems.length }} 篇</span>
-            <button
-              type="button"
-              class="w-5 h-5 rounded-full inline-flex items-center justify-center border-0 bg-transparent p-0 text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)] cursor-pointer"
-              aria-label="清除搜索"
-              @click="clearSearch"
-            >
-              <IconSvg name="x" :size="12" />
-            </button>
+        <div v-else-if="loading" key="loading" class="px-5 sm:px-6 py-2">
+          <div v-for="i in 5" :key="i" class="py-5 animate-pulse flex flex-col gap-2.5 border-b border-[var(--ds-color-border)] last:border-b-0">
+            <div class="h-4.5 w-2/5 rounded" style="background: var(--ds-color-surface-sink)" />
+            <div class="h-3.5 w-4/5 rounded" style="background: var(--ds-color-surface-soft)" />
+            <div class="h-3 w-1/4 rounded" style="background: var(--ds-color-surface-soft)" />
           </div>
         </div>
-      </div>
 
-      <!-- Error / Loading / Empty -->
-      <div v-if="errorMsg" class="p-10 text-center flex flex-col items-center gap-3">
-        <p class="text-[0.875rem] text-[var(--ds-color-danger)]">{{ errorMsg }}</p>
-        <button type="button" class="ds-btn ds-btn--sm" @click="loadArticles(true)">
-          <IconSvg name="refresh" :size="14" /> 重试
-        </button>
-      </div>
-
-      <div v-else-if="loading" class="px-5 sm:px-6 py-2">
-        <div v-for="i in 5" :key="i" class="py-5 animate-pulse flex flex-col gap-2.5 border-b border-[var(--ds-color-border)] last:border-b-0">
-          <div class="h-4.5 w-2/5 rounded" style="background: var(--ds-color-surface-sink)" />
-          <div class="h-3.5 w-4/5 rounded" style="background: var(--ds-color-surface-soft)" />
-          <div class="h-3 w-1/4 rounded" style="background: var(--ds-color-surface-soft)" />
+        <div v-else-if="!displayItems.length" key="empty" class="p-12 text-center flex flex-col items-center gap-3">
+          <p class="text-[0.9375rem] text-[var(--ds-color-text-3)]">
+            {{ searchQuery ? '没有找到匹配的文章' : '暂无文章' }}
+          </p>
+          <RouterLink v-if="!searchQuery" to="/compose" class="ds-btn ds-btn--primary ds-btn--sm no-underline">
+            发布第一篇
+          </RouterLink>
         </div>
-      </div>
 
-      <div v-else-if="!displayItems.length" class="p-12 text-center flex flex-col items-center gap-3">
-        <p class="text-[0.9375rem] text-[var(--ds-color-text-3)]">
-          {{ searchQuery ? '没有找到匹配的文章' : '暂无文章' }}
-        </p>
-        <RouterLink v-if="!searchQuery" to="/compose" class="ds-btn ds-btn--primary ds-btn--sm no-underline">
-          发布第一篇
-        </RouterLink>
-      </div>
-
-      <!-- Editorial Article Rows -->
-      <div v-else>
+        <!-- Editorial Article Rows -->
+        <TransitionGroup v-else key="list" name="ds-list" tag="div" class="relative">
         <article
           v-for="(post, idx) in displayItems"
           :key="post.id"
@@ -378,10 +481,9 @@ onUnmounted(() => {
               </span>
             </div>
 
-            <RouterLink
+            <p
               v-if="post.content"
-              :to="`/post/${post.id}`"
-              class="mt-1.5 text-[0.9375rem] leading-[1.6] text-[var(--ds-color-text-2)] line-clamp-2 no-underline hover:no-underline break-words max-w-[68ch]"
+              class="mt-1.5 text-[0.9375rem] leading-[1.6] text-[var(--ds-color-text-2)] line-clamp-2 break-words max-w-[68ch]"
               v-html="excerptHtml(post)"
             />
 
@@ -436,7 +538,9 @@ onUnmounted(() => {
                   aria-label="点赞"
                   @click="onLike(post)"
                 >
-                  <IconSvg :name="post.liked ? 'heart-filled' : 'heart'" :size="14" />
+                  <Transition name="ds-icon-swap" mode="out-in">
+                    <IconSvg :key="post.liked ? 'liked' : 'unliked'" :name="post.liked ? 'heart-filled' : 'heart'" :size="14" />
+                  </Transition>
                   <span>{{ post.likeCount ?? 0 }}</span>
                 </button>
                 <RouterLink
@@ -454,7 +558,9 @@ onUnmounted(() => {
                   aria-label="收藏"
                   @click="onBookmark(post)"
                 >
-                  <IconSvg :name="post.bookmarked ? 'bookmark-filled' : 'bookmark'" :size="14" />
+                  <Transition name="ds-icon-swap" mode="out-in">
+                    <IconSvg :key="post.bookmarked ? 'saved' : 'unsaved'" :name="post.bookmarked ? 'bookmark-filled' : 'bookmark'" :size="14" />
+                  </Transition>
                 </button>
                 <button
                   type="button"
@@ -480,29 +586,35 @@ onUnmounted(() => {
               alt=""
               loading="lazy"
               decoding="async"
-              class="w-full h-full object-cover block"
+              class="w-full h-full object-cover block transition-transform duration-300 ease-out group-hover/row:scale-[1.03]"
             />
           </button>
         </article>
-      </div>
+        </TransitionGroup>
+      </Transition>
 
       <!-- Pagination Footer -->
-      <div
-        v-if="displayItems.length"
-        ref="loadSentinel"
-        class="px-5 py-4 flex justify-center"
-      >
-        <button
-          v-if="hasMore"
-          type="button"
-          class="ds-btn ds-btn--sm"
-          :disabled="loadingMore"
-          @click="loadArticles(false)"
+      <Transition name="ds-fade">
+        <div
+          v-if="displayItems.length"
+          ref="loadSentinel"
+          class="px-5 py-4 flex justify-center"
         >
-          {{ loadingMore ? '加载中…' : '加载更多' }}
-        </button>
-        <span v-else class="text-[0.8125rem] text-[var(--ds-color-muted)] opacity-75">· 已显示全部 ·</span>
-      </div>
+          <Transition name="ds-fade" mode="out-in">
+            <button
+              v-if="hasMore"
+              key="articles-more"
+              type="button"
+              class="ds-btn ds-btn--sm"
+              :disabled="loadingMore"
+              @click="loadArticles(false)"
+            >
+              {{ loadingMore ? '加载中…' : '加载更多' }}
+            </button>
+            <span v-else key="articles-end" class="text-[0.8125rem] text-[var(--ds-color-muted)] opacity-75">· 已显示全部 ·</span>
+          </Transition>
+        </div>
+      </Transition>
     </section>
 
     <ReportModal

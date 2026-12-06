@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { onMounted, ref, toRaw } from 'vue';
 import {
   DEFAULT_NIGHT_GUARD_WINDOW,
   DEFAULT_SITE_CONFIG,
@@ -38,6 +38,18 @@ const MODERATION_OPTIONS: Array<{ value: ModerationMode; label: string }> = [
   { value: 'lockdown', label: '全站先审 (lockdown)' },
 ];
 
+let nextSlideUid = 1;
+const slideUidMap = new WeakMap<PosterSlide, number>();
+function getSlideKey(slide: PosterSlide): number {
+  const raw = toRaw(slide);
+  let uid = slideUidMap.get(raw);
+  if (uid === undefined) {
+    uid = nextSlideUid++;
+    slideUidMap.set(raw, uid);
+  }
+  return uid;
+}
+
 function addPosterSlide() {
   if (form.value.posterSlides.length >= MAX_POSTER_SLIDES) return;
   form.value.posterSlides.push({ url: '', link: '' });
@@ -47,8 +59,12 @@ function removePosterSlide(idx: number) {
   form.value.posterSlides.splice(idx, 1);
 }
 
+const loadError = ref('');
+const configLoaded = ref(false);
+
 async function loadConfig() {
   loading.value = true;
+  loadError.value = '';
   try {
     const cfg = await api.getConfig();
     form.value = {
@@ -66,8 +82,11 @@ async function loadConfig() {
         ? cfg.posterSlides.map((s) => ({ url: String(s?.url || ''), link: String(s?.link || '') }))
         : DEFAULT_SITE_CONFIG.posterSlides.map((s) => ({ ...s })),
     };
+    configLoaded.value = true;
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '加载失败', 'error');
+    const msg = err instanceof ApiError ? err.message : '加载失败';
+    loadError.value = msg;
+    site.notify(msg, 'error');
   } finally {
     loading.value = false;
   }
@@ -115,6 +134,14 @@ onMounted(loadConfig);
 
 <template>
   <div class="flex flex-col gap-5 max-w-[880px]">
+    <Transition name="ds-expand">
+      <t-alert v-if="loadError" theme="error" :message="`加载站点配置失败：${loadError}`">
+        <template #operation>
+          <t-button size="small" variant="outline" @click="loadConfig">重试</t-button>
+        </template>
+      </t-alert>
+    </Transition>
+
     <t-card title="基础信息" :bordered="true" :loading="loading">
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div>
@@ -154,30 +181,32 @@ onMounted(loadConfig);
       </template>
 
       <div class="flex flex-col gap-3">
-        <div
-          v-for="(slide, idx) in form.posterSlides"
-          :key="idx"
-          class="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-2 items-center"
-        >
-          <t-input
-            v-model="slide.url"
-            :maxlength="500"
-            placeholder="图片地址（如 /poster-default.png）"
-          />
-          <t-input
-            v-model="slide.link"
-            :maxlength="500"
-            placeholder="跳转链接（选填）"
-          />
-          <t-button
-            size="small"
-            variant="text"
-            theme="danger"
-            @click="removePosterSlide(idx)"
+        <TransitionGroup name="ds-list" tag="div" class="flex flex-col gap-3 relative">
+          <div
+            v-for="(slide, idx) in form.posterSlides"
+            :key="getSlideKey(slide)"
+            class="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-2 items-center"
           >
-            删除
-          </t-button>
-        </div>
+            <t-input
+              v-model="slide.url"
+              :maxlength="500"
+              placeholder="图片地址"
+            />
+            <t-input
+              v-model="slide.link"
+              :maxlength="500"
+              placeholder="跳转链接"
+            />
+            <t-button
+              size="small"
+              variant="text"
+              theme="danger"
+              @click="removePosterSlide(idx)"
+            >
+              删除
+            </t-button>
+          </div>
+        </TransitionGroup>
 
         <div>
           <t-button
@@ -216,8 +245,8 @@ onMounted(loadConfig);
     </t-card>
 
     <div class="flex justify-end gap-2">
-      <t-button variant="outline" @click="loadConfig">重置</t-button>
-      <t-button theme="primary" :loading="saving" @click="saveConfig">保存</t-button>
+      <t-button variant="outline" :loading="loading" @click="loadConfig">重置</t-button>
+      <t-button theme="primary" :loading="saving" :disabled="!configLoaded" @click="saveConfig">保存</t-button>
     </div>
   </div>
 </template>

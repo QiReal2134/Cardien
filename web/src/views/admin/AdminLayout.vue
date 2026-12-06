@@ -3,7 +3,7 @@
 // keeping the foreground bundle 100% free of TDesign CSS & JS!
 import 'tdesign-vue-next/es/style/index.css';
 
-import { computed, ref } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router';
 import type { AdminCapKey } from '@shared/permissions';
 import { useAuthStore } from '@web/stores/auth';
@@ -26,6 +26,77 @@ const prefs = usePrefsStore();
 const site = useSiteStore();
 
 const mobileMenuOpen = ref(false);
+const mobileMenuRef = ref<HTMLElement | null>(null);
+const sidebarNavRef = ref<HTMLElement | null>(null);
+const pillTop = ref(0);
+const pillHeight = ref(0);
+const pillVisible = ref(false);
+const pillAnimated = ref(false);
+let sidebarResizeObserver: ResizeObserver | null = null;
+
+function updateNavPill(animate = true) {
+  const nav = sidebarNavRef.value;
+  if (!nav) {
+    pillVisible.value = false;
+    return;
+  }
+  const activeEl = nav.querySelector<HTMLElement>('[data-active="true"]');
+  if (!activeEl || activeEl.offsetHeight === 0) {
+    pillVisible.value = false;
+    return;
+  }
+  pillAnimated.value = animate && pillVisible.value;
+  pillTop.value = activeEl.offsetTop;
+  pillHeight.value = activeEl.offsetHeight;
+  pillVisible.value = true;
+}
+
+const pillStyle = computed(() => ({
+  transform: `translate3d(0, ${pillTop.value}px, 0)`,
+  height: `${pillHeight.value}px`,
+  opacity: pillVisible.value ? 1 : 0,
+  transition: pillAnimated.value
+    ? 'transform 240ms cubic-bezier(0.22, 1, 0.36, 1), height 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms cubic-bezier(0.22, 1, 0.36, 1)'
+    : 'none',
+}));
+
+function onAdminKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && mobileMenuOpen.value) {
+    mobileMenuOpen.value = false;
+  }
+}
+
+function onAdminPointerDown(e: PointerEvent) {
+  if (mobileMenuOpen.value && mobileMenuRef.value && !mobileMenuRef.value.contains(e.target as Node)) {
+    mobileMenuOpen.value = false;
+  }
+}
+
+watch(
+  () => route.fullPath,
+  () => {
+    mobileMenuOpen.value = false;
+  }
+);
+
+onMounted(() => {
+  window.addEventListener('keydown', onAdminKeydown);
+  window.addEventListener('pointerdown', onAdminPointerDown);
+  void nextTick(() => updateNavPill(false));
+  if (typeof ResizeObserver !== 'undefined' && sidebarNavRef.value) {
+    sidebarResizeObserver = new ResizeObserver(() => {
+      updateNavPill(false);
+    });
+    sidebarResizeObserver.observe(sidebarNavRef.value);
+  }
+});
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', onAdminKeydown);
+  window.removeEventListener('pointerdown', onAdminPointerDown);
+  sidebarResizeObserver?.disconnect();
+  sidebarResizeObserver = null;
+});
 
 // Every tab strictly gated by unified `@shared/permissions` `canAdminCap` (fixes P1-8!)
 const allTabs: AdminNavItem[] = [
@@ -43,14 +114,20 @@ const visibleTabs = computed(() =>
 const currentTab = computed(() =>
   allTabs.find((tab) => route.path.startsWith(tab.to)) ?? visibleTabs.value[0]
 );
+
+watch(
+  [() => route.path, () => visibleTabs.value.length],
+  () => {
+    void nextTick(() => updateNavPill(true));
+  }
+);
 </script>
 
 <template>
   <div class="min-h-dvh flex" style="background: var(--ds-color-bg); color: var(--ds-color-text)">
-    <!-- Desktop Sidebar -->
+    <!-- Desktop Sidebar (Functional Layer Liquid Glass) -->
     <aside
-      class="hidden md:flex w-[232px] shrink-0 flex-col border-r border-[var(--ds-color-border)] p-4 gap-3 sticky top-0 h-dvh"
-      style="background: var(--ds-color-surface)"
+      class="ds-glass hidden md:flex w-[232px] shrink-0 flex-col !border-0 !border-r !border-[var(--ds-glass-border)] !rounded-none !shadow-none p-4 gap-3 sticky top-0 h-dvh"
     >
       <RouterLink to="/" class="flex items-center gap-2.5 px-2 py-1 no-underline text-[var(--ds-color-text)]">
         <img src="/logo.svg" alt="" width="30" height="30" class="rounded-[6px]" />
@@ -60,15 +137,17 @@ const currentTab = computed(() =>
         </div>
       </RouterLink>
 
-      <nav class="flex-1 flex flex-col gap-1 mt-2" aria-label="后台菜单">
+      <nav ref="sidebarNavRef" class="relative flex-1 flex flex-col gap-1 mt-2" aria-label="后台菜单">
+        <div aria-hidden="true" class="admin-nav-pill" :style="pillStyle" />
         <RouterLink
           v-for="tab in visibleTabs"
           :key="tab.to"
           :to="tab.to"
-          class="w-full h-10 px-3 rounded-[var(--ds-radius-md)] flex items-center text-[0.875rem] no-underline transition-colors"
+          :data-active="route.path.startsWith(tab.to) ? 'true' : undefined"
+          class="relative z-10 w-full h-10 px-3 rounded-[var(--ds-radius-md)] flex items-center text-[0.875rem] no-underline transition-colors"
           :style="
             route.path.startsWith(tab.to)
-              ? { background: 'var(--ds-color-brand-soft)', color: 'var(--ds-color-brand-text)', fontWeight: 600 }
+              ? { color: 'var(--ds-color-brand-text)', fontWeight: 600 }
               : { color: 'var(--ds-color-text-2)' }
           "
         >
@@ -91,16 +170,17 @@ const currentTab = computed(() =>
     </aside>
 
     <!-- Main Admin Area -->
-    <div class="flex-1 min-w-0 flex flex-col">
+    <div ref="mobileMenuRef" class="flex-1 min-w-0 flex flex-col">
       <header
-        class="sticky top-0 z-20 h-14 px-4 sm:px-6 border-b border-[var(--ds-color-border)] flex items-center justify-between gap-3 backdrop-blur-md"
-        style="background: var(--ds-glass-bg)"
+        class="ds-topbar-glass sticky top-0 z-20 h-14 px-4 sm:px-6 flex items-center justify-between gap-3"
       >
         <div class="flex items-center gap-3 min-w-0">
           <t-button
             class="md:!hidden"
             variant="outline"
             size="small"
+            :aria-expanded="mobileMenuOpen"
+            aria-label="切换管理菜单"
             @click="mobileMenuOpen = !mobileMenuOpen"
           >
             菜单
@@ -111,7 +191,7 @@ const currentTab = computed(() =>
         </div>
 
         <div class="flex items-center gap-2 shrink-0">
-          <t-button variant="outline" size="small" @click="prefs.cycleTheme()">
+          <t-button variant="outline" size="small" @click="prefs.cycleTheme($event)">
             主题：{{ prefs.themePref === 'dark' ? '深色' : '浅色' }}
           </t-button>
           <t-button class="md:!hidden" variant="text" size="small" @click="router.push('/')">
@@ -121,47 +201,57 @@ const currentTab = computed(() =>
       </header>
 
       <!-- Mobile Dropdown Menu -->
-      <div
-        v-if="mobileMenuOpen"
-        class="md:hidden border-b border-[var(--ds-color-border)] p-3 flex flex-wrap gap-2"
-        style="background: var(--ds-color-surface)"
-      >
-        <t-button
-          v-for="tab in visibleTabs"
-          :key="tab.to"
-          size="small"
-          :theme="route.path.startsWith(tab.to) ? 'primary' : 'default'"
-          :variant="route.path.startsWith(tab.to) ? 'base' : 'outline'"
-          @click="mobileMenuOpen = false; router.push(tab.to)"
+      <Transition name="ds-slide-down">
+        <div
+          v-if="mobileMenuOpen"
+          class="md:hidden border-b border-[var(--ds-color-border)] p-3 flex flex-wrap gap-2"
+          style="background: var(--ds-color-surface)"
         >
-          {{ tab.label }}
-        </t-button>
-      </div>
+          <t-button
+            v-for="tab in visibleTabs"
+            :key="tab.to"
+            size="small"
+            :theme="route.path.startsWith(tab.to) ? 'primary' : 'default'"
+            :variant="route.path.startsWith(tab.to) ? 'base' : 'outline'"
+            @click="mobileMenuOpen = false; router.push(tab.to)"
+          >
+            {{ tab.label }}
+          </t-button>
+        </div>
+      </Transition>
 
       <!-- Access Denied Guard Fallback -->
       <main class="p-4 sm:p-6 max-w-[1360px] w-full mx-auto flex-1">
-        <t-alert
-          v-if="!auth.isLoggedIn"
-          theme="warning"
-          message="请先登录管理员账号"
-          class="mb-4"
-        >
-          <template #operation>
-            <t-button size="small" theme="primary" @click="auth.openAuthModal('login')">登录</t-button>
-          </template>
-        </t-alert>
+        <Transition name="ds-fade" mode="out-in">
+          <t-alert
+            v-if="!auth.isLoggedIn"
+            key="admin-guest"
+            theme="warning"
+            message="请先登录管理员账号"
+            class="mb-4"
+          >
+            <template #operation>
+              <t-button size="small" theme="primary" @click="auth.openAuthModal('login')">登录</t-button>
+            </template>
+          </t-alert>
 
-        <t-alert
-          v-else-if="!auth.canAdmin('overview')"
-          theme="error"
-          message="无管理后台访问权限"
-        >
-          <template #operation>
-            <t-button size="small" variant="outline" @click="router.push('/')">返回首页</t-button>
-          </template>
-        </t-alert>
+          <t-alert
+            v-else-if="!auth.canAdmin('overview')"
+            key="admin-denied"
+            theme="error"
+            message="无管理后台访问权限"
+          >
+            <template #operation>
+              <t-button size="small" variant="outline" @click="router.push('/')">返回首页</t-button>
+            </template>
+          </t-alert>
 
-        <RouterView v-else />
+          <RouterView v-else key="admin-view" v-slot="{ Component }">
+            <Transition name="ds-page" mode="out-in">
+              <component :is="Component" :key="route.path" />
+            </Transition>
+          </RouterView>
+        </Transition>
       </main>
     </div>
 
@@ -169,3 +259,17 @@ const currentTab = computed(() =>
     <ToastHost />
   </div>
 </template>
+
+<style scoped>
+.admin-nav-pill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 0;
+  pointer-events: none;
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-color-brand-soft);
+  will-change: transform, height, opacity;
+}
+</style>

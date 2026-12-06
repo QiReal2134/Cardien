@@ -205,7 +205,7 @@ export function createSystemRoutes(deps: AppDeps) {
               exp: 1200,
               nameColor: computeNameColor('super_admin', 6),
               badge: '站长',
-              specialTitle: 'Ownner',
+              specialTitle: 'dev',
               permissions: ALL_PERMISSIONS,
               isBanned: false,
               createdAt: now,
@@ -358,7 +358,7 @@ export function createSystemRoutes(deps: AppDeps) {
         setupRequired: !initialized,
         setupTokenConfigured: Boolean(env.SETUP_TOKEN),
         demoMode: env.AUTO_SEED && env.NODE_ENV !== 'production' && isLoopbackIp(clientIp),
-        inviteRequired: Boolean(env.REGISTER_INVITE_CODE),
+        inviteRequired: true,
         config: { ...config, updatedAt },
         user: publicUser,
         session: session

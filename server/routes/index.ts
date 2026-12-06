@@ -12,5 +12,6 @@ export * from './chat';
 export * from './checkin';
 export * from './upload';
 export * from './report';
+export * from './feedback';
 export * from './admin';
 export * from './messages';

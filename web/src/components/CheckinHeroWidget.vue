@@ -105,16 +105,24 @@ onMounted(() => {
 <template>
   <div class="flex flex-col items-center justify-center text-center gap-3 py-1">
     <!-- Welcome Line -->
-    <div class="inline-flex items-center justify-center gap-1.5 text-[1.125rem] font-semibold tracking-tight text-[var(--ds-color-text)] truncate max-w-full">
-      <template v-if="auth.isLoggedIn && auth.user">
+    <Transition name="ds-fade" mode="out-in">
+      <div
+        v-if="auth.isLoggedIn && auth.user"
+        key="welcome-user"
+        class="inline-flex items-center justify-center gap-1.5 text-[1.125rem] font-semibold tracking-tight text-[var(--ds-color-text)] truncate max-w-full"
+      >
         <span>欢迎回来，</span>
         <span :style="userNameColor ? { color: userNameColor } : undefined">{{ auth.user.name }}</span>
         <IconSvg name="verified" :size="16" class="text-[var(--ds-cal-ink)] shrink-0" />
-      </template>
-      <template v-else>
+      </div>
+      <div
+        v-else
+        key="welcome-guest"
+        class="inline-flex items-center justify-center gap-1.5 text-[1.125rem] font-semibold tracking-tight text-[var(--ds-color-text)] truncate max-w-full"
+      >
         <span>欢迎来到 {{ site.config.siteName }}</span>
-      </template>
-    </div>
+      </div>
+    </Transition>
 
     <!-- Luogu-Style Big Green Calendar Centerpiece (Asia/Shanghai) -->
     <div class="cal-display inline-flex items-center justify-center gap-3 my-1 select-none">
@@ -123,36 +131,45 @@ onMounted(() => {
       <span class="cal-vertical">{{ shanghaiDate.weekdayLabel }}</span>
     </div>
 
-    <!-- Checked-in State: Luck + Quote + Streak -->
-    <div v-if="auth.isLoggedIn && checkedInToday" class="flex flex-col items-center gap-1.5 max-w-[260px]">
-      <div v-if="luckTierLabel" class="text-[1rem] font-semibold text-[var(--ds-fortune-color)]">
-        § {{ luckTierLabel }} §
-      </div>
-      <p
-        v-if="status?.todayRecord?.dailyQuote"
-        class="text-[0.75rem] leading-relaxed text-[var(--ds-color-text-3)] line-clamp-2"
+    <!-- Checked-in vs Unchecked State -->
+    <Transition name="ds-fade" mode="out-in">
+      <div
+        v-if="auth.isLoggedIn && checkedInToday"
+        key="checked-in"
+        class="flex flex-col items-center gap-1.5 max-w-[260px]"
       >
-        {{ status.todayRecord.dailyQuote }}
-      </p>
-      <div class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
-        已打卡 连续 {{ streakCount }} 天
+        <div v-if="luckTierLabel" class="text-[1rem] font-semibold text-[var(--ds-fortune-color)]">
+          § {{ luckTierLabel }} §
+        </div>
+        <Transition name="ds-expand">
+          <p
+            v-if="status?.todayRecord?.dailyQuote"
+            class="text-[0.75rem] leading-relaxed text-[var(--ds-color-text-3)] line-clamp-2"
+          >
+            {{ status.todayRecord.dailyQuote }}
+          </p>
+        </Transition>
+        <div class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
+          已打卡 连续 {{ streakCount }} 天
+        </div>
       </div>
-    </div>
 
-    <!-- Unchecked State: Optional Streak + Crisp Orange CTA Button -->
-    <div v-else class="flex flex-col items-center gap-2.5">
-      <div v-if="auth.isLoggedIn && streakCount > 0" class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
-        连续打卡 {{ streakCount }} 天
+      <div v-else key="unchecked" class="flex flex-col items-center gap-2.5">
+        <Transition name="ds-fade">
+          <div v-if="auth.isLoggedIn && streakCount > 0" class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
+            连续打卡 {{ streakCount }} 天
+          </div>
+        </Transition>
+        <button
+          type="button"
+          class="checkin-cta"
+          :disabled="submitting"
+          @click="handleCheckin"
+        >
+          {{ submitting ? '打卡中…' : '点击打卡' }}
+        </button>
       </div>
-      <button
-        type="button"
-        class="checkin-cta"
-        :disabled="submitting"
-        @click="handleCheckin"
-      >
-        {{ submitting ? '打卡中…' : '点击打卡' }}
-      </button>
-    </div>
+    </Transition>
   </div>
 </template>
 
@@ -184,13 +201,17 @@ onMounted(() => {
   font-weight: 600;
   box-shadow: 0 1px 3px rgba(184, 86, 0, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.22);
   cursor: pointer;
-  transition: background-color var(--dur-fast) var(--ds-ease), transform var(--dur-fast) var(--ease-out);
+  transition: background-color var(--dur-fast) var(--ds-ease),
+    box-shadow var(--dur-fast) var(--ds-ease),
+    transform var(--dur-fast) var(--ease-out);
 }
 .checkin-cta:hover:not(:disabled) {
   background: var(--ds-checkin-bg-hover);
+  box-shadow: 0 3px 10px rgba(184, 86, 0, 0.34), inset 0 0.5px 0 rgba(255, 255, 255, 0.28);
+  transform: translateY(-1px);
 }
 .checkin-cta:active:not(:disabled) {
-  transform: scale(0.97);
+  transform: scale(0.96);
 }
 .checkin-cta:disabled {
   opacity: 0.6;

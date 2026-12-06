@@ -15,6 +15,7 @@ import { useSiteStore } from '@web/stores/site';
 import { renderSafeMarkdown } from '@web/utils/markdown';
 import { compressImageForUpload, formatBytes } from '@web/utils/image-compress';
 import { formatShanghaiTime } from '@web/utils/format';
+import { confirmAction } from '@web/composables/useConfirm';
 import IconSvg from '@web/components/IconSvg.vue';
 
 interface UploadedImageEntry {
@@ -42,6 +43,8 @@ const allowedUserIdsText = ref('');
 const pollEnabled = ref(false);
 const pollQuestion = ref('');
 const pollOptions = ref<string[]>(['', '']);
+let nextPollKey = 2;
+const pollOptionKeys = ref<number[]>([0, 1]);
 const pollExpiresHours = ref(72);
 
 const editorMode = ref<'write' | 'preview' | 'split'>('write');
@@ -69,8 +72,8 @@ const readyMediaIds = computed(() =>
     .map((i) => i.mediaId!)
 );
 
-const hasUploadingImage = computed(() =>
-  images.value.some((i) => i.status === 'compressing' || i.status === 'uploading' || i.status === 'checking')
+const hasFailedImage = computed(() =>
+  images.value.some((i) => i.status === 'error')
 );
 
 function loadDraftForCurrentUser() {
@@ -88,6 +91,7 @@ function loadDraftForCurrentUser() {
   pollEnabled.value = saved.pollEnabled;
   pollQuestion.value = saved.pollQuestion;
   pollOptions.value = saved.pollOptions.length >= 2 ? [...saved.pollOptions] : ['', ''];
+  pollOptionKeys.value = pollOptions.value.map(() => ++nextPollKey);
   pollExpiresHours.value = saved.pollExpiresHours || 72;
   draftSavedAt.value = saved.updatedAt;
 }
@@ -116,7 +120,14 @@ function scheduleDraftSave() {
   }, 500);
 }
 
-function discardDraft() {
+async function discardDraft() {
+  const ok = await confirmAction({
+    title: '清空草稿',
+    message: '确定清空当前标题、正文与投票草稿吗？此操作无法撤销。',
+    confirmText: '清空',
+    danger: true,
+  });
+  if (!ok) return;
   const ownerUid = auth.currentUid ?? auth.lastKnownUid;
   prefs.clearComposeDraft(ownerUid);
   title.value = '';
@@ -127,8 +138,21 @@ function discardDraft() {
   pollEnabled.value = false;
   pollQuestion.value = '';
   pollOptions.value = ['', ''];
+  pollOptionKeys.value = [++nextPollKey, ++nextPollKey];
   draftSavedAt.value = null;
   site.notify('已清空草稿', 'info', 2000);
+}
+
+async function cancelCompose() {
+  if (title.value.trim() || content.value.trim() || images.value.length > 0) {
+    const ok = await confirmAction({
+      title: '离开编辑',
+      message: '草稿会自动保存在本地，但已上传的图片不会随草稿恢复。确定离开吗？',
+      confirmText: '离开',
+    });
+    if (!ok) return;
+  }
+  router.push('/');
 }
 
 function insertMarkdown(before: string, after = '', placeholder = '文本') {
@@ -150,12 +174,14 @@ function insertMarkdown(before: string, after = '', placeholder = '文本') {
 function addPollOption() {
   if (pollOptions.value.length < MAX_POLL_OPTIONS) {
     pollOptions.value.push('');
+    pollOptionKeys.value.push(++nextPollKey);
   }
 }
 
 function removePollOption(idx: number) {
   if (pollOptions.value.length > MIN_POLL_OPTIONS) {
     pollOptions.value.splice(idx, 1);
+    pollOptionKeys.value.splice(idx, 1);
   }
 }
 
@@ -281,6 +307,10 @@ async function submitPost() {
     submitError.value = '请等待图片压缩与上传校验完成';
     return;
   }
+  if (hasFailedImage.value) {
+    submitError.value = '有图片上传失败，请移除失败图片后重试';
+    return;
+  }
 
   let validPollOptions: string[] | undefined;
   if (pollEnabled.value) {
@@ -302,6 +332,11 @@ async function submitPost() {
           .map((s) => s.trim())
           .filter(Boolean)
       : undefined;
+
+  if (visibility.value === 'selected' && (!allowedUserIds || allowedUserIds.length === 0)) {
+    submitError.value = '指定可见范围时，请填写至少一位用户的学号或 ID';
+    return;
+  }
 
   submitting.value = true;
   try {
@@ -393,7 +428,7 @@ onUnmounted(() => {
             type="button"
             class="ds-btn ds-btn--ghost ds-btn--sm !px-2"
             aria-label="返回"
-            @click="router.back()"
+            @click="cancelCompose"
           >
             <IconSvg name="back" :size="16" />
           </button>
@@ -401,49 +436,58 @@ onUnmounted(() => {
         </div>
 
         <div class="flex items-center gap-2">
-          <span
-            v-if="draftSavedAt"
-            class="ds-badge ds-badge--brand tabular-nums"
-          >
-            已自动保存 {{ formatShanghaiTime(draftSavedAt) }}
-          </span>
-          <button
-            v-if="title || content"
-            type="button"
-            class="ds-btn ds-btn--ghost ds-btn--sm"
-            @click="discardDraft"
-          >
-            清空草稿
-          </button>
+          <Transition name="ds-fade">
+            <span
+              v-if="draftSavedAt"
+              class="ds-badge ds-badge--brand tabular-nums"
+            >
+              已自动保存 {{ formatShanghaiTime(draftSavedAt) }}
+            </span>
+          </Transition>
+          <Transition name="ds-fade">
+            <button
+              v-if="title || content"
+              type="button"
+              class="ds-btn ds-btn--ghost ds-btn--sm"
+              @click="discardDraft"
+            >
+              清空草稿
+            </button>
+          </Transition>
         </div>
       </div>
 
       <!-- Auth Banner -->
-      <div
-        v-if="!auth.isLoggedIn"
-        class="px-4 py-3 rounded-[var(--ds-radius-md)] border flex items-center justify-between gap-3 flex-wrap text-[0.8125rem]"
-        style="background: var(--ds-color-brand-soft); border-color: color-mix(in srgb, var(--ds-color-brand) 30%, transparent)"
-      >
-        <span>{{ auth.sessionExpired ? '登录已过期，请重新登录' : '请先登录' }}</span>
-        <button type="button" class="ds-btn ds-btn--primary ds-btn--sm" @click="auth.openAuthModal('login')">
-          {{ auth.sessionExpired ? '重新登录' : '登录' }}
-        </button>
-      </div>
+      <Transition name="ds-expand">
+        <div
+          v-if="!auth.isLoggedIn"
+          class="px-4 py-3 rounded-[var(--ds-radius-md)] border flex items-center justify-between gap-3 flex-wrap text-[0.8125rem]"
+          style="background: var(--ds-color-brand-soft); border-color: color-mix(in srgb, var(--ds-color-brand) 30%, transparent)"
+        >
+          <span>{{ auth.sessionExpired ? '登录已过期，请重新登录' : '请先登录' }}</span>
+          <button type="button" class="ds-btn ds-btn--primary ds-btn--sm" @click="auth.openAuthModal('login')">
+            {{ auth.sessionExpired ? '重新登录' : '登录' }}
+          </button>
+        </div>
+      </Transition>
 
       <!-- Care Helpline Notice (when self_harm detected) -->
-      <div
-        v-if="careNotice"
-        class="px-4 py-3 rounded-[var(--ds-radius-md)] text-[0.8125rem] leading-relaxed"
-        style="background: var(--ds-color-success-soft); color: var(--ds-color-success)"
-      >
-        {{ careNotice }}
-      </div>
+      <Transition name="ds-expand">
+        <div
+          v-if="careNotice"
+          class="px-4 py-3 rounded-[var(--ds-radius-md)] text-[0.8125rem] leading-relaxed"
+          style="background: var(--ds-color-success-soft); color: var(--ds-color-success)"
+        >
+          {{ careNotice }}
+        </div>
+      </Transition>
 
       <!-- Block & Title Row -->
       <div class="grid grid-cols-1 sm:grid-cols-[200px_minmax(0,1fr)] gap-3.5">
         <div class="flex flex-col gap-1.5">
           <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="compose-block">选择板块</label>
           <select id="compose-block" v-model="blockId" class="ds-select">
+            <option v-if="!postableBlocks.length" value="" disabled>暂无可用板块</option>
             <option v-for="b in postableBlocks" :key="b.id" :value="b.id">
               {{ b.name }}{{ b.isPrivate ? '（私密）' : '' }}
             </option>
@@ -460,7 +504,7 @@ onUnmounted(() => {
             type="text"
             maxlength="80"
             class="ds-input"
-            placeholder="用一句话概括你想分享的内容"
+            placeholder="标题"
           />
         </div>
       </div>
@@ -498,18 +542,20 @@ onUnmounted(() => {
           </label>
         </div>
 
-        <div v-if="visibility === 'selected'" class="flex flex-col gap-1">
-          <label class="text-[0.75rem] text-[var(--ds-color-text-3)]" for="compose-allow">
-            允许查看的用户 ID（使用逗号或空格分隔）
-          </label>
-          <input
-            id="compose-allow"
-            v-model="allowedUserIdsText"
-            type="text"
-            class="ds-input"
-            placeholder="例如：u_1001, u_1002"
-          />
-        </div>
+        <Transition name="ds-expand">
+          <div v-if="visibility === 'selected'" class="flex flex-col gap-1">
+            <label class="text-[0.75rem] text-[var(--ds-color-text-3)]" for="compose-allow">
+              允许查看的用户 ID（使用逗号或空格分隔）
+            </label>
+            <input
+              id="compose-allow"
+              v-model="allowedUserIdsText"
+              type="text"
+              class="ds-input"
+              placeholder="用户 ID，逗号分隔"
+            />
+          </div>
+        </Transition>
       </div>
 
       <!-- Markdown Editor + Live Sanitized Preview -->
@@ -552,30 +598,36 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <div
-          class="grid gap-3"
-          :class="editorMode === 'split' ? 'grid-cols-1 md:grid-cols-2' : 'grid-cols-1'"
-        >
-          <textarea
-            v-show="editorMode !== 'preview'"
-            ref="textareaEl"
-            v-model="content"
-            rows="11"
-            maxlength="20000"
-            class="ds-textarea font-mono text-[0.875rem] leading-relaxed min-h-[260px]"
-            placeholder="正文（支持 Markdown，Ctrl+Enter 快捷发布）…"
-            @keydown="onEditorKeydown"
-          />
-
+        <Transition name="ds-fade" mode="out-in">
           <div
-            v-show="editorMode !== 'write'"
-            class="min-h-[260px] max-h-[420px] overflow-y-auto p-4 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)]"
-            style="background: var(--ds-color-surface-soft)"
+            :key="editorMode"
+            class="grid gap-3"
+            :class="editorMode === 'split' ? 'grid-cols-1 md:grid-cols-2' : 'grid-cols-1'"
           >
-            <div v-if="content.trim()" class="md-prose" v-html="renderedPreview" />
-            <div v-else class="text-[0.8125rem] text-[var(--ds-color-text-3)]">暂无预览</div>
+            <textarea
+              v-if="editorMode !== 'preview'"
+              ref="textareaEl"
+              v-model="content"
+              rows="11"
+              maxlength="20000"
+              class="ds-textarea font-mono text-[0.875rem] leading-relaxed min-h-[260px]"
+              aria-label="帖子正文"
+              placeholder="正文…"
+              @keydown="onEditorKeydown"
+            />
+
+            <div
+              v-if="editorMode !== 'write'"
+              class="min-h-[260px] max-h-[420px] overflow-y-auto p-4 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)]"
+              style="background: var(--ds-color-surface-soft)"
+            >
+              <Transition name="ds-fade" mode="out-in">
+                <div v-if="content.trim()" key="preview-body" class="md-prose" v-html="renderedPreview" />
+                <div v-else key="preview-empty" class="text-[0.8125rem] text-[var(--ds-color-text-3)]">暂无预览</div>
+              </Transition>
+            </div>
           </div>
-        </div>
+        </Transition>
       </div>
 
       <!-- R2 Presigned Image Uploader -->
@@ -593,7 +645,7 @@ onUnmounted(() => {
           @change="handleFilesSelected"
         />
 
-        <div class="flex flex-wrap gap-3">
+        <TransitionGroup name="ds-list" tag="div" class="flex flex-wrap gap-3 relative">
           <div
             v-for="img in images"
             :key="img.localId"
@@ -601,19 +653,23 @@ onUnmounted(() => {
             style="background: var(--ds-color-surface-soft)"
           >
             <img v-if="img.previewUrl" :src="img.previewUrl" alt="待上传图片" class="w-full h-full object-cover" />
-            <div
-              v-if="img.status !== 'approved'"
-              class="absolute inset-0 bg-black/55 text-white p-1.5 flex flex-col items-center justify-center gap-1 text-[0.6875rem]"
-            >
-              <span v-if="img.status === 'compressing'">压缩中 {{ img.progress }}%</span>
-              <span v-else-if="img.status === 'uploading'">直传中 {{ img.progress }}%</span>
-              <span v-else-if="img.status === 'checking'">安全机审中…</span>
-              <span v-else-if="img.status === 'review'" class="text-amber-300 font-semibold">待人工审</span>
-              <span v-else-if="img.status === 'error'" class="text-red-300 leading-tight">{{ img.errorText }}</span>
-            </div>
+            <Transition name="ds-fade">
+              <div
+                v-if="img.status !== 'approved'"
+                class="absolute inset-0 bg-black/55 text-white p-1.5 flex flex-col items-center justify-center gap-1 text-[0.6875rem]"
+              >
+                <Transition name="ds-fade" mode="out-in">
+                  <span v-if="img.status === 'compressing'" key="compressing">压缩中 {{ img.progress }}%</span>
+                  <span v-else-if="img.status === 'uploading'" key="uploading">直传中 {{ img.progress }}%</span>
+                  <span v-else-if="img.status === 'checking'" key="checking">安全机审中…</span>
+                  <span v-else-if="img.status === 'review'" key="review" class="text-amber-300 font-semibold">待人工审</span>
+                  <span v-else-if="img.status === 'error'" key="error" class="text-red-300 leading-tight">{{ img.errorText }}</span>
+                </Transition>
+              </div>
+            </Transition>
             <button
               type="button"
-              class="absolute top-1 right-1 w-6 h-6 rounded-full bg-black/65 text-white border-0 flex items-center justify-center cursor-pointer"
+              class="absolute top-1 right-1 w-6 h-6 rounded-full bg-black/65 text-white border-0 flex items-center justify-center cursor-pointer transition-transform hover:scale-105 active:scale-95"
               aria-label="移除图片"
               @click="removeImage(img.localId)"
             >
@@ -623,6 +679,7 @@ onUnmounted(() => {
 
           <button
             v-if="images.length < MAX_IMAGES_PER_POST"
+            key="add-image-btn"
             type="button"
             class="w-28 h-28 rounded-[var(--ds-radius-md)] border border-dashed border-[var(--ds-color-border-hover)] flex flex-col items-center justify-center gap-1.5 text-[0.75rem] text-[var(--ds-color-text-3)] hover:border-[var(--ds-color-brand)] hover:text-[var(--ds-color-brand-text)] bg-transparent cursor-pointer transition-colors"
             @click="fileInputEl?.click()"
@@ -630,7 +687,7 @@ onUnmounted(() => {
             <IconSvg name="image" :size="22" />
             <span>添加图片</span>
           </button>
-        </div>
+        </TransitionGroup>
       </div>
 
       <!-- Poll Builder -->
@@ -640,48 +697,59 @@ onUnmounted(() => {
           <IconSvg name="poll" :size="15" /> 添加投票
         </label>
 
-        <div v-if="pollEnabled" class="flex flex-col gap-2">
-          <div v-for="(_, idx) in pollOptions" :key="idx" class="flex items-center gap-2">
-            <input
-              v-model="pollOptions[idx]"
-              type="text"
-              maxlength="60"
-              class="ds-input"
-              :placeholder="`选项 ${idx + 1}`"
-            />
-            <button
-              v-if="pollOptions.length > MIN_POLL_OPTIONS"
-              type="button"
-              class="ds-btn ds-btn--ghost ds-btn--sm !px-2"
-              aria-label="删除选项"
-              @click="removePollOption(idx)"
-            >
-              <IconSvg name="trash" :size="15" />
-            </button>
-          </div>
+        <Transition name="ds-expand">
+          <div v-if="pollEnabled" class="flex flex-col gap-2">
+            <TransitionGroup name="ds-list" tag="div" class="flex flex-col gap-2 relative">
+              <div v-for="(_, idx) in pollOptions" :key="pollOptionKeys[idx] ?? idx" class="flex items-center gap-2">
+                <input
+                  v-model="pollOptions[idx]"
+                  type="text"
+                  maxlength="60"
+                  class="ds-input"
+                  :aria-label="`投票选项 ${idx + 1}`"
+                  :placeholder="`选项 ${idx + 1}`"
+                />
+                <Transition name="ds-pop">
+                  <button
+                    v-if="pollOptions.length > MIN_POLL_OPTIONS"
+                    type="button"
+                    class="ds-btn ds-btn--ghost ds-btn--sm !px-2"
+                    aria-label="删除选项"
+                    @click="removePollOption(idx)"
+                  >
+                    <IconSvg name="trash" :size="15" />
+                  </button>
+                </Transition>
+              </div>
+            </TransitionGroup>
 
-          <button
-            v-if="pollOptions.length < MAX_POLL_OPTIONS"
-            type="button"
-            class="ds-btn ds-btn--sm self-start"
-            @click="addPollOption"
-          >
-            <IconSvg name="plus" :size="14" /> 添加选项
-          </button>
-        </div>
+            <Transition name="ds-fade">
+              <button
+                v-if="pollOptions.length < MAX_POLL_OPTIONS"
+                type="button"
+                class="ds-btn ds-btn--sm self-start"
+                @click="addPollOption"
+              >
+                <IconSvg name="plus" :size="14" /> 添加选项
+              </button>
+            </Transition>
+          </div>
+        </Transition>
       </div>
 
       <!-- Submit Footer -->
-      <p
-        v-if="submitError"
-        class="px-3.5 py-2.5 rounded-[var(--ds-radius-sm)] text-[0.8125rem]"
-        style="background: var(--ds-color-danger-soft); color: var(--ds-color-danger)"
-      >
-        {{ submitError }}
-      </p>
+      <Transition name="ds-expand">
+        <p
+          v-if="submitError"
+          class="px-3.5 py-2.5 rounded-[var(--ds-radius-sm)] text-[0.8125rem]"
+          style="background: var(--ds-color-danger-soft); color: var(--ds-color-danger)"
+        >
+          {{ submitError }}
+        </p>
+      </Transition>
 
       <div class="pt-3 border-t border-[var(--ds-color-border)] flex items-center justify-end gap-2">
-        <button type="button" class="ds-btn" @click="router.push('/')">取消</button>
+        <button type="button" class="ds-btn" @click="cancelCompose">取消</button>
         <button
           type="button"
           class="ds-btn ds-btn--primary ds-btn--lg"

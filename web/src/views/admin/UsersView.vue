@@ -4,6 +4,7 @@ import { PERM, parsePerm, type PermKey, type UserRole } from '@shared/permission
 import { SPECIAL_TITLE_VALUES } from '@shared/levels';
 import { api, ApiError, type AdminUserItem } from '@web/api/client';
 import { useSiteStore } from '@web/stores/site';
+import { confirmAction } from '@web/composables/useConfirm';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
 
 const site = useSiteStore();
@@ -45,19 +46,34 @@ const columns = [
   { colKey: 'ops', title: '操作', width: 100 },
 ];
 
+const loadError = ref('');
+
 async function loadUsers() {
   loading.value = true;
+  loadError.value = '';
   try {
     const res = await api.adminListUsers({ q: searchQ.value.trim() || undefined, limit: 100 });
     users.value = res.items || res.users || [];
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '加载用户列表失败', 'error');
+    const msg = err instanceof ApiError ? err.message : '加载用户列表失败';
+    loadError.value = msg;
+    site.notify(msg, 'error');
   } finally {
     loading.value = false;
   }
 }
 
 async function toggleBan(row: AdminUserItem, nextBanned: boolean) {
+  const ok = await confirmAction({
+    title: nextBanned ? '封禁用户' : '解封用户',
+    message: nextBanned
+      ? `确定封禁「${row.name}」并立即清空其所有活跃会话吗？`
+      : `确定解除「${row.name}」的封禁状态吗？`,
+    confirmText: nextBanned ? '封禁' : '解封',
+    danger: nextBanned,
+  });
+  if (!ok) return;
+
   const prev = row.isBanned;
   row.isBanned = nextBanned;
   try {
@@ -132,65 +148,75 @@ onMounted(loadUsers);
         </div>
       </template>
 
-      <t-table
-        row-key="id"
-        :data="users"
-        :columns="columns"
-        :loading="loading"
-        size="small"
-        stripe
-        hover
-        empty="未找到匹配的用户"
-      >
-        <template #user="{ row }">
-          <div class="flex items-center gap-2">
-            <AvatarBadge :name="row.name" :role="row.role" :level="row.level" size="sm" />
-            <span class="font-semibold truncate">{{ row.name }}</span>
-          </div>
-        </template>
-        <template #role="{ row }">
-          <div class="flex items-center gap-1 flex-wrap">
-            <t-tag
+      <Transition name="ds-expand">
+        <t-alert v-if="loadError" theme="error" :message="loadError" class="mb-3">
+          <template #operation>
+            <t-button size="small" variant="outline" @click="loadUsers">重试</t-button>
+          </template>
+        </t-alert>
+      </Transition>
+
+      <div class="overflow-x-auto">
+        <t-table
+          row-key="id"
+          :data="users"
+          :columns="columns"
+          :loading="loading"
+          size="small"
+          stripe
+          hover
+          empty="未找到匹配的用户"
+        >
+          <template #user="{ row }">
+            <div class="flex items-center gap-2">
+              <AvatarBadge :name="row.name" :role="row.role" :level="row.level" size="sm" />
+              <span class="font-semibold truncate">{{ row.name }}</span>
+            </div>
+          </template>
+          <template #role="{ row }">
+            <div class="flex items-center gap-1 flex-wrap">
+              <t-tag
+                size="small"
+                :theme="row.role === 'super_admin' ? 'warning' : row.role === 'admin' ? 'danger' : 'default'"
+                variant="light"
+              >
+                {{ row.role }}
+              </t-tag>
+              <t-tag v-if="row.specialTitle" size="small" theme="primary" variant="outline">
+                {{ row.specialTitle }}
+              </t-tag>
+            </div>
+          </template>
+          <template #level="{ row }">
+            <span class="tabular-nums text-[0.8125rem]">Lv{{ row.level }} · {{ row.exp }} EXP</span>
+          </template>
+          <template #isBanned="{ row }">
+            <t-switch
+              :value="row.isBanned"
+              :disabled="row.canBan === false"
+              @change="(val: unknown) => toggleBan(row, Boolean(val))"
+            />
+          </template>
+          <template #ops="{ row }">
+            <t-button
               size="small"
-              :theme="row.role === 'super_admin' ? 'warning' : row.role === 'admin' ? 'danger' : 'default'"
-              variant="light"
+              variant="text"
+              theme="primary"
+              :disabled="row.canEdit === false"
+              @click="openEdit(row)"
             >
-              {{ row.role }}
-            </t-tag>
-            <t-tag v-if="row.specialTitle" size="small" theme="primary" variant="outline">
-              {{ row.specialTitle }}
-            </t-tag>
-          </div>
-        </template>
-        <template #level="{ row }">
-          <span class="tabular-nums text-[0.8125rem]">Lv{{ row.level }} · {{ row.exp }} EXP</span>
-        </template>
-        <template #isBanned="{ row }">
-          <t-switch
-            :value="row.isBanned"
-            :disabled="row.canBan === false"
-            @change="(val: unknown) => toggleBan(row, Boolean(val))"
-          />
-        </template>
-        <template #ops="{ row }">
-          <t-button
-            size="small"
-            variant="text"
-            theme="primary"
-            :disabled="row.canEdit === false"
-            @click="openEdit(row)"
-          >
-            编辑
-          </t-button>
-        </template>
-      </t-table>
+              编辑
+            </t-button>
+          </template>
+        </t-table>
+      </div>
     </t-card>
 
     <!-- User Editor Dialog -->
     <t-dialog
       v-model:visible="editOpen"
       :header="`编辑用户 · ${editingUser?.name || ''}`"
-      width="560px"
+      width="min(560px, 92vw)"
       confirm-btn="保存变更"
       :confirm-loading="saving"
       @confirm="saveEdit"

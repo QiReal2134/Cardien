@@ -166,6 +166,40 @@ export type ReportStatus = (typeof REPORT_STATUSES)[number];
 /** 收到 >= 3 个不同实名正常用户举报时自动折叠并推送管理员 Webhook */
 export const REPORT_AUTO_FOLD_THRESHOLD = 3;
 
+/* ---------- 问题反馈系统（快捷 Issue 反馈 -> dev 私信统一接收） ---------- */
+
+export const FEEDBACK_CATEGORIES = [
+  'bug',
+  'ux',
+  'feature',
+  'security',
+  'other',
+] as const;
+export type FeedbackCategory = (typeof FEEDBACK_CATEGORIES)[number];
+
+export const FEEDBACK_CATEGORY_LABELS: Readonly<Record<FeedbackCategory, string>> = {
+  bug: '功能异常 / Bug',
+  ux: '界面体验 / 建议',
+  feature: '新功能需求',
+  security: '安全漏洞',
+  other: '其他问题',
+};
+
+export const FEEDBACK_LIMITS = {
+  TITLE_MIN: 2,
+  TITLE_MAX: 80,
+  CONTENT_MIN: 5,
+  CONTENT_MAX: 1000,
+  PAGE_URL_MAX: 200,
+  CONTACT_MAX: 100,
+  USER_COOLDOWN_MS: 60_000,
+  USER_DAILY_MAX: 5,
+  IP_10M_MAX: 3,
+  IP_DAILY_MAX: 10,
+  DUPLICATE_WINDOW_SEC: 600,
+  MAX_DEV_RECIPIENTS: 20,
+} as const;
+
 /* ---------- 聊天室常量（唯一公共聊天室） ---------- */
 
 export const DEFAULT_CHAT_ROOM_ID = 'public' as const;
@@ -317,6 +351,7 @@ export const ERROR_CODES = {
   USER_BANNED: 'USER_BANNED',
   ACCOUNT_EXISTS: 'ACCOUNT_EXISTS',
   INVALID_INVITE_CODE: 'INVALID_INVITE_CODE',
+  INVITE_QUOTA_EXCEEDED: 'INVITE_QUOTA_EXCEEDED',
   INVALID_EMAIL_DOMAIN: 'INVALID_EMAIL_DOMAIN',
   INVALID_STUDENT_ID: 'INVALID_STUDENT_ID',
   INVALID_PASSWORD: 'INVALID_PASSWORD',
@@ -376,6 +411,7 @@ export const ERROR_CODE_MESSAGES: Readonly<Record<ErrorCode, string>> = {
   USER_BANNED: '该账号已被限制登录',
   ACCOUNT_EXISTS: '该学号或邮箱已注册，请直接登录',
   INVALID_INVITE_CODE: '注册邀请码无效或缺失',
+  INVITE_QUOTA_EXCEEDED: '邀请次数已用尽或超出可用额度',
   INVALID_EMAIL_DOMAIN: '仅支持指定校园邮箱域名注册',
   INVALID_STUDENT_ID: '学号格式不符合学校规则',
   INVALID_PASSWORD: '当前密码不正确',

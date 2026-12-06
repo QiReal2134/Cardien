@@ -3,6 +3,7 @@ import {
   ERROR_CODE_MESSAGES,
   type ChatRoomId,
   type ErrorCode,
+  type FeedbackCategory,
   type ForbiddenWordAction,
   type ForbiddenWordCategory,
   type MediaVisibility,
@@ -542,7 +543,7 @@ export const api = {
     name: string;
     studentId: string;
     password: string;
-    inviteCode?: string;
+    inviteCode: string;
     remember?: boolean;
   }) =>
     apiRequest<{ user: SessionUser; permissions?: string }>('/api/auth/register', {
@@ -556,6 +557,42 @@ export const api = {
         remember: payload.remember ?? true,
       },
       silentAuth: true,
+    }),
+  listInvites: () =>
+    apiRequest<{
+      quota: number | null;
+      usedCount: number;
+      remaining: number | null;
+      codes: Array<{
+        id: string;
+        code: string;
+        maxUses: number;
+        usedCount: number;
+        note: string | null;
+        isRevoked: boolean;
+        expiresAt: string | null;
+        createdAt: string;
+      }>;
+    }>('/api/auth/invites'),
+  createInvite: (payload: { maxUses: number; note?: string; expiresInDays?: number }) =>
+    apiRequest<{
+      invite: {
+        id: string;
+        code: string;
+        maxUses: number;
+        usedCount: number;
+        note: string | null;
+        isRevoked: boolean;
+        expiresAt: string | null;
+        createdAt: string;
+      };
+      quota: number | null;
+      usedCount: number;
+      remaining: number | null;
+    }>('/api/auth/invites', { method: 'POST', body: payload }),
+  revokeInvite: (id: string) =>
+    apiRequest<{ revoked: boolean; id: string }>(`/api/auth/invites/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     }),
   logout: () => apiRequest<{ loggedOut: boolean }>('/api/auth/logout', { method: 'POST', silentAuth: true }),
   changePassword: (payload: { currentPassword: string; newPassword: string }) =>
@@ -576,7 +613,7 @@ export const api = {
       '/api/recommend',
       { query: params }
     ),
-  listPosts: (params: { block?: string; saved?: number; mine?: number; liked?: number; cursor?: string; limit?: number } = {}) =>
+  listPosts: (params: { block?: string; saved?: number; mine?: number; liked?: number; cursor?: string; offset?: number; limit?: number } = {}) =>
     apiRequest<{ items: PostItem[]; posts?: PostItem[]; nextCursor?: string | null; hasMore?: boolean }>(
       '/api/post',
       { query: params }
@@ -651,6 +688,18 @@ export const api = {
     reasonCode: ReportReasonCode;
     detail?: string;
   }) => apiRequest<{ reported: boolean; autoFolded?: boolean; message?: string }>('/api/report', {
+    method: 'POST',
+    body: payload,
+  }),
+
+  // Quick Feedback (Issue -> dev DMs)
+  submitFeedback: (payload: {
+    category: FeedbackCategory;
+    title: string;
+    content: string;
+    pageUrl?: string;
+    contact?: string;
+  }) => apiRequest<{ issueId: string; deliveredCount: number; message: string }>('/api/feedback', {
     method: 'POST',
     body: payload,
   }),

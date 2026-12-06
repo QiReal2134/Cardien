@@ -84,6 +84,8 @@ export const users = pgTable(
     lastCheckinDate: varchar('last_checkin_date', { length: 32 }),
     checkinStreak: integer('checkin_streak').notNull().default(0),
     totalCheckins: integer('total_checkins').notNull().default(0),
+    inviteUsedCount: integer('invite_used_count').notNull().default(0),
+    invitedBy: varchar('invited_by', { length: 64 }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -633,6 +635,32 @@ export const notifications = pgTable(
 );
 
 /* --------------------------------------------------------------------------
+   24. invite_codes — User-issued Invite Codes with Per-Level/Role Quotas
+   -------------------------------------------------------------------------- */
+
+export const inviteCodes = pgTable(
+  'invite_codes',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    code: varchar('code', { length: 32 }).notNull().unique(),
+    creatorId: varchar('creator_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    maxUses: integer('max_uses').notNull().default(1),
+    usedCount: integer('used_count').notNull().default(0),
+    note: varchar('note', { length: 64 }),
+    isRevoked: boolean('is_revoked').notNull().default(false),
+    expiresAt: timestamp('expires_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_invite_codes_creator_created').on(t.creatorId, t.createdAt),
+    check('chk_invite_codes_max_uses_pos', sql`${t.maxUses} >= 1`),
+    check('chk_invite_codes_used_nonneg', sql`${t.usedCount} >= 0`),
+  ],
+);
+
+/* --------------------------------------------------------------------------
    Schema Registry & Inferred Row Types
    -------------------------------------------------------------------------- */
 
@@ -661,6 +689,7 @@ export const schema = {
   moderationLogs,
   directMessages,
   notifications,
+  inviteCodes,
 };
 
 export type Schema = typeof schema;
@@ -690,3 +719,5 @@ export type ContentReportRow = InferSelectModel<typeof contentReports>;
 export type NewContentReportRow = InferInsertModel<typeof contentReports>;
 export type ModerationLogRow = InferSelectModel<typeof moderationLogs>;
 export type NewModerationLogRow = InferInsertModel<typeof moderationLogs>;
+export type InviteCodeRow = InferSelectModel<typeof inviteCodes>;
+export type NewInviteCodeRow = InferInsertModel<typeof inviteCodes>;

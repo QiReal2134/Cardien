@@ -41,6 +41,8 @@ CREATE TABLE IF NOT EXISTS users (
   last_checkin_date VARCHAR(32),
   checkin_streak    INTEGER NOT NULL DEFAULT 0,
   total_checkins    INTEGER NOT NULL DEFAULT 0,
+  invite_used_count INTEGER NOT NULL DEFAULT 0,
+  invited_by        VARCHAR(64),
   created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CONSTRAINT chk_users_level_range CHECK (level >= 1 AND level <= 6),
@@ -399,6 +401,26 @@ CREATE INDEX IF NOT EXISTS idx_notifications_user_read
   ON notifications (user_id, is_read, created_at DESC);
 
 ALTER TABLE posts ADD COLUMN IF NOT EXISTS view_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS invite_used_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS invited_by VARCHAR(64);
+
+-- 24. invite_codes
+CREATE TABLE IF NOT EXISTS invite_codes (
+  id         VARCHAR(64) PRIMARY KEY,
+  code       VARCHAR(32) NOT NULL UNIQUE,
+  creator_id VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  max_uses   INTEGER NOT NULL DEFAULT 1,
+  used_count INTEGER NOT NULL DEFAULT 0,
+  note       VARCHAR(64),
+  is_revoked BOOLEAN NOT NULL DEFAULT FALSE,
+  expires_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT chk_invite_codes_max_uses_pos CHECK (max_uses >= 1),
+  CONSTRAINT chk_invite_codes_used_nonneg CHECK (used_count >= 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_invite_codes_creator_created
+  ON invite_codes (creator_id, created_at DESC);
 
 -- Trigram GIN indexes for millisecond Chinese & substring ILIKE search
 -- Guarded on pg_extension so PGlite tests stay 100% compatible.

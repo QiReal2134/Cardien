@@ -276,10 +276,18 @@
   --ds-color-border: rgba(60, 60, 67, 0.12);
   --ds-color-border-hover: rgba(60, 60, 67, 0.22);
   --ds-color-backdrop: var(--td-mask-active);
-  --ds-glass-bg: rgba(255, 255, 255, 0.76);
-  --ds-topbar-glass-bg: rgba(255, 255, 255, 0.76);
+  --ds-glass-bg: rgba(255, 255, 255, 0.72);
+  --ds-glass-border: rgba(60, 60, 67, 0.12);
+  --ds-glass-highlight: rgba(255, 255, 255, 0.78);
+  --ds-glass-blur: 24px;
+  --ds-glass-blur-clear: 14px;
+  --ds-glass-sat: 1.55;
+  --ds-glass-clear-bg: rgba(18, 18, 22, 0.4);
+  --ds-glass-clear-bg-hover: rgba(18, 18, 22, 0.58);
+  --ds-glass-clear-border: rgba(255, 255, 255, 0.24);
+  --ds-topbar-glass-bg: rgba(255, 255, 255, 0.74);
   --ds-topbar-glass-border: rgba(60, 60, 67, 0.11);
-  --ds-topbar-glass-highlight: rgba(255, 255, 255, 0.72);
+  --ds-topbar-glass-highlight: rgba(255, 255, 255, 0.76);
   --ds-topbar-pill-bg: rgba(118, 118, 128, 0.1);
   --ds-topbar-pill-active: rgba(255, 255, 255, 0.94);
 
@@ -469,10 +477,15 @@
   --ds-color-border: rgba(255, 255, 255, 0.1);
   --ds-color-border-hover: rgba(255, 255, 255, 0.2);
   --ds-color-backdrop: var(--td-mask-active);
-  --ds-glass-bg: rgba(24, 24, 28, 0.74);
+  --ds-glass-bg: rgba(28, 28, 32, 0.72);
+  --ds-glass-border: rgba(255, 255, 255, 0.12);
+  --ds-glass-highlight: rgba(255, 255, 255, 0.1);
+  --ds-glass-clear-bg: rgba(18, 18, 22, 0.48);
+  --ds-glass-clear-bg-hover: rgba(18, 18, 22, 0.68);
+  --ds-glass-clear-border: rgba(255, 255, 255, 0.2);
   --ds-topbar-glass-bg: rgba(24, 24, 28, 0.74);
   --ds-topbar-glass-border: rgba(255, 255, 255, 0.11);
-  --ds-topbar-glass-highlight: rgba(255, 255, 255, 0.07);
+  --ds-topbar-glass-highlight: rgba(255, 255, 255, 0.08);
   --ds-topbar-pill-bg: rgba(255, 255, 255, 0.08);
   --ds-topbar-pill-active: rgba(255, 255, 255, 0.16);
 

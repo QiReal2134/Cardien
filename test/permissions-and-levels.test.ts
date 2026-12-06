@@ -29,6 +29,7 @@ import {
   computeNextUserLevelState,
   getShanghaiDateKey,
   getShanghaiYesterdayKey,
+  getUserInviteQuota,
   normalizeSpecialTitle,
   resolveUserTitles,
 } from '@shared/levels';
@@ -261,9 +262,25 @@ describe('levels & EXP', () => {
   });
 
   it('special titles', () => {
-    expect(normalizeSpecialTitle('Owner')).toBe('Ownner');
+    expect(normalizeSpecialTitle('Owner')).toBe('dev');
+    expect(normalizeSpecialTitle('Ownner')).toBe('dev');
+    expect(normalizeSpecialTitle('dev')).toBe('dev');
     expect(normalizeSpecialTitle('Hacker')).toBeNull();
-    expect(resolveUserTitles({ level: 3, role: 'super_admin' }).titles).toEqual(['Lv3', 'Ownner']);
+    expect(resolveUserTitles({ level: 3, role: 'super_admin' }).titles).toEqual(['Lv3', 'dev']);
     expect(resolveUserTitles({ level: 9, role: 'user' }).titles).toEqual(['Lv6']);
+  });
+
+  it('invite quotas by level and role', () => {
+    expect(getUserInviteQuota({ level: 1, role: 'user' })).toBe(2);
+    expect(getUserInviteQuota({ level: 2, role: 'user' })).toBe(5);
+    expect(getUserInviteQuota({ level: 3, role: 'user' })).toBe(15);
+    expect(getUserInviteQuota({ level: 4, role: 'user' })).toBe(30);
+    expect(getUserInviteQuota({ level: 5, role: 'user' })).toBe(40);
+    expect(getUserInviteQuota({ level: 6, role: 'user' })).toBe(70);
+    expect(getUserInviteQuota({ level: 1, role: 'admin' })).toBe(500);
+    expect(getUserInviteQuota({ level: 6, role: 'admin' })).toBe(500);
+    expect(getUserInviteQuota({ level: 1, role: 'user', specialTitle: 'Admin' })).toBe(500);
+    expect(getUserInviteQuota({ level: 6, role: 'super_admin' })).toBeNull();
+    expect(getUserInviteQuota({ level: 1, role: 'user', specialTitle: 'dev' })).toBeNull();
   });
 });

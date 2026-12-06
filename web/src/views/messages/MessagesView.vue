@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onMounted, ref, watch } from 'vue';
+import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api, ApiError } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
@@ -40,25 +40,32 @@ const activePeer = ref<{ id: string; name: string; studentId: string; role: stri
 const messages = ref<DmItem[]>([]);
 const loadingList = ref(false);
 const loadingThread = ref(false);
-const draft = ref('');
+const threadDraft = ref('');
+const newMessageDraft = ref('');
 const sending = ref(false);
+const listError = ref('');
+const threadError = ref('');
 
 const newPeerAccount = ref('');
 const newModalOpen = ref(false);
 const threadEl = ref<HTMLElement | null>(null);
 const msgInputEl = ref<HTMLInputElement | null>(null);
+let pollTimer: number | null = null;
 
 async function loadConversations() {
   if (!auth.isLoggedIn) return;
   loadingList.value = true;
+  listError.value = '';
   try {
     const res = await api.listConversations();
     conversations.value = res.items || [];
-    if (!activePeerId.value && conversations.value.length > 0) {
+    if (!activePeerId.value && conversations.value.length > 0 && window.innerWidth >= 768) {
       activePeerId.value = conversations.value[0]!.peerId;
     }
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '加载私信列表失败', 'error');
+    const msg = err instanceof ApiError ? err.message : '加载私信列表失败';
+    listError.value = msg;
+    site.notify(msg, 'error');
   } finally {
     loadingList.value = false;
   }
@@ -67,6 +74,7 @@ async function loadConversations() {
 async function loadThread(peerId: string) {
   if (!auth.isLoggedIn || !peerId) return;
   loadingThread.value = true;
+  threadError.value = '';
   try {
     const res = await api.getConversationMessages(peerId);
     activePeer.value = res.peer;
@@ -78,7 +86,9 @@ async function loadThread(peerId: string) {
       threadEl.value.scrollTop = threadEl.value.scrollHeight;
     }
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '加载会话失败', 'error');
+    const msg = err instanceof ApiError ? err.message : '加载会话失败';
+    threadError.value = msg;
+    site.notify(msg, 'error');
   } finally {
     loadingThread.value = false;
   }
@@ -91,24 +101,22 @@ function selectPeer(peerId: string) {
   nextTick(() => msgInputEl.value?.focus());
 }
 
-async function sendMessage() {
-  const text = draft.value.trim();
-  if (!text || sending.value) return;
-  if (!activePeerId.value && !newPeerAccount.value.trim()) return;
+function backToList() {
+  activePeerId.value = '';
+  activePeer.value = null;
+  messages.value = [];
+  router.replace({ path: '/messages', query: {} });
+}
+
+async function sendThreadMessage() {
+  const text = threadDraft.value.trim();
+  if (!text || sending.value || !activePeerId.value) return;
 
   sending.value = true;
   try {
-    const res = await api.sendDirectMessage(
-      activePeerId.value
-        ? { toUserId: activePeerId.value, content: text }
-        : { toAccount: newPeerAccount.value.trim(), content: text }
-    );
-    draft.value = '';
-    newModalOpen.value = false;
-    newPeerAccount.value = '';
-    if (res.peerId && res.peerId !== activePeerId.value) {
-      activePeerId.value = res.peerId;
-    } else if (res.message) {
+    const res = await api.sendDirectMessage({ toUserId: activePeerId.value, content: text });
+    threadDraft.value = '';
+    if (res.message) {
       messages.value.push(res.message);
       await nextTick();
       if (threadEl.value) threadEl.value.scrollTop = threadEl.value.scrollHeight;
@@ -118,6 +126,56 @@ async function sendMessage() {
     site.notify(err instanceof ApiError ? err.message : '发送失败', 'error');
   } finally {
     sending.value = false;
+  }
+}
+
+async function sendNewMessage() {
+  const account = newPeerAccount.value.trim();
+  const text = newMessageDraft.value.trim();
+  if (!account || !text || sending.value) return;
+
+  sending.value = true;
+  try {
+    const res = await api.sendDirectMessage({ toAccount: account, content: text });
+    newMessageDraft.value = '';
+    newModalOpen.value = false;
+    newPeerAccount.value = '';
+    if (res.peerId) {
+      if (res.peerId === activePeerId.value && res.message) {
+        messages.value.push(res.message);
+        await nextTick();
+        if (threadEl.value) threadEl.value.scrollTop = threadEl.value.scrollHeight;
+      } else {
+        selectPeer(res.peerId);
+      }
+    }
+    void loadConversations();
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '发送失败', 'error');
+  } finally {
+    sending.value = false;
+  }
+}
+
+async function pollActiveThread() {
+  if (!auth.isLoggedIn || !activePeerId.value) return;
+  if (typeof document !== 'undefined' && document.hidden) return;
+  try {
+    const res = await api.getConversationMessages(activePeerId.value);
+    const incoming = res.items || [];
+    if (incoming.length > messages.value.length || incoming[incoming.length - 1]?.id !== messages.value[messages.value.length - 1]?.id) {
+      const el = threadEl.value;
+      const nearBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+      messages.value = incoming;
+      if (nearBottom) {
+        await nextTick();
+        if (threadEl.value) threadEl.value.scrollTop = threadEl.value.scrollHeight;
+      }
+      const target = conversations.value.find((c) => c.peerId === activePeerId.value);
+      if (target) target.unreadCount = 0;
+    }
+  } catch {
+    // ignore transient polling error
   }
 }
 
@@ -151,143 +209,200 @@ onMounted(() => {
       if (activePeerId.value) void loadThread(activePeerId.value);
     });
   }
+  pollTimer = window.setInterval(() => {
+    void pollActiveThread();
+  }, 8000);
+});
+
+onUnmounted(() => {
+  if (pollTimer !== null) {
+    window.clearInterval(pollTimer);
+    pollTimer = null;
+  }
 });
 </script>
 
 <template>
-  <div class="max-w-[1160px] mx-auto px-4 sm:px-6 py-5">
-    <div v-if="!auth.isLoggedIn" class="ds-card p-10 text-center flex flex-col items-center gap-3">
-      <p class="text-[0.875rem] text-[var(--ds-color-text-3)]">请先登录后查看私信</p>
-      <button type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">登录</button>
-    </div>
+  <div class="max-w-[1160px] mx-auto">
+    <Transition name="ds-fade" mode="out-in">
+      <div v-if="!auth.isLoggedIn" key="msg-guest" class="ds-card p-10 text-center flex flex-col items-center gap-3">
+        <p class="text-[0.875rem] text-[var(--ds-color-text-3)]">请先登录后查看私信</p>
+        <button type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">登录</button>
+      </div>
 
-    <div v-else class="ds-card overflow-hidden grid grid-cols-1 md:grid-cols-[280px_minmax(0,1fr)] h-[calc(100dvh-160px)] min-h-[520px]">
+      <div v-else key="msg-main" class="ds-card overflow-hidden grid grid-cols-1 md:grid-cols-[280px_minmax(0,1fr)] h-[calc(100dvh-148px)] md:h-[calc(100dvh-112px)] min-h-[460px]">
       <!-- Conversation List -->
-      <aside class="border-b md:border-b-0 md:border-r border-[var(--ds-color-border)] flex flex-col min-h-0">
+      <aside
+        class="border-b md:border-b-0 md:border-r border-[var(--ds-color-border)] flex flex-col min-h-0"
+        :class="activePeerId ? 'hidden md:flex' : 'flex'"
+      >
         <div class="px-4 py-3 border-b border-[var(--ds-color-border)] flex items-center justify-between gap-2">
           <h1 class="text-[0.9375rem] font-semibold tracking-[-0.015em]">私信</h1>
           <button type="button" class="ds-btn ds-btn--sm" @click="newModalOpen = !newModalOpen">
-            <IconSvg :name="newModalOpen ? 'x' : 'plus'" :size="14" /> {{ newModalOpen ? '取消' : '新私信' }}
+            <Transition name="ds-icon-swap" mode="out-in">
+              <IconSvg :key="newModalOpen ? 'x' : 'plus'" :name="newModalOpen ? 'x' : 'plus'" :size="14" />
+            </Transition>
+            {{ newModalOpen ? '取消' : '新私信' }}
           </button>
         </div>
 
-        <form v-if="newModalOpen" class="p-3 border-b border-[var(--ds-color-border)] flex flex-col gap-2" @submit.prevent="activePeerId = ''; sendMessage()">
-          <input v-model="newPeerAccount" type="text" class="ds-input !h-8 text-[0.8125rem]" placeholder="对方学号或昵称" required />
-          <input v-model="draft" type="text" class="ds-input !h-8 text-[0.8125rem]" placeholder="输入消息…" required />
-          <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm" :disabled="sending">发送</button>
-        </form>
+        <Transition name="ds-expand">
+          <form v-if="newModalOpen" class="p-3 border-b border-[var(--ds-color-border)] flex flex-col gap-2" @submit.prevent="sendNewMessage">
+            <input v-model="newPeerAccount" type="text" class="ds-input !h-8 text-[0.8125rem]" placeholder="对方学号或昵称" aria-label="对方学号或昵称" required />
+            <input v-model="newMessageDraft" type="text" class="ds-input !h-8 text-[0.8125rem]" placeholder="输入消息…" aria-label="新私信内容" maxlength="2000" required />
+            <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm" :disabled="sending || !newPeerAccount.trim() || !newMessageDraft.trim()">发送</button>
+          </form>
+        </Transition>
 
-        <div class="flex-1 overflow-y-auto divide-y divide-[var(--ds-color-border)]">
-          <div v-if="loadingList && !conversations.length" class="p-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
-            加载中…
-          </div>
-          <div v-else-if="!conversations.length" class="p-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
-            暂无会话
-          </div>
-          <button
-            v-for="c in conversations"
-            :key="c.peerId"
-            type="button"
-            class="w-full px-3.5 py-3 border-0 text-left flex items-center gap-2.5 cursor-pointer transition-colors hover:bg-[var(--td-bg-color-container-hover)]"
-            :style="
-              activePeerId === c.peerId
-                ? { background: 'var(--ds-color-brand-soft)' }
-                : undefined
-            "
-            @click="selectPeer(c.peerId)"
-          >
-            <AvatarBadge :name="c.peerName" :role="c.peerRole" :level="c.peerLevel" :name-color="c.peerNameColor" size="sm" />
-            <div class="min-w-0 flex-1">
-              <div class="flex items-center justify-between gap-2">
-                <span
-                  class="text-[0.8125rem] font-semibold truncate"
-                  :style="{ color: resolveAdaptiveNameColor(c.peerNameColor, c.peerRole, c.peerLevel) }"
-                >
-                  {{ c.peerName }}
-                </span>
-                <span class="text-[0.6875rem] text-[var(--ds-color-text-3)] tabular-nums shrink-0">
-                  {{ formatRelativeTime(c.lastAt) }}
-                </span>
-              </div>
-              <div class="flex items-center justify-between gap-2 mt-0.5">
-                <span class="text-[0.75rem] text-[var(--ds-color-text-3)] truncate">{{ c.lastMessage }}</span>
-                <span
-                  v-if="c.unreadCount > 0"
-                  class="px-1.5 min-w-[18px] h-[18px] rounded-full text-[0.6875rem] font-semibold tabular-nums inline-flex items-center justify-center shrink-0"
-                  style="background: var(--ds-color-danger-solid); color: #ffffff"
-                >
-                  {{ c.unreadCount }}
-                </span>
-              </div>
+        <div class="flex-1 overflow-y-auto">
+          <Transition name="ds-fade" mode="out-in">
+            <div v-if="loadingList && !conversations.length" key="conv-loading" class="p-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
+              加载中…
             </div>
-          </button>
+            <div v-else-if="listError && !conversations.length" key="conv-error" class="p-6 text-center flex flex-col items-center gap-2.5">
+              <span class="text-[0.8125rem] text-[var(--ds-color-danger)]">{{ listError }}</span>
+              <button type="button" class="ds-btn ds-btn--sm" @click="loadConversations">重试</button>
+            </div>
+            <div v-else-if="!conversations.length" key="conv-empty" class="p-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
+              暂无会话
+            </div>
+            <TransitionGroup v-else key="conv-list" name="ds-list" tag="div" class="divide-y divide-[var(--ds-color-border)] relative">
+              <button
+                v-for="c in conversations"
+                :key="c.peerId"
+                type="button"
+                class="w-full px-3.5 py-3 border-0 text-left flex items-center gap-2.5 cursor-pointer transition-[background-color,transform] duration-200 ease-out hover:bg-[var(--td-bg-color-container-hover)] active:scale-[0.99]"
+                :style="
+                  activePeerId === c.peerId
+                    ? { background: 'var(--ds-color-brand-soft)' }
+                    : undefined
+                "
+                @click="selectPeer(c.peerId)"
+              >
+                <AvatarBadge :name="c.peerName" :role="c.peerRole" :level="c.peerLevel" :name-color="c.peerNameColor" size="sm" />
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-center justify-between gap-2">
+                    <span
+                      class="text-[0.8125rem] font-semibold truncate"
+                      :style="{ color: resolveAdaptiveNameColor(c.peerNameColor, c.peerRole, c.peerLevel) }"
+                    >
+                      {{ c.peerName }}
+                    </span>
+                    <span class="text-[0.6875rem] text-[var(--ds-color-text-3)] tabular-nums shrink-0">
+                      {{ formatRelativeTime(c.lastAt) }}
+                    </span>
+                  </div>
+                  <div class="flex items-center justify-between gap-2 mt-0.5">
+                    <span class="text-[0.75rem] text-[var(--ds-color-text-3)] truncate">{{ c.lastMessage }}</span>
+                    <Transition name="ds-pop">
+                      <span
+                        v-if="c.unreadCount > 0"
+                        class="px-1.5 min-w-[18px] h-[18px] rounded-full text-[0.6875rem] font-semibold tabular-nums inline-flex items-center justify-center shrink-0"
+                        style="background: var(--ds-color-danger-solid); color: #ffffff"
+                      >
+                        {{ c.unreadCount }}
+                      </span>
+                    </Transition>
+                  </div>
+                </div>
+              </button>
+            </TransitionGroup>
+          </Transition>
         </div>
       </aside>
 
       <!-- Active Thread -->
-      <section class="flex flex-col min-w-0">
+      <section
+        class="flex flex-col min-w-0 min-h-0"
+        :class="activePeerId ? 'flex' : 'hidden md:flex'"
+      >
         <div class="px-4 py-3 border-b border-[var(--ds-color-border)] flex items-center gap-2.5 min-h-[49px]">
-          <template v-if="activePeer">
-            <AvatarBadge :name="activePeer.name" :role="activePeer.role" :level="activePeer.level" :name-color="activePeer.nameColor" size="sm" />
-            <span
-              class="text-[0.875rem] font-semibold"
-              :style="{ color: resolveAdaptiveNameColor(activePeer.nameColor, activePeer.role, activePeer.level) }"
+          <Transition name="ds-pop">
+            <button
+              v-if="activePeerId"
+              type="button"
+              class="md:hidden ds-btn ds-btn--ghost ds-btn--sm !px-1.5"
+              aria-label="返回会话列表"
+              @click="backToList"
             >
-              {{ activePeer.name }}
-            </span>
-          </template>
-          <span v-else class="text-[0.875rem] text-[var(--ds-color-text-3)]">选择会话</span>
+              <IconSvg name="back" :size="16" />
+            </button>
+          </Transition>
+          <Transition name="ds-fade" mode="out-in">
+            <div v-if="activePeer" :key="activePeer.id" class="flex items-center gap-2.5 min-w-0">
+              <AvatarBadge :name="activePeer.name" :role="activePeer.role" :level="activePeer.level" :name-color="activePeer.nameColor" size="sm" />
+              <span
+                class="text-[0.875rem] font-semibold truncate"
+                :style="{ color: resolveAdaptiveNameColor(activePeer.nameColor, activePeer.role, activePeer.level) }"
+              >
+                {{ activePeer.name }}
+              </span>
+            </div>
+            <span v-else key="empty-peer" class="text-[0.875rem] text-[var(--ds-color-text-3)]">选择会话</span>
+          </Transition>
         </div>
 
         <div ref="threadEl" class="flex-1 overflow-y-auto p-4 flex flex-col gap-3 min-h-0">
-          <div v-if="loadingThread" class="py-10 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
-            加载中…
-          </div>
-          <div v-else-if="!activePeerId" class="py-10 text-center flex flex-col items-center gap-2.5 text-[0.8125rem] text-[var(--ds-color-text-3)]">
-            <span>暂无选中会话</span>
-            <button type="button" class="ds-btn ds-btn--sm" @click="newModalOpen = true">
-              <IconSvg name="plus" :size="14" /> 新私信
-            </button>
-          </div>
-          <div v-else-if="!messages.length" class="py-10 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
-            暂无消息
-          </div>
-          <div
-            v-for="m in messages"
-            :key="m.id"
-            class="flex flex-col max-w-[78%]"
-            :class="m.senderId === auth.user?.id ? 'self-end items-end' : 'self-start items-start'"
-          >
-            <div
-              class="px-3.5 py-2 rounded-[var(--ds-radius-md)] text-[0.875rem] leading-relaxed break-words"
-              :style="
-                m.senderId === auth.user?.id
-                  ? { background: 'var(--ds-color-brand)', color: 'var(--ds-color-on-brand)' }
-                  : { background: 'var(--ds-color-surface-soft)', color: 'var(--ds-color-text)' }
-              "
-            >
-              {{ m.content }}
+          <Transition name="ds-fade" mode="out-in">
+            <div v-if="loadingThread" key="thread-loading" class="py-10 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
+              加载中…
             </div>
-            <span class="text-[0.6875rem] text-[var(--ds-color-text-3)] mt-1 tabular-nums">
-              {{ formatShanghaiTime(m.createdAt) }}
-            </span>
-          </div>
+            <div v-else-if="threadError" key="thread-error" class="py-10 text-center flex flex-col items-center gap-2.5">
+              <span class="text-[0.8125rem] text-[var(--ds-color-danger)]">{{ threadError }}</span>
+              <button type="button" class="ds-btn ds-btn--sm" @click="loadThread(activePeerId)">重试</button>
+            </div>
+            <div v-else-if="!activePeerId" key="thread-none" class="py-10 text-center flex flex-col items-center gap-2.5 text-[0.8125rem] text-[var(--ds-color-text-3)]">
+              <span>暂无选中会话</span>
+              <button type="button" class="ds-btn ds-btn--sm" @click="newModalOpen = true">
+                <IconSvg name="plus" :size="14" /> 新私信
+              </button>
+            </div>
+            <div v-else-if="!messages.length" key="thread-empty" class="py-10 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
+              暂无消息
+            </div>
+            <TransitionGroup v-else key="thread-list" name="ds-list" tag="div" class="flex flex-col gap-3 relative">
+              <div
+                v-for="m in messages"
+                :key="m.id"
+                class="flex flex-col max-w-[78%]"
+                :class="m.senderId === auth.user?.id ? 'self-end items-end' : 'self-start items-start'"
+              >
+                <div
+                  class="px-3.5 py-2 rounded-[var(--ds-radius-md)] text-[0.875rem] leading-relaxed break-words"
+                  :style="
+                    m.senderId === auth.user?.id
+                      ? { background: 'var(--ds-color-brand)', color: 'var(--ds-color-on-brand)' }
+                      : { background: 'var(--ds-color-surface-soft)', color: 'var(--ds-color-text)' }
+                  "
+                >
+                  {{ m.content }}
+                </div>
+                <span class="text-[0.6875rem] text-[var(--ds-color-text-3)] mt-1 tabular-nums">
+                  {{ formatShanghaiTime(m.createdAt) }}
+                </span>
+              </div>
+            </TransitionGroup>
+          </Transition>
         </div>
 
-        <form v-if="activePeerId" class="p-3 border-t border-[var(--ds-color-border)] flex items-center gap-2" @submit.prevent="sendMessage">
-          <input
-            ref="msgInputEl"
-            v-model="draft"
-            type="text"
-            class="ds-input flex-1"
-            placeholder="输入私信内容…（Enter 发送）"
-            maxlength="2000"
-          />
-          <button type="submit" class="ds-btn ds-btn--primary" :disabled="sending || !draft.trim()">
-            <IconSvg name="send" :size="15" /> 发送
-          </button>
-        </form>
+        <Transition name="ds-fade">
+          <form v-if="activePeerId" class="p-3 border-t border-[var(--ds-color-border)] flex items-center gap-2" @submit.prevent="sendThreadMessage">
+            <input
+              ref="msgInputEl"
+              v-model="threadDraft"
+              type="text"
+              class="ds-input flex-1"
+              aria-label="私信内容"
+              placeholder="输入私信内容…"
+              maxlength="2000"
+            />
+            <button type="submit" class="ds-btn ds-btn--primary" :disabled="sending || !threadDraft.trim()">
+              <IconSvg name="send" :size="15" /> 发送
+            </button>
+          </form>
+        </Transition>
       </section>
-    </div>
+      </div>
+    </Transition>
   </div>
 </template>

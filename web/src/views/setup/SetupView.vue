@@ -72,74 +72,82 @@ async function submit() {
         <h1 class="text-[1.25rem] font-semibold">站点初始化</h1>
       </div>
 
-      <div v-if="loading" class="py-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
-        加载中…
-      </div>
-
-      <template v-else>
-        <!-- P0-4 Fail-Fast Production Guidance -->
-        <div
-          v-if="!setupTokenConfigured && !allowLocalSetup"
-          class="p-3.5 rounded-[var(--ds-radius-md)] text-[0.8125rem] leading-relaxed"
-          style="background: var(--ds-color-danger-soft); color: var(--ds-color-danger)"
-        >
-          {{ guidance || '缺少环境变量 SETUP_TOKEN，请配置后重试。' }}
+      <Transition name="ds-fade" mode="out-in">
+        <div v-if="loading" key="loading" class="py-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
+          加载中…
         </div>
 
-        <form class="flex flex-col gap-3.5" @submit.prevent="submit">
-          <div v-if="!allowLocalSetup" class="flex flex-col gap-1">
-            <label class="text-[0.8125rem] font-semibold" for="setup-token">初始化令牌（SETUP_TOKEN）</label>
-            <input
-              id="setup-token"
-              v-model="setupToken"
-              type="password"
-              class="ds-input"
-              placeholder="与环境变量 SETUP_TOKEN 一致"
-              required
-            />
-          </div>
+        <div v-else key="ready" class="flex flex-col gap-4">
+          <!-- P0-4 Fail-Fast Production Guidance -->
+          <Transition name="ds-expand">
+            <div
+              v-if="!setupTokenConfigured && !allowLocalSetup"
+              class="p-3.5 rounded-[var(--ds-radius-md)] text-[0.8125rem] leading-relaxed"
+              style="background: var(--ds-color-danger-soft); color: var(--ds-color-danger)"
+            >
+              {{ guidance || '缺少环境变量 SETUP_TOKEN，请配置后重试。' }}
+            </div>
+          </Transition>
 
-          <div class="flex flex-col gap-1">
-            <label class="text-[0.8125rem] font-semibold" for="setup-site-name">站点名称</label>
-            <input id="setup-site-name" v-model="siteName" type="text" maxlength="40" class="ds-input" required />
-          </div>
+          <form class="flex flex-col gap-3.5" @submit.prevent="submit">
+            <Transition name="ds-expand">
+              <div v-if="!allowLocalSetup" class="flex flex-col gap-1">
+                <label class="text-[0.8125rem] font-semibold" for="setup-token">初始化令牌（SETUP_TOKEN）</label>
+                <input
+                  id="setup-token"
+                  v-model="setupToken"
+                  type="password"
+                  class="ds-input"
+                  placeholder="与环境变量 SETUP_TOKEN 一致"
+                  required
+                />
+              </div>
+            </Transition>
 
-          <div class="flex flex-col gap-1">
-            <label class="text-[0.8125rem] font-semibold" for="setup-admin-id">站长账号 / 学号</label>
-            <input id="setup-admin-id" v-model="adminStudentId" type="text" maxlength="64" class="ds-input" required />
-          </div>
+            <div class="flex flex-col gap-1">
+              <label class="text-[0.8125rem] font-semibold" for="setup-site-name">站点名称</label>
+              <input id="setup-site-name" v-model="siteName" type="text" maxlength="40" class="ds-input" required />
+            </div>
 
-          <div class="flex flex-col gap-1">
-            <label class="text-[0.8125rem] font-semibold" for="setup-admin-pwd">站长密码（至少 8 位）</label>
-            <input id="setup-admin-pwd" v-model="adminPassword" type="password" maxlength="128" class="ds-input" required />
-          </div>
+            <div class="flex flex-col gap-1">
+              <label class="text-[0.8125rem] font-semibold" for="setup-admin-id">站长账号 / 学号</label>
+              <input id="setup-admin-id" v-model="adminStudentId" type="text" maxlength="64" class="ds-input" required />
+            </div>
 
-          <div class="flex flex-col gap-1">
-            <label class="text-[0.8125rem] font-semibold" for="setup-wall">登录墙</label>
-            <select id="setup-wall" v-model="loginWall" class="ds-select">
-              <option value="hard">硬登录墙</option>
-              <option value="soft">软登录墙</option>
-              <option value="none">开放浏览</option>
-            </select>
-          </div>
+            <div class="flex flex-col gap-1">
+              <label class="text-[0.8125rem] font-semibold" for="setup-admin-pwd">站长密码（至少 8 位）</label>
+              <input id="setup-admin-pwd" v-model="adminPassword" type="password" maxlength="128" class="ds-input" required />
+            </div>
 
-          <p
-            v-if="errorMsg"
-            class="px-3 py-2 rounded-[var(--ds-radius-sm)] text-[0.8125rem]"
-            style="background: var(--ds-color-danger-soft); color: var(--ds-color-danger)"
-          >
-            {{ errorMsg }}
-          </p>
+            <div class="flex flex-col gap-1">
+              <label class="text-[0.8125rem] font-semibold" for="setup-wall">登录墙</label>
+              <select id="setup-wall" v-model="loginWall" class="ds-select">
+                <option value="hard">硬登录墙</option>
+                <option value="soft">软登录墙</option>
+                <option value="none">开放浏览</option>
+              </select>
+            </div>
 
-          <button
-            type="submit"
-            class="ds-btn ds-btn--primary ds-btn--lg w-full mt-1"
-            :disabled="submitting || (!setupTokenConfigured && !allowLocalSetup)"
-          >
-            {{ submitting ? '正在初始化…' : '完成站点初始化' }}
-          </button>
-        </form>
-      </template>
+            <Transition name="ds-expand">
+              <p
+                v-if="errorMsg"
+                class="px-3 py-2 rounded-[var(--ds-radius-sm)] text-[0.8125rem]"
+                style="background: var(--ds-color-danger-soft); color: var(--ds-color-danger)"
+              >
+                {{ errorMsg }}
+              </p>
+            </Transition>
+
+            <button
+              type="submit"
+              class="ds-btn ds-btn--primary ds-btn--lg w-full mt-1"
+              :disabled="submitting || (!setupTokenConfigured && !allowLocalSetup)"
+            >
+              {{ submitting ? '正在初始化…' : '完成站点初始化' }}
+            </button>
+          </form>
+        </div>
+      </Transition>
     </div>
   </div>
 </template>

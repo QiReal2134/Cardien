@@ -164,7 +164,7 @@ describe('P0-4: production startup fail-fast & setup lifecycle', () => {
 
       // Pre-setup registration must be blocked (403 NOT_INITIALIZED)
       const reg = await h.json('/api/auth/register', {
-        body: { account: '20260001', nickname: '抢注者', password: 'Password123!' },
+        body: { account: '20260001', nickname: '抢注者', password: 'Password123!', inviteCode: 'ANYCODE1' },
       });
       expect(reg.status).toBe(403);
       expect(reg.body.error?.code).toBe('NOT_INITIALIZED');
@@ -259,11 +259,18 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
     });
     expect(cfg.status).toBe(200);
 
-    // 4. Register Alice, Bob, Charlie, Dave
+    // 4. Create an admin invite code & register Alice, Bob, Charlie, Dave
+    const invRes = await h.json<{ invite: { code: string } }>('/api/auth/invites', {
+      cookie: adminCookie,
+      body: { maxUses: 10, note: 'integration-seed' },
+    });
+    expect(invRes.status).toBe(200);
+    const seedInviteCode = invRes.body.data!.invite.code;
+
     const registerUser = async (account: string, nickname: string, ip: string) => {
       const r = await h.json<{ user: { id: string } }>('/api/auth/register', {
         ip,
-        body: { account, nickname, password: 'UserPass1234!' },
+        body: { account, nickname, password: 'UserPass1234!', inviteCode: seedInviteCode },
       });
       expect(r.status).toBe(200);
       return { id: r.body.data!.user.id, cookie: extractSessionCookie(r.res) };
@@ -961,6 +968,269 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
       const found = getLegacy.body.data?.items.find((m) => m.id === sendLegacy.body.data?.message.id);
       expect(found).toBeDefined();
       expect(found?.roomId).toBe('public');
+    });
+  });
+
+  describe('Invite-only registration & per-level/role invite quotas', () => {
+    it('blocks registration without a valid invite code', async () => {
+      const noCode = await h.json('/api/auth/register', {
+        ip: '203.0.113.80',
+        body: { account: '20269001', nickname: '无码同学', password: 'UserPass1234!' },
+      });
+      expect(noCode.status).toBe(400);
+
+      const badCode = await h.json('/api/auth/register', {
+        ip: '203.0.113.80',
+        body: {
+          account: '20269001',
+          nickname: '错码同学',
+          password: 'UserPass1234!',
+          inviteCode: 'NOTEXIST9',
+        },
+      });
+      expect(badCode.status).toBe(403);
+      expect(badCode.body.error?.code).toBe('INVALID_INVITE_CODE');
+    });
+
+    it('enforces Lv1=2 quota, deducts from inviter on registration, unlocks more on level-up, and supports dev custom maxUses & revoke', async () => {
+      // Register a fresh Lv1 user via admin invite
+      const seedInv = await h.json<{ invite: { code: string } }>('/api/auth/invites', {
+        cookie: adminCookie,
+        body: { maxUses: 2, note: 'fresh-lv1' },
+      });
+      expect(seedInv.status).toBe(200);
+      const freshReg = await h.json<{ user: { id: string } }>('/api/auth/register', {
+        ip: '203.0.113.79',
+        body: {
+          account: '20269010',
+          nickname: '新生Lv1',
+          password: 'UserPass1234!',
+          inviteCode: seedInv.body.data!.invite.code,
+        },
+      });
+      expect(freshReg.status).toBe(200);
+      const lv1UserId = freshReg.body.data!.user.id;
+      const lv1Cookie = extractSessionCookie(freshReg.res);
+
+      // Check Lv1 initial quota: 2
+      const list1 = await h.json<{ quota: number | null; usedCount: number; remaining: number | null }>(
+        '/api/auth/invites',
+        { cookie: lv1Cookie },
+      );
+      expect(list1.status).toBe(200);
+      expect(list1.body.data?.quota).toBe(2);
+      expect(list1.body.data?.remaining).toBe(2);
+
+      // Lv1 cannot create a code with maxUses=3
+      const tooMany = await h.json('/api/auth/invites', {
+        cookie: lv1Cookie,
+        body: { maxUses: 3 },
+      });
+      expect(tooMany.status).toBe(400);
+      expect(tooMany.body.error?.code).toBe('INVITE_QUOTA_EXCEEDED');
+
+      // Lv1 creates codeA (maxUses=2)
+      const cA = await h.json<{ invite: { id: string; code: string } }>('/api/auth/invites', {
+        cookie: lv1Cookie,
+        body: { maxUses: 2, note: '给同学' },
+      });
+      expect(cA.status).toBe(200);
+      const codeA = cA.body.data!.invite.code;
+
+      // Register 2 users with codeA -> deducts 2 from Lv1 user's main quota
+      const r1 = await h.json<{ user: { id: string } }>('/api/auth/register', {
+        ip: '203.0.113.81',
+        body: { account: '20269011', nickname: '受邀一', password: 'UserPass1234!', inviteCode: codeA },
+      });
+      expect(r1.status).toBe(200);
+
+      const r2 = await h.json<{ user: { id: string } }>('/api/auth/register', {
+        ip: '203.0.113.82',
+        body: { account: '20269012', nickname: '受邀二', password: 'UserPass1234!', inviteCode: codeA },
+      });
+      expect(r2.status).toBe(200);
+
+      // Lv1 user now has 0 remaining
+      const list2 = await h.json<{ quota: number | null; usedCount: number; remaining: number | null }>(
+        '/api/auth/invites',
+        { cookie: lv1Cookie },
+      );
+      expect(list2.body.data?.usedCount).toBe(2);
+      expect(list2.body.data?.remaining).toBe(0);
+
+      // Cannot create more codes while at 0 remaining
+      const exhausted = await h.json('/api/auth/invites', {
+        cookie: lv1Cookie,
+        body: { maxUses: 1 },
+      });
+      expect(exhausted.status).toBe(403);
+      expect(exhausted.body.error?.code).toBe('INVITE_QUOTA_EXCEEDED');
+
+      // Level user up to Lv2 (quota=5) -> remaining becomes 5 - 2 = 3
+      await h.db.update(users).set({ level: 2, exp: 50 }).where(eq(users.id, lv1UserId));
+      const list3 = await h.json<{ quota: number | null; usedCount: number; remaining: number | null }>(
+        '/api/auth/invites',
+        { cookie: lv1Cookie },
+      );
+      expect(list3.body.data?.quota).toBe(5);
+      expect(list3.body.data?.remaining).toBe(3);
+
+      // Create a 2-use code and revoke it -> registration fails
+      const cRev = await h.json<{ invite: { id: string; code: string } }>('/api/auth/invites', {
+        cookie: lv1Cookie,
+        body: { maxUses: 2 },
+      });
+      expect(cRev.status).toBe(200);
+      const revRes = await h.json(`/api/auth/invites/${cRev.body.data!.invite.id}`, {
+        method: 'DELETE',
+        cookie: lv1Cookie,
+      });
+      expect(revRes.status).toBe(200);
+
+      const rRev = await h.json('/api/auth/register', {
+        ip: '203.0.113.83',
+        body: {
+          account: '20269013',
+          nickname: '作废码',
+          password: 'UserPass1234!',
+          inviteCode: cRev.body.data!.invite.code,
+        },
+      });
+      expect(rRev.status).toBe(403);
+      expect(rRev.body.error?.code).toBe('INVALID_INVITE_CODE');
+
+      // dev (adminCookie) has unlimited quota (null) and can set custom maxUses (e.g. 2000)
+      const devInv = await h.json<{ quota: number | null; invite: { maxUses: number } }>('/api/auth/invites', {
+        cookie: adminCookie,
+        body: { maxUses: 2000, note: '全校招新' },
+      });
+      expect(devInv.status).toBe(200);
+      expect(devInv.body.data?.quota).toBeNull();
+      expect(devInv.body.data?.invite.maxUses).toBe(2000);
+    });
+  });
+
+  describe('Quick Feedback System & DoS Protection', () => {
+    it('delivers issue DMs & notifications to all dev-tagged users and enforces rate/duplicate limits', async () => {
+      // Unauthenticated request is rejected
+      const unauth = await h.json('/api/feedback', {
+        ip: '203.0.113.150',
+        body: { category: 'bug', title: '未登录反馈', content: '这里应该被拒绝访问' },
+      });
+      expect(unauth.status).toBe(401);
+
+      // Grant bob the 'dev' specialTitle (and charlie 'Admin' to ensure Admin-only does not get dev issue DMs)
+      const grantBob = await h.json('/api/admin/users', {
+        method: 'PATCH',
+        cookie: adminCookie,
+        body: { userId: bobId, specialTitle: 'dev' },
+      });
+      expect(grantBob.status).toBe(200);
+
+      const grantCharlie = await h.json('/api/admin/users', {
+        method: 'PATCH',
+        cookie: adminCookie,
+        body: { userId: charlieId, specialTitle: 'Admin' },
+      });
+      expect(grantCharlie.status).toBe(200);
+
+      // Alice submits a quick feedback issue
+      const fbRes = await h.json<{ issueId: string; deliveredCount: number }>('/api/feedback', {
+        cookie: aliceCookie,
+        ip: '203.0.113.151',
+        body: {
+          category: 'bug',
+          title: '帖子图片加载偶尔闪烁',
+          content: '在深色模式下切换首页和板块时图片会闪一下，期望修复。',
+          pageUrl: '/articles',
+          contact: 'alice@test.edu',
+        },
+      });
+      expect(fbRes.status).toBe(201);
+      expect(fbRes.body.data?.issueId).toMatch(/^fb_/);
+      // Both super_admin (dev) and bob (dev) should receive it; charlie (Admin) should not
+      expect(fbRes.body.data?.deliveredCount).toBe(2);
+
+      // Admin (super_admin -> dev) receives DM from Alice
+      const adminDm = await h.json<{ items: Array<{ content: string }> }>(`/api/messages/with/${aliceId}`, {
+        cookie: adminCookie,
+      });
+      expect(adminDm.status).toBe(200);
+      expect(adminDm.body.data?.items.some((m) => m.content.includes('帖子图片加载偶尔闪烁'))).toBe(true);
+
+      // Bob (dev) receives DM and notification
+      const bobDm = await h.json<{ items: Array<{ content: string }> }>(`/api/messages/with/${aliceId}`, {
+        cookie: bobCookie,
+      });
+      expect(bobDm.status).toBe(200);
+      expect(bobDm.body.data?.items.some((m) => m.content.includes(fbRes.body.data!.issueId))).toBe(true);
+
+      const bobNotif = await h.json<{ items: Array<{ type: string; title: string }> }>('/api/notifications', {
+        cookie: bobCookie,
+      });
+      expect(bobNotif.status).toBe(200);
+      expect(bobNotif.body.data?.items.some((n) => n.type === 'feedback' && n.title.includes('帖子图片加载偶尔闪烁'))).toBe(true);
+
+      // Charlie (Admin, not dev) does NOT receive the issue DM
+      const charlieDm = await h.json<{ items: Array<{ content: string }> }>(`/api/messages/with/${aliceId}`, {
+        cookie: charlieCookie,
+      });
+      expect(charlieDm.status).toBe(200);
+      expect(charlieDm.body.data?.items.some((m) => m.content.includes('帖子图片加载偶尔闪烁'))).toBe(false);
+
+      // Duplicate submission from Alice is blocked (429 DUPLICATE_SPAM)
+      const dupRes = await h.json('/api/feedback', {
+        cookie: aliceCookie,
+        ip: '203.0.113.151',
+        body: {
+          category: 'bug',
+          title: '帖子图片加载偶尔闪烁',
+          content: '在深色模式下切换首页和板块时图片会闪一下，期望修复。',
+        },
+      });
+      expect(dupRes.status).toBe(429);
+      expect(dupRes.body.error?.code).toBe('DUPLICATE_SPAM');
+
+      // Different content from Alice within 60s cooldown is blocked (429 RATE_LIMITED)
+      const cooldownRes = await h.json('/api/feedback', {
+        cookie: aliceCookie,
+        ip: '203.0.113.151',
+        body: {
+          category: 'ux',
+          title: '另一个界面建议',
+          content: '希望支持键盘快捷键打开搜索栏。',
+        },
+      });
+      expect(cooldownRes.status).toBe(429);
+      expect(cooldownRes.body.error?.code).toBe('RATE_LIMITED');
+      expect(cooldownRes.res.headers.get('retry-after')).toBeTruthy();
+
+      // IP burst limit (max 3 per 10 min from same IP across multiple accounts)
+      const sharedIp = '203.0.113.152';
+      for (let i = 0; i < 3; i += 1) {
+        const senderCookie = i === 0 ? bobCookie : i === 1 ? charlieCookie : daveCookie;
+        const okRes = await h.json('/api/feedback', {
+          cookie: senderCookie,
+          ip: sharedIp,
+          body: {
+            category: 'other',
+            title: `同IP测试反馈-${i}`,
+            content: `这是同IP下的第 ${i + 1} 条正常反馈内容。`,
+          },
+        });
+        expect(okRes.status).toBe(201);
+      }
+      const ipBlocked = await h.json('/api/feedback', {
+        cookie: adminCookie,
+        ip: sharedIp,
+        body: {
+          category: 'other',
+          title: '同IP第4条应被拦截',
+          content: '超过同IP 10分钟上限后应该返回429限流错误。',
+        },
+      });
+      expect(ipBlocked.status).toBe(429);
+      expect(ipBlocked.body.error?.code).toBe('RATE_LIMITED');
     });
   });
 });
