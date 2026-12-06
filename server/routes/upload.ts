@@ -23,7 +23,11 @@ import { canUserSeePost, canUserViewPrivateBlock } from '../db/queries/pinned';
 import { blocks, mediaAssets, moderationLogs, posts, users } from '../db/schema';
 import { checkRouteRateLimit } from '../middleware/rate-limit';
 import { randomId } from '../services/password';
-import { buildQuarantineKey } from '../services/storage-r2';
+import {
+  buildQuarantineKey,
+  detectImageMagicBytes,
+  isObjectNotFoundError,
+} from '../services/storage-r2';
 import {
   fail,
   loadEnabledForbiddenWords,
@@ -348,9 +352,50 @@ export function createUploadRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.CONFLICT, '图片正在审核处理中，请稍候重试', 409);
       }
 
-      /* 1. Magic Bytes 校验：严禁 SVG/HTML/JS/伪装扩展名（不把未验真的客户端 sha256 写入全局黑名单，防止 DoS 投毒） */
-      const magic = await storage.inspectObjectMagicBytes(asset.r2Key);
+      /* 1. Magic Bytes 校验：严禁 SVG/HTML/JS/伪装扩展名（不把未验真的客户端 sha256 写入全局黑名单，防止 DoS 投毒）
+         关键区分：存储层读不到（网络抖动 / 鉴权 / Range 不支持 / 对象尚未可见 / 对象缺失）≠ 文件不是图片。
+         只有"成功读到字节且文件头不是真图片"才是内容拦截；读不到一律不删对象、不误报，交由人工审核或提示重传。 */
+      let magic = await storage.inspectObjectMagicBytes(asset.r2Key);
+      if (!magic.valid && magic.failureKind === 'storage') {
+        const headBytes = await storage.getObjectBytes(asset.r2Key, 16).catch(() => null);
+        if (headBytes && headBytes.byteLength >= 4) {
+          magic = detectImageMagicBytes(headBytes);
+        }
+      }
+
       if (!magic.valid || !magic.detectedMime) {
+        const reason = magic.reason ?? 'invalid_magic_bytes';
+
+        if (magic.failureKind === 'storage') {
+          /* 对象压根不存在：客户端 PUT 未真正落地，属于上传未完成，而非图片有问题 */
+          if (isObjectNotFoundError(reason)) {
+            await storage.deleteObject(asset.r2Key).catch(() => {});
+            await db.delete(mediaAssets).where(eq(mediaAssets.id, asset.id));
+            return fail(c, ERROR_CODES.MEDIA_NOT_READY, '未检测到已上传的图片数据，请重新上传', 400);
+          }
+
+          /* 其余存储层故障：保留隔离对象并转人工审核，绝不误判为"不是图片" */
+          console.warn(
+            `[upload] magic bytes unreadable for ${asset.id} (${asset.r2Key}): ${reason}`,
+          );
+          await db
+            .update(mediaAssets)
+            .set({
+              status: 'review',
+              modProvider: 'object_read_failed',
+              modDetail: { reason: 'magic_bytes_unreadable', detail: reason },
+              updatedAt: now,
+            })
+            .where(eq(mediaAssets.id, asset.id));
+          return ok(c, {
+            mediaId: asset.id,
+            status: 'review' as const,
+            url: null,
+            visibility: asset.visibility,
+            message: '图片校验暂时不可用，已转入人工审核',
+          });
+        }
+
         await storage.deleteObject(asset.r2Key).catch(() => {});
         await db.transaction(async (tx) => {
           await tx.insert(moderationLogs).values({
@@ -359,9 +404,9 @@ export function createUploadRoutes(deps: AppDeps) {
             targetId: asset.id,
             stage: 'local_ac',
             decision: 'block',
-            riskTags: ['forbidden_word'],
+            riskTags: ['invalid_magic_bytes'],
             rawSnapshot: null,
-            detail: { reason: magic.reason ?? 'invalid_magic_bytes', headerHex: magic.headerHex },
+            detail: { reason, headerHex: magic.headerHex },
             operatorId: null,
             createdAt: now,
           });

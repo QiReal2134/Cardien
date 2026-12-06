@@ -159,6 +159,84 @@ describe('review regression fixes', () => {
     expect(result.body.data.status).toBe('review');
   });
 
+  it('never misjudges a real image as "not an image" when the magic-bytes read fails', async () => {
+    const uploaderId = 'magic-fail-user';
+    const cookie = await addUser(uploaderId, DEFAULT_USER_PERMISSIONS);
+    await handle.db.insert(mediaAssets).values({
+      id: 'magic-fail-media', uploaderId, r2Key: 'quarantine/magic-fail.png', sha256: 'a'.repeat(64),
+      mimeType: 'image/png', sizeBytes: PNG.length, visibility: 'public', status: 'quarantine',
+    });
+    storage.putTestObject('quarantine/magic-fail.png', PNG);
+
+    // 存储层抖动：头部 Range 读取失败，且兜底读取也拿不到字节
+    const inspectSpy = vi.spyOn(storage, 'inspectObjectMagicBytes').mockResolvedValue({
+      valid: false, detectedMime: null, failureKind: 'storage', reason: 'ECONNRESET', headerHex: '',
+    });
+    const readSpy = vi.spyOn(storage, 'getObjectBytes').mockResolvedValue(null);
+    const result = await req('/api/upload/complete', cookie, { mediaId: 'magic-fail-media' });
+    inspectSpy.mockRestore();
+    readSpy.mockRestore();
+
+    expect(result.status).toBe(200);
+    expect(result.body.data.status).toBe('review');
+    expect(result.body.error).toBeUndefined();
+    // 关键：读不到 ≠ 不是图片，隔离对象必须保留，不能被误删
+    expect(storage.hasObject('quarantine/magic-fail.png')).toBe(true);
+    const [row] = await handle.db.select().from(mediaAssets).where(eq(mediaAssets.id, 'magic-fail-media'));
+    expect(row.status).toBe('review');
+    expect(row.modProvider).toBe('object_read_failed');
+  });
+
+  it('recovers a real image via fallback read when the Range header read fails', async () => {
+    const uploaderId = 'magic-recover-user';
+    const cookie = await addUser(uploaderId, DEFAULT_USER_PERMISSIONS);
+    await handle.db.insert(mediaAssets).values({
+      id: 'magic-recover-media', uploaderId, r2Key: 'quarantine/magic-recover.png', sha256: 'b'.repeat(64),
+      mimeType: 'image/png', sizeBytes: PNG.length, visibility: 'public', status: 'quarantine',
+    });
+    storage.putTestObject('quarantine/magic-recover.png', PNG);
+
+    const inspectSpy = vi.spyOn(storage, 'inspectObjectMagicBytes').mockResolvedValue({
+      valid: false, detectedMime: null, failureKind: 'storage', reason: 'Range not supported', headerHex: '',
+    });
+    const result = await req('/api/upload/complete', cookie, { mediaId: 'magic-recover-media' });
+    inspectSpy.mockRestore();
+
+    expect(result.status).toBe(200);
+    expect(result.body.data.status).toBe('approved');
+  });
+
+  it('reports an incomplete upload instead of "not an image" when the object is missing', async () => {
+    const uploaderId = 'magic-missing-user';
+    const cookie = await addUser(uploaderId, DEFAULT_USER_PERMISSIONS);
+    await handle.db.insert(mediaAssets).values({
+      id: 'magic-missing-media', uploaderId, r2Key: 'quarantine/never-uploaded.png', sha256: 'c'.repeat(64),
+      mimeType: 'image/png', sizeBytes: 100, visibility: 'public', status: 'quarantine',
+    });
+    const result = await req('/api/upload/complete', cookie, { mediaId: 'magic-missing-media' });
+    expect(result.status).toBe(400);
+    expect(result.body.error?.code).toBe('MEDIA_NOT_READY');
+    expect(result.body.error?.code).not.toBe('INVALID_MAGIC_BYTES');
+  });
+
+  it('still hard-rejects genuinely disguised SVG payloads and deletes them', async () => {
+    const uploaderId = 'magic-svg-user';
+    const cookie = await addUser(uploaderId, DEFAULT_USER_PERMISSIONS);
+    const svgBytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>');
+    await handle.db.insert(mediaAssets).values({
+      id: 'magic-svg-media', uploaderId, r2Key: 'quarantine/evil.webp', sha256: 'd'.repeat(64),
+      mimeType: 'image/webp', sizeBytes: svgBytes.length, visibility: 'public', status: 'quarantine',
+    });
+    storage.putTestObject('quarantine/evil.webp', svgBytes, 'image/webp');
+
+    const result = await req('/api/upload/complete', cookie, { mediaId: 'magic-svg-media' });
+    expect(result.status).toBe(400);
+    expect(result.body.error?.code).toBe('INVALID_MAGIC_BYTES');
+    expect(storage.hasObject('quarantine/evil.webp')).toBe(false);
+    const rows = await handle.db.select().from(mediaAssets).where(eq(mediaAssets.id, 'magic-svg-media'));
+    expect(rows).toHaveLength(0);
+  });
+
   it('lists all candidates when a private-message recipient nickname is not unique', async () => {
     const cookie = await addUser('dm-sender', DEFAULT_USER_PERMISSIONS);
     await handle.db.update(users).set({ name: 'DuplicateNick' }).where(eq(users.id, authorId));

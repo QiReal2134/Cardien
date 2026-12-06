@@ -79,6 +79,14 @@ export interface PresignedUploadResult {
 export interface MagicBytesResult {
   valid: boolean;
   detectedMime: AllowedImageMime | null;
+  /**
+   * 失败归因（仅 valid=false 时有意义）：
+   * - `content`  已成功读到字节，但文件头不是真图片（SVG/HTML/JS/伪装扩展名等）——属于内容问题，可硬拦截；
+   * - `storage`  存储层读取失败（网络抖动 / 鉴权 / Range 不支持 / 对象尚未可见 / 对象缺失）——属于基础设施问题，
+   *              绝不能当成"这不是图片"，否则真实图片会被误判并被误删。
+   * 未提供时按 `content` 保守处理（fail-closed）。
+   */
+  failureKind?: 'content' | 'storage';
   reason?: string;
   headerHex: string;
 }
@@ -107,6 +115,30 @@ export interface StorageService {
 }
 
 const SAFE_STORAGE_KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9/_.-]{0,511}$/;
+
+/** Magic Bytes 头部读取的重试次数与退避（仅在存储层异常时触发，避免瞬时抖动造成误判） */
+const MAGIC_READ_ATTEMPTS = 3;
+const MAGIC_READ_BACKOFF_MS = [120, 300];
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** 对象不存在属于确定性结果：既不是"图片有问题"，也不值得重试（可传错误对象或错误文案） */
+export function isObjectNotFoundError(err: unknown): boolean {
+  const e =
+    typeof err === 'string'
+      ? { name: '', message: err, $metadata: undefined as { httpStatusCode?: number } | undefined }
+      : (err as { name?: string; message?: string; $metadata?: { httpStatusCode?: number } });
+  const name = String(e?.name ?? '');
+  const message = String(e?.message ?? '');
+  return (
+    name === 'NoSuchKey' ||
+    name === 'NotFound' ||
+    e?.$metadata?.httpStatusCode === 404 ||
+    /no such key|not found|nosuchkey|does not exist/i.test(message)
+  );
+}
 
 function isSafeStorageKey(key: string): boolean {
   if (!key || key.length > 512) return false;
@@ -155,6 +187,7 @@ export function detectImageMagicBytes(bytes: Uint8Array): MagicBytesResult {
     return {
       valid: false,
       detectedMime: null,
+      failureKind: 'content',
       reason: 'File too small to contain a valid image signature',
       headerHex,
     };
@@ -220,6 +253,7 @@ export function detectImageMagicBytes(bytes: Uint8Array): MagicBytesResult {
     return {
       valid: false,
       detectedMime: null,
+      failureKind: 'content',
       reason: 'SVG/XML files are strictly prohibited',
       headerHex,
     };
@@ -235,6 +269,7 @@ export function detectImageMagicBytes(bytes: Uint8Array): MagicBytesResult {
     return {
       valid: false,
       detectedMime: null,
+      failureKind: 'content',
       reason: 'HTML/script content is strictly prohibited',
       headerHex,
     };
@@ -251,6 +286,7 @@ export function detectImageMagicBytes(bytes: Uint8Array): MagicBytesResult {
     return {
       valid: false,
       detectedMime: null,
+      failureKind: 'content',
       reason: 'Executable or script content is strictly prohibited',
       headerHex,
     };
@@ -259,6 +295,7 @@ export function detectImageMagicBytes(bytes: Uint8Array): MagicBytesResult {
   return {
     valid: false,
     detectedMime: null,
+    failureKind: 'content',
     reason: 'Unsupported or unrecognized image signature',
     headerHex,
   };
@@ -467,30 +504,49 @@ export class R2StorageService implements StorageService {
       return {
         valid: false,
         detectedMime: null,
+        failureKind: 'storage',
         reason: 'Invalid storage key',
         headerHex: '',
       };
     }
 
-    try {
-      const res = await this.client.send(
-        new GetObjectCommand({
-          Bucket: this.bucket,
-          Key: key,
-          Range: 'bytes=0-15',
-        }),
-      );
-      const bytes = await bodyToUint8Array(res.Body, 16);
-      return detectImageMagicBytes(bytes);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Failed to read object header';
-      return {
-        valid: false,
-        detectedMime: null,
-        reason: message,
-        headerHex: '',
-      };
+    let lastError = 'Failed to read object header';
+    for (let attempt = 0; attempt < MAGIC_READ_ATTEMPTS; attempt++) {
+      if (attempt > 0) await sleep(MAGIC_READ_BACKOFF_MS[attempt - 1] ?? 300);
+      try {
+        const res = await this.client.send(
+          new GetObjectCommand({
+            Bucket: this.bucket,
+            Key: key,
+            Range: 'bytes=0-15',
+          }),
+        );
+        const bytes = await bodyToUint8Array(res.Body, 16);
+        if (bytes.byteLength >= 4) return detectImageMagicBytes(bytes);
+        /* 读到 0–3 字节：Range 行为异常或对象为空（预签名已强制 contentLength>=1），属于存储层问题 */
+        lastError = `Object header read returned only ${bytes.byteLength} byte(s)`;
+        break;
+      } catch (err) {
+        const e = err as { name?: string; message?: string };
+        const message = e instanceof Error || e?.message ? String(e.message) : 'Failed to read object header';
+        const name = e?.name && e.name !== 'Error' ? `${e.name}: ` : '';
+        lastError = `${name}${message}`;
+        /* 对象不存在属于确定性结果，重试无意义 */
+        if (isObjectNotFoundError(err)) break;
+      }
     }
+
+    /* 兜底：部分 S3 兼容存储不支持 Range 或代理层吞掉 Range，退回限长整对象读取 */
+    const fallback = await this.getObjectBytes(key, 16);
+    if (fallback && fallback.byteLength >= 4) return detectImageMagicBytes(fallback);
+
+    return {
+      valid: false,
+      detectedMime: null,
+      failureKind: 'storage',
+      reason: lastError,
+      headerHex: '',
+    };
   }
 
   async promoteFromQuarantine(
@@ -657,6 +713,7 @@ export class MemoryStorageService implements StorageService {
       return {
         valid: false,
         detectedMime: null,
+        failureKind: 'storage',
         reason: 'Invalid storage key',
         headerHex: '',
       };
@@ -666,6 +723,7 @@ export class MemoryStorageService implements StorageService {
       return {
         valid: false,
         detectedMime: null,
+        failureKind: 'storage',
         reason: 'Object not found in storage',
         headerHex: '',
       };
