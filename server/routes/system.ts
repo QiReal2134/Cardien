@@ -3,7 +3,7 @@
    ========================================================================== */
 
 import { Hono } from 'hono';
-import { asc, eq, or, sql } from 'drizzle-orm';
+import { and, eq, or, sql } from 'drizzle-orm';
 import { ERROR_CODES } from '../../shared/constants';
 import {
   ALL_PERMISSIONS,
@@ -12,14 +12,20 @@ import {
   computeNameColor,
   getAdminCaps,
   hasBlockPerm,
+  canManageAllBlocks,
   hasPerm,
 } from '../../shared/permissions';
 import { setupInitializeSchema } from '../../shared/schemas/auth';
 import { isPgUniqueViolation } from '../db/client';
-import { getSiteConfigRow, normalizeConfig, SITE_CONFIG_KEY } from '../db/queries/config';
+import {
+  getCachedSiteConfigRow,
+  getSiteConfigRow,
+  invalidateSiteConfigCache,
+  normalizeConfig,
+  SITE_CONFIG_KEY,
+} from '../db/queries/config';
 import { listActivePinned } from '../db/queries/pinned';
-import { blockMembers, blocks, posts, siteConfig, users } from '../db/schema';
-import { ensureDefaultBlocks } from '../db/seed';
+import { blockMembers, directMessages, notifications, siteConfig, users } from '../db/schema';
 import { normalizeStudentEmail, toPublicAuthUser } from '../middleware/auth';
 import { invalidateLoginWallCache } from '../middleware/login-wall';
 import { checkRouteRateLimit } from '../middleware/rate-limit';
@@ -27,6 +33,7 @@ import { isLoopbackIp, sanitizeTextInput } from '../middleware/security';
 import { hashPassword, randomId, safeTokenEqual } from '../services/password';
 import {
   fail,
+  loadBlocksWithPostCounts,
   ok,
   parseJsonBody,
   writeAudit,
@@ -55,7 +62,7 @@ export function createSystemRoutes(deps: AppDeps) {
     })
 
     .get('/setup/status', async (c) => {
-      const { initialized } = await getSiteConfigRow(db);
+      const { initialized } = await getCachedSiteConfigRow(db, kv);
       const clientIp = c.get('clientIp') || 'unknown';
       const setupTokenConfigured = Boolean(env.SETUP_TOKEN);
       const isProd = env.NODE_ENV === 'production';
@@ -143,11 +150,14 @@ export function createSystemRoutes(deps: AppDeps) {
           body.studentIdPattern !== undefined
             ? body.studentIdPattern
             : current.config.studentIdPattern,
+        /* 初始化向导未显式指定登录墙时沿用 'none'（与 setupInitializeSchema 及既有初始化流程保持一致） */
         loginWall: body.loginWall ?? 'none',
       });
 
       try {
         await db.transaction(async (tx) => {
+          // 锁住稳定的初始化哨兵，配置行尚不存在时也能串行化并发初始化。
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('site-initialization'))`);
           const existingCfg = await tx
             .select({ initialized: siteConfig.initialized })
             .from(siteConfig)
@@ -214,7 +224,6 @@ export function createSystemRoutes(deps: AppDeps) {
             adminCreated = true;
           }
 
-          await ensureDefaultBlocks(tx, now);
           await writeAudit(
             tx,
             adminCreated ? { id: uid, name: '站长' } : null,
@@ -235,13 +244,14 @@ export function createSystemRoutes(deps: AppDeps) {
         throw err;
       }
 
-      await invalidateLoginWallCache(kv);
+      await Promise.all([invalidateLoginWallCache(kv), invalidateSiteConfigCache(kv)]);
       return ok(c, { initialized: true, config: initConfig });
     })
 
     .get('/config', async (c) => {
-      const { config, updatedAt } = await getSiteConfigRow(db);
+      const { config, updatedAt } = await getCachedSiteConfigRow(db, kv);
       c.header('Cache-Control', 'public, max-age=30, stale-while-revalidate=60');
+      c.header('CDN-Cache-Control', 'public, max-age=30, stale-while-revalidate=120');
       return ok(c, { ...config, updatedAt });
     })
 
@@ -250,18 +260,22 @@ export function createSystemRoutes(deps: AppDeps) {
       const permStr = user ? user.permissions : '0';
       return ok(c, {
         permissions: permStr,
-        caps: getAdminCaps(permStr),
+        caps: getAdminCaps(permStr, user?.role ?? null),
       });
     })
 
-    /* 首屏聚合接口（与 docs/api.md 保持一致，返回裸 JSON 对象） */
+    /* 首屏聚合接口（与 docs/api.md 保持一致，返回裸 JSON 对象；同步下发未读数消除首屏二次请求） */
     .get('/bootstrap', async (c) => {
       const user = c.get('user');
       const session = c.get('session');
       const clientIp = c.get('clientIp') || 'unknown';
-      const { initialized, config, updatedAt } = await getSiteConfigRow(db);
+      const { initialized, config, updatedAt } = await getCachedSiteConfigRow(db, kv);
 
-      const wallBlocked = Boolean(!user && initialized && config.loginWall !== 'none');
+      /* 被撤销 ENTER_SITE 的登录用户同样视为被墙拦截：不得从 /api/bootstrap 拉取可见板块与置顶帖 */
+      const lacksEnterSite = Boolean(user && !hasPerm(user.permissions, PERM.ENTER_SITE));
+      const wallBlocked = Boolean(
+        (!user && initialized && config.loginWall !== 'none') || lacksEnterSite
+      );
       const publicUser = user ? toPublicAuthUser(user) : null;
 
       let visibleBlocks: Array<{
@@ -276,9 +290,11 @@ export function createSystemRoutes(deps: AppDeps) {
         canPost: boolean;
       }> = [];
       let pinned: Awaited<ReturnType<typeof listActivePinned>> = [];
+      let unreadMessages = 0;
+      let unreadNotifications = 0;
 
       if (initialized && !wallBlocked) {
-        const canManageAll = Boolean(user && hasPerm(user.permissions, PERM.MANAGE_BLOCK));
+        const canManageAll = Boolean(user && canManageAllBlocks(user.permissions, user.role));
         const canGlobalPost = Boolean(user && hasPerm(user.permissions, PERM.CREATE_POST));
         const memberPerms = new Map<string, bigint>();
         const memberBlockIds = new Set<string>();
@@ -296,36 +312,26 @@ export function createSystemRoutes(deps: AppDeps) {
           }
         }
 
-        const [blockRows, activePinned] = await Promise.all([
-          db
-            .select({
-              id: blocks.id,
-              slug: blocks.slug,
-              name: blocks.name,
-              description: blocks.description,
-              isAnonymous: blocks.isAnonymous,
-              isPrivate: blocks.isPrivate,
-              sortOrder: blocks.sortOrder,
-              postCount: sql<number>`(
-                SELECT COUNT(*)::int FROM posts p
-                LEFT JOIN users u ON u.id = p.author_id
-                WHERE p.block_id = "blocks"."id"
-                  AND p.parent_id IS NULL
-                  AND p.is_deleted = FALSE
-                  AND p.is_archived = FALSE
-                  AND p.status = 'published'
-                  AND p.visibility = 'public'
-                  AND COALESCE(u.is_banned, FALSE) = FALSE
-              )`,
-            })
-            .from(blocks)
-            .orderBy(asc(blocks.sortOrder), asc(blocks.createdAt)),
+        const [blockRows, activePinned, dmUnreadRows, notifUnreadRows] = await Promise.all([
+          loadBlocksWithPostCounts(db, kv),
           listActivePinned(
             db,
             user ? { id: user.id, permissions: user.permissions, role: user.role } : null,
             user && !canManageAll ? memberBlockIds : null,
             { excerptLimit: 600 }
           ),
+          user
+            ? db
+                .select({ count: sql<number>`count(*)::int` })
+                .from(directMessages)
+                .where(and(eq(directMessages.recipientId, user.id), eq(directMessages.isRead, false)))
+            : Promise.resolve([]),
+          user
+            ? db
+                .select({ count: sql<number>`count(*)::int` })
+                .from(notifications)
+                .where(and(eq(notifications.userId, user.id), eq(notifications.isRead, false)))
+            : Promise.resolve([]),
         ]);
 
         visibleBlocks = blockRows
@@ -351,6 +357,8 @@ export function createSystemRoutes(deps: AppDeps) {
                 hasBlockPerm(memberPerms.get(b.id), BLOCK_PERM.POST)),
           }));
         pinned = activePinned;
+        unreadMessages = Number(dmUnreadRows[0]?.count ?? 0);
+        unreadNotifications = Number(notifUnreadRows[0]?.count ?? 0);
       }
 
       return c.json({
@@ -361,12 +369,12 @@ export function createSystemRoutes(deps: AppDeps) {
         inviteRequired: true,
         config: { ...config, updatedAt },
         user: publicUser,
-        session: session
-          ? { id: session.id, expiresAt: session.expiresAt, user: publicUser }
-          : null,
+        session: session ? { id: session.id, expiresAt: session.expiresAt } : null,
         permissions: user ? user.permissions : '0',
         blocks: visibleBlocks,
         pinned,
+        unreadMessages,
+        unreadNotifications,
         wallBlocked,
       });
     });

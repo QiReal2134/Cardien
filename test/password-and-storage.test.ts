@@ -12,10 +12,12 @@ import {
 } from '@server/services/password';
 import {
   MemoryStorageService,
+  createR2Storage,
   buildQuarantineKey,
   detectImageMagicBytes,
 } from '@server/services/storage-r2';
 import { MemoryKvStore } from '@server/services/cache-kv';
+import { createApp } from '@server/app';
 
 /** Build a v1.x-format hash exactly like the old Web Crypto implementation (src/shared/crypto.js). */
 function v1Pbkdf2Hash(password: string, iterations = 100_000): string {
@@ -23,6 +25,18 @@ function v1Pbkdf2Hash(password: string, iterations = 100_000): string {
   const bits = pbkdf2Sync(password, salt, iterations, 32, 'sha256');
   return `pbkdf2$${iterations}$${salt.toString('hex')}$${bits.toString('hex')}`;
 }
+
+describe('storage configuration', () => {
+  it('rejects incomplete R2 configuration instead of silently using memory', () => {
+    expect(() => createR2Storage({ endpoint: 'https://r2.example.test' })).toThrow('R2 配置不完整');
+  });
+
+  it('allows zero-config development while rejecting production without R2', () => {
+    const db = {} as never;
+    expect(() => createApp({ db, env: { NODE_ENV: 'development' } })).not.toThrow();
+    expect(() => createApp({ db, env: { NODE_ENV: 'production' } })).toThrow('生产环境必须配置完整的 R2');
+  });
+});
 
 describe('scrypt password hashing', () => {
   it('produces scrypt$16384$8$1$<salt32hex>$<hash64hex>', async () => {

@@ -78,7 +78,7 @@ export async function checkSlidingWindowLimit(
 
   const [curCount, prevRaw] = await Promise.all([
     kv.incrWithTtl(curKey, ttlSec, 1),
-    kv.get(prevKey),
+    prevWeight >= 0.01 ? kv.get(prevKey) : Promise.resolve(null),
   ]);
 
   const prevCount = parseKvCounter(prevRaw);
@@ -103,6 +103,10 @@ export async function checkRouteRateLimit(
   nowMs: number = Date.now()
 ): Promise<RateLimitResult> {
   const safeId = String(identity || 'unknown').trim().slice(0, 128) || 'unknown';
+  /* 身份无法解析（多为缺失可信 IP 头）时跳过，避免全站流量共享同一个 'unknown' 桶被整体限流 */
+  if (safeId === 'unknown') {
+    return { allowed: true, count: 0, limit, retryAfterSec: 0 };
+  }
   return checkSlidingWindowLimit(kv, `${scope}:${safeId}`, limit, windowMs, nowMs);
 }
 
@@ -162,29 +166,13 @@ export async function getAuthLockoutState(
     retryAfterSec: 0,
   };
   if (!account.trim()) return empty;
+  /* 无法解析真实来源 IP 时不参与账号锁定：避免把全站账号折叠到同一个 'unknown' 键造成跨 IP 互相锁号 */
+  if (!clientIp || clientIp === 'unknown') return empty;
 
   const lockKey = buildAuthLockKey(action, account, clientIp);
   const kvKey = `lockout:${lockKey}`;
 
-  const fromKv = parseLockoutKv(await kv.get(kvKey));
-  if (fromKv) {
-    if (fromKv.resetAtMs <= nowMs) {
-      await Promise.allSettled([
-        kv.delete(kvKey),
-        db.delete(authLockout).where(eq(authLockout.lockKey, lockKey)),
-      ]);
-      return empty;
-    }
-    const locked = fromKv.lockUntilMs > nowMs;
-    return {
-      locked,
-      failures: fromKv.failures,
-      lockUntilMs: fromKv.lockUntilMs,
-      resetAtMs: fromKv.resetAtMs,
-      retryAfterSec: locked ? Math.max(1, Math.ceil((fromKv.lockUntilMs - nowMs) / 1000)) : 0,
-    };
-  }
-
+  // PostgreSQL 是锁定状态的唯一事实源，避免并发请求用旧 KV 快照覆盖新锁定状态。
   try {
     const rows = await db
       .select({
@@ -205,20 +193,20 @@ export async function getAuthLockoutState(
         ? row.lockUntil.getTime()
         : Date.parse(String(row.lockUntil))
       : 0;
+    const safeResetAtMs = Number.isFinite(resetAtMs) ? resetAtMs : 0;
+    const safeLockUntilMs = Number.isFinite(lockUntilMs) ? lockUntilMs : 0;
 
-    if (!Number.isFinite(resetAtMs) || resetAtMs <= nowMs) {
+    /* 仅在统计窗口与锁定期均已过期时才清理记录，避免跨窗口边界提前解除仍在生效的锁定 */
+    if (safeResetAtMs <= nowMs && safeLockUntilMs <= nowMs) {
       await db.delete(authLockout).where(eq(authLockout.lockKey, lockKey));
       return empty;
     }
 
     const payload: StoredLockoutPayload = {
       failures: Math.min(MAX_LOCKOUT_FAILURES, Math.max(0, Number(row.failures || 0))),
-      lockUntilMs: Number.isFinite(lockUntilMs) ? lockUntilMs : 0,
-      resetAtMs,
+      lockUntilMs: safeLockUntilMs,
+      resetAtMs: safeResetAtMs,
     };
-    const remainingSec = Math.max(1, Math.ceil((resetAtMs - nowMs) / 1000));
-    await kv.put(kvKey, JSON.stringify(payload), { expirationTtl: remainingSec });
-
     const locked = payload.lockUntilMs > nowMs;
     return {
       locked,
@@ -228,7 +216,21 @@ export async function getAuthLockoutState(
       retryAfterSec: locked ? Math.max(1, Math.ceil((payload.lockUntilMs - nowMs) / 1000)) : 0,
     };
   } catch {
-    return empty;
+    /* DB 不可用时降级读取 KV 快照 */
+    const fromKv = parseLockoutKv(await kv.get(kvKey).catch(() => null));
+    if (!fromKv) return empty;
+    if (fromKv.resetAtMs <= nowMs && fromKv.lockUntilMs <= nowMs) {
+      await kv.delete(kvKey).catch(() => {});
+      return empty;
+    }
+    const locked = fromKv.lockUntilMs > nowMs;
+    return {
+      locked,
+      failures: Math.min(MAX_LOCKOUT_FAILURES, Math.max(0, fromKv.failures)),
+      lockUntilMs: fromKv.lockUntilMs,
+      resetAtMs: fromKv.resetAtMs,
+      retryAfterSec: locked ? Math.max(1, Math.ceil((fromKv.lockUntilMs - nowMs) / 1000)) : 0,
+    };
   }
 }
 
@@ -236,7 +238,7 @@ export async function getAuthLockoutState(
  * 记录一次认证失败：
  * - 固定 15 分钟统计窗口（resetAt 到达后硬重置，绝不因低频错误请求无限续期）；
  * - failures 封顶在 MAX_LOCKOUT_FAILURES (10)；
- * - 持久化至 KV 与 PostgreSQL `auth_lockout`。
+ * - 持久化至 PostgreSQL `auth_lockout`（DB 异常时降级写入 KV）。
  */
 export async function recordAuthFailure(
   db: DbClient,
@@ -251,9 +253,21 @@ export async function recordAuthFailure(
   const nowDate = new Date(nowMs);
   const freshResetDate = new Date(nowMs + LOCKOUT_WINDOW_MS);
 
+  /* 无法解析真实来源 IP 时不记录失败：避免全站账号共享同一个 'unknown' 锁定键互相锁号 */
+  if (!clientIp || clientIp === 'unknown') {
+    return {
+      locked: false,
+      failures: 0,
+      lockUntilMs: 0,
+      resetAtMs: 0,
+      retryAfterSec: 0,
+    };
+  }
+
   let nextFailures = 1;
   let nextResetAtMs = nowMs + LOCKOUT_WINDOW_MS;
   let nextLockUntilMs = 0;
+  let dbSucceeded = false;
 
   try {
     /* 原子自增：在 PostgreSQL 单语句内完成窗口判定与 failures + 1，消除并发读-改-写丢计数 */
@@ -271,12 +285,14 @@ export async function recordAuthFailure(
         set: {
           failures: sql`CASE WHEN ${authLockout.resetAt} > ${nowDate} THEN LEAST(${MAX_LOCKOUT_FAILURES}, ${authLockout.failures} + 1) ELSE 1 END`,
           resetAt: sql`CASE WHEN ${authLockout.resetAt} > ${nowDate} THEN ${authLockout.resetAt} ELSE ${freshResetDate} END`,
+          lockUntil: sql`CASE WHEN ${authLockout.resetAt} <= ${nowDate} AND COALESCE(${authLockout.lockUntil}, ${nowDate}) <= ${nowDate} THEN NULL ELSE ${authLockout.lockUntil} END`,
           updatedAt: nowDate,
         },
       })
       .returning({
         failures: authLockout.failures,
         resetAt: authLockout.resetAt,
+        lockUntil: authLockout.lockUntil,
       });
 
     const row = rows[0];
@@ -285,10 +301,17 @@ export async function recordAuthFailure(
       nextResetAtMs =
         row.resetAt instanceof Date ? row.resetAt.getTime() : Date.parse(String(row.resetAt));
       if (!Number.isFinite(nextResetAtMs)) nextResetAtMs = nowMs + LOCKOUT_WINDOW_MS;
+      const existingLockMs = row.lockUntil
+        ? row.lockUntil instanceof Date
+          ? row.lockUntil.getTime()
+          : Date.parse(String(row.lockUntil))
+        : 0;
+      const safeExistingLockMs = Number.isFinite(existingLockMs) && existingLockMs > nowMs ? existingLockMs : 0;
       const lockDurationMs = computeLockoutDurationMs(nextFailures);
-      nextLockUntilMs = lockDurationMs > 0 ? nowMs + lockDurationMs : 0;
-      if (nextLockUntilMs > 0) {
-        const lockUntilDate = new Date(nextLockUntilMs);
+      const computedLockUntilMs = lockDurationMs > 0 ? nowMs + lockDurationMs : 0;
+      nextLockUntilMs = Math.max(safeExistingLockMs, computedLockUntilMs);
+      if (computedLockUntilMs > 0) {
+        const lockUntilDate = new Date(computedLockUntilMs);
         await db
           .update(authLockout)
           .set({
@@ -298,23 +321,29 @@ export async function recordAuthFailure(
           .where(eq(authLockout.lockKey, lockKey));
       }
     }
+    dbSucceeded = true;
   } catch {
-    /* 测试桩降级：DB 不可用时回退 KV 路径 */
-    const current = await getAuthLockoutState(db, kv, action, account, clientIp, nowMs);
-    const windowActive = current.resetAtMs > nowMs;
-    nextFailures = windowActive ? Math.min(MAX_LOCKOUT_FAILURES, current.failures + 1) : 1;
-    nextResetAtMs = windowActive ? current.resetAtMs : nowMs + LOCKOUT_WINDOW_MS;
+    /* 降级：DB 不可用时回退 KV 路径并持久化锁定状态 */
+    const fromKv = parseLockoutKv(await kv.get(kvKey).catch(() => null));
+    const windowActive = Boolean(fromKv && fromKv.resetAtMs > nowMs);
+    nextFailures = windowActive ? Math.min(MAX_LOCKOUT_FAILURES, fromKv!.failures + 1) : 1;
+    nextResetAtMs = windowActive ? fromKv!.resetAtMs : nowMs + LOCKOUT_WINDOW_MS;
+    const existingLockMs = fromKv && fromKv.lockUntilMs > nowMs ? fromKv.lockUntilMs : 0;
     const lockDurationMs = computeLockoutDurationMs(nextFailures);
-    nextLockUntilMs = lockDurationMs > 0 ? nowMs + lockDurationMs : 0;
+    nextLockUntilMs = Math.max(existingLockMs, lockDurationMs > 0 ? nowMs + lockDurationMs : 0);
   }
 
-  const payload: StoredLockoutPayload = {
-    failures: nextFailures,
-    lockUntilMs: nextLockUntilMs,
-    resetAtMs: nextResetAtMs,
-  };
-  const ttlSec = Math.max(1, Math.ceil((Math.max(nextResetAtMs, nextLockUntilMs) - nowMs) / 1000));
-  await kv.put(kvKey, JSON.stringify(payload), { expirationTtl: ttlSec });
+  if (dbSucceeded) {
+    await kv.delete(kvKey).catch(() => {});
+  } else {
+    const payload: StoredLockoutPayload = {
+      failures: nextFailures,
+      lockUntilMs: nextLockUntilMs,
+      resetAtMs: nextResetAtMs,
+    };
+    const ttlSec = Math.max(60, Math.ceil((Math.max(nextResetAtMs, nextLockUntilMs) - nowMs) / 1000));
+    await kv.put(kvKey, JSON.stringify(payload), { expirationTtl: ttlSec }).catch(() => {});
+  }
 
   const locked = nextLockUntilMs > nowMs;
   return {
@@ -345,11 +374,119 @@ export async function clearAuthLockout(
   ]);
 }
 
-let ipLogPruneCounter = 0;
+interface BufferedIpEntry {
+  ip: string;
+  hitDelta: number;
+  blockedDelta: number;
+  lastMethod: string;
+  lastPath: string;
+  lastUserAgent: string;
+  firstSeenMs: number;
+  lastSeenMs: number;
+}
+
+interface IpBatchBuffer {
+  entries: Map<string, BufferedIpEntry>;
+  totalHits: number;
+  lastFlushMs: number;
+  flushing: Promise<void> | null;
+}
+
+const IP_BATCH_MAX_ENTRIES = 2_000;
+const IP_BATCH_FLUSH_HITS = 50;
+const IP_BATCH_FLUSH_KEYS = 100;
+const IP_BATCH_FLUSH_INTERVAL_MS = 15_000;
+const IP_LOG_PRUNE_PROBABILITY = 0.01;
+const ipBuffers = new WeakMap<object, IpBatchBuffer>();
+
+function getIpBuffer(db: DbClient, nowMs: number): IpBatchBuffer {
+  let buf = ipBuffers.get(db as object);
+  if (!buf) {
+    buf = {
+      entries: new Map(),
+      totalHits: 0,
+      lastFlushMs: nowMs,
+      flushing: null,
+    };
+    ipBuffers.set(db as object, buf);
+  }
+  return buf;
+}
+
+/**
+ * 将内存聚合的 IP 访问记录一次性批量写入 PostgreSQL，显著降低高并发下的 DB 写入与行锁争用。
+ */
+export async function flushIpAccessLogs(
+  db: DbClient,
+  nowMs: number = Date.now()
+): Promise<void> {
+  const buf = ipBuffers.get(db as object);
+  if (!buf) return;
+  if (buf.flushing) {
+    await buf.flushing;
+  }
+  if (buf.entries.size === 0) return;
+
+  const batch = Array.from(buf.entries.values());
+  buf.entries.clear();
+  buf.totalHits = 0;
+  buf.lastFlushMs = nowMs;
+
+  const task = (async () => {
+    try {
+      const rows = batch.map((e) => ({
+        ip: e.ip,
+        hitCount: e.hitDelta,
+        blockedCount: e.blockedDelta,
+        lastMethod: e.lastMethod,
+        lastPath: e.lastPath,
+        lastUserAgent: e.lastUserAgent,
+        firstSeenAt: new Date(e.firstSeenMs),
+        lastSeenAt: new Date(e.lastSeenMs),
+      }));
+
+      // 分块批量 upsert，避免单条 SQL 参数超限
+      for (let i = 0; i < rows.length; i += 100) {
+        const chunk = rows.slice(i, i + 100);
+        await db
+          .insert(ipAccessLogs)
+          .values(chunk)
+          .onConflictDoUpdate({
+            target: ipAccessLogs.ip,
+            set: {
+              hitCount: sql`${ipAccessLogs.hitCount} + EXCLUDED.hit_count`,
+              blockedCount: sql`${ipAccessLogs.blockedCount} + EXCLUDED.blocked_count`,
+              lastMethod: sql`EXCLUDED.last_method`,
+              lastPath: sql`EXCLUDED.last_path`,
+              lastUserAgent: sql`EXCLUDED.last_user_agent`,
+              lastSeenAt: sql`GREATEST(${ipAccessLogs.lastSeenAt}, EXCLUDED.last_seen_at)`,
+            },
+          });
+      }
+
+      /* 概率抽样清理（1%），即使在无状态冷启动 Serverless 环境下也能持续回收 90 天前的旧记录 */
+      if (Math.random() < IP_LOG_PRUNE_PROBABILITY) {
+        const cutoff = new Date(nowMs - 90 * 86400_000);
+        await db.delete(ipAccessLogs).where(lt(ipAccessLogs.lastSeenAt, cutoff));
+      }
+    } catch {
+      /* 访问日志异常绝不阻断业务请求 */
+    }
+  })();
+
+  buf.flushing = task;
+  try {
+    await task;
+  } finally {
+    if (buf.flushing === task) {
+      buf.flushing = null;
+    }
+  }
+}
 
 export async function recordIpAccess(
   db: DbClient,
-  kv: KvStore,
+  _kv: KvStore,
   params: {
     ip: string;
     path: string;
@@ -357,75 +494,54 @@ export async function recordIpAccess(
     userAgent?: string;
     isBlocked: boolean;
     nowMs?: number;
+    waitUntil?: (promise: Promise<unknown>) => void;
   }
 ): Promise<void> {
   const ip = (params.ip || 'unknown').slice(0, 64);
   const nowMs = params.nowMs ?? Date.now();
+  const safeMethod = sanitizeTextInput(params.method || 'GET', { singleLine: true }).slice(0, 16) || 'GET';
+  const safePath = sanitizeTextInput(params.path || '/', { singleLine: true }).slice(0, 255) || '/';
+  const safeUa = sanitizeTextInput(params.userAgent || '', { singleLine: true }).slice(0, 255);
 
-  try {
-    /* 429 洪泛保护：单秒内同一 IP 超过 5 次拦截时先在 KV 聚合，防止击穿 PG 写入 */
-    const floodKey = `ipflood:${ip}:${Math.floor(nowMs / 1000)}`;
-    if (params.isBlocked) {
-      const blockedInSec = await kv.incrWithTtl(floodKey, 2, 1);
-      if (blockedInSec > 5) {
-        await kv.incrWithTtl(`ippending:hits:${ip}`, 60, 1);
-        await kv.incrWithTtl(`ippending:blocked:${ip}`, 60, 1);
-        return;
-      }
+  const buf = getIpBuffer(db, nowMs);
+  const existing = buf.entries.get(ip);
+  if (existing) {
+    existing.hitDelta += 1;
+    if (params.isBlocked) existing.blockedDelta += 1;
+    existing.lastMethod = safeMethod;
+    existing.lastPath = safePath;
+    existing.lastUserAgent = safeUa;
+    existing.lastSeenMs = nowMs;
+  } else {
+    if (buf.entries.size >= IP_BATCH_MAX_ENTRIES) {
+      const oldestKey = buf.entries.keys().next().value;
+      if (oldestKey !== undefined) buf.entries.delete(oldestKey);
     }
+    buf.entries.set(ip, {
+      ip,
+      hitDelta: 1,
+      blockedDelta: params.isBlocked ? 1 : 0,
+      lastMethod: safeMethod,
+      lastPath: safePath,
+      lastUserAgent: safeUa,
+      firstSeenMs: nowMs,
+      lastSeenMs: nowMs,
+    });
+  }
+  buf.totalHits += 1;
 
-    const [pendingHitsRaw, pendingBlockedRaw] = await Promise.all([
-      kv.get(`ippending:hits:${ip}`),
-      kv.get(`ippending:blocked:${ip}`),
-    ]);
-    const pendingHits = parseKvCounter(pendingHitsRaw);
-    const pendingBlocked = parseKvCounter(pendingBlockedRaw);
-    if (pendingHits > 0 || pendingBlocked > 0) {
-      await Promise.allSettled([
-        kv.delete(`ippending:hits:${ip}`),
-        kv.delete(`ippending:blocked:${ip}`),
-      ]);
+  const shouldFlush =
+    buf.totalHits >= IP_BATCH_FLUSH_HITS ||
+    buf.entries.size >= IP_BATCH_FLUSH_KEYS ||
+    nowMs - buf.lastFlushMs >= IP_BATCH_FLUSH_INTERVAL_MS;
+
+  if (shouldFlush && !buf.flushing) {
+    const flushPromise = flushIpAccessLogs(db, nowMs);
+    if (params.waitUntil) {
+      params.waitUntil(flushPromise);
+    } else {
+      await flushPromise;
     }
-
-    const hitDelta = 1 + pendingHits;
-    const blockedDelta = (params.isBlocked ? 1 : 0) + pendingBlocked;
-    const nowDate = new Date(nowMs);
-    const safeMethod = sanitizeTextInput(params.method || 'GET', { singleLine: true }).slice(0, 16) || 'GET';
-    const safePath = sanitizeTextInput(params.path || '/', { singleLine: true }).slice(0, 255) || '/';
-    const safeUa = sanitizeTextInput(params.userAgent || '', { singleLine: true }).slice(0, 255);
-
-    await db
-      .insert(ipAccessLogs)
-      .values({
-        ip,
-        hitCount: hitDelta,
-        blockedCount: blockedDelta,
-        lastMethod: safeMethod,
-        lastPath: safePath,
-        lastUserAgent: safeUa,
-        firstSeenAt: nowDate,
-        lastSeenAt: nowDate,
-      })
-      .onConflictDoUpdate({
-        target: ipAccessLogs.ip,
-        set: {
-          hitCount: sql`${ipAccessLogs.hitCount} + ${hitDelta}`,
-          blockedCount: sql`${ipAccessLogs.blockedCount} + ${blockedDelta}`,
-          lastMethod: safeMethod,
-          lastPath: safePath,
-          lastUserAgent: safeUa,
-          lastSeenAt: nowDate,
-        },
-      });
-
-    ipLogPruneCounter += 1;
-    if (ipLogPruneCounter >= 500) {
-      ipLogPruneCounter = 0;
-      const cutoff = new Date(nowMs - 90 * 86400_000);
-      await db.delete(ipAccessLogs).where(lt(ipAccessLogs.lastSeenAt, cutoff));
-    }
-  } catch {
-    /* 访问日志异常绝不阻断业务请求 */
   }
 }
 
@@ -434,6 +550,7 @@ export interface IpRateLimitMiddlewareDeps {
   kv: KvStore;
   env: AppEnv;
   now?: () => number;
+  waitUntil?: (promise: Promise<unknown>) => void;
 }
 
 export function createIpRateLimitMiddleware(deps: IpRateLimitMiddlewareDeps): MiddlewareHandler {
@@ -448,13 +565,23 @@ export function createIpRateLimitMiddleware(deps: IpRateLimitMiddlewareDeps): Mi
     const limit = deps.env.IP_RATE_LIMIT;
     const windowMs = deps.env.IP_RATE_WINDOW_MS;
 
-    const result = await checkSlidingWindowLimit(
-      deps.kv,
-      `ip:${clientIp}`,
-      limit,
-      windowMs,
-      nowMs
-    );
+    /* 无法解析真实来源 IP 时跳过共享桶限流：把所有流量折叠进同一个 'unknown' 桶会直接造成全站 429 */
+    const result =
+      clientIp === 'unknown'
+        ? { allowed: true, count: 0, limit, retryAfterSec: 0 }
+        : await checkSlidingWindowLimit(deps.kv, `ip:${clientIp}`, limit, windowMs, nowMs);
+
+    let requestWaitUntil: ((promise: Promise<unknown>) => void) | undefined = deps.waitUntil;
+    if (!requestWaitUntil) {
+      try {
+        const execCtx = c.executionCtx;
+        if (execCtx && typeof execCtx.waitUntil === 'function') {
+          requestWaitUntil = (p) => execCtx.waitUntil(p);
+        }
+      } catch {
+        /* 非 Workers/EdgeOne 运行时访问 executionCtx 会抛出异常，安全忽略 */
+      }
+    }
 
     await recordIpAccess(deps.db, deps.kv, {
       ip: clientIp,
@@ -463,6 +590,7 @@ export function createIpRateLimitMiddleware(deps: IpRateLimitMiddlewareDeps): Mi
       userAgent: c.req.header('user-agent') || '',
       isBlocked: !result.allowed,
       nowMs,
+      waitUntil: requestWaitUntil,
     });
 
     if (!result.allowed) {

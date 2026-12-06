@@ -62,6 +62,7 @@ export interface ResolvedSessionResult {
   token: string | null;
   user: AuthUser | null;
   session: AuthSession | null;
+  clearCookie?: boolean;
 }
 
 export function hashSessionToken(token: string): string {
@@ -261,10 +262,19 @@ export function toPublicAuthUser(user: AuthUser): Omit<AuthUser, 'permissionsBig
   return rest;
 }
 
+const CHECKIN_DETAIL_PATHS: ReadonlySet<string> = new Set([
+  '/api/bootstrap',
+  '/api/auth/get-session',
+  '/api/auth/me',
+  '/api/checkin/status',
+  '/api/checkin',
+]);
+
 export async function resolveSession(
   db: DbClient,
   request: Request,
-  nowFn?: () => number
+  nowFn?: () => number,
+  options: { includeCheckinDetails?: boolean } = {}
 ): Promise<ResolvedSessionResult> {
   const rawCookie = request.headers.get('cookie') || '';
   if (!rawCookie || rawCookie.length > 8192) {
@@ -313,12 +323,16 @@ export async function resolveSession(
     .limit(1);
 
   const row = rows[0];
-  if (!row || row.isBanned) {
+  if (!row) {
     return { session: null, user: null, token: null };
+  }
+  if (row.isBanned) {
+    return { session: null, user: null, token: null, clearCookie: true };
   }
 
   let latestCheckin: LatestCheckinRow | null = null;
-  if (row.lastCheckinDate) {
+  const includeCheckinDetails = options.includeCheckinDetails ?? true;
+  if (includeCheckinDetails && row.lastCheckinDate) {
     const chkRows = await db
       .select({
         checkinDate: userCheckins.checkinDate,
@@ -350,10 +364,35 @@ export async function resolveSession(
 
 export function createAuthMiddleware(db: DbClient, nowFn?: () => number): MiddlewareHandler {
   return async (c, next) => {
-    const resolved = await resolveSession(db, c.req.raw, nowFn);
+    const path = c.req.path;
+    const includeCheckinDetails = CHECKIN_DETAIL_PATHS.has(path);
+    const resolved = await resolveSession(db, c.req.raw, nowFn, { includeCheckinDetails });
     c.set('user' as never, resolved.user as never);
     c.set('session' as never, resolved.session as never);
     c.set('sessionToken' as never, resolved.token as never);
+
+    if (resolved.clearCookie) {
+      const isSecure = Boolean(c.get('isSecure' as never));
+      const cleared = clearSessionCookie(isSecure);
+      c.header('Set-Cookie', cleared, { append: true });
+      await next();
+      const existingSetCookie = c.res.headers.get('set-cookie') || '';
+      if (!existingSetCookie.includes(`${SESSION_COOKIE}=;`)) {
+        try {
+          c.res.headers.append('Set-Cookie', cleared);
+        } catch {
+          const cloned = new Headers(c.res.headers);
+          cloned.append('Set-Cookie', cleared);
+          c.res = new Response(c.res.body, {
+            status: c.res.status,
+            statusText: c.res.statusText,
+            headers: cloned,
+          });
+        }
+      }
+      return;
+    }
+
     await next();
   };
 }

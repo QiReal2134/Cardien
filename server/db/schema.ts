@@ -1,6 +1,6 @@
 /* ==========================================================================
    Rippling v2.0 · PostgreSQL Schema (Drizzle ORM)
-   All 22 tables: 19 core domain tables + 3 media & content governance tables.
+   All 26 tables: campus domain, media governance, and authentication helpers.
    Native PostgreSQL types: BIGINT (38-bit permissions), TIMESTAMPTZ, BOOLEAN, JSONB.
    ========================================================================== */
 
@@ -30,7 +30,7 @@ import {
 export type UserRole = 'user' | 'admin' | 'super_admin';
 export type PostVisibility = 'public' | 'private' | 'selected';
 export type PostStatus = 'published' | 'pending' | 'rejected' | 'folded';
-export type ChatModerationStatus = 'approved' | 'pending' | 'recalled';
+export type ChatModerationStatus = 'approved' | 'pending' | 'recalled' | 'blocked';
 export type ForbiddenWordAction = 'block' | 'review' | 'replace';
 export type MediaVisibility = 'public' | 'private';
 export type MediaAssetStatus = 'quarantine' | 'approved' | 'review' | 'blocked';
@@ -71,6 +71,7 @@ export const users = pgTable(
     id: varchar('id', { length: 64 }).primaryKey(),
     studentId: varchar('student_id', { length: 64 }).notNull().unique(),
     email: varchar('email', { length: 191 }).notNull().unique(),
+    phone: varchar('phone', { length: 20 }).unique(),
     name: varchar('name', { length: 128 }).notNull(),
     passwordHash: text('password_hash').notNull(),
     role: varchar('role', { length: 32 }).$type<UserRole>().notNull().default('user'),
@@ -91,6 +92,7 @@ export const users = pgTable(
   },
   (t) => [
     index('idx_users_created_at').on(t.createdAt),
+    check('chk_users_role_valid', sql`${t.role} IN ('user', 'admin', 'super_admin')`),
     check('chk_users_level_range', sql`${t.level} >= 1 AND ${t.level} <= 6`),
     check('chk_users_exp_nonneg', sql`${t.exp} >= 0`),
     check('chk_users_permissions_nonneg', sql`${t.permissions} >= 0`),
@@ -134,6 +136,27 @@ export const authLockout = pgTable(
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index('idx_auth_lockout_reset_at').on(t.resetAt)],
+);
+
+/* --------------------------------------------------------------------------
+   4.1 phone_verification_codes — Registration SMS Codes (hashed, one-time use)
+   -------------------------------------------------------------------------- */
+
+export const phoneVerificationCodes = pgTable(
+  'phone_verification_codes',
+  {
+    phone: varchar('phone', { length: 20 }).primaryKey(),
+    codeHash: char('code_hash', { length: 64 }).notNull(),
+    attempts: integer('attempts').notNull().default(0),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    consumedAt: timestamp('consumed_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_phone_verification_expires_at').on(t.expiresAt),
+    check('chk_phone_verification_attempts_nonneg', sql`${t.attempts} >= 0`),
+  ],
 );
 
 /* --------------------------------------------------------------------------
@@ -221,9 +244,11 @@ export const posts = pgTable(
     index('idx_posts_parent_live').on(t.parentId, t.isDeleted, t.createdAt),
     index('idx_posts_author').on(t.authorId, t.createdAt),
     index('idx_posts_status_created').on(t.status, t.parentId, t.isDeleted, t.createdAt),
+    index('idx_posts_media_ids_gin').using('gin', t.mediaIds),
     check('chk_posts_visibility', sql`${t.visibility} IN ('public', 'private', 'selected')`),
     check('chk_posts_status', sql`${t.status} IN ('published', 'pending', 'rejected', 'folded')`),
     check('chk_posts_counts_nonneg', sql`${t.likeCount} >= 0 AND ${t.commentCount} >= 0 AND ${t.reportCount} >= 0`),
+    check('chk_posts_view_count_nonneg', sql`${t.viewCount} >= 0`),
   ],
 );
 
@@ -259,11 +284,14 @@ export const postLikes = pgTable(
       .references(() => users.id, { onDelete: 'cascade' }),
     targetType: varchar('target_type', { length: 32 }).notNull().default('post'),
     targetId: varchar('target_id', { length: 64 }).notNull(),
+    /* 仅 target_type='poll' 时有值：用户投中的选项下标，用于刷新后还原投票态 */
+    optionIndex: integer('option_index'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
     primaryKey({ columns: [t.userId, t.targetType, t.targetId] }),
     index('idx_post_likes_target').on(t.targetType, t.targetId),
+    check('chk_post_likes_poll_option_nonneg', sql`${t.optionIndex} IS NULL OR ${t.optionIndex} >= 0`),
   ],
 );
 
@@ -307,6 +335,7 @@ export const follows = pgTable(
   (t) => [
     primaryKey({ columns: [t.followerId, t.followingId] }),
     index('idx_follows_following_id').on(t.followingId),
+    check('chk_follows_not_self', sql`${t.followerId} <> ${t.followingId}`),
   ],
 );
 
@@ -426,7 +455,6 @@ export const userCheckins = pgTable(
   },
   (t) => [
     uniqueIndex('uq_user_checkins_user_date').on(t.userId, t.checkinDate),
-    index('idx_user_checkins_user_date').on(t.userId, t.checkinDate),
   ],
 );
 
@@ -657,6 +685,7 @@ export const inviteCodes = pgTable(
     index('idx_invite_codes_creator_created').on(t.creatorId, t.createdAt),
     check('chk_invite_codes_max_uses_pos', sql`${t.maxUses} >= 1`),
     check('chk_invite_codes_used_nonneg', sql`${t.usedCount} >= 0`),
+    check('chk_invite_codes_used_lte_max', sql`${t.usedCount} <= ${t.maxUses}`),
   ],
 );
 
@@ -669,6 +698,7 @@ export const schema = {
   users,
   sessions,
   authLockout,
+  phoneVerificationCodes,
   blocks,
   blockMembers,
   posts,
@@ -700,6 +730,8 @@ export type NewUserRow = InferInsertModel<typeof users>;
 export type SessionRow = InferSelectModel<typeof sessions>;
 export type NewSessionRow = InferInsertModel<typeof sessions>;
 export type AuthLockoutRow = InferSelectModel<typeof authLockout>;
+export type PhoneVerificationCodeRow = InferSelectModel<typeof phoneVerificationCodes>;
+export type NewPhoneVerificationCodeRow = InferInsertModel<typeof phoneVerificationCodes>;
 export type BlockRow = InferSelectModel<typeof blocks>;
 export type NewBlockRow = InferInsertModel<typeof blocks>;
 export type BlockMemberRow = InferSelectModel<typeof blockMembers>;

@@ -120,16 +120,17 @@ export function getClientIp(
   env: AppEnv,
   socketIp?: string
 ): string {
+  /* 非生产环境下优先使用底层 TCP socket IP，防止本地联调时被请求头 EO-Connecting-IP 伪造 */
+  if (env.NODE_ENV !== 'production' && socketIp) {
+    const validSocket = normalizeValidIp(socketIp);
+    if (validSocket) return validSocket;
+  }
+
   const eoRaw = request.headers.get('eo-connecting-ip');
   if (eoRaw) {
     const first = eoRaw.split(',')[0]?.trim() ?? '';
     const validEo = normalizeValidIp(first);
     if (validEo) return validEo;
-  }
-
-  if (env.NODE_ENV !== 'production' && socketIp) {
-    const validSocket = normalizeValidIp(socketIp);
-    if (validSocket) return validSocket;
   }
 
   return 'unknown';
@@ -169,7 +170,7 @@ export function sanitizeNickname(raw: unknown): string {
     .trim();
 }
 
-function applySecurityHeaders(c: Context, _isSecure: boolean): void {
+function applySecurityHeaders(c: Context, isSecure: boolean): void {
   const setHeader = (name: string, value: string, preserveExisting = false) => {
     if (preserveExisting && c.res.headers.has(name)) return;
     try {
@@ -187,7 +188,9 @@ function applySecurityHeaders(c: Context, _isSecure: boolean): void {
     }
   };
 
-  setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains', true);
+  if (isSecure) {
+    setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains', true);
+  }
   setHeader('X-Content-Type-Options', 'nosniff');
   setHeader('X-Frame-Options', 'DENY');
   setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -197,11 +200,12 @@ function applySecurityHeaders(c: Context, _isSecure: boolean): void {
 }
 
 type ReadBodyResult =
-  | { exceeded: true }
-  | { exceeded: false; bytes: Uint8Array | null };
+  | { exceeded: true; readError: false }
+  | { exceeded: false; readError: true; bytes: Uint8Array }
+  | { exceeded: false; readError: false; bytes: Uint8Array | null };
 
 async function readBodyWithLimit(request: Request, maxBytes: number): Promise<ReadBodyResult> {
-  if (!request.body) return { exceeded: false, bytes: null };
+  if (!request.body) return { exceeded: false, readError: false, bytes: null };
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -214,20 +218,20 @@ async function readBodyWithLimit(request: Request, maxBytes: number): Promise<Re
       total += chunk.byteLength;
       if (total > maxBytes) {
         void reader.cancel().catch(() => {});
-        return { exceeded: true };
+        return { exceeded: true, readError: false };
       }
       chunks.push(chunk);
     }
   } catch {
     void reader.cancel().catch(() => {});
-    return { exceeded: false, bytes: new Uint8Array(0) };
+    return { exceeded: false, readError: true, bytes: new Uint8Array(0) };
   }
 
   if (chunks.length === 0) {
-    return { exceeded: false, bytes: new Uint8Array(0) };
+    return { exceeded: false, readError: false, bytes: new Uint8Array(0) };
   }
   if (chunks.length === 1) {
-    return { exceeded: false, bytes: chunks[0]! };
+    return { exceeded: false, readError: false, bytes: chunks[0]! };
   }
   const merged = new Uint8Array(total);
   let offset = 0;
@@ -235,7 +239,7 @@ async function readBodyWithLimit(request: Request, maxBytes: number): Promise<Re
     merged.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return { exceeded: false, bytes: merged };
+  return { exceeded: false, readError: false, bytes: merged };
 }
 
 export interface SecurityMiddlewareOptions {
@@ -307,14 +311,32 @@ export function createSecurityMiddleware(
           applySecurityHeaders(c, isSecure);
           return c.res;
         }
+        if (readResult.readError) {
+          const resp = c.json(
+            {
+              success: false,
+              error: {
+                code: ERROR_CODES.INVALID_INPUT,
+                message: '请求体读取失败',
+              },
+            },
+            400
+          );
+          c.res = resp;
+          applySecurityHeaders(c, isSecure);
+          return c.res;
+        }
         if (readResult.bytes !== null) {
+          const replayHeaders = new Headers(c.req.raw.headers);
+          replayHeaders.delete('transfer-encoding');
+          replayHeaders.set('content-length', String(readResult.bytes.byteLength));
           const bodyCopy =
             readResult.bytes.byteLength > 0
               ? new Uint8Array(readResult.bytes).buffer
               : undefined;
           const replayed = new Request(c.req.raw.url, {
             method: c.req.raw.method,
-            headers: new Headers(c.req.raw.headers),
+            headers: replayHeaders,
             body: bodyCopy,
           });
           (c.req as unknown as { raw: Request }).raw = replayed;

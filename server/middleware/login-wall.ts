@@ -9,7 +9,7 @@ import type { MiddlewareHandler } from 'hono';
 import { ERROR_CODES, type LoginWallMode } from '../../shared/constants';
 import { PERM, hasPerm } from '../../shared/permissions';
 import type { DbClient } from '../db/client';
-import { getSiteConfigRow } from '../db/queries/config';
+import { getCachedSiteConfigRow } from '../db/queries/config';
 import type { KvStore } from '../services/cache-kv';
 import type { AuthUser } from './auth';
 
@@ -30,7 +30,7 @@ export const ALWAYS_ALLOW_EXACT: ReadonlySet<string> = new Set([
  */
 export const SOFT_WALL_PARAM_WHITELIST: Readonly<Record<string, ReadonlySet<string>>> = {
   '/api/post': new Set(['id']),
-  '/api/post/comments': new Set(['postId', 'id', 'limit', 'offset']),
+  '/api/post/comments': new Set(['postId', 'id', 'limit']),
   '/api/user/profile': new Set(['id', 'userId']),
   '/api/block': new Set(['id', 'slug']),
   '/api/chat/rooms': new Set<string>([]),
@@ -72,7 +72,7 @@ export async function getEffectiveLoginWall(
     }
   }
 
-  const { initialized, config } = await getSiteConfigRow(db);
+  const { initialized, config } = await getCachedSiteConfigRow(db, kv);
   const entry: EffectiveLoginWall = {
     initialized,
     mode: initialized ? config.loginWall : 'none',

@@ -3,7 +3,7 @@
    + Injectable PGlite for Hermetic Unit & Integration Tests
    ========================================================================== */
 
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sql, type ExtractTablesWithRelations } from 'drizzle-orm';
@@ -35,12 +35,14 @@ export interface PgliteDbHandle {
 export type DbHandle = PgDbHandle | PgliteDbHandle;
 
 export interface CreatePgDbOptions {
-  /** Max pooled connections; keep low for serverless/EdgeOne Node Functions (default: 5). */
+  /** Max pooled connections; tune for Supabase Transaction Pooler / EdgeOne Node Functions (default: 10). */
   max?: number;
   /** Idle timeout in seconds (default: 20). */
   idleTimeoutSec?: number;
   /** Connect timeout in seconds (default: 10). */
   connectTimeoutSec?: number;
+  /** Maximum lifetime of a pooled connection in seconds (default: 1800). */
+  maxLifetimeSec?: number;
   /**
    * Supabase Transaction Pooler (PgBouncer port 6543) requires `prepare: false`.
    * Defaults to `false` for safety.
@@ -59,27 +61,58 @@ export interface CreatePgliteDbOptions {
   applySchema?: boolean;
 }
 
-const currentDir = dirname(fileURLToPath(import.meta.url));
-export const INITIAL_MIGRATION_PATH = resolve(currentDir, '../../drizzle/0001_initial_pg.sql');
-
 let cachedInitialSql: string | null = null;
+let cachedAllMigrationSql: string | null = null;
+
+function getDrizzleMigrationsDir(): string {
+  const currentDir = dirname(fileURLToPath(import.meta.url));
+  return resolve(currentDir, '../../drizzle');
+}
 
 export async function readInitialMigrationSql(): Promise<string> {
   if (cachedInitialSql === null) {
-    cachedInitialSql = await readFile(INITIAL_MIGRATION_PATH, 'utf8');
+    cachedInitialSql = await readFile(
+      resolve(getDrizzleMigrationsDir(), '0001_initial_pg.sql'),
+      'utf8',
+    );
   }
   return cachedInitialSql;
 }
 
-function shouldAutoEnableSsl(databaseUrl: string): boolean {
+export async function readAllMigrationSql(): Promise<string> {
+  if (cachedAllMigrationSql === null) {
+    const dir = getDrizzleMigrationsDir();
+    const entries = await readdir(dir);
+    const sqlFiles = entries.filter((name) => name.endsWith('.sql')).sort();
+    const chunks = await Promise.all(
+      sqlFiles.map((file) => readFile(resolve(dir, file), 'utf8')),
+    );
+    cachedAllMigrationSql = chunks.join('\n');
+  }
+  return cachedAllMigrationSql;
+}
+
+function resolveSslOption(
+  databaseUrl: string,
+): PostgresOptions<Record<string, never>>['ssl'] | undefined {
   try {
     const parsed = new URL(databaseUrl);
-    if (parsed.searchParams.get('sslmode') === 'disable') return false;
+    const sslmode = parsed.searchParams.get('sslmode')?.trim().toLowerCase();
+    if (sslmode === 'disable') return false;
+    if (sslmode === 'verify-full' || sslmode === 'verify-ca') {
+      return { rejectUnauthorized: true };
+    }
+    if (sslmode === 'require' || sslmode === 'prefer' || sslmode === 'allow') {
+      return 'require';
+    }
     const host = parsed.hostname.toLowerCase();
-    if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return false;
-    return host.endsWith('.supabase.co') || host.endsWith('.supabase.com') || parsed.searchParams.has('sslmode');
+    if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return undefined;
+    if (host.endsWith('.supabase.co') || host.endsWith('.supabase.com')) {
+      return 'require';
+    }
+    return undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
@@ -93,13 +126,14 @@ export function createPgDb(databaseUrl: string, options: CreatePgDbOptions = {})
     throw new Error('DATABASE_URL is required to create a PostgreSQL client');
   }
 
-  const ssl = options.ssl !== undefined ? options.ssl : shouldAutoEnableSsl(url) ? 'require' : undefined;
+  const ssl = options.ssl !== undefined ? options.ssl : resolveSslOption(url);
 
   const client = postgres(url, {
     prepare: options.prepare ?? false,
-    max: options.max ?? 5,
+    max: options.max ?? 10,
     idle_timeout: options.idleTimeoutSec ?? 20,
     connect_timeout: options.connectTimeoutSec ?? 10,
+    max_lifetime: options.maxLifetimeSec ?? 1800,
     ...(ssl !== undefined ? { ssl } : {}),
   });
 
@@ -116,19 +150,23 @@ export function createPgDb(databaseUrl: string, options: CreatePgDbOptions = {})
 }
 
 /**
- * Applies the initial idempotent PostgreSQL DDL migration (`0001_initial_pg.sql`)
- * atomically inside a transaction on a PGlite instance.
+ * Applies all idempotent PostgreSQL DDL migrations atomically inside a transaction on a PGlite instance.
  */
 export async function applyInitialSchemaToPglite(pglite: PGlite): Promise<void> {
-  const ddl = await readInitialMigrationSql();
-  await pglite.exec(`BEGIN;\n${ddl}\nCOMMIT;`);
+  const ddl = await readAllMigrationSql();
+  try {
+    await pglite.exec(`BEGIN;\n${ddl}\nCOMMIT;`);
+  } catch (err) {
+    await pglite.exec('ROLLBACK;').catch(() => {});
+    throw err;
+  }
 }
 
 /**
  * Applies the initial idempotent PostgreSQL DDL migration on a postgres.js client.
  */
 export async function applyInitialSchemaToPg(client: PostgresSql): Promise<void> {
-  const ddl = await readInitialMigrationSql();
+  const ddl = await readAllMigrationSql();
   await client.begin(async (tx) => {
     await tx.unsafe(ddl);
   });

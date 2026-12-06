@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
-import { useRouter } from 'vue-router';
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { RouterLink, useRouter } from 'vue-router';
 import {
   MAX_IMAGES_PER_POST,
   MAX_POLL_OPTIONS,
@@ -56,9 +56,11 @@ const draftSavedAt = ref<number | null>(null);
 const submitting = ref(false);
 const submitError = ref('');
 const careNotice = ref('');
+const pendingSubmittedWithCare = ref(false);
 
 let draftTimer: number | null = null;
 let submittedSuccess = false;
+let isUnmounted = false;
 
 const postableBlocks = computed(() =>
   site.blocks.filter((b) => b.canPost !== false)
@@ -70,6 +72,10 @@ const readyMediaIds = computed(() =>
   images.value
     .filter((i) => (i.status === 'approved' || i.status === 'review') && i.mediaId)
     .map((i) => i.mediaId!)
+);
+
+const hasUploadingImage = computed(() =>
+  images.value.some((i) => i.status === 'compressing' || i.status === 'uploading' || i.status === 'checking')
 );
 
 const hasFailedImage = computed(() =>
@@ -96,34 +102,67 @@ function loadDraftForCurrentUser() {
   draftSavedAt.value = saved.updatedAt;
 }
 
+function cancelDraftSave() {
+  if (draftTimer !== null) window.clearTimeout(draftTimer);
+  draftTimer = null;
+}
+
+function saveDraftNow(targetUid?: string | null) {
+  cancelDraftSave();
+  if (submittedSuccess) return;
+  // Save using explicit targetUid if provided, otherwise currentUid (or lastKnownUid while sessionExpired so accidental 401 keeps edits safe!)
+  const ownerUid =
+    targetUid !== undefined
+      ? targetUid
+      : (auth.currentUid ?? (auth.sessionExpired ? auth.lastKnownUid : null));
+  if (!ownerUid) return;
+  const saved = prefs.saveComposeDraft(ownerUid, {
+    blockId: blockId.value,
+    title: title.value,
+    content: content.value,
+    isAnonymous: isAnonymous.value,
+    visibility: visibility.value,
+    allowedUserIdsText: allowedUserIdsText.value,
+    pollEnabled: pollEnabled.value,
+    pollQuestion: pollQuestion.value,
+    pollOptions: [...pollOptions.value],
+    pollExpiresHours: pollExpiresHours.value,
+  });
+  if (saved) draftSavedAt.value = saved.updatedAt;
+}
+
 function scheduleDraftSave() {
   if (submittedSuccess) return;
-  // Save using currentUid (or lastKnownUid while sessionExpired so accidental 401 keeps edits safe!)
-  const ownerUid = auth.currentUid ?? (auth.sessionExpired ? auth.lastKnownUid : null);
-  if (!ownerUid) return;
+  cancelDraftSave();
+  draftTimer = window.setTimeout(() => saveDraftNow(), 500);
+}
 
-  if (draftTimer !== null) window.clearTimeout(draftTimer);
-  draftTimer = window.setTimeout(() => {
-    const saved = prefs.saveComposeDraft(ownerUid, {
-      blockId: blockId.value,
-      title: title.value,
-      content: content.value,
-      isAnonymous: isAnonymous.value,
-      visibility: visibility.value,
-      allowedUserIdsText: allowedUserIdsText.value,
-      pollEnabled: pollEnabled.value,
-      pollQuestion: pollQuestion.value,
-      pollOptions: [...pollOptions.value],
-      pollExpiresHours: pollExpiresHours.value,
-    });
-    if (saved) draftSavedAt.value = saved.updatedAt;
-  }, 500);
+function resetComposeFields() {
+  cancelDraftSave();
+  for (const img of images.value) {
+    if (img.previewUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(img.previewUrl);
+    }
+  }
+  images.value = [];
+  blockId.value = postableBlocks.value[0]?.id || '';
+  title.value = '';
+  content.value = '';
+  isAnonymous.value = false;
+  visibility.value = 'public';
+  allowedUserIdsText.value = '';
+  pollEnabled.value = false;
+  pollQuestion.value = '';
+  pollOptions.value = ['', ''];
+  pollOptionKeys.value = [++nextPollKey, ++nextPollKey];
+  pollExpiresHours.value = 72;
+  draftSavedAt.value = null;
 }
 
 async function discardDraft() {
   const ok = await confirmAction({
     title: '清空草稿',
-    message: '确定清空当前标题、正文与投票草稿吗？此操作无法撤销。',
+    message: '确定清空当前草稿吗？',
     confirmText: '清空',
     danger: true,
   });
@@ -147,7 +186,7 @@ async function cancelCompose() {
   if (title.value.trim() || content.value.trim() || images.value.length > 0) {
     const ok = await confirmAction({
       title: '离开编辑',
-      message: '草稿会自动保存在本地，但已上传的图片不会随草稿恢复。确定离开吗？',
+      message: '确定离开编辑？',
       confirmText: '离开',
     });
     if (!ok) return;
@@ -192,7 +231,7 @@ async function handleFilesSelected(evt: Event) {
   if (!files.length) return;
 
   if (!auth.isLoggedIn) {
-    auth.openAuthModal('login', '登录后即可上传图片');
+    auth.openAuthModal('login', '请先登录');
     return;
   }
 
@@ -203,13 +242,14 @@ async function handleFilesSelected(evt: Event) {
   }
 
   for (const file of files.slice(0, remaining)) {
-    const entry: UploadedImageEntry = {
+    if (isUnmounted) return;
+    const entry = reactive<UploadedImageEntry>({
       localId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
       previewUrl: '',
       status: 'compressing',
       progress: 5,
       sizeText: formatBytes(file.size),
-    };
+    });
     images.value.push(entry);
 
     try {
@@ -220,6 +260,13 @@ async function handleFilesSelected(evt: Event) {
           entry.progress = Math.round(p.percent * 0.35);
         },
       });
+      if (isUnmounted || !images.value.some((i) => i.localId === entry.localId)) {
+        if (compressed.previewUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(compressed.previewUrl);
+        }
+        if (isUnmounted) return;
+        continue;
+      }
       entry.previewUrl = compressed.previewUrl;
       entry.sizeText = formatBytes(compressed.sizeBytes);
       entry.status = 'uploading';
@@ -233,6 +280,10 @@ async function handleFilesSelected(evt: Event) {
         visibility: mediaVisibility,
         filename: `${compressed.sha256.slice(0, 12)}.${compressed.extension}`,
       });
+      if (isUnmounted || !images.value.some((i) => i.localId === entry.localId)) {
+        if (isUnmounted) return;
+        continue;
+      }
 
       entry.mediaId = presign.mediaId;
 
@@ -255,11 +306,19 @@ async function handleFilesSelected(evt: Event) {
         },
         presign.requiredHeaders
       );
+      if (isUnmounted || !images.value.some((i) => i.localId === entry.localId)) {
+        if (isUnmounted) return;
+        continue;
+      }
 
       entry.status = 'checking';
       entry.progress = 90;
 
       const done = await api.completeUpload({ mediaId: presign.mediaId });
+      if (isUnmounted || !images.value.some((i) => i.localId === entry.localId)) {
+        if (isUnmounted) return;
+        continue;
+      }
       if (done.status === 'blocked') {
         entry.status = 'error';
         entry.errorText = done.message || '图片未通过安全审核';
@@ -268,6 +327,10 @@ async function handleFilesSelected(evt: Event) {
         entry.progress = 100;
       }
     } catch (err) {
+      if (isUnmounted || !images.value.some((i) => i.localId === entry.localId)) {
+        if (isUnmounted) return;
+        continue;
+      }
       entry.status = 'error';
       entry.errorText = err instanceof Error ? err.message : '图片处理或上传失败';
     }
@@ -285,11 +348,13 @@ function removeImage(localId: string) {
 }
 
 async function submitPost() {
+  if (submitting.value) return;
   submitError.value = '';
   careNotice.value = '';
+  pendingSubmittedWithCare.value = false;
 
   if (!auth.isLoggedIn) {
-    auth.openAuthModal('login', '请重新登录后提交帖子（当前编辑内容与草稿已完整保留）');
+    auth.openAuthModal('login', '请先登录');
     return;
   }
 
@@ -304,11 +369,15 @@ async function submitPost() {
     return;
   }
   if (hasUploadingImage.value) {
-    submitError.value = '请等待图片压缩与上传校验完成';
+    submitError.value = '请等待图片处理完成';
     return;
   }
   if (hasFailedImage.value) {
-    submitError.value = '有图片上传失败，请移除失败图片后重试';
+    submitError.value = '有图片上传失败';
+    return;
+  }
+  if (!blockId.value) {
+    submitError.value = '暂无可用板块';
     return;
   }
 
@@ -334,7 +403,7 @@ async function submitPost() {
       : undefined;
 
   if (visibility.value === 'selected' && (!allowedUserIds || allowedUserIds.length === 0)) {
-    submitError.value = '指定可见范围时，请填写至少一位用户的学号或 ID';
+    submitError.value = '请填写至少一位用户的学号或 ID';
     return;
   }
 
@@ -354,6 +423,7 @@ async function submitPost() {
     });
 
     submittedSuccess = true;
+    cancelDraftSave();
     prefs.clearComposeDraft(auth.currentUid);
 
     if (res.careNotice) {
@@ -361,14 +431,27 @@ async function submitPost() {
     }
 
     if (res.status === 'pending') {
-      site.notify(res.message || '帖子已提交，进入人工审核队列后将自动公开', 'info', 4500);
-      router.push('/me');
+      site.notify(res.message || '帖子已提交，等待审核', 'info', 4500);
+      if (res.careNotice) {
+        resetComposeFields();
+        pendingSubmittedWithCare.value = true;
+      } else {
+        router.push('/me');
+      }
     } else {
       site.notify('发布成功！+10 EXP', 'success');
       router.push(res.post?.id ? `/post/${res.post.id}` : '/');
     }
   } catch (err) {
-    submitError.value = err instanceof ApiError ? err.message : '发布失败，请稍后重试（请勿重复提交）';
+    if (
+      err instanceof ApiError &&
+      err.details &&
+      typeof err.details === 'object' &&
+      typeof (err.details as Record<string, unknown>).careNotice === 'string'
+    ) {
+      careNotice.value = (err.details as Record<string, unknown>).careNotice as string;
+    }
+    submitError.value = err instanceof ApiError ? err.message : '发布失败';
   } finally {
     submitting.value = false;
   }
@@ -393,9 +476,13 @@ watch(
 watch(
   () => auth.currentUid,
   (uid, prev) => {
-    if (uid && uid !== prev && !title.value && !content.value) {
-      loadDraftForCurrentUser();
-    }
+    if (uid === prev) return;
+    // 先按旧 UID 落盘，再清空编辑区，禁止把旧账号内容写入新账号草稿。
+    if (prev) saveDraftNow(prev);
+    submittedSuccess = false;
+    pendingSubmittedWithCare.value = false;
+    resetComposeFields();
+    if (uid) loadDraftForCurrentUser();
   }
 );
 
@@ -411,7 +498,8 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
-  if (draftTimer !== null) window.clearTimeout(draftTimer);
+  isUnmounted = true;
+  saveDraftNow();
   for (const img of images.value) {
     if (img.previewUrl.startsWith('blob:')) URL.revokeObjectURL(img.previewUrl);
   }
@@ -475,10 +563,17 @@ onUnmounted(() => {
       <Transition name="ds-expand">
         <div
           v-if="careNotice"
-          class="px-4 py-3 rounded-[var(--ds-radius-md)] text-[0.8125rem] leading-relaxed"
+          class="px-4 py-3 rounded-[var(--ds-radius-md)] text-[0.8125rem] leading-relaxed flex items-center justify-between gap-3 flex-wrap"
           style="background: var(--ds-color-success-soft); color: var(--ds-color-success)"
         >
-          {{ careNotice }}
+          <span>{{ careNotice }}</span>
+          <RouterLink
+            v-if="pendingSubmittedWithCare"
+            to="/me"
+            class="ds-btn ds-btn--sm no-underline shrink-0"
+          >
+            查看我的文章
+          </RouterLink>
         </div>
       </Transition>
 
@@ -545,14 +640,14 @@ onUnmounted(() => {
         <Transition name="ds-expand">
           <div v-if="visibility === 'selected'" class="flex flex-col gap-1">
             <label class="text-[0.75rem] text-[var(--ds-color-text-3)]" for="compose-allow">
-              允许查看的用户 ID（使用逗号或空格分隔）
+              可见用户 ID
             </label>
             <input
               id="compose-allow"
               v-model="allowedUserIdsText"
               type="text"
               class="ds-input"
-              placeholder="用户 ID，逗号分隔"
+              placeholder="用户 ID"
             />
           </div>
         </Transition>

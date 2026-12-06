@@ -66,7 +66,6 @@ export default defineConfig({
     alias: {
       '@web': path.resolve(webDir, 'src'),
       '@shared': path.resolve(rootDir, 'shared'),
-      '@server': path.resolve(rootDir, 'server'),
     },
   },
   server: {
@@ -89,19 +88,8 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           const normalized = id.replace(/\\/g, '/');
-          if (
-            normalized.includes('/node_modules/tdesign-vue-next/') ||
-            normalized.includes('/node_modules/tdesign-icons-vue-next/') ||
-            normalized.includes('/node_modules/@tdesign/')
-          ) {
-            return 'admin-tdesign';
-          }
-          if (
-            normalized.includes('/node_modules/marked/') ||
-            normalized.includes('/node_modules/dompurify/')
-          ) {
-            return 'markdown';
-          }
+          if (normalized.includes('/node_modules/marked/')) return 'markdown-parser';
+          if (normalized.includes('/node_modules/dompurify/')) return 'markdown-sanitizer';
           if (
             normalized.includes('/node_modules/vue/') ||
             normalized.includes('/node_modules/@vue/') ||

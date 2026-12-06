@@ -3,8 +3,13 @@ web/dist/
 dist/
 coverage/
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db
 *.log
 npm-debug.log*
 .DS_Store
@@ -14,3 +19,4 @@ Thumbs.db
 .data/
 .pglite-data/
 .edgeone/
+.workbuddy/

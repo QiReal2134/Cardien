@@ -1,13 +1,14 @@
 /* ==========================================================================
-   Auth Routes · 登录（PBKDF2->scrypt 无感升级 + CTE 会话裁剪 + 防锁死）、注册、改密与登出
+   Auth Routes · 登录、短信验证码、注册、改密与登出
    ========================================================================== */
 
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
 import { Hono } from 'hono';
-import { and, desc, eq, lte, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, isNull, lte, or, sql } from 'drizzle-orm';
 import {
   ERROR_CODES,
   MAX_SESSIONS_PER_USER,
+  PHONE_VERIFICATION_MAX_ATTEMPTS,
   RESERVED_NICKNAME_SET,
   SESSION_REMEMBER_MAX_AGE_SEC,
   SESSION_SHORT_MAX_AGE_SEC,
@@ -19,10 +20,11 @@ import {
   createInviteCodeSchema,
   loginSchema,
   registerSchema,
+  sendPhoneCodeSchema,
 } from '../../shared/schemas/auth';
-import { isPgUniqueViolation } from '../db/client';
-import { getSiteConfigRow } from '../db/queries/config';
-import { inviteCodes, sessions, userCheckins, users } from '../db/schema';
+import { isPgUniqueViolation, type DbTransaction } from '../db/client';
+import { getCachedSiteConfigRow } from '../db/queries/config';
+import { inviteCodes, phoneVerificationCodes, sessions, userCheckins, users } from '../db/schema';
 import {
   buildSessionCookie,
   clearSessionCookie,
@@ -33,19 +35,22 @@ import {
   toPublicAuthUser,
 } from '../middleware/auth';
 import {
+  buildAuthLockKey,
   checkRouteRateLimit,
   clearAuthLockout,
   getAuthLockoutState,
   recordAuthFailure,
 } from '../middleware/rate-limit';
-import { isLoopbackIp, sanitizeNickname } from '../middleware/security';
+import { isLoopbackIp, sanitizeNickname, sanitizeTextInput } from '../middleware/security';
 import { evaluateForbiddenWords, foldConfusables } from '../services/moderation';
+import { SmsDeliveryError } from '../services/sms';
 import {
   hashPassword,
   needsPasswordRehash,
   randomId,
   randomToken,
   safeTokenEqual,
+  sha256Hex,
   verifyPassword,
 } from '../services/password';
 import {
@@ -80,6 +85,75 @@ class InviteConsumeError extends Error {
     public readonly status: 400 | 403 = 403,
   ) {
     super(message);
+  }
+}
+
+class PhoneVerificationError extends Error {
+  constructor(
+    public readonly code: string,
+    message: string,
+    public readonly status: 400 | 429 = 400,
+    public readonly recordAttempt = false,
+  ) {
+    super(message);
+  }
+}
+
+function phoneCodeHash(phone: string, code: string): string {
+  return sha256Hex(`${phone}:${code}`);
+}
+
+async function consumePhoneVerificationCode(
+  tx: DbTransaction,
+  phone: string,
+  code: string,
+  nowMs: number,
+): Promise<void> {
+  const [row] = await tx
+    .select()
+    .from(phoneVerificationCodes)
+    .where(eq(phoneVerificationCodes.phone, phone))
+    .limit(1);
+
+  if (!row || row.consumedAt) {
+    throw new PhoneVerificationError(ERROR_CODES.INVALID_PHONE_CODE, '请先获取短信验证码');
+  }
+  if (row.expiresAt.getTime() <= nowMs) {
+    throw new PhoneVerificationError(ERROR_CODES.PHONE_CODE_EXPIRED, '短信验证码已过期，请重新获取');
+  }
+  if (row.attempts >= PHONE_VERIFICATION_MAX_ATTEMPTS) {
+    throw new PhoneVerificationError(
+      ERROR_CODES.INVALID_PHONE_CODE,
+      '验证码错误次数过多，请重新获取',
+      429,
+    );
+  }
+
+  const expectedHash = phoneCodeHash(phone, code);
+  if (!safeTokenEqual(row.codeHash, expectedHash)) {
+    /* 不在即将回滚的事务内更新 attempts，交由事务外顶层 db 原子自增持久化 */
+    throw new PhoneVerificationError(
+      ERROR_CODES.INVALID_PHONE_CODE,
+      '短信验证码不正确',
+      400,
+      true,
+    );
+  }
+
+  const consumed = await tx
+    .update(phoneVerificationCodes)
+    .set({ consumedAt: new Date(nowMs), updatedAt: new Date(nowMs) })
+    .where(
+      and(
+        eq(phoneVerificationCodes.phone, phone),
+        eq(phoneVerificationCodes.codeHash, expectedHash),
+        isNull(phoneVerificationCodes.consumedAt),
+      ),
+    )
+    .returning({ phone: phoneVerificationCodes.phone });
+
+  if (consumed.length === 0) {
+    throw new PhoneVerificationError(ERROR_CODES.INVALID_PHONE_CODE, '短信验证码已使用，请重新获取');
   }
 }
 
@@ -129,6 +203,20 @@ export function createAuthRoutes(deps: AppDeps) {
           : rawAcc.toLowerCase();
 
       const lockState = await getAuthLockoutState(db, kv, 'login', lockAccount, clientIp, nowMs);
+      if (lockState.locked) {
+        const lockedBurst = await checkRouteRateLimit(
+          kv,
+          'auth_login_locked',
+          buildAuthLockKey('login', lockAccount, clientIp),
+          5,
+          60_000,
+          nowMs,
+        );
+        if (!lockedBurst.allowed) {
+          c.header('Retry-After', String(Math.max(lockState.retryAfterSec, lockedBurst.retryAfterSec)));
+          return fail(c, ERROR_CODES.RATE_LIMITED, '该账号登录失败次数过多，请稍后再试', 429);
+        }
+      }
 
       let row: typeof users.$inferSelect | undefined;
       if (normalized.valid) {
@@ -253,6 +341,108 @@ export function createAuthRoutes(deps: AppDeps) {
       });
     })
 
+    .post('/sms/send', async (c) => {
+      const clientIp = c.get('clientIp') || 'unknown';
+      const nowMs = deps.now ? deps.now() : Date.now();
+
+      const ipLimit = await checkRouteRateLimit(
+        kv,
+        'auth_sms_send_ip',
+        clientIp,
+        10,
+        60 * 60_000,
+        nowMs,
+      );
+      if (!ipLimit.allowed) {
+        c.header('Retry-After', String(ipLimit.retryAfterSec));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '短信获取过于频繁，请稍后再试', 429);
+      }
+
+      const parsed = await parseJsonBody(c, sendPhoneCodeSchema);
+      if (!parsed.ok) return parsed.response;
+      const { phone } = parsed.data;
+
+      const { initialized } = await getCachedSiteConfigRow(db, kv);
+      if (!initialized) {
+        return fail(c, ERROR_CODES.NOT_INITIALIZED, '站点尚未完成初始化，暂不开放注册', 403);
+      }
+
+      const existing = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.phone, phone))
+        .limit(1);
+      if (existing.length > 0) {
+        return fail(c, ERROR_CODES.PHONE_ALREADY_REGISTERED, '该手机号已注册，请直接登录', 409);
+      }
+
+      const phoneKey = sha256Hex(phone);
+      const cooldownKey = `sms:cooldown:${phoneKey}`;
+      const cooldownSec = env.SMS_RESEND_COOLDOWN_SEC;
+      const cooldownCount = await kv.incrWithTtl(cooldownKey, cooldownSec);
+      if (cooldownCount > 1) {
+        c.header('Retry-After', String(cooldownSec));
+        return fail(c, ERROR_CODES.RATE_LIMITED, `请 ${cooldownSec} 秒后重试`, 429);
+      }
+
+      const phoneLimit = await checkRouteRateLimit(
+        kv,
+        'auth_sms_send_phone',
+        phoneKey,
+        5,
+        60 * 60_000,
+        nowMs,
+      );
+      if (!phoneLimit.allowed) {
+        await kv.delete(cooldownKey).catch(() => {});
+        c.header('Retry-After', String(phoneLimit.retryAfterSec));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '该手机号获取验证码过于频繁，请稍后再试', 429);
+      }
+
+      const code = randomInt(0, 1_000_000).toString().padStart(6, '0');
+      let smsResult: Awaited<ReturnType<typeof deps.smsSender.send>>;
+      try {
+        smsResult = await deps.smsSender.send({ phone, code });
+      } catch (err) {
+        await kv.delete(cooldownKey).catch(() => {});
+        if (err instanceof SmsDeliveryError) {
+          return fail(c, ERROR_CODES.SMS_SEND_FAILED, err.message, 503);
+        }
+        throw err;
+      }
+
+      const now = new Date(nowMs);
+      const expiresAt = new Date(nowMs + env.SMS_CODE_TTL_SEC * 1000);
+      await db
+        .insert(phoneVerificationCodes)
+        .values({
+          phone,
+          codeHash: phoneCodeHash(phone, code),
+          attempts: 0,
+          expiresAt,
+          consumedAt: null,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: phoneVerificationCodes.phone,
+          set: {
+            codeHash: phoneCodeHash(phone, code),
+            attempts: 0,
+            expiresAt,
+            consumedAt: null,
+            updatedAt: now,
+          },
+        });
+
+      return ok(c, {
+        sent: true,
+        expiresIn: env.SMS_CODE_TTL_SEC,
+        resendAfter: cooldownSec,
+        ...(smsResult.devCode ? { devCode: smsResult.devCode } : {}),
+      });
+    })
+
     .post('/register', async (c) => {
       const clientIp = c.get('clientIp') || 'unknown';
       const isSecure = c.get('isSecure') ?? false;
@@ -264,7 +454,7 @@ export function createAuthRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.RATE_LIMITED, '注册请求过于频繁，请稍后再试', 429);
       }
 
-      const { initialized, config } = await getSiteConfigRow(db);
+      const { initialized, config } = await getCachedSiteConfigRow(db, kv);
       if (!initialized) {
         return fail(c, ERROR_CODES.NOT_INITIALIZED, '站点尚未完成初始化，暂不开放注册', 403);
       }
@@ -272,6 +462,19 @@ export function createAuthRoutes(deps: AppDeps) {
       const parsed = await parseJsonBody(c, registerSchema);
       if (!parsed.ok) return parsed.response;
       const body = parsed.data;
+
+      const phoneRl = await checkRouteRateLimit(
+        kv,
+        'auth_register_phone',
+        sha256Hex(body.phone),
+        10,
+        15 * 60_000,
+        nowMs,
+      );
+      if (!phoneRl.allowed) {
+        c.header('Retry-After', String(phoneRl.retryAfterSec));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '该手机号注册尝试过于频繁，请稍后再试', 429);
+      }
 
       const name = sanitizeNickname(body.nickname || body.name || '');
       if (!name || name.length > 24) {
@@ -320,7 +523,7 @@ export function createAuthRoutes(deps: AppDeps) {
 
       try {
         const re = new RegExp(config.studentIdPattern);
-        if (!re.test(body.account)) {
+        if (!isEmail && !re.test(body.account)) {
           return fail(
             c,
             ERROR_CODES.INVALID_STUDENT_ID,
@@ -339,6 +542,15 @@ export function createAuthRoutes(deps: AppDeps) {
         .limit(1);
       if (dup.length > 0) {
         return fail(c, ERROR_CODES.ACCOUNT_EXISTS, '该学号或邮箱已注册，请直接登录', 409);
+      }
+
+      const phoneDup = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.phone, body.phone))
+        .limit(1);
+      if (phoneDup.length > 0) {
+        return fail(c, ERROR_CODES.PHONE_ALREADY_REGISTERED, '该手机号已注册，请直接登录', 409);
       }
 
       const uid = randomId('u');
@@ -435,10 +647,13 @@ export function createAuthRoutes(deps: AppDeps) {
             );
           }
 
+          await consumePhoneVerificationCode(tx, body.phone, body.smsCode, nowMs);
+
           await tx.insert(users).values({
             id: uid,
             studentId,
             email,
+            phone: body.phone,
             name,
             passwordHash: pwdHash,
             role: 'user',
@@ -483,8 +698,31 @@ export function createAuthRoutes(deps: AppDeps) {
         if (err instanceof InviteConsumeError) {
           return fail(c, err.code, err.message, err.status);
         }
+        if (err instanceof PhoneVerificationError) {
+          if (err.recordAttempt) {
+            const [updated] = await db
+              .update(phoneVerificationCodes)
+              .set({
+                attempts: sql`${phoneVerificationCodes.attempts} + 1`,
+                updatedAt: new Date(nowMs),
+              })
+              .where(
+                and(
+                  eq(phoneVerificationCodes.phone, body.phone),
+                  isNull(phoneVerificationCodes.consumedAt),
+                  gt(phoneVerificationCodes.expiresAt, new Date(nowMs)),
+                ),
+              )
+              .returning({ attempts: phoneVerificationCodes.attempts });
+            const nextAttempts = Number(updated?.attempts ?? 0);
+            if (nextAttempts >= PHONE_VERIFICATION_MAX_ATTEMPTS) {
+              return fail(c, ERROR_CODES.INVALID_PHONE_CODE, '验证码错误次数过多，请重新获取', 429);
+            }
+          }
+          return fail(c, err.code, err.message, err.status);
+        }
         if (isPgUniqueViolation(err)) {
-          return fail(c, ERROR_CODES.ACCOUNT_EXISTS, '该学号或邮箱已注册，请直接登录', 409);
+          return fail(c, ERROR_CODES.ACCOUNT_EXISTS, '该学号、邮箱或手机号已注册，请直接登录', 409);
         }
         throw err;
       }
@@ -704,6 +942,32 @@ export function createAuthRoutes(deps: AppDeps) {
         specialTitle: row.specialTitle,
       });
 
+      const now = new Date(nowMs);
+      const activeCodes = await db
+        .select({
+          id: inviteCodes.id,
+          maxUses: inviteCodes.maxUses,
+          usedCount: inviteCodes.usedCount,
+        })
+        .from(inviteCodes)
+        .where(
+          and(
+            eq(inviteCodes.creatorId, user.id),
+            eq(inviteCodes.isRevoked, false),
+            sql`${inviteCodes.usedCount} < ${inviteCodes.maxUses}`,
+            or(isNull(inviteCodes.expiresAt), gt(inviteCodes.expiresAt, now)),
+          ),
+        );
+
+      if (activeCodes.length >= 20) {
+        return fail(
+          c,
+          ERROR_CODES.INVITE_QUOTA_EXCEEDED,
+          '有效邀请码数量已达上限（20 个），请先作废未使用的邀请码',
+          400,
+        );
+      }
+
       if (quota !== null) {
         const remaining = Math.max(0, quota - row.inviteUsedCount);
         if (remaining <= 0) {
@@ -714,21 +978,30 @@ export function createAuthRoutes(deps: AppDeps) {
             403,
           );
         }
-        if (body.maxUses > remaining) {
+        const activeAllocated = activeCodes.reduce(
+          (sum, item) => sum + Math.max(0, Number(item.maxUses) - Number(item.usedCount)),
+          0,
+        );
+        const allocatable = Math.max(0, remaining - activeAllocated);
+        if (body.maxUses > allocatable) {
           return fail(
             c,
             ERROR_CODES.INVITE_QUOTA_EXCEEDED,
-            `当前剩余可用邀请次数为 ${remaining}，无法生成 ${body.maxUses} 人的邀请码`,
+            activeAllocated > 0
+              ? `当前可分配邀请名额为 ${allocatable}（已有 ${activeAllocated} 个名额在有效邀请码中），请减少人数或先作废旧码`
+              : `当前剩余可用邀请次数为 ${remaining}，无法生成 ${body.maxUses} 人的邀请码`,
             400,
           );
         }
       }
 
-      const now = new Date(nowMs);
       const expiresAt = body.expiresInDays
         ? new Date(nowMs + body.expiresInDays * 86400_000)
         : null;
-      const note = body.note ? body.note.trim() || null : null;
+      const sanitizedNote = body.note
+        ? sanitizeTextInput(body.note, { singleLine: true }).slice(0, 64)
+        : '';
+      const note = sanitizedNote || null;
 
       let created: typeof inviteCodes.$inferSelect | null = null;
       for (let attempt = 0; attempt < 5; attempt += 1) {

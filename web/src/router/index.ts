@@ -113,6 +113,12 @@ const routes: RouteRecordRaw[] = [
         component: () => import('@web/views/admin/ConfigView.vue'),
         meta: { layout: 'admin', adminCap: 'manageConfig', title: '站点配置' },
       },
+      {
+        path: 'blocks',
+        name: 'admin-blocks',
+        component: () => import('@web/views/admin/BlocksView.vue'),
+        meta: { layout: 'admin', adminCap: 'manageBlocks', title: '板块管理' },
+      },
     ],
   },
   {
@@ -134,7 +140,7 @@ router.beforeEach(async (to) => {
   const site = useSiteStore();
   const auth = useAuthStore();
 
-  if (!site.bootstrapped && !site.loading) {
+  if (!site.bootstrapped) {
     await site.loadBootstrap();
   }
 
@@ -156,6 +162,14 @@ router.beforeEach(async (to) => {
   }
 
   return true;
+});
+
+router.afterEach((to) => {
+  if (typeof document === 'undefined') return;
+  const site = useSiteStore();
+  const siteName = site.config.siteName || 'Rippling';
+  const pageTitle = to.meta.title;
+  document.title = pageTitle ? `${pageTitle} · ${siteName}` : siteName;
 });
 
 export default router;

@@ -6,26 +6,27 @@
            + typeBonus
    ========================================================================== */
 
-import { and, desc, eq, gt, inArray, isNull, ne, or, sql, type SQL } from 'drizzle-orm';
-import { BLOCK_PERM, PERM, hasPerm } from '@shared/permissions';
+import { and, desc, eq, inArray, isNull, ne, or, sql, type SQL } from 'drizzle-orm';
+import { BLOCK_PERM, canManageAllBlocks } from '@shared/permissions';
 import type { DbExecutor } from '../client.js';
+import type { KvStore } from '../../services/cache-kv.js';
 import {
   blockMembers,
   blocks,
   bookmarks,
   follows,
-  pinnedItems,
   postLikes,
   postVisibilityAllow,
   posts,
   users,
 } from '../schema.js';
-import { getSiteConfigRow } from './config.js';
+import { getCachedSiteConfigRow } from './config.js';
 import {
   canUserSeePost,
   chunkIds,
   listActivePinned,
   loadViewableBlockIds,
+  preloadUserPollVotes,
   preloadVisibilityContext,
   serializePostItem,
   type AuthUserContext,
@@ -40,6 +41,8 @@ export interface RecommendOptions {
   cursor?: string | null;
   limit?: number | string | null;
   blockSlug?: string | null;
+  includePinned?: boolean;
+  kv?: KvStore | null;
 }
 
 export interface RecommendResult {
@@ -112,9 +115,10 @@ export async function listRecommendations(
   user: AuthUserContext | null | undefined,
   opts: RecommendOptions = {},
 ): Promise<RecommendResult> {
-  const { config } = await getSiteConfigRow(db);
+  const { config } = await getCachedSiteConfigRow(db, opts.kv);
   const w = config.recommendWeights;
   const bonus = config.recommendTypeBonus;
+  const includePinned = opts.includePinned !== false;
 
   const hasLimit = opts.limit !== undefined && opts.limit !== null && String(opts.limit).trim() !== '';
   const rawLimit = hasLimit ? Number(opts.limit) : Number.NaN;
@@ -127,10 +131,12 @@ export async function listRecommendations(
 
   const cursor = parseRecommendCursor(opts.cursor, isBlockFiltered);
   const currentMs = Date.now();
+  /* 按 30 秒时间槽对齐推荐分基准时间，确保无变更时 ETag 稳定命中 304 Not Modified */
+  const bucketedNowMs = Math.floor(currentMs / 30_000) * 30_000;
   const nowMs =
     cursor.nowMs !== null && cursor.nowMs >= currentMs - CURSOR_WINDOW_MS && cursor.nowMs <= currentMs + 60_000
       ? cursor.nowMs
-      : currentMs;
+      : bucketedNowMs;
 
   /* 1. Candidate pool query using PostgreSQL native BIGINT & EXISTS subqueries */
   const conditions: SQL[] = [
@@ -159,7 +165,7 @@ export async function listRecommendations(
       )!,
     );
 
-    if (!hasPerm(user.permissions, PERM.MANAGE_BLOCK)) {
+    if (!canManageAllBlocks(user.permissions, user.role)) {
       const viewBit = Number(BLOCK_PERM.VIEW);
       conditions.push(
         or(
@@ -225,58 +231,44 @@ export async function listRecommendations(
     user ? loadViewableBlockIds(db, user.id) : Promise.resolve(new Set<string>()),
   ]);
 
-  /* 2. Pinned items on home page 1; on page 2+ only collect pinned IDs to exclude */
+  /* 2. Pinned items on home page 1 (when requested); on page 2+ only collect pinned IDs to exclude */
   let pinned: PinnedFeedItem[] = [];
   const excludeRefs = new Set<string>();
 
-  if (!isBlockFiltered) {
+  if (!isBlockFiltered && includePinned) {
     if (cursor.score === null) {
       pinned = await listActivePinned(db, user, myBlockSet, { excerptLimit: 600 });
       for (const p of pinned) {
         excludeRefs.add(`${p.targetType}:${p.targetId}`);
       }
     } else {
-      const nowDate = new Date(currentMs);
-      const [pinnedRows, extraPinnedRows] = await Promise.all([
-        db
-          .select({
-            id: posts.id,
-            authorId: posts.authorId,
-            blockId: posts.blockId,
-            visibility: posts.visibility,
-            status: posts.status,
-            isDeleted: posts.isDeleted,
-            isArchived: posts.isArchived,
-            blockIsPrivate: blocks.isPrivate,
-          })
-          .from(posts)
-          .leftJoin(users, eq(users.id, posts.authorId))
-          .leftJoin(blocks, eq(blocks.id, posts.blockId))
-          .where(
-            and(
-              eq(posts.isPinned, true),
-              isNull(posts.parentId),
-              eq(posts.isDeleted, false),
-              eq(posts.isArchived, false),
-              eq(posts.status, 'published'),
-              ne(posts.visibility, 'private'),
-              or(isNull(users.isBanned), eq(users.isBanned, false)),
-            ),
-          )
-          .orderBy(desc(posts.createdAt))
-          .limit(100),
-        db
-          .select({ targetId: pinnedItems.targetId })
-          .from(pinnedItems)
-          .where(
-            and(
-              eq(pinnedItems.targetType, 'post'),
-              or(isNull(pinnedItems.expiresAt), gt(pinnedItems.expiresAt, nowDate)),
-            ),
-          )
-          .orderBy(desc(pinnedItems.createdAt))
-          .limit(100),
-      ]);
+      const pinnedRows = await db
+        .select({
+          id: posts.id,
+          authorId: posts.authorId,
+          blockId: posts.blockId,
+          visibility: posts.visibility,
+          status: posts.status,
+          isDeleted: posts.isDeleted,
+          isArchived: posts.isArchived,
+          blockIsPrivate: blocks.isPrivate,
+        })
+        .from(posts)
+        .leftJoin(users, eq(users.id, posts.authorId))
+        .leftJoin(blocks, eq(blocks.id, posts.blockId))
+        .where(
+          and(
+            eq(posts.isPinned, true),
+            isNull(posts.parentId),
+            eq(posts.isDeleted, false),
+            eq(posts.isArchived, false),
+            eq(posts.status, 'published'),
+            ne(posts.visibility, 'private'),
+            or(isNull(users.isBanned), eq(users.isBanned, false)),
+          ),
+        )
+        .orderBy(desc(posts.createdAt))
+        .limit(100);
 
       const pinnedVisCtx = await preloadVisibilityContext(db, pinnedRows, user, myBlockSet);
       let visibleCount = 0;
@@ -286,59 +278,23 @@ export async function listRecommendations(
         visibleCount += 1;
         if (visibleCount >= 30) break;
       }
-      for (const r of extraPinnedRows) {
-        excludeRefs.add(`post:${r.targetId}`);
-      }
     }
   }
 
-  /* 3. Batch-fetch follow / like / bookmark state for candidate posts & authors only */
+  /* 3. Batch-fetch follow state for scoring candidates (defer like/bookmark to final page items only!) */
   const followedSet = new Set<string>();
   const likedSet = new Set<string>();
   const bookmarkedSet = new Set<string>();
 
-  if (user) {
-    const candidatePostIds = [
-      ...postRows.map((r) => r.id),
-      ...pinned.filter((p): p is SerializedPostItem => p.type === 'post').map((p) => p.id),
-    ];
+  if (user && w.follow > 0) {
     const candidateAuthorIds = postRows.filter((r) => !r.isAnonymous && r.authorId).map((r) => r.authorId);
-
-    await Promise.all([
-      (async () => {
-        for (const chunk of chunkIds(candidateAuthorIds)) {
-          const rows = await db
-            .select({ followingId: follows.followingId })
-            .from(follows)
-            .where(and(eq(follows.followerId, user.id), inArray(follows.followingId, chunk)));
-          for (const r of rows) followedSet.add(r.followingId);
-        }
-      })(),
-      (async () => {
-        for (const chunk of chunkIds(candidatePostIds)) {
-          const rows = await db
-            .select({ targetId: postLikes.targetId })
-            .from(postLikes)
-            .where(
-              and(
-                eq(postLikes.userId, user.id),
-                eq(postLikes.targetType, 'post'),
-                inArray(postLikes.targetId, chunk),
-              ),
-            );
-          for (const r of rows) likedSet.add(r.targetId);
-        }
-      })(),
-      (async () => {
-        for (const chunk of chunkIds(candidatePostIds)) {
-          const rows = await db
-            .select({ postId: bookmarks.postId })
-            .from(bookmarks)
-            .where(and(eq(bookmarks.userId, user.id), inArray(bookmarks.postId, chunk)));
-          for (const r of rows) bookmarkedSet.add(r.postId);
-        }
-      })(),
-    ]);
+    for (const chunk of chunkIds(candidateAuthorIds)) {
+      const rows = await db
+        .select({ followingId: follows.followingId })
+        .from(follows)
+        .where(and(eq(follows.followerId, user.id), inArray(follows.followingId, chunk)));
+      for (const r of rows) followedSet.add(r.followingId);
+    }
   }
 
   /* 4. Score & sort candidates */
@@ -434,10 +390,68 @@ export async function listRecommendations(
       : `${nowMs}:${last.score ?? 0}:${last.id}`;
   }
 
-  for (const p of pinned) {
-    if (p.type === 'post') {
-      p.liked = likedSet.has(p.id);
-      p.bookmarked = bookmarkedSet.has(p.id);
+  /* 6. Batch-fetch like & bookmark flags ONLY for the final returned page + pinned posts (saves ~15x DB work) */
+  if (user) {
+    const finalPostIds = [
+      ...pageItems.map((it) => it.id),
+      ...pinned.filter((p): p is SerializedPostItem => p.type === 'post').map((p) => p.id),
+    ];
+    if (finalPostIds.length > 0) {
+      const pollVoteMap = new Map<string, number>();
+      await Promise.all([
+        (async () => {
+          for (const chunk of chunkIds(finalPostIds)) {
+            const rows = await db
+              .select({ targetId: postLikes.targetId })
+              .from(postLikes)
+              .where(
+                and(
+                  eq(postLikes.userId, user.id),
+                  eq(postLikes.targetType, 'post'),
+                  inArray(postLikes.targetId, chunk),
+                ),
+              );
+            for (const r of rows) likedSet.add(r.targetId);
+          }
+        })(),
+        (async () => {
+          for (const chunk of chunkIds(finalPostIds)) {
+            const rows = await db
+              .select({ postId: bookmarks.postId })
+              .from(bookmarks)
+              .where(and(eq(bookmarks.userId, user.id), inArray(bookmarks.postId, chunk)));
+            for (const r of rows) bookmarkedSet.add(r.postId);
+          }
+        })(),
+        (async () => {
+          const voted = await preloadUserPollVotes(
+            db,
+            [
+              ...pageItems.map((it) => ({ id: it.id, pollJson: it.poll })),
+              ...pinned
+                .filter((p): p is SerializedPostItem => p.type === 'post')
+                .map((p) => ({ id: p.id, pollJson: p.poll })),
+            ],
+            user.id,
+          );
+          for (const [postId, optionIndex] of voted) pollVoteMap.set(postId, optionIndex);
+        })(),
+      ]);
+
+      for (const it of pageItems) {
+        it.liked = likedSet.has(it.id);
+        it.bookmarked = bookmarkedSet.has(it.id);
+        it.votedIndex = pollVoteMap.get(it.id) ?? null;
+        it.hasVoted = it.votedIndex !== null;
+      }
+      for (const p of pinned) {
+        if (p.type === 'post') {
+          p.liked = likedSet.has(p.id);
+          p.bookmarked = bookmarkedSet.has(p.id);
+          p.votedIndex = pollVoteMap.get(p.id) ?? null;
+          p.hasVoted = p.votedIndex !== null;
+        }
+      }
     }
   }
 

@@ -8,8 +8,17 @@ import { sql, type AnyColumn, type SQL } from 'drizzle-orm';
 export const LIKE_ESCAPE_CHAR = '!';
 
 function normalizeEscapeChar(esc: string): string {
-  if (typeof esc !== 'string' || esc.length !== 1 || esc === "'" || esc === '\\') {
-    throw new RangeError('LIKE escape character must be a single non-quote, non-backslash character');
+  if (
+    typeof esc !== 'string' ||
+    esc.length !== 1 ||
+    esc === "'" ||
+    esc === '\\' ||
+    esc === '%' ||
+    esc === '_'
+  ) {
+    throw new RangeError(
+      'LIKE escape character must be a single non-quote, non-backslash, non-wildcard character'
+    );
   }
   return esc;
 }

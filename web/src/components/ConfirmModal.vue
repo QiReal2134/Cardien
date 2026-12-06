@@ -23,6 +23,7 @@ useModalA11y(isOpen, dialogRef, {
         role="alertdialog"
         aria-modal="true"
         :aria-label="confirmState.title"
+        aria-describedby="confirm-modal-desc"
         @click.self="resolveConfirm(false)"
       >
       <div ref="dialogRef" tabindex="-1" class="ds-modal !max-w-[400px] outline-none">
@@ -40,7 +41,7 @@ useModalA11y(isOpen, dialogRef, {
             <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)] leading-snug">
               {{ confirmState.title }}
             </h2>
-            <p class="mt-1.5 text-[0.875rem] leading-relaxed text-[var(--ds-color-text-2)]">
+            <p id="confirm-modal-desc" class="mt-1.5 text-[0.875rem] leading-relaxed text-[var(--ds-color-text-2)]">
               {{ confirmState.message }}
             </p>
           </div>

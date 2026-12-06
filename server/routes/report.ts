@@ -9,6 +9,7 @@ import {
   REPORT_AUTO_FOLD_THRESHOLD,
 } from '../../shared/constants';
 import { createReportSchema } from '../../shared/schemas/report';
+import { PERM, hasPerm } from '../../shared/permissions';
 import { isPgUniqueViolation } from '../db/client';
 import { canUserSeePost } from '../db/queries/pinned';
 import {
@@ -29,6 +30,7 @@ import {
   fail,
   ok,
   parseJsonBody,
+  recountParentComments,
   resolveAdminUrl,
   writeAudit,
   type AppDeps,
@@ -43,6 +45,9 @@ export function createReportRoutes(deps: AppDeps) {
   return new Hono<AppHonoEnv>().post('/report', async (c) => {
     const user = c.get('user');
     if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录后再提交举报', 401);
+    if (!hasPerm(user.permissions, PERM.CREATE_COMMENT)) {
+      return fail(c, ERROR_CODES.FORBIDDEN, '当前账号已被禁言，暂无法提交举报', 403);
+    }
 
     const nowMs = deps.now ? deps.now() : Date.now();
     const rl = await checkRouteRateLimit(kv, 'report', user.id, 20, 60_000, nowMs);
@@ -57,6 +62,8 @@ export function createReportRoutes(deps: AppDeps) {
     const detail = sanitizeTextInput(parsed.data.detail || '').slice(0, 500);
 
     let chatRoomId: string | null = null;
+    /* 管理员/官方公告作者的内容不参与「3 人举报自动折叠」，防止小号凑数下架官方公告并取消置顶 */
+    let isOfficialAuthor = false;
 
     /* 校验被举报对象存在且当前用户有权看到，避免越权探测 */
     if (targetType === 'post' || targetType === 'comment') {
@@ -71,9 +78,12 @@ export function createReportRoutes(deps: AppDeps) {
           isDeleted: posts.isDeleted,
           isArchived: posts.isArchived,
           blockIsPrivate: blocks.isPrivate,
+          authorRole: users.role,
+          authorPermissions: users.permissions,
         })
         .from(posts)
         .leftJoin(blocks, eq(blocks.id, posts.blockId))
+        .leftJoin(users, eq(users.id, posts.authorId))
         .where(eq(posts.id, targetId))
         .limit(1);
 
@@ -81,6 +91,10 @@ export function createReportRoutes(deps: AppDeps) {
       if (!target || target.isDeleted) {
         return fail(c, ERROR_CODES.NOT_FOUND, '举报目标不存在或已删除', 404);
       }
+      isOfficialAuthor = Boolean(
+        (target.authorRole && target.authorRole !== 'user') ||
+          hasPerm(target.authorPermissions, PERM.ACCESS_ADMIN)
+      );
       if (targetType === 'post' && target.parentId !== null) {
         return fail(c, ERROR_CODES.NOT_FOUND, '举报目标不存在', 404);
       }
@@ -188,13 +202,14 @@ export function createReportRoutes(deps: AppDeps) {
             and(
               eq(contentReports.targetType, targetType),
               eq(contentReports.targetId, targetId),
+              eq(contentReports.status, 'open'),
               eq(users.isBanned, false)
             )
           );
 
         distinctCount = Number(countRows[0]?.cnt ?? 1);
         const evalRes = evaluateReportThreshold(distinctCount, REPORT_AUTO_FOLD_THRESHOLD);
-        autoFolded = evalRes.shouldAutoFold;
+        autoFolded = evalRes.shouldAutoFold && !isOfficialAuthor;
 
         if (targetType === 'post' || targetType === 'comment') {
           await tx
@@ -218,10 +233,11 @@ export function createReportRoutes(deps: AppDeps) {
                   eq(posts.status, 'published')
                 )
               )
-              .returning({ id: posts.id });
+              .returning({ id: posts.id, parentId: posts.parentId });
 
             if (foldedRows.length > 0) {
               newlyFolded = true;
+              await recountParentComments(tx, foldedRows[0]?.parentId ?? null);
               await tx
                 .delete(pinnedItems)
                 .where(and(eq(pinnedItems.targetType, 'post'), eq(pinnedItems.targetId, targetId)));
@@ -243,7 +259,8 @@ export function createReportRoutes(deps: AppDeps) {
             .where(
               and(
                 eq(contentReports.targetType, targetType),
-                eq(contentReports.targetId, targetId)
+                eq(contentReports.targetId, targetId),
+                eq(contentReports.status, 'open')
               )
             );
           reasonList = [...new Set(allReasonRows.map((r) => r.reasonCode))];

@@ -16,9 +16,20 @@ export const loginSchema = z.object({
   remember: z.boolean().optional(),
 });
 
+export const phoneSchema = z
+  .string()
+  .trim()
+  .regex(/^1[3-9]\d{9}$/, '请输入有效的 11 位手机号');
+
+export const sendPhoneCodeSchema = z.object({
+  phone: phoneSchema,
+});
+
 export const registerSchema = z
   .object({
     account: z.string().trim().min(1, '请输入学号或校园邮箱').max(64, '账号长度不能超过 64 位'),
+    phone: phoneSchema,
+    smsCode: z.string().trim().regex(/^\d{6}$/, '请输入 6 位短信验证码'),
     password: z
       .string()
       .min(MIN_PASSWORD_LENGTH, `密码长度需为 ${MIN_PASSWORD_LENGTH}–${MAX_PASSWORD_LENGTH} 位`)

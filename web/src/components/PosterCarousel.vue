@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import type { PosterSlide } from '@shared/constants';
-import { sanitizeUrl } from '@web/utils/markdown';
+import { sanitizeUrl } from '@web/utils/text';
 
 const props = defineProps<{
   slides: PosterSlide[];
@@ -30,6 +30,8 @@ const safeSlides = computed<SafeSlide[]>(() =>
 
 const activeIndex = ref(0);
 const hovering = ref(false);
+const focused = ref(false);
+const isPaused = computed(() => hovering.value || focused.value);
 let timerId: number | null = null;
 let touchStartX = 0;
 
@@ -63,7 +65,7 @@ function startTimer() {
   stopTimer();
   if (
     safeSlides.value.length > 1 &&
-    !hovering.value &&
+    !isPaused.value &&
     typeof document !== 'undefined' &&
     !document.hidden &&
     !isReducedMotion()
@@ -76,17 +78,17 @@ function startTimer() {
 
 function onPrev() {
   go(activeIndex.value - 1);
-  startTimer();
+  if (!isPaused.value) startTimer();
 }
 
 function onNext() {
   go(activeIndex.value + 1);
-  startTimer();
+  if (!isPaused.value) startTimer();
 }
 
 function onSelectDot(idx: number) {
   go(idx);
-  startTimer();
+  if (!isPaused.value) startTimer();
 }
 
 function onMouseEnter() {
@@ -96,6 +98,21 @@ function onMouseEnter() {
 
 function onMouseLeave() {
   hovering.value = false;
+  startTimer();
+}
+
+function onFocusIn() {
+  focused.value = true;
+  stopTimer();
+}
+
+function onFocusOut(e: FocusEvent) {
+  const container = e.currentTarget as HTMLElement | null;
+  const nextTarget = e.relatedTarget as Node | null;
+  if (container && nextTarget && container.contains(nextTarget)) {
+    return;
+  }
+  focused.value = false;
   startTimer();
 }
 
@@ -143,8 +160,8 @@ onUnmounted(() => {
     class="home-poster flex flex-col outline-none"
     @mouseenter="onMouseEnter"
     @mouseleave="onMouseLeave"
-    @focusin="stopTimer"
-    @focusout="startTimer"
+    @focusin="onFocusIn"
+    @focusout="onFocusOut"
     @keydown.left.prevent="onPrev"
     @keydown.right.prevent="onNext"
     @touchstart.passive="onTouchStart"
@@ -153,7 +170,7 @@ onUnmounted(() => {
     <!-- Poster Viewport -->
     <div class="relative rounded-[var(--ds-radius-md)] overflow-hidden bg-[var(--ds-color-surface-soft)]">
       <div
-        class="flex transition-transform duration-300 ease-out"
+        class="poster-track flex transition-transform duration-300 ease-out"
         :style="{ transform: `translateX(-${activeIndex * 100}%)` }"
       >
         <div
@@ -166,6 +183,7 @@ onUnmounted(() => {
             :href="slide.link"
             :target="slide.external ? '_blank' : undefined"
             :rel="slide.external ? 'noopener noreferrer' : undefined"
+            :aria-label="`查看第 ${idx + 1} 张海报详情`"
             class="block no-underline"
           >
             <img
@@ -173,6 +191,7 @@ onUnmounted(() => {
               alt=""
               :loading="idx === 0 ? 'eager' : 'lazy'"
               :decoding="idx === 0 ? 'auto' : 'async'"
+              :fetchpriority="idx === 0 ? 'high' : 'low'"
               class="poster-img block w-full h-auto aspect-[16/6] object-cover select-none"
             />
           </a>
@@ -182,6 +201,7 @@ onUnmounted(() => {
             alt=""
             :loading="idx === 0 ? 'eager' : 'lazy'"
             :decoding="idx === 0 ? 'auto' : 'async'"
+            :fetchpriority="idx === 0 ? 'high' : 'low'"
             class="poster-img block w-full h-auto aspect-[16/6] object-cover select-none"
           />
         </div>
@@ -259,5 +279,13 @@ onUnmounted(() => {
     backdrop-filter: none;
     background: rgba(0, 0, 0, 0.72);
   }
+}
+@media (prefers-reduced-motion: reduce) {
+  .poster-track {
+    transition: none !important;
+  }
+}
+:global(:root[data-motion='reduce']) .poster-track {
+  transition: none !important;
 }
 </style>

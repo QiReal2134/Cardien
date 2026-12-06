@@ -6,11 +6,12 @@ import { Hono } from 'hono';
 import { and, eq, inArray, or } from 'drizzle-orm';
 import {
   ERROR_CODES,
-  FEEDBACK_CATEGORY_LABELS,
   FEEDBACK_LIMITS,
 } from '../../shared/constants';
 import { resolveUserTitles } from '../../shared/levels';
+import { PERM, hasPerm } from '../../shared/permissions';
 import { createFeedbackSchema } from '../../shared/schemas/feedback';
+import { getCachedSiteConfigRow } from '../db/queries/config';
 import { directMessages, notifications, users } from '../db/schema';
 import { checkRouteRateLimit } from '../middleware/rate-limit';
 import { sanitizeTextInput } from '../middleware/security';
@@ -31,6 +32,9 @@ export function createFeedbackRoutes(deps: AppDeps) {
     const user = c.get('user');
     if (!user) {
       return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录后再提交反馈', 401);
+    }
+    if (!hasPerm(user.permissions, PERM.CREATE_COMMENT)) {
+      return fail(c, ERROR_CODES.FORBIDDEN, '当前账号已被禁言，暂无法提交反馈', 403);
     }
 
     const nowMs = deps.now ? deps.now() : Date.now();
@@ -165,7 +169,8 @@ export function createFeedbackRoutes(deps: AppDeps) {
       .slice(0, FEEDBACK_LIMITS.MAX_DEV_RECIPIENTS);
 
     const issueId = randomId('fb');
-    const categoryLabel = FEEDBACK_CATEGORY_LABELS[category];
+    const { config } = await getCachedSiteConfigRow(db, kv);
+    const categoryLabel = config.feedbackCategoryLabels[category] ?? category;
     const now = new Date(nowMs);
 
     const dmLines = [

@@ -15,7 +15,10 @@ const FOCUSABLE_SELECTOR = [
 
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (el) => !el.hasAttribute('aria-hidden') && el.offsetParent !== null
+    (el) =>
+      !el.closest('[aria-hidden="true"]') &&
+      el.getClientRects().length > 0 &&
+      getComputedStyle(el).visibility !== 'hidden'
   );
 }
 
@@ -118,7 +121,12 @@ export function useModalA11y(
       document.body.style.overflow = savedBodyOverflow;
     }
 
-    if (previousActive && typeof previousActive.focus === 'function' && document.contains(previousActive)) {
+    if (
+      modalStack.length === 0 &&
+      previousActive &&
+      typeof previousActive.focus === 'function' &&
+      document.contains(previousActive)
+    ) {
       previousActive.focus();
     }
     previousActive = null;

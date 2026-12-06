@@ -130,7 +130,6 @@ async function buildCheckinPayload(db: DbExecutor, userId: string, nowMs: number
     nameColor: row.nameColor,
     todayRecord,
     recent: history,
-    history,
   };
 }
 

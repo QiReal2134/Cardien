@@ -54,6 +54,27 @@ export const deleteChatMessageSchema = z.object({
   id: z.string().trim().min(1, '缺少消息 ID').max(64, '无效的消息 ID'),
 });
 
+export const createDirectMessageSchema = z
+  .object({
+    toUserId: z.string().trim().max(64).optional(),
+    toAccount: z.string().trim().max(191).optional(),
+    content: z
+      .string()
+      .trim()
+      .min(1, '私信内容需在 1–2000 字之间')
+      .max(2000, '私信内容需在 1–2000 字之间'),
+  })
+  .refine((data) => Boolean(data.toUserId || data.toAccount), {
+    message: '请指定收件人',
+    path: ['toUserId'],
+  });
+
+export const markNotificationsReadSchema = z.object({
+  id: z.string().trim().max(64).optional(),
+});
+
 export type GetChatMessagesQuery = z.infer<typeof getChatMessagesQuerySchema>;
 export type SendChatMessageInput = z.infer<typeof sendChatMessageSchema>;
 export type DeleteChatMessageInput = z.infer<typeof deleteChatMessageSchema>;
+export type CreateDirectMessageInput = z.infer<typeof createDirectMessageSchema>;
+export type MarkNotificationsReadInput = z.infer<typeof markNotificationsReadSchema>;

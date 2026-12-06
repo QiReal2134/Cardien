@@ -19,15 +19,22 @@ export const useSiteStore = defineStore('site', () => {
     recommendWeights: { ...DEFAULT_SITE_CONFIG.recommendWeights },
     recommendTypeBonus: { ...DEFAULT_SITE_CONFIG.recommendTypeBonus },
     posterSlides: [...DEFAULT_SITE_CONFIG.posterSlides],
+    reportReasonLabels: { ...DEFAULT_SITE_CONFIG.reportReasonLabels },
+    feedbackCategoryLabels: { ...DEFAULT_SITE_CONFIG.feedbackCategoryLabels },
   });
   const blocks = ref<BlockItem[]>([]);
   const pinned = ref<PinnedItem[]>([]);
+  const unreadMessages = ref(0);
+  const unreadNotifications = ref(0);
+  const lastUnreadFetchAt = ref(0);
+  const lastBlocksFetchAt = ref(0);
   const wallBlocked = ref(false);
   const setupRequired = ref(false);
   const setupTokenConfigured = ref(true);
   const bootstrapped = ref(false);
   const loading = ref(false);
   const toasts = ref<ToastItem[]>([]);
+  let bootstrapPromise: Promise<void> | null = null;
 
   function notify(message: string, type: ToastItem['type'] = 'info', durationMs = 3400): void {
     const id = toastSeq++;
@@ -58,6 +65,14 @@ export const useSiteStore = defineStore('site', () => {
         ...config.value.recommendTypeBonus,
         ...(partial.recommendTypeBonus || {}),
       },
+      reportReasonLabels: {
+        ...config.value.reportReasonLabels,
+        ...(partial.reportReasonLabels || {}),
+      },
+      feedbackCategoryLabels: {
+        ...config.value.feedbackCategoryLabels,
+        ...(partial.feedbackCategoryLabels || {}),
+      },
     };
     if (typeof document !== 'undefined' && config.value.siteName) {
       document.title = `${config.value.siteName} · Rippling`;
@@ -67,41 +82,93 @@ export const useSiteStore = defineStore('site', () => {
 
   /**
    * Loads `/api/bootstrap` — the single source of truth for clearing `wallBlocked` (fixes P2 #34).
+   * Deduplicates concurrent calls and hydrates unread counts & blocks freshness timestamp.
    */
   async function loadBootstrap(): Promise<void> {
+    if (bootstrapPromise) return bootstrapPromise;
     loading.value = true;
     const auth = useAuthStore();
-    try {
-      const data = await api.bootstrap();
-      if (data.config) {
-        applyConfig(data.config);
-      }
-      auth.applySessionUser(data.user ?? null, data.permissions);
-      blocks.value = Array.isArray(data.blocks) ? data.blocks : [];
-      pinned.value = Array.isArray(data.pinned) ? data.pinned : [];
-      setupRequired.value = Boolean(data.setupRequired);
-      setupTokenConfigured.value = data.setupTokenConfigured ?? true;
+    bootstrapPromise = (async () => {
+      try {
+        const data = await api.bootstrap();
+        if (data.config) {
+          applyConfig(data.config);
+        }
+        auth.applySessionUser(data.user ?? null, data.permissions);
+        blocks.value = Array.isArray(data.blocks) ? data.blocks : [];
+        pinned.value = Array.isArray(data.pinned) ? data.pinned : [];
+        const nowMs = Date.now();
+        if (blocks.value.length > 0) {
+          lastBlocksFetchAt.value = nowMs;
+        }
+        if (data.user) {
+          unreadMessages.value = Number(data.unreadMessages ?? 0);
+          unreadNotifications.value = Number(data.unreadNotifications ?? 0);
+          lastUnreadFetchAt.value = nowMs;
+        } else {
+          unreadMessages.value = 0;
+          unreadNotifications.value = 0;
+          lastUnreadFetchAt.value = 0;
+        }
+        setupRequired.value = Boolean(data.setupRequired);
+        setupTokenConfigured.value = data.setupTokenConfigured ?? true;
 
-      // Determine wallBlocked cleanly from bootstrap + loginWall policy
-      const loggedIn = Boolean(data.user);
-      wallBlocked.value = Boolean(data.wallBlocked) || (!loggedIn && config.value.loginWall === 'hard');
-      bootstrapped.value = true;
-    } catch (err) {
-      if (err instanceof ApiError && err.code === 'NOT_INITIALIZED') {
-        setupRequired.value = true;
-      } else if (err instanceof ApiError && err.code === 'LOGIN_WALL_REQUIRED') {
-        wallBlocked.value = true;
+        // Determine wallBlocked cleanly from bootstrap + loginWall policy
+        const loggedIn = Boolean(data.user);
+        wallBlocked.value = Boolean(data.wallBlocked) || (!loggedIn && config.value.loginWall === 'hard');
+        bootstrapped.value = true;
+      } catch (err) {
+        if (err instanceof ApiError && err.code === 'NOT_INITIALIZED') {
+          setupRequired.value = true;
+          bootstrapped.value = true;
+        } else if (err instanceof ApiError && err.code === 'LOGIN_WALL_REQUIRED') {
+          wallBlocked.value = true;
+          bootstrapped.value = true;
+        } else if (
+          err instanceof ApiError &&
+          err.code !== 'NETWORK_ERROR' &&
+          err.status >= 400 &&
+          err.status < 500
+        ) {
+          bootstrapped.value = true;
+        }
+      } finally {
+        loading.value = false;
+        bootstrapPromise = null;
       }
-      bootstrapped.value = true;
-    } finally {
-      loading.value = false;
+    })();
+    return bootstrapPromise;
+  }
+
+  async function refreshUnread(force = false): Promise<void> {
+    const auth = useAuthStore();
+    if (!auth.isLoggedIn) {
+      unreadMessages.value = 0;
+      unreadNotifications.value = 0;
+      return;
+    }
+    if (!force && typeof document !== 'undefined' && document.hidden) return;
+    const nowMs = Date.now();
+    if (!force && nowMs - lastUnreadFetchAt.value < 20_000) return;
+    lastUnreadFetchAt.value = nowMs;
+    try {
+      const res = await api.getUnreadCounts();
+      unreadMessages.value = res.unreadMessages || 0;
+      unreadNotifications.value = res.unreadNotifications || 0;
+    } catch {
+      // ignore transient error
     }
   }
 
-  async function refreshBlocks(): Promise<void> {
+  async function refreshBlocks(force = false): Promise<void> {
+    const nowMs = Date.now();
+    if (!force && blocks.value.length > 0 && nowMs - lastBlocksFetchAt.value < 30_000) {
+      return;
+    }
     try {
       const res = await api.listBlocks();
       blocks.value = res.blocks || [];
+      lastBlocksFetchAt.value = Date.now();
     } catch {
       // keep previous blocks
     }
@@ -111,6 +178,9 @@ export const useSiteStore = defineStore('site', () => {
     config,
     blocks,
     pinned,
+    unreadMessages,
+    unreadNotifications,
+    lastBlocksFetchAt,
     wallBlocked,
     setupRequired,
     setupTokenConfigured,
@@ -121,6 +191,7 @@ export const useSiteStore = defineStore('site', () => {
     dismissToast,
     applyConfig,
     loadBootstrap,
+    refreshUnread,
     refreshBlocks,
   };
 });

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
 import { api, ApiError } from '@web/api/client';
+import { confirmAction } from '@web/composables/useConfirm';
 import { useSiteStore } from '@web/stores/site';
 
 interface InviteItem {
@@ -18,6 +19,7 @@ const site = useSiteStore();
 
 const loading = ref(false);
 const creating = ref(false);
+const revokingIds = ref<Set<string>>(new Set());
 const quota = ref<number | null>(null);
 const usedCount = ref(0);
 const remaining = ref<number | null>(null);
@@ -50,6 +52,7 @@ async function loadInvites() {
 }
 
 async function handleCreate() {
+  if (creating.value) return;
   errorMsg.value = '';
   const count = Math.floor(Number(maxUses.value) || 1);
   if (count < 1) {
@@ -80,12 +83,27 @@ async function handleCreate() {
 }
 
 async function handleRevoke(item: InviteItem) {
+  if (revokingIds.value.has(item.id)) return;
+  const ok = await confirmAction({
+    title: '作废邀请码',
+    message: `确认作废邀请码 ${item.code}？`,
+    confirmText: '作废',
+    danger: true,
+  });
+  if (!ok) return;
+  const next = new Set(revokingIds.value);
+  next.add(item.id);
+  revokingIds.value = next;
   try {
     await api.revokeInvite(item.id);
     item.isRevoked = true;
     site.notify('邀请码已作废', 'info');
   } catch (err) {
     site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
+  } finally {
+    const cleaned = new Set(revokingIds.value);
+    cleaned.delete(item.id);
+    revokingIds.value = cleaned;
   }
 }
 
@@ -171,6 +189,7 @@ onMounted(() => {
     <Transition name="ds-expand">
       <p
         v-if="errorMsg"
+        role="alert"
         class="px-3 py-2 rounded-[var(--ds-radius-sm)] text-[0.8125rem]"
         style="background: var(--ds-color-danger-soft); color: var(--ds-color-danger)"
       >
@@ -198,11 +217,11 @@ onMounted(() => {
             </span>
             <span
               class="ds-badge text-[0.6875rem] transition-colors duration-200"
-              :style="
+              :class="
                 statusLabel(item).tone === 'ok'
-                  ? 'background: var(--ds-color-brand-soft); color: var(--ds-color-brand)'
+                  ? 'ds-badge--brand'
                   : statusLabel(item).tone === 'danger'
-                    ? 'background: var(--ds-color-danger-soft); color: var(--ds-color-danger)'
+                    ? 'ds-badge--danger'
                     : ''
               "
             >
@@ -224,12 +243,13 @@ onMounted(() => {
             </button>
             <Transition name="ds-fade">
               <button
-                v-if="!item.isRevoked && item.usedCount < item.maxUses"
+                v-if="statusLabel(item).tone === 'ok'"
                 type="button"
                 class="ds-btn ds-btn--ghost ds-btn--sm text-[var(--ds-color-danger)]"
+                :disabled="revokingIds.has(item.id)"
                 @click="handleRevoke(item)"
               >
-                作废
+                {{ revokingIds.has(item.id) ? '处理中…' : '作废' }}
               </button>
             </Transition>
           </div>

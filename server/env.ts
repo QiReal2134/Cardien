@@ -52,8 +52,16 @@ export const envSchema = z.object({
   SITE_ORIGIN: optionalTrimmedString(''),
   IMG_CDN_ORIGIN: optionalTrimmedString(''),
   TRUSTED_ORIGINS: optionalTrimmedString(''),
+  /** @deprecated 保留向后兼容，邀请制注册现已全面改由数据库 `invite_codes` 表管理 */
   REGISTER_INVITE_CODE: optionalTrimmedString(''),
   ALLOWED_EMAIL_DOMAINS: optionalTrimmedString(''),
+
+  /* 注册手机号验证（短信 Webhook；开发环境未配置时返回验证码） */
+  SMS_WEBHOOK_URL: optionalTrimmedString(''),
+  SMS_WEBHOOK_TOKEN: optionalTrimmedString(''),
+  SMS_CODE_TTL_SEC: numberWithDefault(300, 60, 1800),
+  SMS_RESEND_COOLDOWN_SEC: numberWithDefault(60, 10, 600),
+  SMS_DEV_ECHO: boolFlagSchema(false),
 
   /* 限流 */
   IP_RATE_LIMIT: numberWithDefault(10, 0, 100_000),
@@ -61,6 +69,7 @@ export const envSchema = z.object({
 
   /* 数据库与 Supabase Realtime */
   DATABASE_URL: optionalTrimmedString(''),
+  DB_POOL_MAX: numberWithDefault(10, 1, 50),
   SUPABASE_URL: optionalTrimmedString(''),
   SUPABASE_SERVICE_ROLE_KEY: optionalTrimmedString(''),
 
@@ -74,6 +83,9 @@ export const envSchema = z.object({
   /* 内容安全审查与管理员告警 */
   TENCENT_SECRET_ID: optionalTrimmedString(''),
   TENCENT_SECRET_KEY: optionalTrimmedString(''),
+  TENCENT_CMS_REGION: optionalTrimmedString(''),
+  TENCENT_TMS_BIZ_TYPE: optionalTrimmedString(''),
+  TENCENT_IMS_BIZ_TYPE: optionalTrimmedString(''),
   LLM_MOD_API_URL: optionalTrimmedString(''),
   LLM_MOD_API_KEY: optionalTrimmedString(''),
   LLM_MOD_MODEL: optionalTrimmedString('qwen-turbo'),
@@ -131,6 +143,14 @@ function isValidHttpUrl(raw: string): boolean {
   }
 }
 
+function isHttpsUrl(raw: string): boolean {
+  try {
+    return new URL(raw).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 启动期环境安全检查（根治 CODE-REVIEW P0-4：生产模式缺 SETUP_TOKEN 且未初始化时显式 Fail-Fast）
  */
@@ -144,11 +164,21 @@ export function validateStartupEnv(
   const initialized = Boolean(opts.initialized);
   const hasSuperAdmin = Boolean(opts.hasSuperAdmin);
 
-  if (env.SITE_ORIGIN && !isValidHttpUrl(env.SITE_ORIGIN)) {
-    errors.push(`SITE_ORIGIN 格式非法（需为完整 http/https Origin）：${env.SITE_ORIGIN}`);
-  }
-  if (env.IMG_CDN_ORIGIN && !isValidHttpUrl(env.IMG_CDN_ORIGIN)) {
-    errors.push(`IMG_CDN_ORIGIN 格式非法（需为完整 http/https Origin）：${env.IMG_CDN_ORIGIN}`);
+  const urlChecks: Array<{ name: string; value: string; label: string }> = [
+    { name: 'SITE_ORIGIN', value: env.SITE_ORIGIN, label: '完整 http/https Origin' },
+    { name: 'IMG_CDN_ORIGIN', value: env.IMG_CDN_ORIGIN, label: '完整 http/https Origin' },
+    { name: 'SMS_WEBHOOK_URL', value: env.SMS_WEBHOOK_URL, label: '完整 http/https URL' },
+    { name: 'LLM_MOD_API_URL', value: env.LLM_MOD_API_URL, label: '完整 http/https URL' },
+    { name: 'ADMIN_WEBHOOK_URL', value: env.ADMIN_WEBHOOK_URL, label: '完整 http/https URL' },
+  ];
+
+  for (const check of urlChecks) {
+    if (!check.value) continue;
+    if (!isValidHttpUrl(check.value)) {
+      errors.push(`${check.name} 格式非法（需为${check.label}）：${check.value}`);
+    } else if (isProd && !isHttpsUrl(check.value)) {
+      errors.push(`生产环境 ${check.name} 必须使用 https:// 协议：${check.value}`);
+    }
   }
 
   if (isProd) {
@@ -161,7 +191,12 @@ export function validateStartupEnv(
       warnings.push('SETUP_TOKEN 长度短于 16 位，建议生产环境使用至少 24 字节随机十六进制字符串。');
     }
     if (!env.SITE_ORIGIN) {
-      warnings.push('生产环境未配置 SITE_ORIGIN，CSRF 同源检查将仅依赖当前请求 Host。');
+      errors.push(
+        '生产环境必须配置 SITE_ORIGIN（完整 https:// Origin）。缺失时反代上游为 http:// 会导致 CSRF 同源判定协议错配、误拒全部合法 HTTPS 写请求。'
+      );
+    }
+    if (!env.SMS_WEBHOOK_URL) {
+      warnings.push('生产环境未配置 SMS_WEBHOOK_URL，注册手机号验证码将无法发送。');
     }
     if (env.ALLOW_LOCAL_SETUP) {
       warnings.push('生产环境已忽略 ALLOW_LOCAL_SETUP=true（仅开发模式可免令牌初始化）。');

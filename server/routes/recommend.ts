@@ -60,6 +60,9 @@ export function createRecommendRoutes(deps: AppDeps) {
       const parsed = parseQuery(c, recommendQuerySchema);
       if (!parsed.ok) return parsed.response;
 
+      const includePinned =
+        parsed.data.includePinned !== '0' && parsed.data.includePinned !== 'false';
+
       const data = await listRecommendations(
         db,
         user ? { id: user.id, permissions: user.permissions, role: user.role } : null,
@@ -67,6 +70,8 @@ export function createRecommendRoutes(deps: AppDeps) {
           cursor: parsed.data.cursor,
           limit: parsed.data.limit,
           blockSlug: parsed.data.block,
+          includePinned,
+          kv,
         }
       );
 

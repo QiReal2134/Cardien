@@ -1,16 +1,17 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { api, ApiError, type PostItem } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { resolveUserTitles } from '@shared/levels';
-import { extractPlainExcerpt, highlightSearchHtml } from '@web/utils/markdown';
+import { extractPlainExcerpt, highlightSearchHtml } from '@web/utils/text';
 import { formatRelativeTime, resolveAdaptiveNameColor } from '@web/utils/format';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
-import ReportModal from '@web/components/ReportModal.vue';
-import ImageLightbox from '@web/components/ImageLightbox.vue';
 import IconSvg from '@web/components/IconSvg.vue';
+
+const ReportModal = defineAsyncComponent(() => import('@web/components/ReportModal.vue'));
+const ImageLightbox = defineAsyncComponent(() => import('@web/components/ImageLightbox.vue'));
 
 const route = useRoute();
 const router = useRouter();
@@ -52,6 +53,15 @@ const displayItems = computed(() => {
 
 const loadSentinel = ref<HTMLElement | null>(null);
 let observer: IntersectionObserver | null = null;
+let loadSeq = 0;
+const likeInFlight = new Set<string>();
+const bookmarkInFlight = new Set<string>();
+
+function appendUniquePosts(existing: PostItem[], incoming: PostItem[]): PostItem[] {
+  const seen = new Set(existing.map((p) => p.id));
+  const unique = incoming.filter((p) => !seen.has(p.id));
+  return [...existing, ...unique];
+}
 
 // Sliding pill indicator for sort segmented control (最新 / 热门)
 const sortListRef = ref<HTMLElement | null>(null);
@@ -155,6 +165,8 @@ async function onLike(post: PostItem) {
     auth.openAuthModal('login');
     return;
   }
+  if (likeInFlight.has(post.id)) return;
+  likeInFlight.add(post.id);
   const prevLiked = Boolean(post.liked);
   const prevCount = Number(post.likeCount ?? 0);
   post.liked = !prevLiked;
@@ -167,6 +179,8 @@ async function onLike(post: PostItem) {
     post.liked = prevLiked;
     post.likeCount = prevCount;
     site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
+  } finally {
+    likeInFlight.delete(post.id);
   }
 }
 
@@ -175,6 +189,8 @@ async function onBookmark(post: PostItem) {
     auth.openAuthModal('login');
     return;
   }
+  if (bookmarkInFlight.has(post.id)) return;
+  bookmarkInFlight.add(post.id);
   const prev = Boolean(post.bookmarked);
   post.bookmarked = !prev;
   try {
@@ -184,6 +200,8 @@ async function onBookmark(post: PostItem) {
   } catch (err) {
     post.bookmarked = prev;
     site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
+  } finally {
+    bookmarkInFlight.delete(post.id);
   }
 }
 
@@ -204,12 +222,15 @@ function onRowClick(e: MouseEvent, postId: string) {
 }
 
 async function loadArticles(reset = true) {
+  if (!reset && (loading.value || loadingMore.value || !hasMore.value)) return;
+  const seq = ++loadSeq;
+
   if (reset) {
     loading.value = true;
+    loadingMore.value = false;
     errorMsg.value = '';
     nextCursor.value = null;
   } else {
-    if (loadingMore.value || !hasMore.value) return;
     loadingMore.value = true;
   }
 
@@ -220,6 +241,7 @@ async function loadArticles(reset = true) {
         block: activeBlock.value || undefined,
         limit: 30,
       });
+      if (seq !== loadSeq) return;
       items.value = res.items || res.posts || [];
       hasMore.value = false;
       nextCursor.value = null;
@@ -228,17 +250,22 @@ async function loadArticles(reset = true) {
         block: activeBlock.value || undefined,
         cursor: reset ? undefined : nextCursor.value || undefined,
         limit: site.config.perPage || 20,
+        includePinned: 0,
       });
+      if (seq !== loadSeq) return;
       const fetched = res.items || [];
-      items.value = reset ? fetched : [...items.value, ...fetched];
+      items.value = reset ? fetched : appendUniquePosts(items.value, fetched);
       nextCursor.value = res.nextCursor ?? null;
       hasMore.value = Boolean(res.hasMore && res.nextCursor);
     }
   } catch (err) {
+    if (seq !== loadSeq) return;
     errorMsg.value = err instanceof ApiError ? err.message : '加载失败';
   } finally {
-    loading.value = false;
-    loadingMore.value = false;
+    if (seq === loadSeq) {
+      loading.value = false;
+      loadingMore.value = false;
+    }
   }
 }
 
@@ -347,7 +374,6 @@ onUnmounted(() => {
             type="button"
             role="tab"
             :aria-selected="sortBy === 'hot'"
-            title="按当前已加载文章的赞评热度重排"
             class="relative z-10 h-7 px-3 rounded-[7px] text-[0.8125rem] border-0 bg-transparent cursor-pointer transition-colors duration-200"
             :class="sortBy === 'hot' ? 'font-medium text-[var(--ds-color-text)]' : 'font-normal text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)]'"
             @click="sortBy = 'hot'"
@@ -516,7 +542,7 @@ onUnmounted(() => {
                   <button
                     type="button"
                     class="border-0 bg-transparent p-0 text-[0.8125rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-brand-text)] cursor-pointer transition-colors"
-                    @click="selectBlock(site.blocks.find((b) => b.name === post.blockName)?.slug || '')"
+                    @click="selectBlock(post.blockSlug || site.blocks.find((b) => b.name === post.blockName)?.slug || '')"
                   >
                     {{ post.blockName }}
                   </button>
@@ -564,7 +590,7 @@ onUnmounted(() => {
                 </button>
                 <button
                   type="button"
-                  class="ds-btn ds-btn--ghost ds-btn--sm !h-8 sm:!h-7 !px-1.5 sm:opacity-0 sm:group-hover/row:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
+                  class="ds-btn ds-btn--ghost ds-btn--sm !h-8 sm:!h-7 !px-1.5 sm:opacity-0 sm:group-hover/row:opacity-100 sm:group-focus-within/row:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
                   aria-label="举报"
                   title="举报"
                   @click="openReport(post.id)"
@@ -618,12 +644,13 @@ onUnmounted(() => {
     </section>
 
     <ReportModal
+      v-if="reportOpen"
       :open="reportOpen"
       target-type="post"
       :target-id="reportTargetId"
       @close="reportOpen = false"
       @submitted="loadArticles(true)"
     />
-    <ImageLightbox :src="lightboxSrc" @close="lightboxSrc = null" />
+    <ImageLightbox v-if="lightboxSrc" :src="lightboxSrc" @close="lightboxSrc = null" />
   </div>
 </template>

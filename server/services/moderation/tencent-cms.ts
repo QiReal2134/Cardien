@@ -103,6 +103,8 @@ const CMS_API_VERSION = '2020-12-29';
 const DEFAULT_REGION = 'ap-guangzhou';
 const DEFAULT_TIMEOUT_MS = 5000;
 const MAX_TMS_TEXT_CHARS = 10_000;
+/** 腾讯云 IMS `FileContent`（Base64）单请求上限 5 MB；超出必然被服务端拒绝。 */
+const MAX_IMS_BASE64_CHARS = 5 * 1024 * 1024;
 
 function sha256HexLocal(input: string): string {
   return createHash('sha256').update(input, 'utf8').digest('hex');
@@ -169,11 +171,38 @@ export function buildTc3AuthorizationHeaders(params: Tc3SignParams): Record<stri
   };
 }
 
+const DECISION_RANK: Record<TencentModerationDecision, number> = {
+  pass: 0,
+  review: 1,
+  block: 2,
+};
+
+function maxTencentDecision(
+  a: TencentModerationDecision,
+  b: TencentModerationDecision,
+): TencentModerationDecision {
+  return DECISION_RANK[b] > DECISION_RANK[a] ? b : a;
+}
+
+/**
+ * Codepoint-safe UTF-16 truncation that never splits a surrogate pair.
+ */
+function truncateUtf16Safe(str: string, maxChars: number): string {
+  if (str.length <= maxChars) return str;
+  if (maxChars <= 0) return '';
+  const lastCode = str.charCodeAt(maxChars - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    return str.slice(0, maxChars - 1);
+  }
+  return str.slice(0, maxChars);
+}
+
 function mapSuggestion(suggestion: unknown): TencentModerationDecision {
   const s = String(suggestion ?? '').trim().toLowerCase();
   if (s === 'block') return 'block';
   if (s === 'review') return 'review';
-  return 'pass';
+  if (s === 'pass') return 'pass';
+  return 'review';
 }
 
 function mapTencentLabelToRiskTags(label: string | undefined): ModerationRiskTag[] {
@@ -304,7 +333,7 @@ export async function moderateTextWithTencent(
     };
   }
 
-  const clipped = text.length > MAX_TMS_TEXT_CHARS ? text.slice(0, MAX_TMS_TEXT_CHARS) : text;
+  const clipped = truncateUtf16Safe(text, MAX_TMS_TEXT_CHARS);
   const body: Record<string, unknown> = {
     Content: Buffer.from(clipped, 'utf8').toString('base64'),
   };
@@ -335,7 +364,7 @@ export async function moderateTextWithTencent(
   }
 
   const resp = call.data;
-  const decision = mapSuggestion(resp.Suggestion);
+  let decision = mapSuggestion(resp.Suggestion);
   const keywordSet = new Set<string>(Array.isArray(resp.Keywords) ? resp.Keywords : []);
   const tagSet = new Set<ModerationRiskTag>(mapTencentLabelToRiskTags(resp.Label));
 
@@ -346,9 +375,13 @@ export async function moderateTextWithTencent(
           if (kw) keywordSet.add(kw);
         }
       }
-      if (detail.Suggestion && mapSuggestion(detail.Suggestion) !== 'pass') {
-        for (const tag of mapTencentLabelToRiskTags(detail.Label)) {
-          tagSet.add(tag);
+      if (detail.Suggestion) {
+        const detailDec = mapSuggestion(detail.Suggestion);
+        decision = maxTencentDecision(decision, detailDec);
+        if (detailDec !== 'pass') {
+          for (const tag of mapTencentLabelToRiskTags(detail.Label)) {
+            tagSet.add(tag);
+          }
         }
       }
     }
@@ -368,7 +401,29 @@ export async function moderateTextWithTencent(
   };
 }
 
-interface RawImsResponse {
+interface RawImsOcrDetail {
+  Text?: string;
+  Suggestion?: string;
+  Label?: string;
+  SubLabel?: string;
+  Score?: number;
+  Keywords?: string[];
+  LibId?: string;
+  LibName?: string;
+}
+
+interface RawImsOcrResult {
+  Scene?: string;
+  Suggestion?: string;
+  Label?: string;
+  SubLabel?: string;
+  Score?: number;
+  Text?: string;
+  Keywords?: string[];
+  Details?: RawImsOcrDetail[];
+}
+
+export interface TencentImsRawResponse {
   Suggestion?: string;
   Label?: string;
   SubLabel?: string;
@@ -380,6 +435,9 @@ interface RawImsResponse {
     SubLabel?: string;
     Score?: number;
   }>;
+  /** Real Tencent Cloud IMS 2020-12-29 OCR response field. */
+  OcrResults?: RawImsOcrResult[];
+  /** Legacy / mock fallback OCR response field. */
   TextResults?: Array<{
     Text?: string;
     Suggestion?: string;
@@ -428,6 +486,21 @@ export async function moderateImageWithTencent(
     };
   }
 
+  /* 3.75~5 MiB 图片 Base64 后会超过腾讯 IMS 5 MB 上限；提前按降级策略返回，避免必然失败的无意义请求 */
+  if (base64Content && base64Content.length > MAX_IMS_BASE64_CHARS) {
+    return {
+      skipped: false,
+      failed: true,
+      provider: 'tencent-ims',
+      decision: config?.failPolicy ?? 'review',
+      score: 0,
+      ocrTexts: [],
+      ocrHits: [],
+      riskTags: [],
+      error: `Image base64 payload (${base64Content.length} chars) exceeds Tencent IMS 5 MB limit`,
+    };
+  }
+
   const body: Record<string, unknown> = {};
   if (input.fileUrl) {
     body.FileUrl = input.fileUrl;
@@ -438,7 +511,7 @@ export async function moderateImageWithTencent(
   if (bizType) body.BizType = bizType;
   if (input.dataId) body.DataId = input.dataId;
 
-  const call = await callTencentApi<RawImsResponse>(config!, {
+  const call = await callTencentApi<TencentImsRawResponse>(config!, {
     service: 'ims',
     host: IMS_HOST,
     action: 'ImageModeration',
@@ -463,35 +536,104 @@ export async function moderateImageWithTencent(
   const resp = call.data;
   let decision = mapSuggestion(resp.Suggestion);
   const tagSet = new Set<ModerationRiskTag>(mapTencentLabelToRiskTags(resp.Label));
-  const ocrTexts: string[] = [];
+  const ocrTextSet = new Set<string>();
   const ocrHits: TencentImsOcrHit[] = [];
 
   if (Array.isArray(resp.LabelResults)) {
     for (const item of resp.LabelResults) {
-      const itemDec = mapSuggestion(item.Suggestion);
-      if (itemDec !== 'pass') {
-        for (const tag of mapTencentLabelToRiskTags(item.Label)) {
-          tagSet.add(tag);
+      if (item.Suggestion) {
+        const itemDec = mapSuggestion(item.Suggestion);
+        decision = maxTencentDecision(decision, itemDec);
+        if (itemDec !== 'pass') {
+          for (const tag of mapTencentLabelToRiskTags(item.Label)) {
+            tagSet.add(tag);
+          }
         }
       }
     }
   }
 
+  // Primary Tencent Cloud IMS 2020-12-29 OCR field: OcrResults
+  if (Array.isArray(resp.OcrResults)) {
+    for (const ocr of resp.OcrResults) {
+      const topText = String(ocr.Text ?? '').trim();
+      if (topText) ocrTextSet.add(topText);
+
+      const topDec: TencentModerationDecision = ocr.Suggestion ? mapSuggestion(ocr.Suggestion) : 'pass';
+      decision = maxTencentDecision(decision, topDec);
+      if (topDec !== 'pass') {
+        for (const tag of mapTencentLabelToRiskTags(ocr.Label)) {
+          tagSet.add(tag);
+        }
+      }
+
+      const details = Array.isArray(ocr.Details) ? ocr.Details : [];
+      if (details.length > 0) {
+        for (const detail of details) {
+          const detailText = String(detail.Text ?? '').trim();
+          if (detailText) ocrTextSet.add(detailText);
+
+          const detailDec: TencentModerationDecision = detail.Suggestion
+            ? mapSuggestion(detail.Suggestion)
+            : topDec;
+          decision = maxTencentDecision(decision, detailDec);
+
+          const keywords = Array.isArray(detail.Keywords) ? detail.Keywords.filter(Boolean) : [];
+          const label = detail.Label ?? ocr.Label;
+          const score =
+            typeof detail.Score === 'number'
+              ? detail.Score
+              : typeof ocr.Score === 'number'
+                ? ocr.Score
+                : 0;
+
+          if (detailDec !== 'pass' || keywords.length > 0) {
+            ocrHits.push({
+              text: detailText || topText,
+              decision: detailDec,
+              label,
+              score,
+              keywords,
+            });
+            for (const tag of mapTencentLabelToRiskTags(label)) {
+              tagSet.add(tag);
+            }
+          }
+        }
+      } else {
+        const keywords = Array.isArray(ocr.Keywords) ? ocr.Keywords.filter(Boolean) : [];
+        if (topDec !== 'pass' || keywords.length > 0) {
+          ocrHits.push({
+            text: topText,
+            decision: topDec,
+            label: ocr.Label,
+            score: typeof ocr.Score === 'number' ? ocr.Score : 0,
+            keywords,
+          });
+          for (const tag of mapTencentLabelToRiskTags(ocr.Label)) {
+            tagSet.add(tag);
+          }
+        }
+      }
+    }
+  }
+
+  // Backward-compatible fallback: TextResults
   if (Array.isArray(resp.TextResults)) {
     for (const ocr of resp.TextResults) {
       const text = String(ocr.Text ?? '').trim();
-      if (text) ocrTexts.push(text);
-      const ocrDec = mapSuggestion(ocr.Suggestion);
-      if (ocrDec === 'block') decision = 'block';
-      else if (ocrDec === 'review' && decision === 'pass') decision = 'review';
+      if (text) ocrTextSet.add(text);
+      const ocrDec = ocr.Suggestion ? mapSuggestion(ocr.Suggestion) : 'pass';
+      decision = maxTencentDecision(decision, ocrDec);
 
-      if (ocrDec !== 'pass' || (Array.isArray(ocr.Keywords) && ocr.Keywords.length > 0)) {
+      const keywords = Array.isArray(ocr.Keywords) ? ocr.Keywords.filter(Boolean) : [];
+      if (ocrDec !== 'pass' || keywords.length > 0) {
         ocrHits.push({
           text,
           decision: ocrDec,
           label: ocr.Label,
           score: typeof ocr.Score === 'number' ? ocr.Score : 0,
-          keywords: Array.isArray(ocr.Keywords) ? ocr.Keywords : [],
+          keywords,
         });
         for (const tag of mapTencentLabelToRiskTags(ocr.Label)) {
           tagSet.add(tag);
@@ -508,7 +650,7 @@ export async function moderateImageWithTencent(
     label: resp.Label,
     subLabel: resp.SubLabel,
     score: typeof resp.Score === 'number' ? resp.Score : 0,
-    ocrTexts,
+    ocrTexts: [...ocrTextSet],
     ocrHits,
     riskTags: [...tagSet],
     requestId: call.requestId,

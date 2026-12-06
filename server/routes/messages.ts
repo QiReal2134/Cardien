@@ -9,11 +9,25 @@
    ========================================================================== */
 
 import { Hono } from 'hono';
-import { and, desc, eq, inArray, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, or, sql } from 'drizzle-orm';
 import { ERROR_CODES } from '../../shared/constants';
+import { PERM, canAdminCap, hasPerm } from '../../shared/permissions';
+import {
+  createDirectMessageSchema,
+  markNotificationsReadSchema,
+} from '../../shared/schemas/chat';
 import { directMessages, notifications, users } from '../db/schema';
 import { randomId } from '../services/password';
-import { fail as apiErr, ok as apiOk, type AppDeps, type AppHonoEnv } from './context';
+import { checkRouteRateLimit } from '../middleware/rate-limit';
+import { sanitizeTextInput } from '../middleware/security';
+import {
+  fail as apiErr,
+  loadEnabledForbiddenWords,
+  ok as apiOk,
+  parseJsonBody,
+  type AppDeps,
+  type AppHonoEnv,
+} from './context';
 
 export function createMessageRoutes(deps: AppDeps) {
   return new Hono<AppHonoEnv>()
@@ -23,15 +37,16 @@ export function createMessageRoutes(deps: AppDeps) {
         return apiOk(c, { unreadMessages: 0, unreadNotifications: 0 });
       }
 
-      const [dmRow] = await deps.db
-        .select({ count: sql<number>`count(*)::int` })
-        .from(directMessages)
-        .where(and(eq(directMessages.recipientId, user.id), eq(directMessages.isRead, false)));
-
-      const [notifRow] = await deps.db
-        .select({ count: sql<number>`count(*)::int` })
-        .from(notifications)
-        .where(and(eq(notifications.userId, user.id), eq(notifications.isRead, false)));
+      const [[dmRow], [notifRow]] = await Promise.all([
+        deps.db
+          .select({ count: sql<number>`count(*)::int` })
+          .from(directMessages)
+          .where(and(eq(directMessages.recipientId, user.id), eq(directMessages.isRead, false))),
+        deps.db
+          .select({ count: sql<number>`count(*)::int` })
+          .from(notifications)
+          .where(and(eq(notifications.userId, user.id), eq(notifications.isRead, false))),
+      ]);
 
       return apiOk(c, {
         unreadMessages: Number(dmRow?.count ?? 0),
@@ -85,6 +100,8 @@ export function createMessageRoutes(deps: AppDeps) {
         }
       }
 
+      const canManageUsers = canAdminCap(user.permissions, 'manageUsers', user.role);
+      const canSeeRole = hasPerm(user.permissions, PERM.ACCESS_ADMIN);
       const peerIds = [...peerMap.keys()];
       const peerUsers = peerIds.length
         ? await deps.db
@@ -97,21 +114,22 @@ export function createMessageRoutes(deps: AppDeps) {
               nameColor: users.nameColor,
             })
             .from(users)
-            .where(inArray(users.id, peerIds))
+            .where(and(inArray(users.id, peerIds), eq(users.isBanned, false)))
         : [];
       const userById = new Map(peerUsers.map((u) => [u.id, u]));
 
       const items = [...peerMap.values()]
+        .filter((conv) => userById.has(conv.peerId))
         .sort((a, b) => b.lastAt.getTime() - a.lastAt.getTime())
         .map((conv) => {
-          const peer = userById.get(conv.peerId);
+          const peer = userById.get(conv.peerId)!;
           return {
             peerId: conv.peerId,
-            peerName: peer?.name || '校园同学',
-            peerStudentId: peer?.studentId || '',
-            peerRole: peer?.role || 'user',
-            peerLevel: peer?.level || 1,
-            peerNameColor: peer?.nameColor || null,
+            peerName: peer.name || '校园同学',
+            ...(canManageUsers ? { peerStudentId: peer.studentId || '' } : {}),
+            ...(canSeeRole || conv.peerId === user.id ? { peerRole: peer.role || 'user' } : {}),
+            peerLevel: peer.level || 1,
+            peerNameColor: peer.nameColor || null,
             lastMessage: conv.lastMessage,
             lastAt: conv.lastAt.toISOString(),
             unreadCount: conv.unreadCount,
@@ -132,7 +150,10 @@ export function createMessageRoutes(deps: AppDeps) {
         return apiErr(c, ERROR_CODES.VALIDATION_ERROR, '缺少对方用户 ID', 400);
       }
 
-      const [peer] = await deps.db
+      const canManageUsers = canAdminCap(user.permissions, 'manageUsers', user.role);
+      const canSeeRole = hasPerm(user.permissions, PERM.ACCESS_ADMIN);
+
+      const [peerRow] = await deps.db
         .select({
           id: users.id,
           name: users.name,
@@ -142,46 +163,107 @@ export function createMessageRoutes(deps: AppDeps) {
           nameColor: users.nameColor,
         })
         .from(users)
-        .where(eq(users.id, peerId))
+        .where(and(eq(users.id, peerId), eq(users.isBanned, false)))
         .limit(1);
 
-      if (!peer) {
+      if (!peerRow) {
         return apiErr(c, ERROR_CODES.NOT_FOUND, '未找到该用户', 404);
       }
 
-      await deps.db
-        .update(directMessages)
-        .set({ isRead: true })
-        .where(
-          and(
-            eq(directMessages.senderId, peerId),
-            eq(directMessages.recipientId, user.id),
-            eq(directMessages.isRead, false)
-          )
-        );
+      const peer = {
+        id: peerRow.id,
+        name: peerRow.name,
+        ...(canManageUsers ? { studentId: peerRow.studentId } : {}),
+        ...(canSeeRole || peerRow.id === user.id ? { role: peerRow.role } : {}),
+        level: peerRow.level,
+        nameColor: peerRow.nameColor,
+      };
 
-      const rows = await deps.db
-        .select({
-          id: directMessages.id,
-          senderId: directMessages.senderId,
-          recipientId: directMessages.recipientId,
-          content: directMessages.content,
-          isRead: directMessages.isRead,
-          createdAt: directMessages.createdAt,
-        })
-        .from(directMessages)
-        .where(
-          or(
-            and(eq(directMessages.senderId, user.id), eq(directMessages.recipientId, peerId)),
-            and(eq(directMessages.senderId, peerId), eq(directMessages.recipientId, user.id))
-          )
-        )
-        .orderBy(desc(directMessages.createdAt))
-        .limit(100);
+      const afterRaw = (c.req.query('after') || '').trim();
+      const afterId = (c.req.query('afterId') || '').trim();
+      const afterDate = afterRaw ? new Date(afterRaw) : null;
+      const isDelta = Boolean(afterDate && Number.isFinite(afterDate.getTime()));
+
+      const pairCond = or(
+        and(eq(directMessages.senderId, user.id), eq(directMessages.recipientId, peerId)),
+        and(eq(directMessages.senderId, peerId), eq(directMessages.recipientId, user.id))
+      );
+
+      let orderedRows: Array<{
+        id: string;
+        senderId: string;
+        recipientId: string;
+        content: string;
+        isRead: boolean;
+        createdAt: Date;
+      }>;
+
+      if (isDelta && afterDate) {
+        const deltaCond = afterId
+          ? or(
+              gt(directMessages.createdAt, afterDate),
+              and(eq(directMessages.createdAt, afterDate), gt(directMessages.id, afterId))
+            )
+          : gt(directMessages.createdAt, afterDate);
+
+        orderedRows = await deps.db
+          .select({
+            id: directMessages.id,
+            senderId: directMessages.senderId,
+            recipientId: directMessages.recipientId,
+            content: directMessages.content,
+            isRead: directMessages.isRead,
+            createdAt: directMessages.createdAt,
+          })
+          .from(directMessages)
+          .where(and(pairCond, deltaCond))
+          .orderBy(asc(directMessages.createdAt), asc(directMessages.id))
+          .limit(100);
+
+        if (orderedRows.some((m) => m.senderId === peerId && !m.isRead)) {
+          await deps.db
+            .update(directMessages)
+            .set({ isRead: true })
+            .where(
+              and(
+                eq(directMessages.senderId, peerId),
+                eq(directMessages.recipientId, user.id),
+                eq(directMessages.isRead, false)
+              )
+            );
+        }
+      } else {
+        const [, rows] = await Promise.all([
+          deps.db
+            .update(directMessages)
+            .set({ isRead: true })
+            .where(
+              and(
+                eq(directMessages.senderId, peerId),
+                eq(directMessages.recipientId, user.id),
+                eq(directMessages.isRead, false)
+              )
+            ),
+          deps.db
+            .select({
+              id: directMessages.id,
+              senderId: directMessages.senderId,
+              recipientId: directMessages.recipientId,
+              content: directMessages.content,
+              isRead: directMessages.isRead,
+              createdAt: directMessages.createdAt,
+            })
+            .from(directMessages)
+            .where(pairCond)
+            .orderBy(desc(directMessages.createdAt))
+            .limit(100),
+        ]);
+        orderedRows = rows.reverse();
+      }
 
       return apiOk(c, {
         peer,
-        items: rows.reverse().map((m) => ({
+        items: orderedRows.map((m) => ({
           id: m.id,
           senderId: m.senderId,
           recipientId: m.recipientId,
@@ -197,20 +279,42 @@ export function createMessageRoutes(deps: AppDeps) {
       if (!user) {
         return apiErr(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
       }
-
-      let body: Record<string, unknown>;
-      try {
-        body = (await c.req.json()) as Record<string, unknown>;
-      } catch {
-        return apiErr(c, ERROR_CODES.VALIDATION_ERROR, '请求体必须是合法 JSON', 400);
+      if (!hasPerm(user.permissions, PERM.CREATE_COMMENT)) {
+        return apiErr(c, ERROR_CODES.FORBIDDEN, '当前账号已被禁言，暂无法发送私信', 403);
       }
 
-      const toUserId = typeof body.toUserId === 'string' ? body.toUserId.trim() : '';
-      const toAccount = typeof body.toAccount === 'string' ? body.toAccount.trim() : '';
-      const rawContent = typeof body.content === 'string' ? body.content.trim() : '';
+      const nowMs = deps.now ? deps.now() : Date.now();
+      const rate = await checkRouteRateLimit(deps.kv, 'direct_message', user.id, 20, 60_000, nowMs);
+      if (!rate.allowed) {
+        c.header('Retry-After', String(rate.retryAfterSec));
+        return apiErr(c, ERROR_CODES.RATE_LIMITED, '私信发送过于频繁，请稍后再试', 429);
+      }
+
+      const parsed = await parseJsonBody(c, createDirectMessageSchema);
+      if (!parsed.ok) return parsed.response;
+
+      const toUserId = (parsed.data.toUserId || '').trim();
+      const toAccount = (parsed.data.toAccount || '').trim();
+      const rawContent = sanitizeTextInput(parsed.data.content);
 
       if (!rawContent || rawContent.length > 2000) {
         return apiErr(c, ERROR_CODES.VALIDATION_ERROR, '私信内容需在 1–2000 字之间', 400);
+      }
+
+      const rules = await loadEnabledForbiddenWords(deps.db, deps.kv);
+      const mod = await deps.moderation.moderateContent({
+        targetType: 'chat',
+        content: rawContent,
+        userId: user.id,
+        forbiddenWords: rules,
+      });
+      if (mod.decision === 'block' || mod.decision === 'review') {
+        return apiErr(c, ERROR_CODES.CONTENT_BLOCKED, mod.userMessage || '私信内容未通过审核', 400);
+      }
+
+      const finalContent = mod.sanitizedContent.trim();
+      if (!finalContent) {
+        return apiErr(c, ERROR_CODES.CONTENT_BLOCKED, '私信内容未通过审核', 400);
       }
 
       let recipient: { id: string; name: string } | undefined;
@@ -218,22 +322,24 @@ export function createMessageRoutes(deps: AppDeps) {
         const [u] = await deps.db
           .select({ id: users.id, name: users.name })
           .from(users)
-          .where(eq(users.id, toUserId))
+          .where(and(eq(users.id, toUserId), eq(users.isBanned, false)))
           .limit(1);
         recipient = u;
       } else if (toAccount) {
-        const [u] = await deps.db
+        const matches = await deps.db
           .select({ id: users.id, name: users.name })
           .from(users)
           .where(
-            or(
-              eq(users.studentId, toAccount),
-              eq(users.email, toAccount),
-              eq(users.name, toAccount)
+            and(
+              eq(users.isBanned, false),
+              or(eq(users.studentId, toAccount), eq(users.email, toAccount))
             )
           )
-          .limit(1);
-        recipient = u;
+          .limit(2);
+        if (matches.length > 1) {
+          return apiErr(c, ERROR_CODES.VALIDATION_ERROR, '该账号对应多个用户，请选择具体收件人', 400);
+        }
+        recipient = matches[0];
       }
 
       if (!recipient) {
@@ -244,26 +350,28 @@ export function createMessageRoutes(deps: AppDeps) {
       }
 
       const id = randomId('dm');
-      const now = new Date(deps.now ? deps.now() : Date.now());
-      await deps.db.insert(directMessages).values({
-        id,
-        senderId: user.id,
-        recipientId: recipient.id,
-        content: rawContent,
-        isRead: false,
-        createdAt: now,
-      });
+      const now = new Date(nowMs);
+      await deps.db.transaction(async (tx) => {
+        await tx.insert(directMessages).values({
+          id,
+          senderId: user.id,
+          recipientId: recipient.id,
+          content: finalContent,
+          isRead: false,
+          createdAt: now,
+        });
 
-      await deps.db.insert(notifications).values({
-        id: randomId('ntf'),
-        userId: recipient.id,
-        actorId: user.id,
-        type: 'dm',
-        title: `${user.name} 发来一条私信`,
-        body: rawContent.slice(0, 120),
-        link: `/messages?peer=${encodeURIComponent(user.id)}`,
-        isRead: false,
-        createdAt: now,
+        await tx.insert(notifications).values({
+          id: randomId('ntf'),
+          userId: recipient.id,
+          actorId: user.id,
+          type: 'dm',
+          title: `${user.name} 发来一条私信`,
+          body: finalContent.slice(0, 120),
+          link: `/messages?peer=${encodeURIComponent(user.id)}`,
+          isRead: false,
+          createdAt: now,
+        });
       });
 
       return apiOk(
@@ -273,7 +381,7 @@ export function createMessageRoutes(deps: AppDeps) {
             id,
             senderId: user.id,
             recipientId: recipient.id,
-            content: rawContent,
+            content: finalContent,
             isRead: false,
             createdAt: now.toISOString(),
           },
@@ -323,13 +431,9 @@ export function createMessageRoutes(deps: AppDeps) {
         return apiErr(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
       }
 
-      let id = '';
-      try {
-        const body = (await c.req.json()) as Record<string, unknown>;
-        if (typeof body?.id === 'string') id = body.id.trim();
-      } catch {
-        // empty body marks all read
-      }
+      const parsed = await parseJsonBody(c, markNotificationsReadSchema);
+      if (!parsed.ok) return parsed.response;
+      const id = (parsed.data.id || '').trim();
 
       if (id) {
         await deps.db

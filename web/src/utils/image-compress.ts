@@ -26,8 +26,8 @@ const ALLOWED_INPUT_MIME = new Set([
 
 const FORBIDDEN_EXTENSIONS = /\.(svg|svgz|html?|xhtml|xml|js|mjs|cjs|php|exe|sh)$/i;
 const MAX_INPUT_BYTES = 20 * 1024 * 1024; // 20 MB raw ceiling
-const DEFAULT_TARGET_BYTES = 150 * 1024; // 150 KB target
-const DEFAULT_MAX_DIM = 1920;
+const DEFAULT_TARGET_BYTES = 120 * 1024; // 120 KB target for lower CDN egress
+const DEFAULT_MAX_DIM = 1600;
 
 export function validateImageFile(file: File): void {
   if (!file) throw new Error('请选择有效的图片文件');
@@ -133,25 +133,34 @@ export async function compressImageForUpload(
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('浏览器画布初始化失败');
 
-    const drawScaled = (w: number, h: number) => {
+    const drawScaled = (w: number, h: number, fillWhite: boolean) => {
       canvas.width = w;
       canvas.height = h;
-      ctx.clearRect(0, 0, w, h);
+      if (fillWhite) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, w, h);
+      } else {
+        ctx.clearRect(0, 0, w, h);
+      }
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
       decoded.draw(ctx, w, h);
     };
 
-    drawScaled(width, height);
+    drawScaled(width, height, false);
 
     // Probe WebP support; gracefully fall back to JPEG if WebView lacks WebP encoder
     let outputMime: 'image/webp' | 'image/jpeg' = 'image/webp';
-    let bestBlob = await canvasToBlob(canvas, 'image/webp', 0.84);
+    let bestBlob = await canvasToBlob(canvas, 'image/webp', 0.8);
     if (!bestBlob || bestBlob.type !== 'image/webp') {
       outputMime = 'image/jpeg';
-      bestBlob = await canvasToBlob(canvas, 'image/jpeg', 0.84);
+      drawScaled(width, height, true);
+      bestBlob = await canvasToBlob(canvas, 'image/jpeg', 0.8);
     }
     if (!bestBlob) throw new Error('图片压缩失败');
+
+    let bestWidth = width;
+    let bestHeight = height;
 
     const qualitySteps = [0.74, 0.62, 0.5, 0.4];
     for (const q of qualitySteps) {
@@ -162,17 +171,23 @@ export async function compressImageForUpload(
       }
     }
 
-    // If still above targetMaxBytes, gently reduce dimensions up to 3 rounds
+    // If still above targetMaxBytes, gently reduce dimensions up to 3 rounds while preserving aspect ratio
+    const maxOrigEdge = Math.max(decoded.width, decoded.height, 1);
+    const minScale = Math.min(1, 320 / maxOrigEdge);
     let shrinkRound = 0;
     while (bestBlob.size > targetMaxBytes && shrinkRound < 3 && Math.max(width, height) > 640) {
       shrinkRound += 1;
-      scale *= 0.78;
-      width = Math.max(320, Math.round(decoded.width * scale));
-      height = Math.max(320, Math.round(decoded.height * scale));
-      drawScaled(width, height);
+      const nextScale = Math.max(minScale, scale * 0.78);
+      if (nextScale >= scale) break;
+      scale = nextScale;
+      width = Math.max(1, Math.round(decoded.width * scale));
+      height = Math.max(1, Math.round(decoded.height * scale));
+      drawScaled(width, height, outputMime === 'image/jpeg');
       const candidate = await canvasToBlob(canvas, outputMime, 0.65);
       if (candidate && candidate.size < bestBlob.size) {
         bestBlob = candidate;
+        bestWidth = width;
+        bestHeight = height;
       }
     }
 
@@ -184,8 +199,8 @@ export async function compressImageForUpload(
       blob: bestBlob,
       mimeType: outputMime,
       extension: outputMime === 'image/webp' ? 'webp' : 'jpg',
-      width,
-      height,
+      width: bestWidth,
+      height: bestHeight,
       sizeBytes: bestBlob.size,
       originalSizeBytes: file.size,
       sha256,

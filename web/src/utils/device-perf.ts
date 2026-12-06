@@ -62,7 +62,12 @@ export function detectHardwarePerfTier(): PerfTier {
  * invokes `onDowngrade` so Liquid Glass & heavy animations gracefully step down.
  */
 export function startRuntimeFpsProbe(onDowngrade: () => void): () => void {
-  if (typeof window === 'undefined' || typeof requestAnimationFrame !== 'function') {
+  if (
+    typeof window === 'undefined' ||
+    typeof document === 'undefined' ||
+    typeof requestAnimationFrame !== 'function' ||
+    document.hidden
+  ) {
     return () => {};
   }
 
@@ -70,23 +75,26 @@ export function startRuntimeFpsProbe(onDowngrade: () => void): () => void {
   let cancelled = false;
   let frames = 0;
   let startTs = 0;
-  let hidden = document.hidden;
 
   const onVis = () => {
     if (document.hidden) {
-      hidden = true;
       cancel();
     }
   };
 
   function cancel() {
+    if (cancelled) return;
     cancelled = true;
     if (rafId) cancelAnimationFrame(rafId);
     document.removeEventListener('visibilitychange', onVis);
   }
 
   function step(ts: number) {
-    if (cancelled || hidden) return;
+    if (cancelled) return;
+    if (document.hidden) {
+      cancel();
+      return;
+    }
     if (!startTs) {
       startTs = ts;
     } else {
@@ -106,9 +114,12 @@ export function startRuntimeFpsProbe(onDowngrade: () => void): () => void {
 
   document.addEventListener('visibilitychange', onVis);
   const timerId = window.setTimeout(() => {
-    if (!cancelled && !document.hidden) {
-      rafId = requestAnimationFrame(step);
+    if (cancelled) return;
+    if (document.hidden) {
+      cancel();
+      return;
     }
+    rafId = requestAnimationFrame(step);
   }, 600);
 
   return () => {

@@ -11,6 +11,8 @@ const PRESERVED_304_HEADERS = [
   'x-edge-cache',
   'vary',
   'content-type',
+  'set-cookie',
+  'permissions-policy',
   'strict-transport-security',
   'x-content-type-options',
   'x-frame-options',
@@ -27,7 +29,9 @@ export function computeWeakEtag(bytes: Uint8Array): string {
     h1 = Math.imul(h1 ^ b, 0x01000193);
     h2 = Math.imul(h2 ^ (b + i), 0x85ebca6b);
   }
-  return `W/"${bytes.byteLength.toString(16)}-${(h1 >>> 0).toString(16)}${(h2 >>> 0).toString(16)}"`;
+  const p1 = (h1 >>> 0).toString(16).padStart(8, '0');
+  const p2 = (h2 >>> 0).toString(16).padStart(8, '0');
+  return `W/"${bytes.byteLength.toString(16)}-${p1}${p2}"`;
 }
 
 export function matchesIfNoneMatch(headerValue: string | undefined | null, etag: string): boolean {
@@ -40,6 +44,15 @@ export function matchesIfNoneMatch(headerValue: string | undefined | null, etag:
   });
 }
 
+const NO_STORE_CACHE_PREFIXES = ['/api/auth/', '/api/admin/', '/api/upload/private/'];
+
+function allowsConditionalRevalidation(path: string): boolean {
+  for (const prefix of NO_STORE_CACHE_PREFIXES) {
+    if (path.startsWith(prefix)) return false;
+  }
+  return true;
+}
+
 export function createEtagMiddleware(): MiddlewareHandler {
   return async (c, next) => {
     await next();
@@ -50,11 +63,28 @@ export function createEtagMiddleware(): MiddlewareHandler {
     }
 
     const res = c.res;
+    const existingCacheControl = res.headers.get('cache-control') || '';
+    if (res.headers.has('set-cookie') || /\bno-store\b/i.test(existingCacheControl)) {
+      return;
+    }
+
     const bodyBuf = await res.arrayBuffer();
     const bodyBytes = new Uint8Array(bodyBuf);
     const headers = new Headers(res.headers);
     const etag = headers.get('etag') || computeWeakEtag(bodyBytes);
     headers.set('ETag', etag);
+
+    /* 允许浏览器保存只读接口的 ETag 并在下次请求携带 If-None-Match -> 304（敏感路径保留 no-store） */
+    if (!headers.has('cache-control') && allowsConditionalRevalidation(c.req.path)) {
+      headers.set('Cache-Control', 'private, no-cache');
+    }
+
+    const vary = headers.get('vary');
+    if (!vary) {
+      headers.set('Vary', 'Accept-Encoding');
+    } else if (!vary.toLowerCase().includes('accept-encoding')) {
+      headers.set('Vary', `${vary}, Accept-Encoding`);
+    }
 
     const ifNoneMatch = c.req.header('if-none-match');
     if (matchesIfNoneMatch(ifNoneMatch, etag)) {

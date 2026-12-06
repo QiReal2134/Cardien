@@ -56,6 +56,7 @@ async function createTestHarness(envOverrides: Record<string, string | number | 
   const storage = new MemoryStorageService({ publicCdnOrigin: 'https://img.school.test' });
   const webhookCalls: Array<{ url: string; body: string }> = [];
   const broadcastCalls: Array<{ roomId: string; event: string; payload: Record<string, unknown> }> = [];
+  const smsCodes = new Map<string, string>();
 
   const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -70,6 +71,12 @@ async function createTestHarness(envOverrides: Record<string, string | number | 
     db: dbHandle.db,
     kv,
     storage,
+    smsSender: {
+      send: async ({ phone, code }) => {
+        smsCodes.set(phone, code);
+        return {};
+      },
+    },
     now: () => clockMs,
     fetchFn,
     realtimeBroadcast: async (roomId, event, payload) => {
@@ -130,6 +137,16 @@ async function createTestHarness(envOverrides: Record<string, string | number | 
     return { status: res.status, res, body };
   }
 
+  async function sendPhoneCode(phone: string, ip = '203.0.113.10'): Promise<string> {
+    const result = await json('/api/auth/sms/send', { body: { phone }, ip });
+    if (result.status !== 200) {
+      throw new Error(`Failed to send test SMS: ${result.status} ${JSON.stringify(result.body)}`);
+    }
+    const code = smsCodes.get(phone);
+    if (!code) throw new Error(`Missing test SMS code for ${phone}`);
+    return code;
+  }
+
   return {
     dbHandle,
     db: dbHandle.db,
@@ -140,6 +157,7 @@ async function createTestHarness(envOverrides: Record<string, string | number | 
     broadcastCalls,
     req,
     json,
+    sendPhoneCode,
     advanceMs: (delta: number) => {
       clockMs += delta;
     },
@@ -164,7 +182,14 @@ describe('P0-4: production startup fail-fast & setup lifecycle', () => {
 
       // Pre-setup registration must be blocked (403 NOT_INITIALIZED)
       const reg = await h.json('/api/auth/register', {
-        body: { account: '20260001', nickname: '抢注者', password: 'Password123!', inviteCode: 'ANYCODE1' },
+        body: {
+          account: '20260001',
+          nickname: '抢注者',
+          phone: '13820260001',
+          smsCode: '123456',
+          password: 'Password123!',
+          inviteCode: 'ANYCODE1',
+        },
       });
       expect(reg.status).toBe(403);
       expect(reg.body.error?.code).toBe('NOT_INITIALIZED');
@@ -259,6 +284,13 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
     });
     expect(cfg.status).toBe(200);
 
+    // 3b. 站点不再预置板块：站长自行创建公开板块
+    const pubBlock = await h.json<{ id: string; slug: string }>('/api/admin/blocks', {
+      cookie: adminCookie,
+      body: { slug: 'discussion', name: '讨论', description: '', isAnonymous: false, isPrivate: false, sortOrder: 1 },
+    });
+    expect(pubBlock.status).toBe(200);
+
     // 4. Create an admin invite code & register Alice, Bob, Charlie, Dave
     const invRes = await h.json<{ invite: { code: string } }>('/api/auth/invites', {
       cookie: adminCookie,
@@ -268,9 +300,18 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
     const seedInviteCode = invRes.body.data!.invite.code;
 
     const registerUser = async (account: string, nickname: string, ip: string) => {
+      const phone = `138${account.replace(/\D/g, '').padStart(8, '0').slice(-8)}`;
+      const smsCode = await h.sendPhoneCode(phone, ip);
       const r = await h.json<{ user: { id: string } }>('/api/auth/register', {
         ip,
-        body: { account, nickname, password: 'UserPass1234!', inviteCode: seedInviteCode },
+        body: {
+          account,
+          nickname,
+          phone,
+          smsCode,
+          password: 'UserPass1234!',
+          inviteCode: seedInviteCode,
+        },
       });
       expect(r.status).toBe(200);
       return { id: r.body.data!.user.id, cookie: extractSessionCookie(r.res) };
@@ -775,13 +816,19 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
       expect(svgDone.body.error?.code).toBe('INVALID_MAGIC_BYTES');
       expect(h.storage.hasObject(svgPre.body.data!.r2Key)).toBe(false);
 
-      // Re-uploading same blocked SHA-256 is immediately rejected
-      const svgRetry = await h.json('/api/upload/presign', {
+      // H1 反投毒：Magic Bytes 失败只删除隔离记录，不得把客户端自报的 sha256 写入全局黑名单；
+      // 其他用户仍可重新申请上传同一 sha256（真正的全局封禁只来自服务端重算哈希 + IMS/人工封禁）
+      const svgRetry = await h.json<{ mediaId: string; deduplicated: boolean }>('/api/upload/presign', {
         cookie: bobCookie,
         body: { sha256: svgSha, mimeType: 'image/webp', sizeBytes: svgBytes.length, visibility: 'public' },
       });
-      expect(svgRetry.status).toBe(400);
-      expect(svgRetry.body.error?.code).toBe('CONTENT_BLOCKED');
+      expect(svgRetry.status).toBe(200);
+      expect(svgRetry.body.data?.deduplicated).toBe(false);
+      const svgRows = await h.db
+        .select({ status: mediaAssets.status })
+        .from(mediaAssets)
+        .where(eq(mediaAssets.sha256, svgSha));
+      expect(svgRows.some((r) => r.status === 'blocked')).toBe(false);
 
       // 2. Genuine WebP upload -> quarantine -> promoted to approved/public -> SHA-256 dedup hit!
       const webpSha = sha256Hex(WEBP_BYTES);
@@ -975,7 +1022,13 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
     it('blocks registration without a valid invite code', async () => {
       const noCode = await h.json('/api/auth/register', {
         ip: '203.0.113.80',
-        body: { account: '20269001', nickname: '无码同学', password: 'UserPass1234!' },
+        body: {
+          account: '20269001',
+          nickname: '无码同学',
+          phone: '13820269001',
+          smsCode: '123456',
+          password: 'UserPass1234!',
+        },
       });
       expect(noCode.status).toBe(400);
 
@@ -984,6 +1037,8 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
         body: {
           account: '20269001',
           nickname: '错码同学',
+          phone: '13820269001',
+          smsCode: '123456',
           password: 'UserPass1234!',
           inviteCode: 'NOTEXIST9',
         },
@@ -999,11 +1054,15 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
         body: { maxUses: 2, note: 'fresh-lv1' },
       });
       expect(seedInv.status).toBe(200);
+      const freshPhone = '13820269010';
+      const freshSmsCode = await h.sendPhoneCode(freshPhone, '203.0.113.79');
       const freshReg = await h.json<{ user: { id: string } }>('/api/auth/register', {
         ip: '203.0.113.79',
         body: {
           account: '20269010',
           nickname: '新生Lv1',
+          phone: freshPhone,
+          smsCode: freshSmsCode,
           password: 'UserPass1234!',
           inviteCode: seedInv.body.data!.invite.code,
         },
@@ -1038,15 +1097,33 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
       const codeA = cA.body.data!.invite.code;
 
       // Register 2 users with codeA -> deducts 2 from Lv1 user's main quota
+      const phone1 = '13820269011';
+      const phone2 = '13820269012';
+      const smsCode1 = await h.sendPhoneCode(phone1, '203.0.113.81');
       const r1 = await h.json<{ user: { id: string } }>('/api/auth/register', {
         ip: '203.0.113.81',
-        body: { account: '20269011', nickname: '受邀一', password: 'UserPass1234!', inviteCode: codeA },
+        body: {
+          account: '20269011',
+          nickname: '受邀一',
+          phone: phone1,
+          smsCode: smsCode1,
+          password: 'UserPass1234!',
+          inviteCode: codeA,
+        },
       });
       expect(r1.status).toBe(200);
 
+      const smsCode2 = await h.sendPhoneCode(phone2, '203.0.113.82');
       const r2 = await h.json<{ user: { id: string } }>('/api/auth/register', {
         ip: '203.0.113.82',
-        body: { account: '20269012', nickname: '受邀二', password: 'UserPass1234!', inviteCode: codeA },
+        body: {
+          account: '20269012',
+          nickname: '受邀二',
+          phone: phone2,
+          smsCode: smsCode2,
+          password: 'UserPass1234!',
+          inviteCode: codeA,
+        },
       });
       expect(r2.status).toBe(200);
 
@@ -1092,6 +1169,8 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
         body: {
           account: '20269013',
           nickname: '作废码',
+          phone: '13820269013',
+          smsCode: '123456',
           password: 'UserPass1234!',
           inviteCode: cRev.body.data!.invite.code,
         },

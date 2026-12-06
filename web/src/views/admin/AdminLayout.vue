@@ -105,6 +105,7 @@ const allTabs: AdminNavItem[] = [
   { to: '/admin/words', label: '违禁词', cap: 'forbiddenWords' },
   { to: '/admin/users', label: '用户', cap: 'manageUsers' },
   { to: '/admin/config', label: '站点配置', cap: 'manageConfig' },
+  { to: '/admin/blocks', label: '板块', cap: 'manageBlocks' },
 ];
 
 const visibleTabs = computed(() =>
@@ -113,6 +114,27 @@ const visibleTabs = computed(() =>
 
 const currentTab = computed(() =>
   allTabs.find((tab) => route.path.startsWith(tab.to)) ?? visibleTabs.value[0]
+);
+
+const hasCurrentRouteCap = computed(() => {
+  const cap = route.meta.adminCap as AdminCapKey | undefined;
+  return cap ? auth.canAdmin(cap) : auth.canAdmin('overview');
+});
+
+const roleLabel = computed(() => {
+  if (auth.user?.role === 'super_admin') return '超级管理员';
+  if (auth.user?.role === 'admin') return '管理员';
+  return '普通用户';
+});
+
+watch(
+  [() => auth.isLoggedIn, () => route.path, hasCurrentRouteCap],
+  ([loggedIn, path, allowed]) => {
+    if (loggedIn && auth.canAdmin('overview') && !allowed && path !== '/admin/overview') {
+      void router.replace('/admin/overview');
+    }
+  },
+  { immediate: true }
 );
 
 watch(
@@ -160,7 +182,7 @@ watch(
           <AvatarBadge :name="auth.user.name" :role="auth.user.role" :level="auth.user.level" size="sm" />
           <div class="min-w-0 flex-1">
             <div class="text-[0.8125rem] font-semibold truncate">{{ auth.user.name }}</div>
-            <div class="text-[0.6875rem] text-[var(--ds-color-text-3)]">{{ auth.user.role }}</div>
+            <div class="text-[0.6875rem] text-[var(--ds-color-text-3)]">{{ roleLabel }}</div>
           </div>
         </div>
         <t-button variant="outline" block size="small" @click="router.push('/')">
@@ -243,6 +265,17 @@ watch(
           >
             <template #operation>
               <t-button size="small" variant="outline" @click="router.push('/')">返回首页</t-button>
+            </template>
+          </t-alert>
+
+          <t-alert
+            v-else-if="!hasCurrentRouteCap"
+            key="admin-sub-denied"
+            theme="warning"
+            message="无当前模块访问权限"
+          >
+            <template #operation>
+              <t-button size="small" variant="outline" @click="router.replace('/admin/overview')">返回概览</t-button>
             </template>
           </t-alert>
 

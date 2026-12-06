@@ -41,6 +41,7 @@ import {
   compileForbiddenWords,
   detectCampusPatterns,
   hasExternalLinks,
+  normalizeText,
   type AcMatchHit,
   type CampusPatternHit,
   type DuplicateSpamResult,
@@ -165,6 +166,218 @@ const WINDOW_RE = /^([01]\d|2[0-3]):([0-5]\d)\s*[-–—~]\s*([01]\d|2[0-3]):([0
 const LLM_AUTO_CUE_RE =
   /(?:自杀|轻生|割腕|跳楼|不想活|活不下|告别世界|遗书|开盒|人肉|挂人|造谣|霸凌|欺负|孤立|滚出|去死|全家|住址|宿舍号|曝光)/u;
 
+const TMS_WINDOW_CHARS = 10_000;
+const TMS_MAX_CHUNKS = 5;
+const LLM_WINDOW_CHARS = 4_000;
+const LLM_MAX_CHUNKS = 3;
+const WINDOW_OVERLAP_CHARS = 200;
+const IMS_CONCURRENCY = 3;
+
+const HIGH_RISK_CHAT_RECALL_TAGS: ReadonlySet<ModerationRiskTag> = new Set<ModerationRiskTag>([
+  'self_harm',
+  'doxxing',
+  'bullying',
+  'nsfw',
+]);
+
+function hasLlmAutoCue(text: string): boolean {
+  if (!text) return false;
+  const collapsed = normalizeText(text).replace(/[\s\p{P}\p{S}\p{Z}]+/gu, '');
+  return LLM_AUTO_CUE_RE.test(collapsed);
+}
+
+/**
+ * Splits long text into codepoint-safe overlapping windows so prepending filler
+ * cannot hide abusive/illegal text beyond single-request TMS (10k) or LLM (4k) limits.
+ */
+function sliceOverlappingChunks(
+  text: string,
+  windowChars: number,
+  overlapChars: number,
+  maxChunks: number,
+): { chunks: string[]; hasUninspectedTail: boolean } {
+  if (text.length <= windowChars) {
+    return { chunks: [text], hasUninspectedTail: false };
+  }
+
+  const chunks: string[] = [];
+  const step = Math.max(1, windowChars - overlapChars);
+  let cursor = 0;
+
+  while (cursor < text.length && chunks.length < maxChunks) {
+    let start = cursor;
+    if (start > 0) {
+      const code = text.charCodeAt(start);
+      // Avoid starting on a low surrogate
+      if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+    }
+    let end = Math.min(text.length, start + windowChars);
+    if (end < text.length && end > start) {
+      const lastCode = text.charCodeAt(end - 1);
+      // Avoid ending on a high surrogate
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff) end -= 1;
+    }
+    const piece = text.slice(start, end);
+    if (piece.trim()) chunks.push(piece);
+    if (end >= text.length) {
+      cursor = text.length;
+      break;
+    }
+    cursor = start + step;
+  }
+
+  return { chunks, hasUninspectedTail: cursor < text.length };
+}
+
+function mergeTmsResult(
+  prev: TencentTmsResult | null,
+  res: TencentTmsResult,
+  keywords: string[],
+  riskTags: ModerationRiskTag[],
+): TencentTmsResult {
+  if (!prev) {
+    return { ...res, keywords, riskTags };
+  }
+  const upgraded = upgradeDecision(prev.decision, res.decision);
+  return {
+    ...prev,
+    failed: Boolean(prev.failed || res.failed),
+    decision: upgraded === 'block' ? 'block' : upgraded === 'review' ? 'review' : 'pass',
+    label: res.decision !== 'pass' ? (res.label ?? prev.label) : prev.label,
+    subLabel: res.decision !== 'pass' ? (res.subLabel ?? prev.subLabel) : prev.subLabel,
+    score: Math.max(prev.score, res.score),
+    keywords,
+    riskTags,
+    error: prev.error ?? res.error,
+  };
+}
+
+async function runChunkedTms(
+  config: TencentCmsConfig,
+  text: string,
+  userId?: string,
+): Promise<{ result: TencentTmsResult; hasUninspectedTail: boolean }> {
+  const { chunks, hasUninspectedTail } = sliceOverlappingChunks(
+    text,
+    TMS_WINDOW_CHARS,
+    WINDOW_OVERLAP_CHARS,
+    TMS_MAX_CHUNKS,
+  );
+  let aggregate: TencentTmsResult | null = null;
+  const keywordSet = new Set<string>();
+  const tagSet = new Set<ModerationRiskTag>();
+
+  for (const chunk of chunks) {
+    const res = await moderateTextWithTencent(config, { content: chunk, userId });
+    if (res.skipped) continue;
+    for (const kw of res.keywords) keywordSet.add(kw);
+    for (const tag of res.riskTags) tagSet.add(tag);
+
+    aggregate = mergeTmsResult(aggregate, res, [...keywordSet], [...tagSet]);
+    if (aggregate.decision === 'block') {
+      return { result: aggregate, hasUninspectedTail: false };
+    }
+  }
+
+  if (!aggregate) {
+    return {
+      result: {
+        skipped: true,
+        provider: 'tencent-tms',
+        decision: 'pass',
+        score: 0,
+        keywords: [],
+        riskTags: [],
+      },
+      hasUninspectedTail,
+    };
+  }
+
+  if (hasUninspectedTail && aggregate.decision === 'pass') {
+    aggregate = { ...aggregate, decision: 'review' };
+  }
+  return { result: aggregate, hasUninspectedTail };
+}
+
+function mergeLlmResult(
+  prev: LlmJudgeResult | null,
+  res: LlmJudgeResult,
+  tags: LlmJudgeResult['tags'],
+): LlmJudgeResult {
+  if (!prev) {
+    return { ...res, tags };
+  }
+  const upgraded = upgradeDecision(prev.decision, res.decision);
+  return {
+    ...prev,
+    failed: Boolean(prev.failed || res.failed),
+    decision: upgraded === 'block' ? 'block' : upgraded === 'review' ? 'review' : 'pass',
+    tags,
+    summary: res.decision !== 'pass' && res.summary ? res.summary : prev.summary,
+    error: prev.error ?? res.error,
+  };
+}
+
+async function runChunkedLlm(
+  config: LlmJudgeConfig,
+  input: { title?: string; content: string; isAnonymous?: boolean; contextHint?: string },
+): Promise<{ result: LlmJudgeResult; hasUninspectedTail: boolean }> {
+  const combined = [input.title?.trim(), input.content?.trim()].filter(Boolean).join('\n');
+  if (combined.length <= LLM_WINDOW_CHARS) {
+    const res = await judgeContentWithLlm(config, input);
+    return { result: res, hasUninspectedTail: false };
+  }
+
+  const { chunks, hasUninspectedTail } = sliceOverlappingChunks(
+    combined,
+    LLM_WINDOW_CHARS,
+    WINDOW_OVERLAP_CHARS,
+    LLM_MAX_CHUNKS,
+  );
+  let aggregate: LlmJudgeResult | null = null;
+  const tagSet = new Set<LlmJudgeResult['tags'][number]>();
+
+  for (const chunk of chunks) {
+    const res = await judgeContentWithLlm(config, {
+      content: chunk,
+      isAnonymous: input.isAnonymous,
+      contextHint: input.contextHint,
+    });
+    if (res.skipped) continue;
+    for (const tag of res.tags) {
+      if (tag !== 'none') tagSet.add(tag);
+    }
+
+    const mergedTags: LlmJudgeResult['tags'] = tagSet.size > 0 ? [...tagSet] : ['none'];
+    aggregate = mergeLlmResult(aggregate, res, mergedTags);
+    if (aggregate.decision === 'block') {
+      return { result: aggregate, hasUninspectedTail: false };
+    }
+  }
+
+  if (!aggregate) {
+    return {
+      result: {
+        skipped: true,
+        failed: false,
+        decision: 'pass',
+        tags: ['none'],
+        summary: '',
+      },
+      hasUninspectedTail,
+    };
+  }
+
+  if (hasUninspectedTail && aggregate.decision === 'pass') {
+    aggregate = {
+      ...aggregate,
+      decision: 'review',
+      summary: aggregate.summary || '超长文本未完全覆盖，已转入人工复核',
+    };
+  }
+  return { result: aggregate, hasUninspectedTail };
+}
+
 function upgradeDecision(
   current: ModerationDecision,
   next: ModerationDecision,
@@ -240,7 +453,7 @@ function shouldRunLlmAuto(
   if (input.isAnonymous) return true;
   if (currentDecision === 'review') return true;
   if (combinedText.length >= 80) return true;
-  if (LLM_AUTO_CUE_RE.test(combinedText)) return true;
+  if (hasLlmAutoCue(combinedText)) return true;
   return false;
 }
 
@@ -368,7 +581,7 @@ export async function runModerationPipeline(
       ? input.forbiddenWords
       : compileForbiddenWords(input.forbiddenWords ?? []);
 
-  const acEval = automaton.evaluate({ title, content });
+  const acEval = automaton.evaluate({ title, content }, { collapseNewlines: true });
   const sanitizedTitle = acEval.sanitizedTitle;
   const sanitizedContent = acEval.sanitizedContent;
   const acHits: AcMatchHit[] = [...acEval.hits];
@@ -414,16 +627,12 @@ export async function runModerationPipeline(
   const imsResults: TencentImsResult[] = [];
   let llmResult: LlmJudgeResult | null = null;
 
-  const combinedSanitized = [sanitizedTitle, sanitizedContent].filter(Boolean).join('\n');
-
   // Short-circuit AI calls when Layer 1 already blocked (0 external cost)
   if (decision !== 'block' && !input.skipLayer2) {
-    // 2A. Tencent Cloud TMS (text)
-    if (input.tencent?.secretId && input.tencent?.secretKey && combinedSanitized.trim()) {
-      tmsResult = await moderateTextWithTencent(input.tencent, {
-        content: combinedSanitized,
-        userId: input.userId,
-      });
+    // 2A. Tencent Cloud TMS (text — uses original unmasked text with overlapping windowing)
+    if (input.tencent?.secretId && input.tencent?.secretKey && combinedOrig.trim()) {
+      const tmsRun = await runChunkedTms(input.tencent, combinedOrig, input.userId);
+      tmsResult = tmsRun.result;
       if (!tmsResult.skipped) {
         decision = upgradeDecision(decision, tmsResult.decision);
         for (const tag of tmsResult.riskTags) riskTagSet.add(tag);
@@ -438,12 +647,13 @@ export async function runModerationPipeline(
             keywords: tmsResult.keywords,
             failed: tmsResult.failed ?? false,
             error: tmsResult.error ?? null,
+            uninspectedTail: tmsRun.hasUninspectedTail,
           },
         });
       }
     }
 
-    // 2B. Tencent Cloud IMS (images + OCR fed back through AC filter)
+    // 2B. Tencent Cloud IMS (bounded concurrency = 3 with total deadline budget + OCR->AC)
     if (
       decision !== 'block' &&
       input.tencent?.secretId &&
@@ -451,64 +661,108 @@ export async function runModerationPipeline(
       Array.isArray(input.images) &&
       input.images.length > 0
     ) {
-      for (const imgInput of input.images) {
-        const ims = await moderateImageWithTencent(input.tencent, imgInput);
-        imsResults.push(ims);
-        if (!ims.skipped) {
-          decision = upgradeDecision(decision, ims.decision);
-          for (const tag of ims.riskTags) riskTagSet.add(tag);
+      const tencentCfg = input.tencent;
+      const images = input.images;
+      const perCallTimeout = Math.max(500, Math.min(30_000, Math.floor(tencentCfg.timeoutMs ?? 5_000)));
+      const deadlineAt = Date.now() + Math.max(8_000, perCallTimeout * 3);
+      let nextIdx = 0;
+      let blockedEarly = false;
 
-          // Feed OCR text back into local AC + campus regex detectors
-          if (ims.ocrTexts.length > 0) {
-            const ocrCombined = ims.ocrTexts.join('\n');
-            const ocrAc = automaton.scan(ocrCombined, 'content');
-            if (ocrAc.hits.length > 0) {
-              acHits.push(...ocrAc.hits);
-              addAcCategoryToRiskTags(ocrAc.hits, riskTagSet);
-              decision = upgradeDecision(decision, ocrAc.decision);
-            }
-            const ocrPatterns = detectCampusPatterns(ocrCombined);
-            if (ocrPatterns.length > 0) {
-              patternHits.push(...ocrPatterns);
-              addPatternHitsToRiskTags(ocrPatterns, riskTagSet);
-              decision = upgradeDecision(decision, 'review');
-            }
+      const worker = async (): Promise<void> => {
+        while (true) {
+          if (blockedEarly) return;
+          const idx = nextIdx;
+          if (idx >= images.length) return;
+          nextIdx += 1;
+
+          const remainingMs = deadlineAt - Date.now();
+          let ims: TencentImsResult;
+          if (remainingMs < 500) {
+            ims = {
+              skipped: false,
+              failed: true,
+              provider: 'tencent-ims',
+              decision: tencentCfg.failPolicy ?? 'review',
+              score: 0,
+              ocrTexts: [],
+              ocrHits: [],
+              riskTags: [],
+              error: 'Tencent IMS total deadline budget exceeded',
+            };
+          } else {
+            ims = await moderateImageWithTencent(
+              { ...tencentCfg, timeoutMs: Math.min(perCallTimeout, remainingMs) },
+              images[idx],
+            );
           }
 
-          stages.push({
-            stage: 'ims',
-            decision: ims.decision,
-            riskTags: ims.riskTags.length > 0 ? ims.riskTags : ['none'],
-            detail: {
-              label: ims.label ?? null,
-              score: ims.score,
-              ocrCount: ims.ocrTexts.length,
-              failed: ims.failed ?? false,
-              error: ims.error ?? null,
-            },
-          });
-          if (decision === 'block') break;
+          imsResults.push(ims);
+          if (!ims.skipped) {
+            decision = upgradeDecision(decision, ims.decision);
+            for (const tag of ims.riskTags) riskTagSet.add(tag);
+
+            // Feed OCR text back into local AC + campus regex detectors
+            if (ims.ocrTexts.length > 0) {
+              const ocrCombined = ims.ocrTexts.join('\n');
+              const ocrAc = automaton.scan(ocrCombined, 'content', { collapseNewlines: true });
+              if (ocrAc.hits.length > 0) {
+                acHits.push(...ocrAc.hits);
+                addAcCategoryToRiskTags(ocrAc.hits, riskTagSet);
+                // Text inside raster images cannot be masked with '***', so upgrade 'replace' -> 'review'
+                const effectiveOcrDecision: ModerationDecision =
+                  ocrAc.decision === 'replace' ? 'review' : ocrAc.decision;
+                decision = upgradeDecision(decision, effectiveOcrDecision);
+              }
+              const ocrPatterns = detectCampusPatterns(ocrCombined);
+              if (ocrPatterns.length > 0) {
+                patternHits.push(...ocrPatterns);
+                addPatternHitsToRiskTags(ocrPatterns, riskTagSet);
+                decision = upgradeDecision(decision, 'review');
+              }
+            }
+
+            stages.push({
+              stage: 'ims',
+              decision: ims.decision,
+              riskTags: ims.riskTags.length > 0 ? ims.riskTags : ['none'],
+              detail: {
+                label: ims.label ?? null,
+                score: ims.score,
+                ocrCount: ims.ocrTexts.length,
+                failed: ims.failed ?? false,
+                error: ims.error ?? null,
+              },
+            });
+            if (decision === 'block') {
+              blockedEarly = true;
+              return;
+            }
+          }
         }
-      }
+      };
+
+      const concurrency = Math.min(IMS_CONCURRENCY, images.length);
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
     }
 
-    // 2C. Lightweight LLM semantic judge (bullying / doxxing / self_harm / spam / nsfw)
+    // 2C. Lightweight LLM semantic judge (uses original unmasked text with overlapping windowing)
     const llmTrigger = input.llmTrigger ?? 'auto';
     const llmConfigured = Boolean(input.llm?.apiUrl && input.llm?.apiKey);
     const shouldInvokeLlm =
       decision !== 'block' &&
       llmConfigured &&
-      combinedSanitized.trim().length > 0 &&
+      combinedOrig.trim().length > 0 &&
       (llmTrigger === 'always' ||
-        (llmTrigger === 'auto' && shouldRunLlmAuto(input, combinedSanitized, decision)));
+        (llmTrigger === 'auto' && shouldRunLlmAuto(input, combinedOrig, decision)));
 
     if (shouldInvokeLlm) {
-      llmResult = await judgeContentWithLlm(input.llm, {
-        title: sanitizedTitle,
-        content: sanitizedContent,
+      const llmRun = await runChunkedLlm(input.llm!, {
+        title,
+        content,
         isAnonymous: input.isAnonymous,
         contextHint: targetType,
       });
+      llmResult = llmRun.result;
       if (!llmResult.skipped) {
         decision = upgradeDecision(decision, llmResult.decision);
         for (const tag of llmResult.tags) {
@@ -522,6 +776,7 @@ export async function runModerationPipeline(
             summary: llmResult.summary,
             failed: llmResult.failed,
             error: llmResult.error ?? null,
+            uninspectedTail: llmRun.hasUninspectedTail,
           },
         });
       }
@@ -704,6 +959,7 @@ export function buildHighRiskModerationWebhookEvent(params: {
 
 export interface AsyncChatModerationResult {
   shouldRecall: boolean;
+  shouldAlertAdmin: boolean;
   decision: ModerationDecision;
   riskTags: ModerationRiskTag[];
   tmsResult: TencentTmsResult | null;
@@ -724,6 +980,7 @@ export async function runAsyncChatLayer2Moderation(params: {
   if (!text) {
     return {
       shouldRecall: false,
+      shouldAlertAdmin: false,
       decision: 'pass',
       riskTags: ['none'],
       tmsResult: null,
@@ -736,10 +993,8 @@ export async function runAsyncChatLayer2Moderation(params: {
 
   let tmsResult: TencentTmsResult | null = null;
   if (params.tencent?.secretId && params.tencent?.secretKey) {
-    tmsResult = await moderateTextWithTencent(params.tencent, {
-      content: text,
-      userId: params.userId,
-    });
+    const tmsRun = await runChunkedTms(params.tencent, text, params.userId);
+    tmsResult = tmsRun.result;
     if (!tmsResult.skipped) {
       decision = upgradeDecision(decision, tmsResult.decision);
       for (const tag of tmsResult.riskTags) tagSet.add(tag);
@@ -751,12 +1006,13 @@ export async function runAsyncChatLayer2Moderation(params: {
     decision !== 'block' &&
     params.llm?.apiUrl &&
     params.llm?.apiKey &&
-    (decision === 'review' || text.length >= 60 || LLM_AUTO_CUE_RE.test(text))
+    (decision === 'review' || text.length >= 60 || hasLlmAutoCue(text))
   ) {
-    llmResult = await judgeContentWithLlm(params.llm, {
+    const llmRun = await runChunkedLlm(params.llm, {
       content: text,
       contextHint: 'chat',
     });
+    llmResult = llmRun.result;
     if (!llmResult.skipped) {
       decision = upgradeDecision(decision, llmResult.decision);
       for (const tag of llmResult.tags) {
@@ -766,8 +1022,14 @@ export async function runAsyncChatLayer2Moderation(params: {
   }
 
   const riskTags: ModerationRiskTag[] = tagSet.size > 0 ? [...tagSet] : ['none'];
+  const hasHighRiskRecallTag = riskTags.some((t) => HIGH_RISK_CHAT_RECALL_TAGS.has(t));
+  const shouldRecall =
+    decision === 'block' || (decision === 'review' && hasHighRiskRecallTag);
+  const shouldAlertAdmin = tagSet.has('self_harm') || tagSet.has('doxxing');
+
   return {
-    shouldRecall: decision === 'block',
+    shouldRecall,
+    shouldAlertAdmin,
     decision,
     riskTags,
     tmsResult,
@@ -853,10 +1115,13 @@ export function createModerationService(config: ModerationServiceConfig = {}): M
             input.forbiddenWords instanceof AcAutomaton
               ? input.forbiddenWords
               : compileForbiddenWords(input.forbiddenWords);
-          const scan = automaton.scan(ocrCombined, 'content');
+          const scan = automaton.scan(ocrCombined, 'content', { collapseNewlines: true });
           ocrAcHits = scan.hits;
           addAcCategoryToRiskTags(scan.hits, tagSet);
-          decision = upgradeDecision(decision, scan.decision);
+          // Text inside raster images cannot be masked with '***', so upgrade 'replace' -> 'review'
+          const effectiveOcrDecision: ModerationDecision =
+            scan.decision === 'replace' ? 'review' : scan.decision;
+          decision = upgradeDecision(decision, effectiveOcrDecision);
         }
         ocrPatternHits = detectCampusPatterns(ocrCombined);
         if (ocrPatternHits.length > 0) {
@@ -890,7 +1155,15 @@ export function createModerationService(config: ModerationServiceConfig = {}): M
         return { ok: false, skipped: true };
       }
       const event = buildHighRiskModerationWebhookEvent(params);
-      return sendAdminWebhook(config.adminWebhookUrl, event, config.webhookOptions);
+      const isSelfHarm = params.result.internalDetail.riskTags.includes('self_harm');
+      const webhookOpts: SendAdminWebhookOptions = {
+        ...config.webhookOptions,
+        kv: config.webhookOptions?.kv !== undefined ? config.webhookOptions.kv : config.kv,
+        cooldownSeconds: isSelfHarm
+          ? 0
+          : (config.webhookOptions?.cooldownSeconds ?? 60),
+      };
+      return sendAdminWebhook(config.adminWebhookUrl, event, webhookOpts);
     },
 
     async notifyReportAutofold(params) {

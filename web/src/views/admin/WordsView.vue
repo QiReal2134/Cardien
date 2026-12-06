@@ -304,7 +304,7 @@ onMounted(loadWords);
           </div>
         </div>
         <div>
-          <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">词条（每行一个）</div>
+          <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">词条</div>
           <t-textarea
             v-model="batchInput"
             :autosize="{ minRows: 5, maxRows: 10 }"

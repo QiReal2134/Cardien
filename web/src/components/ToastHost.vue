@@ -11,8 +11,6 @@ const site = useSiteStore();
       name="ds-toast"
       tag="div"
       class="fixed top-[68px] right-4 z-[80] flex flex-col gap-2 max-w-[min(360px,calc(100vw-32px))] pointer-events-none"
-      role="status"
-      aria-live="polite"
     >
       <div
         v-for="t in site.toasts"

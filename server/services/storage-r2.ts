@@ -102,21 +102,29 @@ export interface StorageService {
   createPresignedReadUrl(key: string, expiresInSec?: number): Promise<string>;
   getPublicUrl(key: string): string | null;
   getObjectBytes(key: string, maxBytes?: number): Promise<Uint8Array | null>;
+  /** Server-side import path used by migrations; keys must be quarantine keys. */
+  putObjectBytes?(key: string, bytes: Uint8Array, contentType: string): Promise<void>;
 }
+
+const SAFE_STORAGE_KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9/_.-]{0,511}$/;
 
 function isSafeStorageKey(key: string): boolean {
   if (!key || key.length > 512) return false;
-  if (key.startsWith('/') || key.includes('\\') || key.includes('..')) return false;
-  if (/[\x00-\x1f\x7f]/.test(key)) return false;
+  if (!SAFE_STORAGE_KEY_RE.test(key)) return false;
+  if (key.includes('..') || key.includes('//') || key.includes('/./')) return false;
+  if (key.endsWith('/') || key.endsWith('/.')) return false;
   return true;
 }
 
-function encodeCopySource(bucket: string, key: string): string {
-  const encodedKey = key
+function encodeStorageKeyPath(key: string): string {
+  return key
     .split('/')
     .map((segment) => encodeURIComponent(segment))
     .join('/');
-  return `${bucket}/${encodedKey}`;
+}
+
+function encodeCopySource(bucket: string, key: string): string {
+  return `${bucket}/${encodeStorageKeyPath(key)}`;
 }
 
 /**
@@ -256,35 +264,90 @@ export function detectImageMagicBytes(bytes: Uint8Array): MagicBytesResult {
   };
 }
 
+async function readBoundedAsyncIterable(
+  iterable: AsyncIterable<Uint8Array>,
+  maxBytes?: number,
+): Promise<Uint8Array> {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for await (const chunk of iterable) {
+    const buf = chunk instanceof Uint8Array ? chunk : Buffer.from(chunk);
+    chunks.push(buf);
+    total += buf.length;
+    if (maxBytes !== undefined && total >= maxBytes) break;
+  }
+  const merged = Buffer.concat(chunks);
+  return maxBytes !== undefined && merged.length > maxBytes
+    ? merged.subarray(0, maxBytes)
+    : merged;
+}
+
+async function readBoundedWebStream(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes?: number,
+): Promise<Uint8Array> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let cancelledEarly = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        const buf = value instanceof Uint8Array ? value : Buffer.from(value);
+        chunks.push(buf);
+        total += buf.length;
+        if (maxBytes !== undefined && total >= maxBytes) {
+          cancelledEarly = true;
+          break;
+        }
+      }
+    }
+  } finally {
+    if (cancelledEarly) {
+      await reader.cancel().catch(() => {});
+    }
+    reader.releaseLock();
+  }
+  const merged = Buffer.concat(chunks);
+  return maxBytes !== undefined && merged.length > maxBytes
+    ? merged.subarray(0, maxBytes)
+    : merged;
+}
+
 async function bodyToUint8Array(body: unknown, maxBytes?: number): Promise<Uint8Array> {
   if (!body) return new Uint8Array(0);
+  if (body instanceof Uint8Array) {
+    return maxBytes !== undefined && body.length > maxBytes ? body.subarray(0, maxBytes) : body;
+  }
+
   const obj = body as {
     transformToByteArray?: () => Promise<Uint8Array>;
+    transformToWebStream?: () => ReadableStream<Uint8Array>;
     [Symbol.asyncIterator]?: () => AsyncIterator<Uint8Array>;
   };
+
+  if (maxBytes !== undefined) {
+    if (typeof obj[Symbol.asyncIterator] === 'function') {
+      return readBoundedAsyncIterable(obj as AsyncIterable<Uint8Array>, maxBytes);
+    }
+    if (typeof obj.transformToWebStream === 'function') {
+      return readBoundedWebStream(obj.transformToWebStream(), maxBytes);
+    }
+  }
 
   if (typeof obj.transformToByteArray === 'function') {
     const arr = await obj.transformToByteArray();
     return maxBytes !== undefined && arr.length > maxBytes ? arr.subarray(0, maxBytes) : arr;
   }
 
-  if (body instanceof Uint8Array) {
-    return maxBytes !== undefined && body.length > maxBytes ? body.subarray(0, maxBytes) : body;
+  if (typeof obj[Symbol.asyncIterator] === 'function') {
+    return readBoundedAsyncIterable(obj as AsyncIterable<Uint8Array>, maxBytes);
   }
 
-  if (typeof obj[Symbol.asyncIterator] === 'function') {
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for await (const chunk of obj as AsyncIterable<Uint8Array>) {
-      const buf = chunk instanceof Uint8Array ? chunk : Buffer.from(chunk);
-      chunks.push(buf);
-      total += buf.length;
-      if (maxBytes !== undefined && total >= maxBytes) break;
-    }
-    const merged = Buffer.concat(chunks);
-    return maxBytes !== undefined && merged.length > maxBytes
-      ? merged.subarray(0, maxBytes)
-      : merged;
+  if (typeof obj.transformToWebStream === 'function') {
+    return readBoundedWebStream(obj.transformToWebStream(), maxBytes);
   }
 
   return new Uint8Array(0);
@@ -311,8 +374,11 @@ function validateUploadParams(
   if (!isSafeStorageKey(key) || !key.startsWith('quarantine/')) {
     throw new Error('Presigned upload key must reside safely under quarantine/');
   }
-  if (key.toLowerCase().endsWith('.svg')) {
-    throw new Error('SVG files are strictly prohibited');
+  const lastSlash = key.lastIndexOf('/');
+  const lastDot = key.lastIndexOf('.');
+  const ext = lastDot > lastSlash ? key.slice(lastDot + 1).toLowerCase() : '';
+  if (!ALLOWED_EXTS.has(ext)) {
+    throw new Error(`Unsupported or forbidden image file extension: ${ext || '(none)'}`);
   }
 
   const expiresInSec = Math.max(
@@ -359,13 +425,15 @@ export class R2StorageService implements StorageService {
           secretAccessKey: config.secretAccessKey,
         },
         forcePathStyle: true,
+        requestChecksumCalculation: 'WHEN_REQUIRED',
+        responseChecksumValidation: 'WHEN_REQUIRED',
       });
   }
 
   getPublicUrl(key: string): string | null {
     if (!this.publicCdnOrigin) return null;
     if (!isSafeStorageKey(key) || !key.startsWith('approved/public/')) return null;
-    return `${this.publicCdnOrigin}/${key}`;
+    return `${this.publicCdnOrigin}/${encodeStorageKeyPath(key)}`;
   }
 
   async createPresignedUploadUrl(params: PresignedUploadParams): Promise<PresignedUploadResult> {
@@ -450,12 +518,19 @@ export class R2StorageService implements StorageService {
       }),
     );
 
-    await this.client.send(
-      new DeleteObjectCommand({
-        Bucket: this.bucket,
-        Key: quarantineKey,
-      }),
-    );
+    try {
+      await this.client.send(
+        new DeleteObjectCommand({
+          Bucket: this.bucket,
+          Key: quarantineKey,
+        }),
+      );
+    } catch (err) {
+      console.warn(
+        `[storage-r2] Failed to delete quarantine object "${quarantineKey}" after promoting to "${destKey}":`,
+        err instanceof Error ? err.message : err,
+      );
+    }
 
     return {
       key: destKey,
@@ -487,6 +562,16 @@ export class R2StorageService implements StorageService {
       Key: key,
     });
     return getSignedUrl(this.client, cmd, { expiresIn: safeExpires });
+  }
+
+  async putObjectBytes(key: string, bytes: Uint8Array, contentType: string): Promise<void> {
+    if (!isSafeStorageKey(key) || !key.startsWith('quarantine/')) throw new Error('Invalid import key');
+    if (bytes.byteLength <= 0 || bytes.byteLength > this.maxUploadBytes) {
+      throw new Error(
+        `Invalid object size ${bytes.byteLength}: must be between 1 and ${this.maxUploadBytes} bytes`,
+      );
+    }
+    await this.client.send(new PutObjectCommand({ Bucket: this.bucket, Key: key, Body: bytes, ContentType: contentType }));
   }
 
   async getObjectBytes(key: string, maxBytes?: number): Promise<Uint8Array | null> {
@@ -550,7 +635,7 @@ export class MemoryStorageService implements StorageService {
 
   getPublicUrl(key: string): string | null {
     if (!isSafeStorageKey(key) || !key.startsWith('approved/public/')) return null;
-    return `${this.publicCdnOrigin}/${key}`;
+    return `${this.publicCdnOrigin}/${encodeStorageKeyPath(key)}`;
   }
 
   async createPresignedUploadUrl(params: PresignedUploadParams): Promise<PresignedUploadResult> {
@@ -598,9 +683,13 @@ export class MemoryStorageService implements StorageService {
     if (!existing) {
       throw new Error(`Quarantine object not found: ${quarantineKey}`);
     }
+    const verifiedMime =
+      contentType && ALLOWED_IMAGE_MIMES.has(contentType)
+        ? contentType
+        : 'application/octet-stream';
     this.objects.set(destKey, {
       bytes: new Uint8Array(existing.bytes),
-      contentType: contentType ?? existing.contentType,
+      contentType: verifiedMime,
     });
     this.objects.delete(quarantineKey);
 
@@ -626,6 +715,16 @@ export class MemoryStorageService implements StorageService {
     return `https://r2-mock.local.test/read?key=${encodeURIComponent(key)}&expires=${safeExpires}`;
   }
 
+  async putObjectBytes(key: string, bytes: Uint8Array, contentType: string): Promise<void> {
+    if (!isSafeStorageKey(key) || !key.startsWith('quarantine/')) throw new Error('Invalid import key');
+    if (bytes.byteLength <= 0 || bytes.byteLength > this.maxUploadBytes) {
+      throw new Error(
+        `Invalid object size ${bytes.byteLength}: must be between 1 and ${this.maxUploadBytes} bytes`,
+      );
+    }
+    this.objects.set(key, { bytes: new Uint8Array(bytes), contentType });
+  }
+
   async getObjectBytes(key: string, maxBytes?: number): Promise<Uint8Array | null> {
     const obj = this.objects.get(key);
     if (!obj) return null;
@@ -637,29 +736,21 @@ export class MemoryStorageService implements StorageService {
 }
 
 /**
- * Factory creating a live `R2StorageService` when full R2 credentials are configured,
- * or falling back to `MemoryStorageService` in local dev/test environments.
+ * Factory creating a live `R2StorageService` when full R2 credentials are configured.
+ * The caller is responsible for rejecting incomplete production configuration.
  */
 export function createR2Storage(config?: Partial<R2StorageConfig> | null): StorageService {
-  if (
-    config &&
-    config.endpoint &&
-    config.bucket &&
-    config.accessKeyId &&
-    config.secretAccessKey
-  ) {
-    return new R2StorageService({
-      endpoint: config.endpoint,
-      bucket: config.bucket,
-      accessKeyId: config.accessKeyId,
-      secretAccessKey: config.secretAccessKey,
-      publicCdnOrigin: config.publicCdnOrigin,
-      maxUploadBytes: config.maxUploadBytes,
-      s3Client: config.s3Client,
-    });
+  if (!config) return new MemoryStorageService();
+  if (!config.endpoint || !config.bucket || !config.accessKeyId || !config.secretAccessKey) {
+    throw new Error('R2 配置不完整：endpoint、bucket、accessKeyId、secretAccessKey 必须同时提供');
   }
-  return new MemoryStorageService({
-    publicCdnOrigin: config?.publicCdnOrigin,
-    maxUploadBytes: config?.maxUploadBytes,
+  return new R2StorageService({
+    endpoint: config.endpoint,
+    bucket: config.bucket,
+    accessKeyId: config.accessKeyId,
+    secretAccessKey: config.secretAccessKey,
+    publicCdnOrigin: config.publicCdnOrigin,
+    maxUploadBytes: config.maxUploadBytes,
+    s3Client: config.s3Client,
   });
 }

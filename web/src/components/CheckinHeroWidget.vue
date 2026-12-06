@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import { api, ApiError, type CheckinStatusData } from '@web/api/client';
-import { getLuckTier } from '@shared/levels';
+import { getLuckTier, getShanghaiDateKey } from '@shared/levels';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { resolveAdaptiveNameColor } from '@web/utils/format';
@@ -36,20 +36,55 @@ const userNameColor = computed(() => {
 });
 
 const streakCount = computed(() => status.value?.streak ?? auth.user?.checkinStreak ?? 0);
-const checkedInToday = computed(() => Boolean(status.value?.checkedInToday));
+const checkedInToday = computed(() =>
+  status.value !== null ? Boolean(status.value.checkedInToday) : Boolean(auth.user?.checkedInToday)
+);
 const luckTierLabel = computed(() => {
   const rec = status.value?.todayRecord;
-  if (!rec) return '';
-  return rec.luckTier || getLuckTier(rec.luckValue);
+  if (rec) return rec.luckTier || getLuckTier(rec.luckValue);
+  if (auth.user?.todayLuckTier) return auth.user.todayLuckTier;
+  if (auth.user?.todayLuck !== null && auth.user?.todayLuck !== undefined) {
+    return getLuckTier(auth.user.todayLuck);
+  }
+  return '';
 });
+const todayQuote = computed(() => status.value?.todayRecord?.dailyQuote ?? auth.user?.dailyQuote ?? '');
 
-async function loadStatus() {
-  if (!auth.isLoggedIn) {
+async function loadStatus(force = false) {
+  if (!auth.isLoggedIn || !auth.user) {
     status.value = null;
     return;
   }
+  /* 优先复用 /api/bootstrap 下发的签到状态，避免首页重复请求 /api/checkin/status */
+  if (!force && typeof auth.user.checkedInToday === 'boolean') {
+    status.value = {
+      checkedInToday: auth.user.checkedInToday,
+      streak: auth.user.checkinStreak ?? 0,
+      totalCheckins: auth.user.totalCheckins ?? 0,
+      todayRecord: auth.user.checkedInToday
+        ? {
+            checkinDate: auth.user.lastCheckinDate || '',
+            luckValue: auth.user.todayLuck ?? undefined,
+            luckTier: auth.user.todayLuckTier || undefined,
+            dailyQuote: auth.user.dailyQuote || undefined,
+          }
+        : null,
+    };
+    return;
+  }
   try {
-    status.value = await api.getCheckinStatus();
+    const fresh = await api.getCheckinStatus();
+    status.value = fresh;
+    if (fresh.checkedInToday) {
+      auth.updateLocalExpLevel({
+        checkedInToday: true,
+        checkinStreak: fresh.streak,
+        totalCheckins: fresh.totalCheckins,
+        todayLuck: fresh.todayRecord?.luckValue ?? null,
+        todayLuckTier: fresh.todayRecord?.luckTier || getLuckTier(fresh.todayRecord?.luckValue),
+        dailyQuote: fresh.todayRecord?.dailyQuote ?? null,
+      });
+    }
   } catch {
     // ignore transient fetch errors
   }
@@ -64,27 +99,37 @@ async function handleCheckin() {
   submitting.value = true;
   try {
     const res = await api.doCheckin();
+    const resolvedLuckTier = res.luckTier || getLuckTier(res.luckValue);
     auth.updateLocalExpLevel({
       exp: res.exp,
       level: res.level,
+      checkedInToday: true,
       checkinStreak: res.streak,
       totalCheckins: res.totalCheckins,
+      todayLuck: res.luckValue,
+      todayLuckTier: resolvedLuckTier,
+      dailyQuote: res.dailyQuote,
     });
     status.value = {
       checkedInToday: true,
       streak: res.streak,
       totalCheckins: res.totalCheckins,
       todayRecord: {
-        checkinDate: new Date().toISOString().slice(0, 10),
+        checkinDate: getShanghaiDateKey(),
         expAwarded: res.expAwarded,
         luckValue: res.luckValue,
-        luckTier: res.luckTier || getLuckTier(res.luckValue),
+        luckTier: resolvedLuckTier,
         dailyQuote: res.dailyQuote,
       },
     };
-    site.notify(`+${res.expAwarded} EXP ${res.luckTier || getLuckTier(res.luckValue)}`, 'success');
+    site.notify(`+${res.expAwarded} EXP ${resolvedLuckTier}`, 'success');
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '打卡失败', 'error');
+    if (err instanceof ApiError && (err.status === 409 || err.code === 'ALREADY_CHECKED_IN')) {
+      void loadStatus(true);
+      site.notify(err.message || '今日已打卡', 'info');
+    } else {
+      site.notify(err instanceof ApiError ? err.message : '打卡失败', 'error');
+    }
   } finally {
     submitting.value = false;
   }
@@ -143,10 +188,10 @@ onMounted(() => {
         </div>
         <Transition name="ds-expand">
           <p
-            v-if="status?.todayRecord?.dailyQuote"
+            v-if="todayQuote"
             class="text-[0.75rem] leading-relaxed text-[var(--ds-color-text-3)] line-clamp-2"
           >
-            {{ status.todayRecord.dailyQuote }}
+            {{ todayQuote }}
           </p>
         </Transition>
         <div class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">

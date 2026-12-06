@@ -3,7 +3,7 @@ import { eq, sql } from 'drizzle-orm';
 import { createPgliteDb, extractRows, type PgliteDbHandle } from '@server/db/client';
 import { escapeLike, ilikeEscaped, toLikeContainsPattern } from '@server/db/escape';
 import { bumpUserExp, awardUserExp } from '@server/db/queries/exp';
-import { users } from '@server/db/schema';
+import { mediaAssets, posts, users } from '@server/db/schema';
 
 let h: PgliteDbHandle;
 
@@ -179,12 +179,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getSiteConfigRow, saveSiteConfig } from '@server/db/queries/config';
-import { ensureDefaultBlocks } from '@server/db/seed';
 import { listRecommendations } from '@server/db/queries/recommend';
 import { hashPasswordLegacyPbkdf2, needsPasswordRehash, verifyPassword } from '@server/services/password';
 import { migrateSqliteToPg } from '../scripts/migrate-from-v1';
+import { MemoryStorageService } from '@server/services/storage-r2';
 
-describe('site_config, default blocks, and v1 SQLite -> v2 PostgreSQL migration', () => {
+describe('site_config, blocks, and v1 SQLite -> v2 PostgreSQL migration', () => {
   it('saves and reloads normalized site_config with 4-tier moderation settings', async () => {
     await saveSiteConfig(h.db, { siteName: '测试墙', loginWall: 'soft', moderationMode: 'night_guard', nightGuardWindow: '23:00-07:00' });
     const row = await getSiteConfigRow(h.db);
@@ -195,9 +195,7 @@ describe('site_config, default blocks, and v1 SQLite -> v2 PostgreSQL migration'
     expect(row.config.nightGuardWindow).toBe('23:00-07:00');
   });
 
-  it('ensureDefaultBlocks is idempotent and listRecommendations paginates cleanly', async () => {
-    await ensureDefaultBlocks(h.db);
-    await ensureDefaultBlocks(h.db);
+  it('listRecommendations paginates cleanly without any preset blocks', async () => {
     const feed = await listRecommendations(h.db, null, { limit: 10 });
     expect(Array.isArray(feed.items)).toBe(true);
     expect(Array.isArray(feed.pinned)).toBe(true);
@@ -241,6 +239,38 @@ describe('site_config, default blocks, and v1 SQLite -> v2 PostgreSQL migration'
       expect(await verifyPassword('v1OldSecret!', migrated?.passwordHash)).toBe(true);
       expect(needsPasswordRehash(migrated?.passwordHash)).toBe(true);
       expect(migrated?.permissions).toBe(31n);
+    } finally {
+      await target.close();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('imports legacy media URLs as real media IDs and is idempotent', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'rippling-v1-media-'));
+    const sqlitePath = join(tmp, 'v1.sqlite');
+    const target = await createPgliteDb({ applySchema: true });
+    try {
+      const { DatabaseSync } = (await import('node:sqlite')) as unknown as {
+        DatabaseSync: new (p: string) => { exec: (s: string) => void; prepare: (s: string) => { run: (...a: unknown[]) => void }; close: () => void };
+      };
+      const sdb = new DatabaseSync(sqlitePath);
+      sdb.exec(`CREATE TABLE user (id TEXT PRIMARY KEY, student_id TEXT, email TEXT, name TEXT, password_hash TEXT, role TEXT, exp INTEGER, level INTEGER, permissions TEXT, is_banned INTEGER, created_at TEXT, updated_at TEXT);
+        CREATE TABLE post (id TEXT PRIMARY KEY, author_id TEXT, block_id TEXT, parent_id TEXT, title TEXT, content TEXT, media_json TEXT, is_anonymous INTEGER, visibility TEXT, status TEXT, created_at TEXT, updated_at TEXT);`);
+      sdb.prepare(`INSERT INTO user VALUES ('media-user', '20249999', 'media@school.test', '媒体用户', 'x', 'user', 0, 1, '31', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`).run();
+      sdb.prepare(`INSERT INTO post VALUES ('900000000099', 'media-user', 'b_discussion', NULL, '旧图', '内容', ?, 0, 'public', 'published', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z')`).run(JSON.stringify(['https://old-cdn.test/photo.png']));
+      sdb.close();
+      const storage = new MemoryStorageService();
+      const fetchFn = (async () => new Response(Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 1]))) as typeof fetch;
+      const options = { sqlitePath, db: target.db, storage, fetchFn };
+      const first = await migrateSqliteToPg(options);
+      expect(first.mediaAssets).toBe(1);
+      const [post] = await target.db.select().from(posts).where(eq(posts.id, '900000000099'));
+      expect(post.mediaIds).toHaveLength(1);
+      expect(post.mediaIds[0]).toMatch(/^med_legacy_/);
+      expect(post.mediaIds[0]).not.toContain('https://');
+      expect((await target.db.select().from(mediaAssets))[0].status).toBe('review');
+      await migrateSqliteToPg(options);
+      expect(await target.db.select().from(mediaAssets)).toHaveLength(1);
     } finally {
       await target.close();
       rmSync(tmp, { recursive: true, force: true });

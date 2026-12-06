@@ -255,7 +255,7 @@ body {
 .ds-select:focus {
   border-color: var(--ds-color-focus);
   box-shadow: 0 0 0 3px var(--ds-color-focus-ring);
-  outline: none;
+  outline: 2px solid transparent;
 }
 .ds-input::placeholder,
 .ds-textarea::placeholder {
@@ -709,6 +709,10 @@ mark.search-hl {
     --ds-topbar-glass-bg: var(--ds-color-surface);
   }
   .ds-topbar-glass,
+  .ds-glass,
+  .ds-glass-clear,
+  .rail,
+  .ds-modal,
   .ds-modal-backdrop,
   .backdrop-blur-md,
   .backdrop-blur-sm,
@@ -716,6 +720,9 @@ mark.search-hl {
   .backdrop-blur-lg {
     -webkit-backdrop-filter: none !important;
     backdrop-filter: none !important;
+  }
+  .ds-glass-clear {
+    background: rgba(20, 20, 24, 0.88) !important;
   }
 }
 
@@ -741,9 +748,16 @@ mark.search-hl {
     --ds-topbar-glass-bg: var(--ds-color-surface);
   }
   .ds-topbar-glass,
+  .ds-glass,
+  .ds-glass-clear,
+  .rail,
+  .ds-modal,
   .ds-modal-backdrop {
     -webkit-backdrop-filter: none !important;
     backdrop-filter: none !important;
+  }
+  .ds-glass-clear {
+    background: rgba(20, 20, 24, 0.92) !important;
   }
   :where(button, a, input, select, textarea, [tabindex]):focus-visible {
     outline-width: 3px !important;
@@ -940,6 +954,22 @@ mark.search-hl {
   --ds-glass-blur: 14px;
   --ds-glass-blur-clear: 8px;
   --ds-glass-sat: 1.3;
+}
+:root[data-motion='reduced'] {
+  --dur-fast: 90ms;
+  --dur-base: 140ms;
+  --dur-slow: 180ms;
+  --dur-slower: 220ms;
+}
+:root[data-motion='reduced'] .ds-page-enter-active,
+:root[data-motion='reduced'] .ds-page-leave-active,
+:root[data-motion='reduced'] .ds-modal-enter-active,
+:root[data-motion='reduced'] .ds-modal-leave-active,
+:root[data-motion='reduced'] .ds-modal-enter-active .ds-modal,
+:root[data-motion='reduced'] .ds-modal-leave-active .ds-modal,
+:root[data-motion='reduced'] .ds-list-enter-active,
+:root[data-motion='reduced'] .ds-list-leave-active {
+  transition-duration: 140ms;
 }
 
 :root[data-glass='off'] .ds-topbar-glass,

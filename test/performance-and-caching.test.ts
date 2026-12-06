@@ -1,0 +1,323 @@
+import { gunzipSync } from 'node:zlib';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { eq } from 'drizzle-orm';
+import { createApp } from '@server/app';
+import { createPgliteDb, type PgliteDbHandle } from '@server/db/client';
+import { blocks, directMessages, ipAccessLogs, notifications, posts, sessions, users } from '@server/db/schema';
+import { flushIpAccessLogs } from '@server/middleware/rate-limit';
+import { MemoryKvStore } from '@server/services/cache-kv';
+import { randomId, randomToken, sha256Hex } from '@server/services/password';
+import { MemoryStorageService } from '@server/services/storage-r2';
+import { ADMIN_PERMISSIONS, DEFAULT_USER_PERMISSIONS } from '@shared/permissions';
+import { apiRequest, clearApiCache } from '@web/api/client';
+
+const ORIGIN = 'https://perf.school.test';
+const SETUP_TOKEN = 'p'.repeat(48);
+
+let handle: PgliteDbHandle;
+let app: ReturnType<typeof createApp>;
+let aliceCookie = '';
+let bobCookie = '';
+let adminCookie = '';
+const aliceId = 'u_perf_alice';
+const bobId = 'u_perf_bob';
+const adminId = 'u_perf_admin';
+
+async function addUser(id: string, permissions: bigint, role: 'user' | 'super_admin' = 'user') {
+  await handle.db.insert(users).values({
+    id,
+    studentId: id,
+    email: `${id}@school.test`,
+    name: id,
+    passwordHash: 'unused',
+    permissions,
+    role,
+    level: 2,
+    exp: 100,
+  });
+  const token = randomToken();
+  await handle.db.insert(sessions).values({
+    id: randomId('s'),
+    tokenHash: sha256Hex(token),
+    userId: id,
+    expiresAt: new Date(Date.now() + 3600_000),
+    createdAt: new Date(),
+  });
+  return `rippling_session=${token}`;
+}
+
+async function req(
+  path: string,
+  opts: { method?: string; cookie?: string; headers?: Record<string, string>; body?: unknown; ip?: string } = {}
+) {
+  const method = opts.method ?? (opts.body !== undefined ? 'POST' : 'GET');
+  const headers: Record<string, string> = {
+    'EO-Connecting-IP': opts.ip ?? '198.51.100.77',
+    ...(opts.cookie ? { Cookie: opts.cookie } : {}),
+    ...(method !== 'GET' && method !== 'HEAD'
+      ? { Origin: ORIGIN, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' }
+      : {}),
+    ...(opts.headers ?? {}),
+  };
+  return app.request(`${ORIGIN}${path}`, {
+    method,
+    headers,
+    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+  });
+}
+
+beforeAll(async () => {
+  handle = await createPgliteDb({ applySchema: true });
+  app = createApp({
+    db: handle.db,
+    kv: new MemoryKvStore(),
+    storage: new MemoryStorageService(),
+    env: {
+      NODE_ENV: 'production',
+      SETUP_TOKEN,
+      SITE_ORIGIN: ORIGIN,
+      IP_RATE_LIMIT: 1000,
+    },
+  });
+
+  const init = await req('/api/setup/initialize', {
+    method: 'POST',
+    headers: { 'x-setup-token': SETUP_TOKEN },
+    body: {
+      siteName: '性能优化测试墙',
+      adminStudentId: '20269999',
+      adminPassword: 'AdminPassword123!',
+      loginWall: 'none',
+    },
+  });
+  expect(init.status).toBe(200);
+
+  aliceCookie = await addUser(aliceId, DEFAULT_USER_PERMISSIONS);
+  bobCookie = await addUser(bobId, DEFAULT_USER_PERMISSIONS);
+  adminCookie = await addUser(adminId, ADMIN_PERMISSIONS, 'super_admin');
+
+  await handle.db.insert(blocks).values({
+    id: 'b_perf',
+    slug: 'general',
+    name: '综合',
+    description: '综合讨论区',
+    isAnonymous: false,
+    isPrivate: false,
+    sortOrder: 1,
+  });
+
+  const now = new Date();
+  await handle.db.insert(posts).values([
+    {
+      id: '800000000001',
+      authorId: aliceId,
+      blockId: 'b_perf',
+      title: '置顶公告测试',
+      content: '这是一篇较长的置顶公告内容，用于验证 gzip 压缩和 includePinned=0 过滤效果。'.repeat(15),
+      visibility: 'public',
+      isPinned: true,
+      status: 'published',
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: '800000000002',
+      authorId: bobId,
+      blockId: 'b_perf',
+      title: '普通文章测试',
+      content: '这是一篇普通文章，验证推荐流裁剪、ETag 304 与单帖去重响应体。'.repeat(20),
+      visibility: 'public',
+      isPinned: false,
+      status: 'published',
+      createdAt: now,
+      updatedAt: now,
+    },
+  ]);
+
+  await handle.db.insert(notifications).values({
+    id: 'ntf_perf_1',
+    userId: aliceId,
+    actorId: bobId,
+    type: 'system',
+    title: '欢迎消息',
+    body: '测试未读计数聚合',
+    isRead: false,
+    createdAt: now,
+  });
+}, 60_000);
+
+afterAll(async () => {
+  await handle?.close();
+});
+
+describe('Bandwidth, Compression, ETag & Concurrency Optimizations', () => {
+  it('compresses large JSON API responses with gzip when client sends Accept-Encoding: gzip', async () => {
+    const rawRes = await req('/api/post?id=800000000002', { cookie: aliceCookie });
+    expect(rawRes.status).toBe(200);
+    const rawText = await rawRes.text();
+
+    const gzRes = await req('/api/post?id=800000000002', {
+      cookie: aliceCookie,
+      headers: { 'Accept-Encoding': 'gzip' },
+    });
+    expect(gzRes.status).toBe(200);
+    expect(gzRes.headers.get('content-encoding')).toBe('gzip');
+    expect(gzRes.headers.get('vary')?.toLowerCase()).toContain('accept-encoding');
+
+    const gzBuf = Buffer.from(await gzRes.arrayBuffer());
+    expect(gzBuf.byteLength).toBeLessThan(Buffer.byteLength(rawText));
+    const decoded = JSON.parse(gunzipSync(gzBuf).toString('utf8')) as {
+      success: boolean;
+      data: { id: string; post: { id: string }; content?: string };
+    };
+    expect(decoded.success).toBe(true);
+    expect(decoded.data.id).toBe('800000000002');
+    expect(decoded.data.post.id).toBe('800000000002');
+    // Post body is not duplicated at top level
+    expect(decoded.data.content).toBeUndefined();
+  });
+
+  it('sets proper Cache-Control headers: private no-cache for read APIs, public+CDN for config, no-store for sensitive paths', async () => {
+    const cfg = await req('/api/config');
+    expect(cfg.headers.get('cache-control')).toContain('public');
+    expect(cfg.headers.get('cdn-cache-control')).toContain('public');
+
+    const rec1 = await req('/api/recommend?includePinned=0', { cookie: aliceCookie });
+    expect(rec1.status).toBe(200);
+    expect(rec1.headers.get('cache-control')).toBe('private, no-cache');
+    const etag = rec1.headers.get('etag');
+    expect(etag).toMatch(/^W\/"/);
+    const recJson = (await rec1.json()) as { data: { pinned: unknown[]; items: unknown[] } };
+    expect(recJson.data.pinned).toEqual([]);
+    expect(recJson.data.items.length).toBeGreaterThan(0);
+
+    const rec304 = await req('/api/recommend?includePinned=0', {
+      cookie: aliceCookie,
+      headers: { 'If-None-Match': etag! },
+    });
+    expect(rec304.status).toBe(304);
+    expect((await rec304.arrayBuffer()).byteLength).toBe(0);
+
+    // Idle chat delta poll also returns stable ETag -> 304 Not Modified (0 bytes)
+    const chat1 = await req('/api/chat/messages?room=public&limit=20', { cookie: aliceCookie });
+    expect(chat1.status).toBe(200);
+    const chatEtag = chat1.headers.get('etag');
+    expect(chatEtag).toMatch(/^W\/"/);
+    const chat304 = await req('/api/chat/messages?room=public&limit=20', {
+      cookie: aliceCookie,
+      headers: { 'If-None-Match': chatEtag! },
+    });
+    expect(chat304.status).toBe(304);
+    expect((await chat304.arrayBuffer()).byteLength).toBe(0);
+
+    const sess = await req('/api/auth/get-session', { cookie: aliceCookie });
+    expect(sess.headers.get('cache-control')).toBe('no-store');
+
+    const adminOv = await req('/api/admin/overview', { cookie: adminCookie });
+    expect(adminOv.headers.get('cache-control')).toBe('no-store');
+  });
+
+  it('includes unreadMessages and unreadNotifications in /api/bootstrap without duplicating session.user', async () => {
+    const res = await req('/api/bootstrap', { cookie: aliceCookie });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      user: { id: string } | null;
+      session: { id: string; user?: unknown } | null;
+      unreadMessages: number;
+      unreadNotifications: number;
+      blocks: Array<{ slug: string; postCount: number }>;
+    };
+    expect(body.user?.id).toBe(aliceId);
+    expect(body.session?.user).toBeUndefined();
+    expect(body.unreadNotifications).toBeGreaterThanOrEqual(1);
+    expect(body.blocks.find((b) => b.slug === 'general')?.postCount).toBe(2);
+  });
+
+  it('supports incremental delta polling on GET /api/messages/with/:peerId?after=...&afterId=...', async () => {
+    const t1 = new Date('2026-12-06T10:00:00.000Z');
+    const t2 = new Date('2026-12-06T10:01:00.000Z');
+    await handle.db.insert(directMessages).values([
+      { id: 'dm_1', senderId: bobId, recipientId: aliceId, content: '第一条私信', isRead: false, createdAt: t1 },
+      { id: 'dm_2', senderId: bobId, recipientId: aliceId, content: '第二条私信', isRead: false, createdAt: t2 },
+    ]);
+
+    const initial = await req(`/api/messages/with/${bobId}`, { cookie: aliceCookie });
+    expect(initial.status).toBe(200);
+    const initialBody = (await initial.json()) as { data: { items: Array<{ id: string; createdAt: string }> } };
+    expect(initialBody.data.items.map((m) => m.id)).toEqual(['dm_1', 'dm_2']);
+
+    // Polling with last message cursor returns empty delta
+    const emptyDelta = await req(
+      `/api/messages/with/${bobId}?after=${encodeURIComponent(t2.toISOString())}&afterId=dm_2`,
+      { cookie: aliceCookie }
+    );
+    expect(emptyDelta.status).toBe(200);
+    const emptyBody = (await emptyDelta.json()) as { data: { items: Array<{ id: string }> } };
+    expect(emptyBody.data.items).toEqual([]);
+
+    // Polling after dm_1 returns only dm_2
+    const partialDelta = await req(
+      `/api/messages/with/${bobId}?after=${encodeURIComponent(t1.toISOString())}&afterId=dm_1`,
+      { cookie: aliceCookie }
+    );
+    const partialBody = (await partialDelta.json()) as { data: { items: Array<{ id: string }> } };
+    expect(partialBody.data.items.map((m) => m.id)).toEqual(['dm_2']);
+  });
+
+  it('batches IP access logs in memory and flushes accurately for admin queries', async () => {
+    const testIp = '198.51.100.200';
+    for (let i = 0; i < 4; i += 1) {
+      const r = await req('/api/health', { ip: testIp });
+      expect(r.status).toBe(200);
+    }
+
+    await flushIpAccessLogs(handle.db);
+    const rows = await handle.db.select().from(ipAccessLogs).where(eq(ipAccessLogs.ip, testIp));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.hitCount).toBe(4);
+  });
+
+  it('deduplicates concurrent GET requests and reuses ETag 304 responses in frontend apiRequest', async () => {
+    clearApiCache();
+    let calls = 0;
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      calls += 1;
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+      if (hdrs['If-None-Match'] === 'W/"abc-1"') {
+        return new Response(null, { status: 304, headers: { ETag: 'W/"abc-1"' } });
+      }
+      return new Response(JSON.stringify({ success: true, data: { items: [1, 2, 3] } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', ETag: 'W/"abc-1"' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      // 1. Two concurrent identical GETs coalesce into a single fetch
+      const [a, b] = await Promise.all([
+        apiRequest<{ items: number[] }>('/api/recommend?limit=10'),
+        apiRequest<{ items: number[] }>('/api/recommend?limit=10'),
+      ]);
+      expect(calls).toBe(1);
+      expect(a).toEqual({ items: [1, 2, 3] });
+      expect(b).toEqual({ items: [1, 2, 3] });
+
+      // 2. Subsequent GET sends If-None-Match and transparently handles 304
+      const c = await apiRequest<{ items: number[] }>('/api/recommend?limit=10');
+      expect(calls).toBe(2);
+      expect(c).toEqual({ items: [1, 2, 3] });
+      const secondHeaders = fetchMock.mock.calls[1]![1]?.headers as Record<string, string>;
+      expect(secondHeaders['If-None-Match']).toBe('W/"abc-1"');
+
+      // 3. A POST write invalidates the ETag cache
+      await apiRequest('/api/like', { method: 'POST', body: { id: '1' } });
+      await apiRequest('/api/recommend?limit=10');
+      const afterWriteHeaders = fetchMock.mock.calls[3]![1]?.headers as Record<string, string>;
+      expect(afterWriteHeaders['If-None-Match']).toBeUndefined();
+    } finally {
+      clearApiCache();
+      vi.unstubAllGlobals();
+    }
+  });
+});

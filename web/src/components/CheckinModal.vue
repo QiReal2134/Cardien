@@ -43,6 +43,7 @@ async function handleCheckin() {
     auth.openAuthModal('login', '登录后即可参与每日签到');
     return;
   }
+  if (submitting.value || status.value?.checkedInToday) return;
   submitting.value = true;
   errorMsg.value = '';
   try {
@@ -65,7 +66,21 @@ async function handleCheckin() {
 watch(
   () => props.open,
   (val) => {
-    if (val) loadStatus();
+    if (val) void loadStatus();
+  },
+  { immediate: true }
+);
+
+watch(
+  () => auth.isLoggedIn,
+  (loggedIn) => {
+    if (!loggedIn) {
+      status.value = null;
+      loadError.value = '';
+      errorMsg.value = '';
+    } else if (props.open) {
+      void loadStatus();
+    }
   }
 );
 </script>
@@ -109,7 +124,7 @@ watch(
           </div>
 
           <div v-else-if="loadError" key="load-error" class="py-6 text-center flex flex-col items-center gap-3">
-            <p class="text-[0.875rem] text-[var(--ds-color-danger)]">{{ loadError }}</p>
+            <p role="alert" class="text-[0.875rem] text-[var(--ds-color-danger)]">{{ loadError }}</p>
             <button type="button" class="ds-btn ds-btn--sm" @click="loadStatus">重试</button>
           </div>
 
@@ -139,7 +154,7 @@ watch(
               >
                 <div class="flex items-center justify-between text-[0.8125rem]">
                   <span class="font-semibold text-[var(--ds-color-accent-text)]">
-                    今日运势：{{ status.todayRecord.luckTier || getLuckTier(status.todayRecord.luckValue) }}（{{ status.todayRecord.luckValue }}）
+                    今日运势：{{ status.todayRecord.luckTier || getLuckTier(status.todayRecord.luckValue) }}<template v-if="status.todayRecord.luckValue != null">（{{ status.todayRecord.luckValue }}）</template>
                   </span>
                   <span class="ds-badge ds-badge--success">+{{ status.todayRecord.expAwarded ?? 15 }} EXP</span>
                 </div>
@@ -167,6 +182,7 @@ watch(
             <Transition name="ds-expand">
               <p
                 v-if="errorMsg"
+                role="alert"
                 class="px-3 py-2 rounded-[var(--ds-radius-sm)] text-[0.8125rem]"
                 style="background: var(--ds-color-danger-soft); color: var(--ds-color-danger)"
               >

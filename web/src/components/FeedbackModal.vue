@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, toRef, watch } from 'vue';
+import { computed, ref, toRef, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import {
   FEEDBACK_CATEGORIES,
@@ -33,6 +33,10 @@ const submitting = ref(false);
 const errorMsg = ref('');
 const dialogRef = ref<HTMLElement | null>(null);
 
+const categoryLabels = computed(
+  () => site.config.feedbackCategoryLabels ?? FEEDBACK_CATEGORY_LABELS
+);
+
 useModalA11y(toRef(props, 'open'), dialogRef, {
   onClose: () => emit('close'),
 });
@@ -52,6 +56,7 @@ watch(
 );
 
 async function submit() {
+  if (submitting.value) return;
   const cleanTitle = title.value.trim();
   const cleanContent = content.value.trim();
   if (cleanTitle.length < FEEDBACK_LIMITS.TITLE_MIN) {
@@ -112,6 +117,7 @@ async function submit() {
                 v-for="cat in FEEDBACK_CATEGORIES"
                 :key="cat"
                 type="button"
+                :aria-pressed="category === cat"
                 class="px-2.5 py-1.5 rounded-[var(--ds-radius-md)] border text-[0.75rem] font-medium cursor-pointer transition-all"
                 :style="
                   category === cat
@@ -120,7 +126,7 @@ async function submit() {
                 "
                 @click="category = cat"
               >
-                {{ FEEDBACK_CATEGORY_LABELS[cat] }}
+                {{ categoryLabels[cat] }}
               </button>
             </div>
 

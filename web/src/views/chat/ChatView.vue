@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { CHAT_MAX_MESSAGE_LENGTH, DEFAULT_CHAT_ROOM_ID } from '@shared/constants';
 import { PERM } from '@shared/permissions';
 import { api, ApiError, type ChatMessageItem } from '@web/api/client';
@@ -9,12 +9,13 @@ import { confirmAction } from '@web/composables/useConfirm';
 import { formatShanghaiTime, resolveAdaptiveNameColor } from '@web/utils/format';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
 import IconSvg from '@web/components/IconSvg.vue';
-import ReportModal from '@web/components/ReportModal.vue';
+
+const ReportModal = defineAsyncComponent(() => import('@web/components/ReportModal.vue'));
 
 const PUBLIC_ROOM_ID = DEFAULT_CHAT_ROOM_ID;
 const MAX_BUFFER_MESSAGES = 300;
 const POLL_MIN_MS = 5000;
-const POLL_MAX_MS = 10000;
+const POLL_MAX_MS = 20000;
 
 const auth = useAuthStore();
 const site = useSiteStore();
@@ -39,7 +40,7 @@ function setReplyTarget(msg: ChatMessageItem) {
 
 function openReport(msgId: string) {
   if (!auth.isLoggedIn) {
-    auth.openAuthModal('login', '登录后即可举报不当内容');
+    auth.openAuthModal('login', '请先登录');
     return;
   }
   reportMsgId.value = msgId;
@@ -52,7 +53,17 @@ function onStreamScroll() {
 const transportMode = ref<'realtime' | 'polling'>('polling');
 let pollTimer: number | null = null;
 let pollDelayMs = POLL_MIN_MS;
-let supabaseChannel: { unsubscribe: () => Promise<unknown> } | null = null;
+let isUnmounted = false;
+type SupabaseClientType = ReturnType<typeof import('@supabase/supabase-js')['createClient']>;
+type SupabaseChannelType = ReturnType<SupabaseClientType['channel']>;
+let supabaseClient: SupabaseClientType | null = null;
+let supabaseChannel: SupabaseChannelType | null = null;
+
+function canPollChat(): boolean {
+  if (isUnmounted) return false;
+  if (!auth.isLoggedIn && site.config.loginWall === 'soft') return false;
+  return true;
+}
 
 const canModerate = computed(() => auth.can(PERM.MODERATE_POST));
 
@@ -80,7 +91,11 @@ function mergeIncomingMessages(incoming: ChatMessageItem[], prepend = false) {
   }
   const merged = Array.from(map.values());
   messages.value =
-    merged.length > MAX_BUFFER_MESSAGES ? merged.slice(merged.length - MAX_BUFFER_MESSAGES) : merged;
+    merged.length > MAX_BUFFER_MESSAGES
+      ? prepend
+        ? merged.slice(0, MAX_BUFFER_MESSAGES)
+        : merged.slice(merged.length - MAX_BUFFER_MESSAGES)
+      : merged;
 
   if (shouldAutoScroll) scrollToBottom();
 }
@@ -105,16 +120,18 @@ async function loadInitialMessages() {
   replyTarget.value = null;
   try {
     const res = await api.getChatMessages({ room: PUBLIC_ROOM_ID, limit: 50 });
+    if (isUnmounted) return;
     const list = res.items || res.messages || [];
     messages.value = list.slice(-MAX_BUFFER_MESSAGES);
     hasMoreOlder.value = Boolean(res.hasMore && list.length > 0);
     scrollToBottom();
   } catch (err) {
+    if (isUnmounted) return;
     const msg = err instanceof ApiError ? err.message : '加载失败';
     loadError.value = msg;
     site.notify(msg, 'error');
   } finally {
-    loading.value = false;
+    if (!isUnmounted) loading.value = false;
   }
 }
 
@@ -131,28 +148,35 @@ async function loadOlderMessages() {
       beforeId: first.id,
       limit: 40,
     });
+    if (isUnmounted) return;
     const list = res.items || res.messages || [];
     mergeIncomingMessages(list, true);
     hasMoreOlder.value = Boolean(res.hasMore && list.length > 0);
     nextTick(() => {
-      if (streamEl.value) {
+      if (!isUnmounted && streamEl.value) {
         streamEl.value.scrollTop = streamEl.value.scrollHeight - prevHeight;
       }
     });
   } catch (err) {
+    if (isUnmounted) return;
     site.notify(err instanceof ApiError ? err.message : '加载失败', 'error');
   } finally {
-    loadingOlder.value = false;
+    if (!isUnmounted) loadingOlder.value = false;
   }
 }
 
 async function pollDelta() {
+  if (!canPollChat()) {
+    stopPolling();
+    return;
+  }
   if (typeof document !== 'undefined' && document.hidden) {
-    schedulePoll();
+    stopPolling();
     return;
   }
   const latest = messages.value[messages.value.length - 1];
   const oldest = messages.value[0];
+  let hitUnauthorized = false;
   try {
     const res = await api.getChatMessages({
       room: PUBLIC_ROOM_ID,
@@ -160,20 +184,29 @@ async function pollDelta() {
       ...(oldest ? { recallAfter: oldest.createdAt } : {}),
       limit: 50,
     });
+    if (isUnmounted) return;
     const list = res.items || res.messages || [];
     if (list.length > 0) {
       mergeIncomingMessages(list, false);
       pollDelayMs = POLL_MIN_MS;
     } else {
-      pollDelayMs = Math.min(POLL_MAX_MS, pollDelayMs + 1500);
+      pollDelayMs = Math.min(POLL_MAX_MS, Math.round(pollDelayMs * 1.45));
     }
     if (res.deletedIds?.length) {
       applyRecalledIds(res.deletedIds);
     }
-  } catch {
+  } catch (err) {
+    if (isUnmounted) return;
+    if (err instanceof ApiError && err.status === 401) {
+      hitUnauthorized = true;
+      stopPolling();
+      return;
+    }
     pollDelayMs = POLL_MAX_MS;
   } finally {
-    schedulePoll();
+    if (!hitUnauthorized && !isUnmounted) {
+      schedulePoll();
+    }
   }
 }
 
@@ -186,26 +219,45 @@ function stopPolling() {
 
 function schedulePoll() {
   stopPolling();
+  if (!canPollChat()) return;
   if (transportMode.value !== 'polling') return;
+  if (typeof document !== 'undefined' && document.hidden) return;
   pollTimer = window.setTimeout(() => {
     void pollDelta();
   }, pollDelayMs);
 }
 
 async function disconnectRealtime() {
-  if (supabaseChannel) {
+  const client = supabaseClient;
+  const channel = supabaseChannel;
+  supabaseChannel = null;
+  supabaseClient = null;
+  if (client && channel) {
     try {
-      await supabaseChannel.unsubscribe();
+      await client.removeChannel(channel);
     } catch {
       // ignore
     }
-    supabaseChannel = null;
+  } else if (channel) {
+    try {
+      await channel.unsubscribe();
+    } catch {
+      // ignore
+    }
+  }
+  if (client) {
+    try {
+      await client.realtime.disconnect();
+    } catch {
+      // ignore
+    }
   }
 }
 
 async function startTransport() {
   stopPolling();
   await disconnectRealtime();
+  if (isUnmounted) return;
   pollDelayMs = POLL_MIN_MS;
 
   const supaUrl = import.meta.env.VITE_SUPABASE_URL;
@@ -219,6 +271,7 @@ async function startTransport() {
 
   try {
     const { createClient } = await import('@supabase/supabase-js');
+    if (isUnmounted) return;
     const client = createClient(supaUrl, supaKey, {
       auth: { persistSession: false, autoRefreshToken: false },
     });
@@ -227,11 +280,15 @@ async function startTransport() {
       config: { broadcast: { self: false } },
     });
 
+    supabaseClient = client;
+    supabaseChannel = channel;
+
     channel
       .on(
         'broadcast',
         { event: 'new_message' },
         (payload: { payload?: { message?: ChatMessageItem } }) => {
+          if (isUnmounted) return;
           const msg = payload?.payload?.message;
           if (msg?.id) {
             mergeIncomingMessages([msg], false);
@@ -242,12 +299,14 @@ async function startTransport() {
         'broadcast',
         { event: 'recall_message' },
         (payload: { payload?: { id?: string } }) => {
+          if (isUnmounted) return;
           if (payload?.payload?.id) {
             applyRecalledIds([payload.payload.id]);
           }
         }
       )
       .subscribe((status: string) => {
+        if (isUnmounted) return;
         if (status === 'SUBSCRIBED') {
           transportMode.value = 'realtime';
           stopPolling();
@@ -256,9 +315,8 @@ async function startTransport() {
           schedulePoll();
         }
       });
-
-    supabaseChannel = channel;
   } catch {
+    if (isUnmounted) return;
     transportMode.value = 'polling';
     schedulePoll();
   }
@@ -279,6 +337,7 @@ async function sendMessage() {
       content: text,
       replyToId: replyTarget.value?.id || null,
     });
+    if (isUnmounted) return;
     draftText.value = '';
     replyTarget.value = null;
     if (res.message) {
@@ -286,24 +345,27 @@ async function sendMessage() {
       scrollToBottom();
     }
   } catch (err) {
+    if (isUnmounted) return;
     site.notify(err instanceof ApiError ? err.message : '发送失败', 'error');
   } finally {
-    sending.value = false;
+    if (!isUnmounted) sending.value = false;
   }
 }
 
 async function recallMessage(msg: ChatMessageItem) {
   const ok = await confirmAction({
     title: '撤回消息',
-    message: '确定撤回这条消息吗？撤回后所有人将无法查看原内容。',
+    message: '确定撤回这条消息吗？',
     confirmText: '撤回',
     danger: true,
   });
-  if (!ok) return;
+  if (!ok || isUnmounted) return;
   try {
     await api.recallChatMessage(msg.id);
+    if (isUnmounted) return;
     applyRecalledIds([msg.id]);
   } catch (err) {
+    if (isUnmounted) return;
     site.notify(err instanceof ApiError ? err.message : '撤回失败', 'error');
   }
 }
@@ -314,22 +376,45 @@ function canRecall(msg: ChatMessageItem): boolean {
 }
 
 function onVisibilityChange() {
-  if (!document.hidden && transportMode.value === 'polling') {
+  if (isUnmounted) return;
+  if (document.hidden) {
+    stopPolling();
+  } else if (transportMode.value === 'polling' && canPollChat()) {
     pollDelayMs = POLL_MIN_MS;
     void pollDelta();
   }
 }
 
-onMounted(async () => {
-  await loadInitialMessages();
-  await startTransport();
+watch(
+  () => auth.isLoggedIn,
+  (loggedIn) => {
+    if (isUnmounted) return;
+    if (loggedIn) {
+      void (async () => {
+        await loadInitialMessages();
+        if (isUnmounted) return;
+        await startTransport();
+      })();
+    } else if (!canPollChat()) {
+      stopPolling();
+    }
+  }
+);
+
+onMounted(() => {
   document.addEventListener('visibilitychange', onVisibilityChange);
+  void (async () => {
+    await loadInitialMessages();
+    if (isUnmounted) return;
+    await startTransport();
+  })();
 });
 
-onUnmounted(async () => {
+onUnmounted(() => {
+  isUnmounted = true;
   document.removeEventListener('visibilitychange', onVisibilityChange);
   stopPolling();
-  await disconnectRealtime();
+  void disconnectRealtime();
 });
 </script>
 
@@ -337,7 +422,7 @@ onUnmounted(async () => {
   <div class="max-w-[880px] mx-auto">
     <section class="ds-card flex flex-col h-[calc(100dvh-148px)] md:h-[calc(100dvh-112px)] min-h-[460px] overflow-hidden">
       <div class="px-4 py-3 border-b border-[var(--ds-color-border)] flex items-center justify-between gap-2">
-        <h1 class="text-[1rem] font-semibold tracking-[-0.015em]">公共聊天室</h1>
+        <h1 class="text-[1rem] font-semibold tracking-[-0.015em]">{{ site.config.chatRoomName }}</h1>
         <span class="inline-flex items-center gap-1.5 text-[0.75rem] text-[var(--ds-color-text-3)]">
           <span
             class="w-2 h-2 rounded-full shrink-0 transition-colors duration-300"
@@ -517,6 +602,7 @@ onUnmounted(async () => {
     </section>
 
     <ReportModal
+      v-if="reportMsgId"
       :open="Boolean(reportMsgId)"
       target-type="chat_message"
       :target-id="reportMsgId || ''"

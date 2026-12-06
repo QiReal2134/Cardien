@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api, ApiError, type CommentItem, type PollData, type PostItem } from '@web/api/client';
 import { PERM } from '@shared/permissions';
@@ -10,8 +10,9 @@ import { renderSafeMarkdown } from '@web/utils/markdown';
 import { formatRelativeTime, formatShanghaiFull, isValidPostId, resolveAdaptiveNameColor } from '@web/utils/format';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
 import IconSvg from '@web/components/IconSvg.vue';
-import ReportModal from '@web/components/ReportModal.vue';
-import ImageLightbox from '@web/components/ImageLightbox.vue';
+
+const ReportModal = defineAsyncComponent(() => import('@web/components/ReportModal.vue'));
+const ImageLightbox = defineAsyncComponent(() => import('@web/components/ImageLightbox.vue'));
 
 const route = useRoute();
 const router = useRouter();
@@ -33,6 +34,22 @@ const commentSubmitting = ref(false);
 const commentsHasMore = ref(false);
 const loadingMoreComments = ref(false);
 const votingIdx = ref<number | null>(null);
+const hasVoted = ref(false);
+const votedOptionIdx = ref<number | null>(null);
+const serverCanPin = ref(false);
+const liking = ref(false);
+const bookmarking = ref(false);
+let loadSeq = 0;
+
+type PostDetailResponse = Awaited<ReturnType<typeof api.getPost>> & {
+  hasVoted?: boolean;
+  canPin?: boolean;
+  votedIndex?: number | null;
+};
+
+type CastVoteResponse = Awaited<ReturnType<typeof api.castVote>> & {
+  votedIndex?: number;
+};
 
 async function loadMoreComments() {
   if (!post.value || loadingMoreComments.value || !commentsHasMore.value) return;
@@ -57,7 +74,7 @@ async function loadMoreComments() {
 
 function openReport(type: 'post' | 'comment', id: string) {
   if (!auth.isLoggedIn) {
-    auth.openAuthModal('login', '登录后即可举报不当内容');
+    auth.openAuthModal('login', '请先登录');
     return;
   }
   reportTarget.value = { type, id };
@@ -80,7 +97,7 @@ const authorTitles = computed(() =>
     : null
 );
 
-const canPin = computed(() => auth.can(PERM.PIN_POST));
+const canPin = computed(() => serverCanPin.value || auth.can(PERM.PIN_POST));
 
 const pollTotal = computed(() => {
   const p = post.value?.poll;
@@ -89,16 +106,20 @@ const pollTotal = computed(() => {
   return (p.options || []).reduce((acc, o) => acc + Number(o.votes ?? o.count ?? 0), 0);
 });
 
-const myPollVote = computed(() => post.value?.poll?.userVote ?? post.value?.poll?.myVote ?? null);
+const myPollVote = computed(
+  () => votedOptionIdx.value ?? post.value?.poll?.userVote ?? post.value?.poll?.myVote ?? null
+);
 
-async function resolvePrivateMedia(p: PostItem) {
+async function resolvePrivateMedia(p: PostItem, seq: number) {
   if (!p.media?.length) return;
   for (const m of p.media) {
+    if (seq !== loadSeq) return;
     if (m.url) {
       resolvedMediaUrls.value[m.id] = m.url;
     } else if (m.visibility === 'private' && m.id) {
       try {
         const res = await api.getPrivateMediaUrl(m.id);
+        if (seq !== loadSeq) return;
         if (res.url) resolvedMediaUrls.value[m.id] = res.url;
       } catch {
         // user lacks view rights or media still pending
@@ -108,6 +129,7 @@ async function resolvePrivateMedia(p: PostItem) {
 }
 
 async function loadPostAndComments() {
+  const seq = ++loadSeq;
   if (!isValidPostId(postId.value)) {
     errorMsg.value = '无效的帖子编号';
     loading.value = false;
@@ -117,49 +139,67 @@ async function loadPostAndComments() {
   errorMsg.value = '';
   try {
     const [postRes, commentRes] = await Promise.all([
-      api.getPost(postId.value),
+      api.getPost(postId.value) as Promise<PostDetailResponse>,
       api.getComments(postId.value, { limit: 50 }),
     ]);
+    if (seq !== loadSeq) return;
     post.value = postRes.post;
+    hasVoted.value = Boolean(postRes.hasVoted ?? postRes.post?.hasVoted);
+    votedOptionIdx.value =
+      postRes.votedIndex ?? postRes.post?.votedIndex ?? postRes.post?.poll?.votedIndex ?? null;
+    serverCanPin.value = Boolean(postRes.canPin ?? postRes.post?.canPin);
     comments.value = commentRes.items || commentRes.comments || [];
     commentsHasMore.value = Boolean(commentRes.hasMore);
     if (post.value) {
-      void resolvePrivateMedia(post.value);
+      void resolvePrivateMedia(post.value, seq);
     }
   } catch (err) {
+    if (seq !== loadSeq) return;
     errorMsg.value = err instanceof ApiError ? err.message : '加载帖子详情失败';
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) {
+      loading.value = false;
+    }
   }
 }
 
 async function onLike() {
-  if (!post.value) return;
+  if (!post.value || liking.value) return;
   if (!auth.isLoggedIn) {
-    auth.openAuthModal('login', '登录后即可点赞');
+    auth.openAuthModal('login', '请先登录');
     return;
   }
+  liking.value = true;
   try {
     const res = await api.toggleLike(post.value.id);
-    post.value.liked = res.liked;
-    post.value.likeCount = res.likeCount;
+    if (post.value) {
+      post.value.liked = res.liked;
+      post.value.likeCount = res.likeCount;
+    }
   } catch (err) {
     site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
+  } finally {
+    liking.value = false;
   }
 }
 
 async function onBookmark() {
-  if (!post.value) return;
+  if (!post.value || bookmarking.value) return;
   if (!auth.isLoggedIn) {
-    auth.openAuthModal('login', '登录后即可收藏');
+    auth.openAuthModal('login', '请先登录');
     return;
   }
+  bookmarking.value = true;
   try {
     const res = await api.toggleBookmark(post.value.id);
-    post.value.bookmarked = res.bookmarked;
+    if (post.value) {
+      post.value.bookmarked = res.bookmarked;
+    }
     site.notify(res.bookmarked ? '已加入收藏' : '已取消收藏', 'success', 2000);
   } catch (err) {
     site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
+  } finally {
+    bookmarking.value = false;
   }
 }
 
@@ -177,19 +217,29 @@ async function onPin() {
 async function onVote(idx: number) {
   if (!post.value?.poll) return;
   if (!auth.isLoggedIn) {
-    auth.openAuthModal('login', '登录后即可参与投票');
+    auth.openAuthModal('login', '请先登录');
     return;
   }
-  if (votingIdx.value !== null || myPollVote.value !== null || post.value.poll.expired) return;
+  if (votingIdx.value !== null || hasVoted.value || myPollVote.value !== null || post.value.poll.expired) return;
   votingIdx.value = idx;
   try {
-    const res = await api.castVote({ postId: post.value.id, optionIndex: idx });
+    const res = (await api.castVote({ postId: post.value.id, optionIndex: idx })) as CastVoteResponse;
     if (res.poll) post.value.poll = res.poll as PollData;
+    hasVoted.value = true;
+    votedOptionIdx.value = res.votedIndex ?? idx;
     site.notify('投票成功', 'success', 2000);
   } catch (err) {
     if (err instanceof ApiError && (err.status === 409 || err.code === 'ALREADY_VOTED')) {
-      const fresh = await api.getPost(post.value.id);
-      if (fresh.post?.poll) post.value.poll = fresh.post.poll;
+      hasVoted.value = true;
+      try {
+        const fresh = (await api.getPost(post.value.id)) as PostDetailResponse;
+        if (fresh.post?.poll) post.value.poll = fresh.post.poll;
+        if (typeof fresh.hasVoted === 'boolean') hasVoted.value = fresh.hasVoted;
+        const freshIdx = fresh.votedIndex ?? fresh.post?.votedIndex ?? fresh.post?.poll?.votedIndex ?? null;
+        if (freshIdx !== null) votedOptionIdx.value = freshIdx;
+      } catch {
+        // ignore follow-up refresh error
+      }
       site.notify('你已经投过票，已同步最新结果', 'info');
     } else {
       site.notify(err instanceof ApiError ? err.message : '投票失败', 'error');
@@ -200,9 +250,9 @@ async function onVote(idx: number) {
 }
 
 async function submitComment() {
-  if (!post.value) return;
+  if (!post.value || commentSubmitting.value) return;
   if (!auth.isLoggedIn) {
-    auth.openAuthModal('login', '登录后即可发表评论');
+    auth.openAuthModal('login', '请先登录');
     return;
   }
   const text = commentInput.value.trim();
@@ -221,10 +271,10 @@ async function submitComment() {
     } else {
       if (res.comment) {
         comments.value.push(res.comment);
+        post.value.commentCount = Number(post.value.commentCount ?? 0) + 1;
       } else {
         await loadPostAndComments();
       }
-      post.value.commentCount = Number(post.value.commentCount ?? 0) + 1;
       site.notify('评论发布成功 +5 EXP', 'success', 2400);
     }
   } catch (err) {
@@ -262,7 +312,7 @@ async function copyShareLink() {
     }, 1800);
     site.notify('帖子链接已复制到剪贴板', 'success', 2000);
   } catch {
-    site.notify('请直接复制浏览器地址栏链接', 'info');
+    site.notify('请手动复制链接', 'info');
   }
 }
 
@@ -281,7 +331,27 @@ function onScroll() {
   });
 }
 
-watch(postId, () => loadPostAndComments(), { immediate: true });
+watch(
+  postId,
+  () => {
+    resolvedMediaUrls.value = {};
+    comments.value = [];
+    commentsHasMore.value = false;
+    loadingMoreComments.value = false;
+    commentInput.value = '';
+    commentAnon.value = false;
+    commentSubmitting.value = false;
+    readProgress.value = 0;
+    reportTarget.value = null;
+    lightboxSrc.value = null;
+    hasVoted.value = false;
+    votedOptionIdx.value = null;
+    votingIdx.value = null;
+    serverCanPin.value = false;
+    void loadPostAndComments();
+  },
+  { immediate: true }
+);
 
 onMounted(() => window.addEventListener('scroll', onScroll, { passive: true }));
 onUnmounted(() => {
@@ -473,20 +543,20 @@ onUnmounted(() => {
                 background: 'var(--ds-color-surface)',
                 borderColor: myPollVote === idx ? 'var(--ds-color-brand)' : 'var(--ds-color-border)',
               }"
-              :disabled="votingIdx !== null || myPollVote !== null || Boolean(post.poll.expired)"
+              :disabled="votingIdx !== null || hasVoted || myPollVote !== null || Boolean(post.poll.expired)"
               @click="onVote(idx)"
             >
               <span
                 class="absolute inset-0 origin-left pointer-events-none transition-transform duration-300 ease-[var(--ds-ease)]"
                 :style="{
-                  transform: `scaleX(${myPollVote !== null || post.poll.expired ? optionPct(Number(opt.votes ?? opt.count ?? 0)) / 100 : 0})`,
+                  transform: `scaleX(${hasVoted || myPollVote !== null || post.poll.expired ? optionPct(Number(opt.votes ?? opt.count ?? 0)) / 100 : 0})`,
                   background: myPollVote === idx ? 'var(--ds-color-brand-soft)' : 'var(--ds-color-surface-sink)',
                 }"
               />
               <span class="relative z-10 text-[0.875rem]">{{ opt.text || opt.label }}</span>
               <Transition name="ds-fade">
                 <span
-                  v-if="myPollVote !== null || post.poll.expired"
+                  v-if="hasVoted || myPollVote !== null || post.poll.expired"
                   class="relative z-10 text-[0.75rem] font-semibold tabular-nums shrink-0"
                 >
                   {{ Number(opt.votes ?? opt.count ?? 0) }} 票 ({{ optionPct(Number(opt.votes ?? opt.count ?? 0)) }}%)
@@ -543,7 +613,7 @@ onUnmounted(() => {
 
         <!-- Comments Section -->
         <section id="comments" class="ds-card p-5 flex flex-col gap-4">
-          <h2 class="text-[1rem] font-semibold tabular-nums">全部评论（{{ comments.length }}）</h2>
+          <h2 class="text-[1rem] font-semibold tabular-nums">全部评论（{{ post.commentCount ?? comments.length }}）</h2>
 
           <!-- Comment Composer -->
           <form class="flex flex-col gap-2.5" @submit.prevent="submitComment">
@@ -553,7 +623,7 @@ onUnmounted(() => {
               maxlength="1000"
               class="ds-textarea"
               aria-label="评论内容"
-              :placeholder="auth.isLoggedIn ? '写下你的想法…' : '登录后即可参与评论'"
+              :placeholder="auth.isLoggedIn ? '写下你的想法…' : '登录后评论'"
               @keydown="onCommentKeydown"
             />
             <div class="flex items-center justify-between gap-2 flex-wrap">
@@ -584,7 +654,7 @@ onUnmounted(() => {
 
           <Transition name="ds-fade" mode="out-in">
             <div v-if="!comments.length" key="comments-empty" class="py-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
-              还没有评论，来发表第一条吧
+              暂无评论
             </div>
 
             <TransitionGroup
@@ -683,11 +753,12 @@ onUnmounted(() => {
     </Transition>
 
     <ReportModal
+      v-if="reportTarget"
       :open="Boolean(reportTarget)"
       :target-type="reportTarget?.type || 'post'"
       :target-id="reportTarget?.id || ''"
       @close="reportTarget = null"
     />
-    <ImageLightbox :src="lightboxSrc" @close="lightboxSrc = null" />
+    <ImageLightbox v-if="lightboxSrc" :src="lightboxSrc" @close="lightboxSrc = null" />
   </div>
 </template>

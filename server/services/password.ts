@@ -115,9 +115,12 @@ export async function hashPasswordLegacyPbkdf2(
   if (password.length > MAX_PASSWORD_LENGTH) {
     throw new Error('Password exceeds maximum length');
   }
+  const rawIter = Number.isFinite(iterations)
+    ? Math.floor(iterations)
+    : PBKDF2_BOUNDS.defaultIterations;
   const safeIter = Math.max(
     PBKDF2_BOUNDS.minIterations,
-    Math.min(PBKDF2_BOUNDS.maxIterations, Math.floor(iterations)),
+    Math.min(PBKDF2_BOUNDS.maxIterations, rawIter),
   );
   const salt = randomBytes(16);
   const derived = await pbkdf2Async(password, salt, safeIter, PBKDF2_BOUNDS.keylen);
@@ -157,6 +160,7 @@ export async function verifyPassword(
 
     const requiredMem = 128 * N * r;
     if (requiredMem > 128 * 1024 * 1024) return false;
+    if (N * r * p > 131072 * 8 * 4) return false;
 
     const salt = decodeHexSafe(saltHex, 16, 64);
     const expected = decodeHexSafe(hashHex, 16, 128);
@@ -273,7 +277,8 @@ export function isValidNumericId(
  * Generates a cryptographically strong random hex token (default 32 bytes -> 64 hex chars).
  */
 export function randomToken(byteLength = 32): string {
-  const len = Math.max(16, Math.min(128, Math.floor(byteLength)));
+  const rawLen = Number.isFinite(byteLength) ? Math.floor(byteLength) : 32;
+  const len = Math.max(16, Math.min(128, rawLen));
   return randomBytes(len).toString('hex');
 }
 

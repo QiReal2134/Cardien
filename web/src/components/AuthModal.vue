@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { useModalA11y } from '@web/composables/useModalA11y';
@@ -13,12 +13,17 @@ const account = ref('');
 const password = ref('');
 const nickname = ref('');
 const inviteCode = ref('');
+const phone = ref('');
+const smsCode = ref('');
+const smsSending = ref(false);
+const smsCooldown = ref(0);
 const remember = ref(true);
 const showPassword = ref(false);
 const errorMsg = ref('');
 const dialogRef = ref<HTMLElement | null>(null);
 const accountInputEl = ref<HTMLInputElement | null>(null);
 const nicknameInputEl = ref<HTMLInputElement | null>(null);
+let smsTimer: ReturnType<typeof setInterval> | null = null;
 
 useModalA11y(computed(() => auth.authModalOpen), dialogRef, {
   onClose: () => auth.closeAuthModal(),
@@ -38,10 +43,88 @@ watch(
         else accountInputEl.value?.focus();
       });
     }
+  },
+  { immediate: true }
+);
+
+function clearSensitiveFields(clearAccount: boolean) {
+  nickname.value = '';
+  phone.value = '';
+  smsCode.value = '';
+  inviteCode.value = '';
+  password.value = '';
+  showPassword.value = false;
+  if (clearAccount) {
+    account.value = '';
+  }
+}
+
+watch(
+  () => auth.user,
+  (nextUser, prevUser) => {
+    if (!nextUser && prevUser && !auth.sessionExpired) {
+      clearSensitiveFields(true);
+    }
   }
 );
 
+watch(phone, () => {
+  smsCode.value = '';
+  smsCooldown.value = 0;
+  if (smsTimer) {
+    clearInterval(smsTimer);
+    smsTimer = null;
+  }
+});
+
+onBeforeUnmount(() => {
+  if (smsTimer) clearInterval(smsTimer);
+});
+
+function startSmsCooldown(seconds: number) {
+  smsCooldown.value = Math.max(0, seconds);
+  if (smsTimer) clearInterval(smsTimer);
+  const deadline = Date.now() + smsCooldown.value * 1000;
+  smsTimer = setInterval(() => {
+    smsCooldown.value = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    if (smsCooldown.value === 0 && smsTimer) {
+      clearInterval(smsTimer);
+      smsTimer = null;
+    }
+  }, 250);
+}
+
+async function sendSmsCode() {
+  errorMsg.value = '';
+  const normalizedPhone = phone.value.trim();
+  if (!/^1[3-9]\d{9}$/.test(normalizedPhone)) {
+    errorMsg.value = '请输入有效的 11 位手机号';
+    return;
+  }
+  if (smsSending.value || smsCooldown.value > 0) return;
+
+  smsSending.value = true;
+  try {
+    const result = await auth.sendPhoneCode(normalizedPhone);
+    startSmsCooldown(result.resendAfter);
+    if (result.devCode) smsCode.value = result.devCode;
+    site.notify('验证码已发送', 'success');
+  } catch (err) {
+    if (err instanceof ApiError) {
+      if (err.status === 429 && typeof err.retryAfterSec === 'number' && err.retryAfterSec > 0) {
+        startSmsCooldown(err.retryAfterSec);
+      }
+      errorMsg.value = err.message;
+    } else {
+      errorMsg.value = '验证码发送失败，请稍后重试';
+    }
+  } finally {
+    smsSending.value = false;
+  }
+}
+
 async function submit() {
+  if (auth.loading) return;
   errorMsg.value = '';
   try {
     if (auth.authModalTab === 'login') {
@@ -60,15 +143,25 @@ async function submit() {
         errorMsg.value = '请输入有效的用户邀请码';
         return;
       }
+      if (!/^1[3-9]\d{9}$/.test(phone.value.trim())) {
+        errorMsg.value = '请输入有效的 11 位手机号';
+        return;
+      }
+      if (!/^\d{6}$/.test(smsCode.value.trim())) {
+        errorMsg.value = '请输入 6 位短信验证码';
+        return;
+      }
       await auth.register({
         name: nickname.value,
         studentId: account.value,
+        phone: phone.value.trim(),
+        smsCode: smsCode.value.trim(),
         password: password.value,
         inviteCode: inviteCode.value,
       });
       site.notify('注册成功，已自动登录', 'success');
     }
-    password.value = '';
+    clearSensitiveFields(!auth.sessionExpired);
     await site.loadBootstrap();
   } catch (err) {
     if (err instanceof ApiError) {
@@ -120,6 +213,8 @@ async function submit() {
         </Transition>
 
         <div
+          role="tablist"
+          aria-label="登录或注册"
           class="relative grid grid-cols-2 gap-1 p-1 rounded-[var(--ds-radius-md)] mb-4"
           style="background: var(--ds-color-surface-sink)"
         >
@@ -132,6 +227,8 @@ async function submit() {
           />
           <button
             type="button"
+            role="tab"
+            :aria-selected="auth.authModalTab === 'login'"
             class="relative z-10 h-9 rounded-[8px] text-[0.8125rem] font-semibold border-0 bg-transparent cursor-pointer transition-colors"
             :style="{
               color: auth.authModalTab === 'login' ? 'var(--ds-color-text)' : 'var(--ds-color-text-3)',
@@ -142,6 +239,8 @@ async function submit() {
           </button>
           <button
             type="button"
+            role="tab"
+            :aria-selected="auth.authModalTab === 'register'"
             class="relative z-10 h-9 rounded-[8px] text-[0.8125rem] font-semibold border-0 bg-transparent cursor-pointer transition-colors"
             :style="{
               color: auth.authModalTab === 'register' ? 'var(--ds-color-text)' : 'var(--ds-color-text-3)',
@@ -184,6 +283,50 @@ async function submit() {
               required
             />
           </div>
+
+          <Transition name="ds-expand">
+            <div v-if="auth.authModalTab === 'register'" class="flex flex-col gap-1.5">
+              <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-phone">手机号</label>
+              <input
+                id="auth-phone"
+                v-model="phone"
+                type="tel"
+                inputmode="numeric"
+                maxlength="11"
+                autocomplete="tel"
+                class="ds-input"
+                placeholder="请输入手机号"
+                required
+              />
+            </div>
+          </Transition>
+
+          <Transition name="ds-expand">
+            <div v-if="auth.authModalTab === 'register'" class="flex flex-col gap-1.5">
+              <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-sms-code">短信验证码</label>
+              <div class="flex items-center gap-2">
+                <input
+                  id="auth-sms-code"
+                  v-model="smsCode"
+                  type="text"
+                  inputmode="numeric"
+                  maxlength="6"
+                  autocomplete="one-time-code"
+                  class="ds-input min-w-0 flex-1"
+                  placeholder="请输入 6 位验证码"
+                  required
+                />
+                <button
+                  type="button"
+                  class="ds-btn ds-btn--accent ds-btn--sm shrink-0"
+                  :disabled="smsSending || smsCooldown > 0"
+                  @click="sendSmsCode"
+                >
+                  {{ smsCooldown > 0 ? `${smsCooldown}s 后重发` : smsSending ? '发送中…' : '获取验证码' }}
+                </button>
+              </div>
+            </div>
+          </Transition>
 
           <div class="flex flex-col gap-1.5">
             <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-password">密码</label>
@@ -238,6 +381,7 @@ async function submit() {
           <Transition name="ds-expand">
             <p
               v-if="errorMsg"
+              role="alert"
               class="px-3 py-2 rounded-[var(--ds-radius-sm)] text-[0.8125rem]"
               style="background: var(--ds-color-danger-soft); color: var(--ds-color-danger)"
             >

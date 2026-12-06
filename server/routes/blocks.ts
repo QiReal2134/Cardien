@@ -3,57 +3,36 @@
    ========================================================================== */
 
 import { Hono } from 'hono';
-import { asc, eq, or, sql } from 'drizzle-orm';
+import { eq, or } from 'drizzle-orm';
 import { ERROR_CODES } from '../../shared/constants';
-import { BLOCK_PERM, PERM, hasBlockPerm, hasPerm } from '../../shared/permissions';
+import { BLOCK_PERM, PERM, canManageAllBlocks, hasBlockPerm, hasPerm } from '../../shared/permissions';
 import { getBlockQuerySchema } from '../../shared/schemas/post';
 import { canUserViewPrivateBlock } from '../db/queries/pinned';
-import { blockMembers, blocks, posts, users } from '../db/schema';
-import { fail, ok, parseQuery, type AppDeps, type AppHonoEnv } from './context';
+import { blockMembers, blocks } from '../db/schema';
+import { fail, loadBlocksWithPostCounts, ok, parseQuery, type AppDeps, type AppHonoEnv } from './context';
 
 export function createBlockRoutes(deps: AppDeps) {
-  const { db } = deps;
+  const { db, kv } = deps;
 
   return new Hono<AppHonoEnv>()
     .get('/block/list', async (c) => {
       const user = c.get('user');
-      const rows = await db
-        .select({
-          id: blocks.id,
-          slug: blocks.slug,
-          name: blocks.name,
-          description: blocks.description,
-          isAnonymous: blocks.isAnonymous,
-          isPrivate: blocks.isPrivate,
-          sortOrder: blocks.sortOrder,
-          createdAt: blocks.createdAt,
-          postCount: sql<number>`(
-            SELECT COUNT(*)::int FROM posts p
-            LEFT JOIN users u ON u.id = p.author_id
-            WHERE p.block_id = "blocks"."id"
-              AND p.parent_id IS NULL
-              AND p.is_deleted = FALSE
-              AND p.is_archived = FALSE
-              AND p.status = 'published'
-              AND p.visibility = 'public'
-              AND COALESCE(u.is_banned, FALSE) = FALSE
-          )`,
-        })
-        .from(blocks)
-        .orderBy(asc(blocks.sortOrder), asc(blocks.createdAt));
-
-      const canManageAll = Boolean(user && hasPerm(user.permissions, PERM.MANAGE_BLOCK));
+      const canManageAll = Boolean(user && canManageAllBlocks(user.permissions, user.role));
       const canGlobalPost = Boolean(user && hasPerm(user.permissions, PERM.CREATE_POST));
       const memberPermsByBlock = new Map<string, bigint>();
 
-      if (user && !canManageAll) {
-        const bmRows = await db
-          .select({ blockId: blockMembers.blockId, permissions: blockMembers.permissions })
-          .from(blockMembers)
-          .where(eq(blockMembers.userId, user.id));
-        for (const r of bmRows) {
-          memberPermsByBlock.set(r.blockId, r.permissions);
-        }
+      const [rows, bmRows] = await Promise.all([
+        loadBlocksWithPostCounts(db, kv),
+        user && !canManageAll
+          ? db
+              .select({ blockId: blockMembers.blockId, permissions: blockMembers.permissions })
+              .from(blockMembers)
+              .where(eq(blockMembers.userId, user.id))
+          : Promise.resolve([]),
+      ]);
+
+      for (const r of bmRows) {
+        memberPermsByBlock.set(r.blockId, r.permissions);
       }
 
       const visible = rows.filter(
@@ -72,7 +51,7 @@ export function createBlockRoutes(deps: AppDeps) {
         isPrivate: b.isPrivate,
         sortOrder: b.sortOrder,
         postCount: Number(b.postCount || 0),
-        createdAt: b.createdAt instanceof Date ? b.createdAt.toISOString() : String(b.createdAt),
+        createdAt: b.createdAt,
         canPost:
           canGlobalPost &&
           (!b.isPrivate ||
@@ -80,7 +59,7 @@ export function createBlockRoutes(deps: AppDeps) {
             hasBlockPerm(memberPermsByBlock.get(b.id), BLOCK_PERM.POST)),
       }));
 
-      return ok(c, { items: enriched, blocks: enriched });
+      return ok(c, { blocks: enriched });
     })
 
     .get('/block', async (c) => {
@@ -100,7 +79,7 @@ export function createBlockRoutes(deps: AppDeps) {
 
       if (row.isPrivate) {
         if (!user) return fail(c, ERROR_CODES.NOT_FOUND, '板块不存在', 404);
-        if (!hasPerm(user.permissions, PERM.MANAGE_BLOCK)) {
+        if (!canManageAllBlocks(user.permissions, user.role)) {
           const canView = await canUserViewPrivateBlock(db, row.id, user.id);
           if (!canView) return fail(c, ERROR_CODES.NOT_FOUND, '板块不存在', 404);
         }

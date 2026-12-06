@@ -1,20 +1,21 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { api, ApiError, type PostItem } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
 import { computeLevelInfo, resolveUserTitles } from '@shared/levels';
-import { extractPlainExcerpt, highlightSearchHtml } from '@web/utils/markdown';
+import { extractPlainExcerpt, highlightSearchHtml } from '@web/utils/text';
 import { formatRelativeTime, resolveAdaptiveNameColor } from '@web/utils/format';
 import PosterCarousel from '@web/components/PosterCarousel.vue';
 import CheckinHeroWidget from '@web/components/CheckinHeroWidget.vue';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
-import ReportModal from '@web/components/ReportModal.vue';
-import ImageLightbox from '@web/components/ImageLightbox.vue';
-import InviteCodesPanel from '@web/components/InviteCodesPanel.vue';
 import IconSvg from '@web/components/IconSvg.vue';
+
+const ReportModal = defineAsyncComponent(() => import('@web/components/ReportModal.vue'));
+const ImageLightbox = defineAsyncComponent(() => import('@web/components/ImageLightbox.vue'));
+const InviteCodesPanel = defineAsyncComponent(() => import('@web/components/InviteCodesPanel.vue'));
 
 const props = withDefaults(
   defineProps<{
@@ -103,6 +104,15 @@ const userTitles = computed(() =>
 
 const loadSentinel = ref<HTMLElement | null>(null);
 let observer: IntersectionObserver | null = null;
+let loadSeq = 0;
+const likeInFlight = new Set<string>();
+const bookmarkInFlight = new Set<string>();
+
+function appendUniquePosts(existing: PostItem[], incoming: PostItem[]): PostItem[] {
+  const seen = new Set(existing.map((p) => p.id));
+  const unique = incoming.filter((p) => !seen.has(p.id));
+  return [...existing, ...unique];
+}
 
 // Sliding underline indicator for /me tabs
 const meTabListRef = ref<HTMLElement | null>(null);
@@ -176,6 +186,8 @@ async function onLike(post: PostItem) {
     auth.openAuthModal('login');
     return;
   }
+  if (likeInFlight.has(post.id)) return;
+  likeInFlight.add(post.id);
   const prevLiked = Boolean(post.liked);
   const prevCount = Number(post.likeCount ?? 0);
   post.liked = !prevLiked;
@@ -188,6 +200,8 @@ async function onLike(post: PostItem) {
     post.liked = prevLiked;
     post.likeCount = prevCount;
     site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
+  } finally {
+    likeInFlight.delete(post.id);
   }
 }
 
@@ -196,6 +210,8 @@ async function onBookmark(post: PostItem) {
     auth.openAuthModal('login');
     return;
   }
+  if (bookmarkInFlight.has(post.id)) return;
+  bookmarkInFlight.add(post.id);
   const prev = Boolean(post.bookmarked);
   post.bookmarked = !prev;
   try {
@@ -205,15 +221,21 @@ async function onBookmark(post: PostItem) {
   } catch (err) {
     post.bookmarked = prev;
     site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
+  } finally {
+    bookmarkInFlight.delete(post.id);
   }
 }
 
-async function loadBoards() {
+async function loadBoards(force = false) {
+  if (!force && site.blocks.length > 0 && Date.now() - site.lastBlocksFetchAt < 30_000) {
+    return;
+  }
   boardsLoading.value = true;
   boardsError.value = '';
   try {
     const res = await api.listBlocks();
     site.blocks = res.blocks || [];
+    site.lastBlocksFetchAt = Date.now();
   } catch (err) {
     boardsError.value = err instanceof ApiError ? err.message : '加载板块失败';
   } finally {
@@ -227,17 +249,25 @@ async function loadFeed(reset = true) {
     return;
   }
   if ((props.mode === 'saved' || props.mode === 'me') && !auth.isLoggedIn) {
+    loadSeq += 1;
     items.value = [];
     hasMore.value = false;
+    nextCursor.value = null;
+    errorMsg.value = '';
+    loading.value = false;
+    loadingMore.value = false;
     return;
   }
 
+  if (!reset && (loading.value || loadingMore.value || !hasMore.value)) return;
+  const seq = ++loadSeq;
+
   if (reset) {
     loading.value = true;
+    loadingMore.value = false;
     errorMsg.value = '';
     nextCursor.value = null;
   } else {
-    if (loadingMore.value || !hasMore.value) return;
     loadingMore.value = true;
   }
 
@@ -248,6 +278,7 @@ async function loadFeed(reset = true) {
         block: activeBlock.value || undefined,
         limit: 30,
       });
+      if (seq !== loadSeq) return;
       items.value = res.items || res.posts || [];
       hasMore.value = false;
       nextCursor.value = null;
@@ -257,8 +288,9 @@ async function loadFeed(reset = true) {
         limit: 30,
         offset: reset ? 0 : items.value.length,
       });
+      if (seq !== loadSeq) return;
       const fetched = res.items || res.posts || [];
-      items.value = reset ? fetched : [...items.value, ...fetched];
+      items.value = reset ? fetched : appendUniquePosts(items.value, fetched);
       hasMore.value = Boolean(res.hasMore && fetched.length > 0);
     } else if (props.mode === 'me') {
       const query =
@@ -268,25 +300,31 @@ async function loadFeed(reset = true) {
             ? { liked: 1, limit: 30, offset: reset ? 0 : items.value.length }
             : { mine: 1, limit: 30, offset: reset ? 0 : items.value.length };
       const res = await api.listPosts(query);
+      if (seq !== loadSeq) return;
       const fetched = res.items || res.posts || [];
-      items.value = reset ? fetched : [...items.value, ...fetched];
+      items.value = reset ? fetched : appendUniquePosts(items.value, fetched);
       hasMore.value = Boolean(res.hasMore && fetched.length > 0);
     } else {
       const res = await api.getRecommend({
         block: activeBlock.value || undefined,
         cursor: reset ? undefined : nextCursor.value || undefined,
         limit: props.mode === 'feed' ? 20 : site.config.perPage || 20,
+        includePinned: 0,
       });
+      if (seq !== loadSeq) return;
       const fetched = res.items || [];
-      items.value = reset ? fetched : [...items.value, ...fetched];
+      items.value = reset ? fetched : appendUniquePosts(items.value, fetched);
       nextCursor.value = props.mode === 'feed' ? null : (res.nextCursor ?? null);
       hasMore.value = props.mode === 'feed' ? false : Boolean(res.hasMore && res.nextCursor);
     }
   } catch (err) {
+    if (seq !== loadSeq) return;
     errorMsg.value = err instanceof ApiError ? err.message : '加载失败';
   } finally {
-    loading.value = false;
-    loadingMore.value = false;
+    if (seq === loadSeq) {
+      loading.value = false;
+      loadingMore.value = false;
+    }
   }
 }
 
@@ -325,7 +363,7 @@ async function handleChangePassword() {
     pwdFormOpen.value = false;
     site.notify('密码已修改', 'success');
   } catch (err) {
-    pwdError.value = err instanceof ApiError ? err.message : '修改失败，请检查当前密码';
+    pwdError.value = err instanceof ApiError ? err.message : '修改失败';
   } finally {
     pwdSubmitting.value = false;
   }
@@ -396,7 +434,7 @@ onUnmounted(() => {
         <Transition name="ds-fade" mode="out-in">
           <div v-if="boardsError" key="boards-error" class="p-8 text-center flex flex-col items-center gap-3">
             <p class="text-[0.875rem] text-[var(--ds-color-danger)]">{{ boardsError }}</p>
-            <button type="button" class="ds-btn ds-btn--sm" @click="loadBoards">
+            <button type="button" class="ds-btn ds-btn--sm" @click="loadBoards(true)">
               <IconSvg name="refresh" :size="14" /> 重试
             </button>
           </div>
@@ -597,7 +635,6 @@ onUnmounted(() => {
           <h2 class="text-[1.125rem] font-semibold tracking-[-0.02em] text-[var(--ds-color-text)]">
             热门文章
           </h2>
-          <span class="text-[0.8125rem] text-[var(--ds-color-muted)]">按热度精选</span>
         </div>
 
         <div
@@ -774,7 +811,7 @@ onUnmounted(() => {
                   <button
                     type="button"
                     class="border-0 bg-transparent p-0 text-[0.8125rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-brand-text)] cursor-pointer transition-colors"
-                    @click="selectBlock(site.blocks.find((b) => b.name === post.blockName)?.slug || '')"
+                    @click="selectBlock(post.blockSlug || site.blocks.find((b) => b.name === post.blockName)?.slug || '')"
                   >
                     {{ post.blockName }}
                   </button>
@@ -874,7 +911,7 @@ onUnmounted(() => {
               to="/articles"
               class="ds-btn ds-btn--sm no-underline"
             >
-              进入文章页，查看全部内容 →
+              查看全部文章 →
             </RouterLink>
             <button
               v-else-if="hasMore"
@@ -895,12 +932,13 @@ onUnmounted(() => {
     </Transition>
 
     <ReportModal
+      v-if="reportOpen"
       :open="reportOpen"
       target-type="post"
       :target-id="reportTargetId"
       @close="reportOpen = false"
       @submitted="loadFeed(true)"
     />
-    <ImageLightbox :src="lightboxSrc" @close="lightboxSrc = null" />
+    <ImageLightbox v-if="lightboxSrc" :src="lightboxSrc" @close="lightboxSrc = null" />
   </div>
 </template>

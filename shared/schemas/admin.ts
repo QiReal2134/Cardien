@@ -5,10 +5,12 @@
 import { z } from 'zod';
 import {
   ADMIN_POST_ACTIONS,
+  FEEDBACK_CATEGORIES,
   FORBIDDEN_WORD_ACTIONS,
   FORBIDDEN_WORD_CATEGORIES,
   LOGIN_WALL_MODES,
   MODERATION_MODES,
+  REPORT_REASON_CODES,
   SITE_THEMES,
 } from '../constants';
 import { postIdSchema } from './post';
@@ -61,6 +63,9 @@ export const siteConfigSchema = z.object({
   nightGuardWindow: nightGuardWindowSchema,
   recommendWeights: recommendWeightsSchema,
   recommendTypeBonus: recommendTypeBonusSchema,
+  chatRoomName: z.string().trim().min(1).max(24),
+  reportReasonLabels: z.record(z.enum(REPORT_REASON_CODES), z.string().trim().min(1).max(40)),
+  feedbackCategoryLabels: z.record(z.enum(FEEDBACK_CATEGORIES), z.string().trim().min(1).max(40)),
 });
 
 export const adminUpdateConfigSchema = z.object({
@@ -81,10 +86,22 @@ export const adminUpdateConfigSchema = z.object({
   nightGuardWindow: nightGuardWindowSchema.optional(),
   recommendWeights: recommendWeightsSchema.partial().optional(),
   recommendTypeBonus: recommendTypeBonusSchema.partial().optional(),
+  chatRoomName: z.string().trim().min(1).max(24).optional(),
+  reportReasonLabels: z.record(z.enum(REPORT_REASON_CODES), z.string().trim().min(1).max(40)).optional(),
+  feedbackCategoryLabels: z.record(z.enum(FEEDBACK_CATEGORIES), z.string().trim().min(1).max(40)).optional(),
+});
+
+export const commentIdSchema = z
+  .string()
+  .trim()
+  .regex(/^c_[0-9a-f]{20}$/, '无效的评论 ID');
+
+export const postOrCommentIdSchema = z.union([postIdSchema, commentIdSchema], {
+  errorMap: () => ({ message: '无效的帖子或评论 ID' }),
 });
 
 export const adminPostStatusSchema = z.object({
-  id: postIdSchema,
+  id: postOrCommentIdSchema,
   action: z.enum(ADMIN_POST_ACTIONS, {
     errorMap: () => ({ message: '未知审核动作' }),
   }),
@@ -100,6 +117,18 @@ export const adminReviewQueueQuerySchema = z.object({
 
 export const adminIpLogsQuerySchema = z.object({
   limit: optionalIntParam(1, 200),
+});
+
+export const adminForbiddenWordsQuerySchema = z.object({
+  category: z
+    .preprocess(
+      (v) => (v === '' || v === null || v === undefined ? undefined : String(v).trim()),
+      z.enum(['all', ...FORBIDDEN_WORD_CATEGORIES], {
+        errorMap: () => ({ message: '无效的违禁词分类' }),
+      }).optional(),
+    ),
+  q: z.string().trim().max(64).optional(),
+  limit: optionalIntParam(1, 500),
 });
 
 export const adminForbiddenWordsCreateSchema = z
@@ -138,6 +167,7 @@ export const adminForbiddenWordsTestSchema = z.object({
 export const adminUsersQuerySchema = z.object({
   q: z.string().trim().max(100).optional(),
   limit: optionalIntParam(1, 200),
+  offset: optionalIntParam(0, 100_000),
 });
 
 export const adminUpdateUserSchema = z
@@ -180,11 +210,16 @@ export const adminUpdateBlockSchema = z.object({
   sortOrder: z.coerce.number().int().min(0).max(9999).optional(),
 });
 
+export const adminDeleteBlockSchema = z.object({
+  id: z.string().trim().min(1, '缺少板块 ID').max(64),
+});
+
 export type SiteConfigInput = z.infer<typeof siteConfigSchema>;
 export type AdminUpdateConfigInput = z.infer<typeof adminUpdateConfigSchema>;
 export type AdminPostStatusInput = z.infer<typeof adminPostStatusSchema>;
 export type AdminReviewQueueQuery = z.infer<typeof adminReviewQueueQuerySchema>;
 export type AdminIpLogsQuery = z.infer<typeof adminIpLogsQuerySchema>;
+export type AdminForbiddenWordsQuery = z.infer<typeof adminForbiddenWordsQuerySchema>;
 export type AdminForbiddenWordsCreateInput = z.infer<typeof adminForbiddenWordsCreateSchema>;
 export type AdminForbiddenWordsUpdateInput = z.infer<typeof adminForbiddenWordsUpdateSchema>;
 export type AdminForbiddenWordsDeleteInput = z.infer<typeof adminForbiddenWordsDeleteSchema>;
@@ -193,3 +228,4 @@ export type AdminUsersQuery = z.infer<typeof adminUsersQuerySchema>;
 export type AdminUpdateUserInput = z.infer<typeof adminUpdateUserSchema>;
 export type AdminCreateBlockInput = z.infer<typeof adminCreateBlockSchema>;
 export type AdminUpdateBlockInput = z.infer<typeof adminUpdateBlockSchema>;
+export type AdminDeleteBlockInput = z.infer<typeof adminDeleteBlockSchema>;

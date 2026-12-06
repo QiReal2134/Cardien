@@ -1,9 +1,10 @@
 /* ==========================================================================
-   Hono Application Factory · 7 层中间件管线 + 10 组路由链 + Hono RPC AppType
+   Hono Application Factory · 7 层中间件管线 + 12 组路由链 + Hono RPC AppType
    支持完全依赖注入（db / kv / storage / env / moderation），便于 PGlite 隔离集成测试
    ========================================================================== */
 
 import { Hono } from 'hono';
+import { compress } from 'hono/compress';
 import { ERROR_CODES } from '../shared/constants';
 import { parseEnv, type AppEnv, type RawEnvInput } from './env';
 import type { DbClient } from './db/client';
@@ -25,7 +26,8 @@ import {
   createModerationService,
   type ModerationService,
 } from './services/moderation';
-import { createR2Storage, type StorageService } from './services/storage-r2';
+import { createR2Storage, MemoryStorageService, type StorageService } from './services/storage-r2';
+import { createSmsSender, type SmsSender } from './services/sms';
 import {
   createAdminRoutes,
   createAuthRoutes,
@@ -49,12 +51,14 @@ export interface CreateAppOptions {
   db: DbClient;
   kv?: KvStore | EdgeOneKvBinding | null;
   storage?: StorageService | null;
+  smsSender?: SmsSender;
   env?: AppEnv | RawEnvInput;
   moderation?: ModerationService | null;
   now?: () => number;
   resolveSocketIp?: (req: Request) => string | undefined;
   realtimeBroadcast?: RealtimeBroadcastFn;
   fetchFn?: typeof fetch;
+  waitUntil?: (promise: Promise<unknown>) => void;
 }
 
 const seededDbs = new WeakSet<object>();
@@ -67,6 +71,9 @@ function buildDefaultModeration(env: AppEnv, kv: KvStore, fetchFn?: typeof fetch
         ? {
             secretId: env.TENCENT_SECRET_ID,
             secretKey: env.TENCENT_SECRET_KEY,
+            ...(env.TENCENT_CMS_REGION ? { region: env.TENCENT_CMS_REGION } : {}),
+            ...(env.TENCENT_TMS_BIZ_TYPE ? { tmsBizType: env.TENCENT_TMS_BIZ_TYPE } : {}),
+            ...(env.TENCENT_IMS_BIZ_TYPE ? { imsBizType: env.TENCENT_IMS_BIZ_TYPE } : {}),
             fetchFn,
           }
         : null,
@@ -86,6 +93,16 @@ function buildDefaultModeration(env: AppEnv, kv: KvStore, fetchFn?: typeof fetch
 }
 
 function buildDefaultStorage(env: AppEnv): StorageService {
+  const hasR2Config = Boolean(
+    env.R2_ENDPOINT || env.R2_BUCKET || env.R2_ACCESS_KEY_ID || env.R2_SECRET_ACCESS_KEY
+  );
+  if (env.NODE_ENV === 'production' && !hasR2Config) {
+    throw new Error('生产环境必须配置完整的 R2_ENDPOINT、R2_BUCKET、R2_ACCESS_KEY_ID、R2_SECRET_ACCESS_KEY');
+  }
+  if (hasR2Config && !(env.R2_ENDPOINT && env.R2_BUCKET && env.R2_ACCESS_KEY_ID && env.R2_SECRET_ACCESS_KEY)) {
+    throw new Error('R2 配置不完整：四项配置必须同时提供');
+  }
+  if (!hasR2Config) return new MemoryStorageService();
   return createR2Storage({
     endpoint: env.R2_ENDPOINT || undefined,
     bucket: env.R2_BUCKET || undefined,
@@ -101,6 +118,7 @@ export function createApp(options: CreateAppOptions) {
   );
   const kv: KvStore = createKvStore(options.kv ?? null, { now: options.now });
   const storage: StorageService = options.storage ?? buildDefaultStorage(env);
+  const smsSender: SmsSender = options.smsSender ?? createSmsSender(env, options.fetchFn);
   const moderation: ModerationService =
     options.moderation ?? buildDefaultModeration(env, kv, options.fetchFn);
 
@@ -108,12 +126,14 @@ export function createApp(options: CreateAppOptions) {
     db: options.db,
     kv,
     storage,
+    smsSender,
     env,
     moderation,
     now: options.now,
     resolveSocketIp: options.resolveSocketIp,
     realtimeBroadcast: options.realtimeBroadcast,
     fetchFn: options.fetchFn,
+    waitUntil: options.waitUntil,
   };
 
   /* 严格遵循架构文档 §5.1 的 7 层请求管线顺序，并保持完整 Hono RPC 类型链 */
@@ -125,7 +145,7 @@ export function createApp(options: CreateAppOptions) {
         resolveSocketIp: options.resolveSocketIp,
       })
     )
-    /* 3. KV 滑动窗口限流 & 访问计数 */
+    /* 3. KV 滑动窗口限流 & 内存聚合批量访问计数 */
     .use(
       '/api/*',
       createIpRateLimitMiddleware({
@@ -133,6 +153,7 @@ export function createApp(options: CreateAppOptions) {
         kv: deps.kv,
         env: deps.env,
         now: deps.now,
+        waitUntil: deps.waitUntil,
       })
     )
     /* 4. 同源 CSRF (Sec-Fetch-Site / Origin) + 严格 JSON Content-Type 门禁 */
@@ -140,10 +161,17 @@ export function createApp(options: CreateAppOptions) {
     /* 开发模式按需自动初始化演示数据（生产环境永远禁用） */
     .use('/api/*', async (_c, next) => {
       if (env.AUTO_SEED && env.NODE_ENV !== 'production' && !seededDbs.has(deps.db as object)) {
+        const procEnv = typeof process !== 'undefined' ? process.env : undefined;
         await ensureSeeded(deps.db, {
           env: {
             NODE_ENV: env.NODE_ENV,
             AUTO_SEED: 'true',
+            ...(procEnv?.SEED_ADMIN_PASSWORD
+              ? { SEED_ADMIN_PASSWORD: procEnv.SEED_ADMIN_PASSWORD }
+              : {}),
+            ...(procEnv?.SEED_USER_PASSWORD
+              ? { SEED_USER_PASSWORD: procEnv.SEED_USER_PASSWORD }
+              : {}),
           },
         });
         seededDbs.add(deps.db as object);
@@ -154,9 +182,10 @@ export function createApp(options: CreateAppOptions) {
     .use('/api/*', createAuthMiddleware(deps.db, deps.now))
     /* 6. 三档登录墙 (none / soft / hard) */
     .use('/api/*', createLoginWallMiddleware({ db: deps.db, kv: deps.kv }))
-    /* 7. 弱 ETag & If-None-Match -> 304 */
+    /* 7. HTTP 响应压缩 (gzip/deflate) + 弱 ETag & If-None-Match -> 304 */
+    .use('/api/*', compress())
     .use('/api/*', createEtagMiddleware())
-    /* 挂载全部 10 组业务路由模块（链式调用以完整导出 Hono RPC AppType） */
+    /* 挂载全部 12 组业务路由模块（链式调用以完整导出 Hono RPC AppType） */
     .route('/api', createSystemRoutes(deps))
     .route('/api/auth', createAuthRoutes(deps))
     .route('/api', createBlockRoutes(deps))

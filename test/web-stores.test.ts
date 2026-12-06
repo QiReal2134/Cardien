@@ -270,7 +270,8 @@ describe('edgeone.json security headers & SPA rewrites', () => {
     expect(cfg.rewrites.some((r) => r.source.includes('/api/'))).toBe(true);
     expect(cfg.rewrites.some((r) => r.destination === '/index.html')).toBe(true);
 
-    const globalRule = cfg.headers.find((h) => h.source === '/(.*)');
+    // 全局安全头规则：覆盖除 /api/* 外的所有页面（CSP 不应下发到 JSON 接口）
+    const globalRule = cfg.headers.find((h) => h.source === '/(.*)' || h.source === '/((?!api/).*)');
     expect(globalRule).toBeDefined();
     const hdr = Object.fromEntries(globalRule!.headers.map((h) => [h.key.toLowerCase(), h.value]));
     expect(hdr['strict-transport-security']).toContain('max-age=31536000');
@@ -284,6 +285,8 @@ describe('edgeone.json security headers & SPA rewrites', () => {
     expect(csp).not.toMatch(/script-src[^;]*'unsafe-eval'/);
     expect(csp).toContain("object-src 'none'");
     expect(csp).toContain("frame-ancestors 'none'");
+    // 不得残留占位 CDN 域名（真实图床域名由 IMG_CDN_ORIGIN 注入）
+    expect(csp).not.toContain('yourdomain');
 
     const assetsRule = cfg.headers.find((h) => h.source.includes('/assets/'));
     expect(assetsRule?.headers.some((h) => h.key.toLowerCase() === 'cache-control' && h.value.includes('immutable'))).toBe(true);

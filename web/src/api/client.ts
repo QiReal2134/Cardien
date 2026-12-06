@@ -56,8 +56,13 @@ export interface SessionUser {
   nameColor?: string | null;
   specialTitle?: string | null;
   isBanned?: boolean;
+  checkedInToday?: boolean;
+  lastCheckinDate?: string | null;
   checkinStreak?: number;
   totalCheckins?: number;
+  todayLuck?: number | null;
+  todayLuckTier?: string;
+  dailyQuote?: string | null;
   createdAt?: string;
 }
 
@@ -90,6 +95,9 @@ export interface PollData {
   totalVotes?: number;
   userVote?: number | null;
   myVote?: number | null;
+  /** Server-side vote state (top-level on post payloads, mirrored here when present) */
+  hasVoted?: boolean;
+  votedIndex?: number | null;
   expiresAt?: string | null;
   expired?: boolean;
 }
@@ -129,6 +137,10 @@ export interface PostItem {
   media?: PostMediaItem[];
   mediaIds?: string[];
   poll?: PollData | null;
+  /** Vote state is returned top-level by the server, never inside `poll` */
+  hasVoted?: boolean;
+  votedIndex?: number | null;
+  canPin?: boolean;
   reviewReason?: string | null;
   reportCount?: number;
   createdAt: string;
@@ -213,6 +225,8 @@ export interface BootstrapResponse {
   permissions?: string;
   blocks?: BlockItem[];
   pinned?: PinnedItem[];
+  unreadMessages?: number;
+  unreadNotifications?: number;
   setupRequired?: boolean;
   setupTokenConfigured?: boolean;
   wallBlocked?: boolean;
@@ -267,6 +281,7 @@ export interface AdminOverviewData {
 export interface ReviewQueueItem {
   id: string;
   targetType?: 'post' | 'comment';
+  parentId?: string | null;
   title?: string | null;
   content: string;
   blockName?: string | null;
@@ -305,9 +320,11 @@ export interface AdminUserItem {
   level: number;
   specialTitle?: string | null;
   isBanned: boolean;
+  isMuted?: boolean;
   hasAdminAccess?: boolean;
   canEdit?: boolean;
   canBan?: boolean;
+  canMute?: boolean;
   createdAt?: string;
 }
 
@@ -361,9 +378,34 @@ function buildUrl(path: string, query?: RequestOptions['query']): string {
   return qs ? `${normalizedPath}?${qs}` : normalizedPath;
 }
 
-export async function apiRequest<T>(path: string, opts: RequestOptions = {}): Promise<T> {
-  const method = opts.method ?? 'GET';
-  const url = buildUrl(path, opts.query);
+interface EtagCacheEntry {
+  etag: string;
+  data: unknown;
+}
+
+const MAX_ETAG_CACHE_ENTRIES = 64;
+const etagCache = new Map<string, EtagCacheEntry>();
+const inFlightGets = new Map<string, Promise<unknown>>();
+
+export function clearApiCache(): void {
+  etagCache.clear();
+}
+
+function setEtagCache(url: string, etag: string, data: unknown): void {
+  if (etagCache.has(url)) {
+    etagCache.delete(url);
+  } else if (etagCache.size >= MAX_ETAG_CACHE_ENTRIES) {
+    const oldest = etagCache.keys().next().value;
+    if (oldest !== undefined) etagCache.delete(oldest);
+  }
+  etagCache.set(url, { etag, data });
+}
+
+async function performApiRequest<T>(
+  method: NonNullable<RequestOptions['method']>,
+  url: string,
+  opts: RequestOptions
+): Promise<T> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
   };
@@ -375,6 +417,11 @@ export async function apiRequest<T>(path: string, opts: RequestOptions = {}): Pr
   } else if (method !== 'GET' && method !== 'DELETE') {
     headers['Content-Type'] = 'application/json';
     serializedBody = '{}';
+  }
+
+  const cachedEntry = method === 'GET' ? etagCache.get(url) : undefined;
+  if (cachedEntry) {
+    headers['If-None-Match'] = cachedEntry.etag;
   }
 
   let response: Response;
@@ -394,6 +441,13 @@ export async function apiRequest<T>(path: string, opts: RequestOptions = {}): Pr
       status: 0,
       code: 'NETWORK_ERROR',
     });
+  }
+
+  /* 304 Not Modified -> 0 字节响应体，直接复用本地缓存数据 */
+  if (response.status === 304 && cachedEntry) {
+    const nextEtag = response.headers.get('ETag');
+    if (nextEtag) setEtagCache(url, nextEtag, cachedEntry.data);
+    return cachedEntry.data as T;
   }
 
   const retryHeader = response.headers.get('Retry-After');
@@ -440,7 +494,13 @@ export async function apiRequest<T>(path: string, opts: RequestOptions = {}): Pr
     if (!response.ok || !env.success) {
       const code = env.error?.code || (response.status === 401 ? 'UNAUTHORIZED' : 'INTERNAL_ERROR');
       const message = resolveFriendlyMessage(code, env.error?.message);
-      if (response.status === 401 && !opts.silentAuth && code !== 'LOGIN_WALL_REQUIRED') {
+      if (
+        response.status === 401 &&
+        !opts.silentAuth &&
+        code !== 'LOGIN_WALL_REQUIRED' &&
+        code !== 'INVALID_PASSWORD' &&
+        code !== 'INVALID_CREDENTIALS'
+      ) {
         // CRITICAL (P1-6): Notify auth store session expired — NEVER clear compose drafts!
         sessionExpiredHandler?.({ path: url, code, message });
       }
@@ -451,7 +511,14 @@ export async function apiRequest<T>(path: string, opts: RequestOptions = {}): Pr
         details: env.error?.details,
       });
     }
-    return env.data as T;
+    const result = env.data as T;
+    if (method === 'GET') {
+      const etag = response.headers.get('ETag');
+      if (etag) setEtagCache(url, etag, result);
+    } else {
+      etagCache.clear();
+    }
+    return result;
   }
 
   if (!response.ok) {
@@ -466,7 +533,35 @@ export async function apiRequest<T>(path: string, opts: RequestOptions = {}): Pr
     });
   }
 
+  if (method === 'GET') {
+    const etag = response.headers.get('ETag');
+    if (etag) setEtagCache(url, etag, json);
+  } else {
+    etagCache.clear();
+  }
   return json as T;
+}
+
+export async function apiRequest<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+  const method = opts.method ?? 'GET';
+  const url = buildUrl(path, opts.query);
+
+  /* 同 URL 并发 GET 请求去重合并（避免路由切换或组件挂载时重复拉取） */
+  if (method === 'GET' && !opts.signal) {
+    const existing = inFlightGets.get(url);
+    if (existing) {
+      return existing as Promise<T>;
+    }
+    const promise = performApiRequest<T>(method, url, opts).finally(() => {
+      if (inFlightGets.get(url) === promise) {
+        inFlightGets.delete(url);
+      }
+    });
+    inFlightGets.set(url, promise);
+    return promise;
+  }
+
+  return performApiRequest<T>(method, url, opts);
 }
 
 /**
@@ -518,6 +613,7 @@ export const api = {
     apiRequest<{
       initialized: boolean;
       setupTokenConfigured: boolean;
+      setupTokenRequired?: boolean;
       allowLocalSetup?: boolean;
       guidance?: string;
     }>('/api/setup/status', { silentAuth: true }),
@@ -539,9 +635,20 @@ export const api = {
       body: payload,
       silentAuth: true,
     }),
+  sendPhoneCode: (phone: string) =>
+    apiRequest<{ sent: boolean; expiresIn: number; resendAfter: number; devCode?: string }>(
+      '/api/auth/sms/send',
+      {
+        method: 'POST',
+        body: { phone },
+        silentAuth: true,
+      },
+    ),
   register: (payload: {
     name: string;
     studentId: string;
+    phone: string;
+    smsCode: string;
     password: string;
     inviteCode: string;
     remember?: boolean;
@@ -552,6 +659,8 @@ export const api = {
         account: payload.studentId,
         nickname: payload.name,
         name: payload.name,
+        phone: payload.phone,
+        smsCode: payload.smsCode,
         password: payload.password,
         inviteCode: payload.inviteCode,
         remember: payload.remember ?? true,
@@ -603,22 +712,24 @@ export const api = {
         currentPassword: payload.currentPassword,
         newPassword: payload.newPassword,
       },
+      silentAuth: true,
     }),
 
   // Blocks & Recommend & Posts
   listBlocks: () => apiRequest<{ blocks: BlockItem[] }>('/api/block/list'),
   getBlock: (params: { id?: string; slug?: string }) => apiRequest<{ block: BlockItem }>('/api/block', { query: params }),
-  getRecommend: (params: { cursor?: string; limit?: number; block?: string } = {}) =>
+  getRecommend: (params: { cursor?: string; limit?: number; block?: string; includePinned?: 0 | 1 } = {}) =>
     apiRequest<{ items: PostItem[]; nextCursor?: string | null; hasMore?: boolean; pinned?: PinnedItem[] }>(
       '/api/recommend',
       { query: params }
     ),
   listPosts: (params: { block?: string; saved?: number; mine?: number; liked?: number; cursor?: string; offset?: number; limit?: number } = {}) =>
-    apiRequest<{ items: PostItem[]; posts?: PostItem[]; nextCursor?: string | null; hasMore?: boolean }>(
+    apiRequest<{ items: PostItem[]; posts?: PostItem[]; nextCursor?: string | null; nextOffset?: number | null; hasMore?: boolean }>(
       '/api/post',
       { query: params }
     ),
-  getPost: (id: string) => apiRequest<{ post: PostItem }>('/api/post', { query: { id } }),
+  getPost: (id: string) =>
+    apiRequest<{ post: PostItem; canPin?: boolean; hasVoted?: boolean; votedIndex?: number | null }>('/api/post', { query: { id } }),
   createPost: (payload: {
     blockId?: string;
     block?: string;
@@ -660,7 +771,7 @@ export const api = {
       body: { id: postId, postId },
     }),
   castVote: (payload: { postId: string; optionIndex: number }) =>
-    apiRequest<{ poll: PollData }>('/api/vote/cast', { method: 'POST', body: payload }),
+    apiRequest<{ poll: PollData; votedIndex?: number }>('/api/vote/cast', { method: 'POST', body: payload }),
   search: (params: { q: string; block?: string; limit?: number }) =>
     apiRequest<{ items: PostItem[]; posts?: PostItem[]; total?: number }>('/api/search', { query: params }),
   getUserProfile: (userId: string) =>
@@ -756,7 +867,7 @@ export const api = {
   adminOverview: () => apiRequest<AdminOverviewData>('/api/admin/overview'),
   adminIpLogs: (params: { limit?: number; blockedOnly?: boolean } = {}) =>
     apiRequest<{ items: IpAccessLogItem[]; logs?: IpAccessLogItem[] }>('/api/admin/ip-logs', { query: params }),
-  adminReviewQueue: (params: { status?: PostStatus; cursor?: string; limit?: number } = {}) =>
+  adminReviewQueue: (params: { status?: PostStatus | 'all'; cursor?: string; limit?: number } = {}) =>
     apiRequest<{ items: ReviewQueueItem[]; nextCursor?: string | null; hasMore?: boolean }>(
       '/api/admin/review-queue',
       { query: params }
@@ -812,6 +923,7 @@ export const api = {
   adminUpdateUser: (payload: {
     userId: string;
     isBanned?: boolean;
+    isMuted?: boolean;
     level?: number;
     exp?: number;
     specialTitle?: string | null;
@@ -824,6 +936,28 @@ export const api = {
     }),
   adminUpdateConfig: (payload: Partial<SiteConfig>) =>
     apiRequest<{ config: SiteConfig }>('/api/admin/config', { method: 'PUT', body: payload }),
+  adminCreateBlock: (payload: {
+    slug: string;
+    name: string;
+    description?: string;
+    isAnonymous?: boolean;
+    isPrivate?: boolean;
+    sortOrder?: number;
+  }) => apiRequest<BlockItem>('/api/admin/blocks', { method: 'POST', body: payload }),
+  adminUpdateBlock: (payload: {
+    id: string;
+    name?: string;
+    description?: string;
+    isAnonymous?: boolean;
+    isPrivate?: boolean;
+    sortOrder?: number;
+  }) => apiRequest<BlockItem & { updated: boolean }>('/api/admin/blocks', { method: 'PATCH', body: payload }),
+  adminDeleteBlock: (id: string) =>
+    apiRequest<{ deleted: boolean; id: string }>('/api/admin/blocks', {
+      method: 'DELETE',
+      query: { id },
+      body: { id },
+    }),
 
   // Direct Messages & Notifications
   getUnreadCounts: () =>
@@ -842,7 +976,7 @@ export const api = {
         unreadCount: number;
       }>;
     }>('/api/messages/conversations'),
-  getConversationMessages: (peerId: string) =>
+  getConversationMessages: (peerId: string, params?: { after?: string; afterId?: string }) =>
     apiRequest<{
       peer: {
         id: string;
@@ -860,7 +994,7 @@ export const api = {
         isRead: boolean;
         createdAt: string;
       }>;
-    }>(`/api/messages/with/${encodeURIComponent(peerId)}`),
+    }>(`/api/messages/with/${encodeURIComponent(peerId)}`, { query: params }),
   sendDirectMessage: (payload: { toUserId?: string; toAccount?: string; content: string }) =>
     apiRequest<{
       message: {

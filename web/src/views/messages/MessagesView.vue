@@ -50,7 +50,12 @@ const newPeerAccount = ref('');
 const newModalOpen = ref(false);
 const threadEl = ref<HTMLElement | null>(null);
 const msgInputEl = ref<HTMLInputElement | null>(null);
+const DM_POLL_MIN_MS = 8000;
+const DM_POLL_MAX_MS = 30000;
 let pollTimer: number | null = null;
+let pollDelayMs = DM_POLL_MIN_MS;
+let threadReqSeq = 0;
+let isUnmounted = false;
 
 async function loadConversations() {
   if (!auth.isLoggedIn) return;
@@ -73,24 +78,33 @@ async function loadConversations() {
 
 async function loadThread(peerId: string) {
   if (!auth.isLoggedIn || !peerId) return;
+  const seq = ++threadReqSeq;
+  stopThreadPoll();
   loadingThread.value = true;
   threadError.value = '';
   try {
     const res = await api.getConversationMessages(peerId);
+    if (isUnmounted || seq !== threadReqSeq || activePeerId.value !== peerId || !auth.isLoggedIn) return;
     activePeer.value = res.peer;
     messages.value = res.items || [];
     const target = conversations.value.find((c) => c.peerId === peerId);
     if (target) target.unreadCount = 0;
     await nextTick();
-    if (threadEl.value) {
+    if (!isUnmounted && seq === threadReqSeq && threadEl.value) {
       threadEl.value.scrollTop = threadEl.value.scrollHeight;
     }
   } catch (err) {
+    if (isUnmounted || seq !== threadReqSeq) return;
     const msg = err instanceof ApiError ? err.message : '加载会话失败';
     threadError.value = msg;
     site.notify(msg, 'error');
   } finally {
-    loadingThread.value = false;
+    if (!isUnmounted && seq === threadReqSeq) {
+      loadingThread.value = false;
+      if (auth.isLoggedIn && activePeerId.value === peerId) {
+        scheduleThreadPoll();
+      }
+    }
   }
 }
 
@@ -157,68 +171,157 @@ async function sendNewMessage() {
   }
 }
 
-async function pollActiveThread() {
-  if (!auth.isLoggedIn || !activePeerId.value) return;
+function stopThreadPoll() {
+  if (pollTimer !== null) {
+    window.clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function scheduleThreadPoll() {
+  stopThreadPoll();
+  if (isUnmounted || !auth.isLoggedIn || !activePeerId.value) return;
   if (typeof document !== 'undefined' && document.hidden) return;
+  pollTimer = window.setTimeout(() => {
+    void pollActiveThread();
+  }, pollDelayMs);
+}
+
+async function pollActiveThread() {
+  if (isUnmounted || !auth.isLoggedIn || !activePeerId.value) return;
+  if (typeof document !== 'undefined' && document.hidden) {
+    stopThreadPoll();
+    return;
+  }
+  if (sending.value || loadingThread.value) {
+    scheduleThreadPoll();
+    return;
+  }
+  const peerId = activePeerId.value;
+  const seq = ++threadReqSeq;
+  const last = messages.value[messages.value.length - 1];
   try {
-    const res = await api.getConversationMessages(activePeerId.value);
+    /* 增量拉取新消息，避免每次轮询重复传输全部 100 条历史私信 */
+    const res = await api.getConversationMessages(
+      peerId,
+      last ? { after: last.createdAt, afterId: last.id } : undefined
+    );
+    if (isUnmounted || seq !== threadReqSeq || activePeerId.value !== peerId || !auth.isLoggedIn) return;
     const incoming = res.items || [];
-    if (incoming.length > messages.value.length || incoming[incoming.length - 1]?.id !== messages.value[messages.value.length - 1]?.id) {
-      const el = threadEl.value;
-      const nearBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-      messages.value = incoming;
-      if (nearBottom) {
-        await nextTick();
-        if (threadEl.value) threadEl.value.scrollTop = threadEl.value.scrollHeight;
+    if (incoming.length > 0) {
+      const seen = new Set(messages.value.map((m) => m.id));
+      const fresh = incoming.filter((m) => !seen.has(m.id));
+      if (fresh.length > 0) {
+        const el = threadEl.value;
+        const nearBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+        messages.value = [...messages.value, ...fresh];
+        if (nearBottom) {
+          await nextTick();
+          if (!isUnmounted && seq === threadReqSeq && threadEl.value) {
+            threadEl.value.scrollTop = threadEl.value.scrollHeight;
+          }
+        }
+        const target = conversations.value.find((c) => c.peerId === peerId);
+        if (target) {
+          target.unreadCount = 0;
+          const newest = fresh[fresh.length - 1]!;
+          target.lastMessage = newest.content;
+          target.lastAt = newest.createdAt;
+        }
+        pollDelayMs = DM_POLL_MIN_MS;
+      } else {
+        pollDelayMs = Math.min(DM_POLL_MAX_MS, Math.round(pollDelayMs * 1.5));
       }
-      const target = conversations.value.find((c) => c.peerId === activePeerId.value);
-      if (target) target.unreadCount = 0;
+    } else {
+      pollDelayMs = Math.min(DM_POLL_MAX_MS, Math.round(pollDelayMs * 1.5));
     }
   } catch {
-    // ignore transient polling error
+    if (isUnmounted || seq !== threadReqSeq) return;
+    pollDelayMs = DM_POLL_MAX_MS;
+  } finally {
+    if (!isUnmounted && seq === threadReqSeq && auth.isLoggedIn && activePeerId.value === peerId) {
+      scheduleThreadPoll();
+    }
   }
+}
+
+function onVisibilityChange() {
+  if (isUnmounted) return;
+  if (document.hidden) {
+    stopThreadPoll();
+  } else if (auth.isLoggedIn && activePeerId.value) {
+    pollDelayMs = DM_POLL_MIN_MS;
+    void pollActiveThread();
+  }
+}
+
+function bootstrapMessagesView() {
+  const initialPeerId = activePeerId.value;
+  if (initialPeerId) {
+    void loadThread(initialPeerId);
+  }
+  void loadConversations();
 }
 
 watch(
   () => route.query.peer,
   (val) => {
-    if (typeof val === 'string' && val && val !== activePeerId.value) {
-      activePeerId.value = val;
+    const nextPeer = typeof val === 'string' ? val.trim() : '';
+    if (nextPeer !== activePeerId.value) {
+      activePeerId.value = nextPeer;
+      if (!nextPeer) {
+        activePeer.value = null;
+        messages.value = [];
+        threadError.value = '';
+      }
     }
   }
 );
 
 watch(activePeerId, (id) => {
-  if (id) void loadThread(id);
+  pollDelayMs = DM_POLL_MIN_MS;
+  if (id) {
+    void loadThread(id);
+  } else {
+    threadReqSeq += 1;
+    stopThreadPoll();
+  }
 });
 
 watch(
   () => auth.isLoggedIn,
   (loggedIn) => {
     if (loggedIn) {
-      void loadConversations().then(() => {
-        if (activePeerId.value) void loadThread(activePeerId.value);
-      });
+      bootstrapMessagesView();
+    } else {
+      threadReqSeq += 1;
+      stopThreadPoll();
+      conversations.value = [];
+      activePeerId.value = '';
+      activePeer.value = null;
+      messages.value = [];
+      threadDraft.value = '';
+      newPeerAccount.value = '';
+      newMessageDraft.value = '';
+      newModalOpen.value = false;
+      listError.value = '';
+      threadError.value = '';
     }
   }
 );
 
 onMounted(() => {
   if (auth.isLoggedIn) {
-    void loadConversations().then(() => {
-      if (activePeerId.value) void loadThread(activePeerId.value);
-    });
+    bootstrapMessagesView();
   }
-  pollTimer = window.setInterval(() => {
-    void pollActiveThread();
-  }, 8000);
+  document.addEventListener('visibilitychange', onVisibilityChange);
 });
 
 onUnmounted(() => {
-  if (pollTimer !== null) {
-    window.clearInterval(pollTimer);
-    pollTimer = null;
-  }
+  isUnmounted = true;
+  threadReqSeq += 1;
+  document.removeEventListener('visibilitychange', onVisibilityChange);
+  stopThreadPoll();
 });
 </script>
 
@@ -226,7 +329,7 @@ onUnmounted(() => {
   <div class="max-w-[1160px] mx-auto">
     <Transition name="ds-fade" mode="out-in">
       <div v-if="!auth.isLoggedIn" key="msg-guest" class="ds-card p-10 text-center flex flex-col items-center gap-3">
-        <p class="text-[0.875rem] text-[var(--ds-color-text-3)]">请先登录后查看私信</p>
+        <p class="text-[0.875rem] text-[var(--ds-color-text-3)]">请先登录</p>
         <button type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">登录</button>
       </div>
 
@@ -248,7 +351,7 @@ onUnmounted(() => {
 
         <Transition name="ds-expand">
           <form v-if="newModalOpen" class="p-3 border-b border-[var(--ds-color-border)] flex flex-col gap-2" @submit.prevent="sendNewMessage">
-            <input v-model="newPeerAccount" type="text" class="ds-input !h-8 text-[0.8125rem]" placeholder="对方学号或昵称" aria-label="对方学号或昵称" required />
+            <input v-model="newPeerAccount" type="text" class="ds-input !h-8 text-[0.8125rem]" placeholder="对方学号或邮箱" aria-label="对方学号或邮箱" required />
             <input v-model="newMessageDraft" type="text" class="ds-input !h-8 text-[0.8125rem]" placeholder="输入消息…" aria-label="新私信内容" maxlength="2000" required />
             <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm" :disabled="sending || !newPeerAccount.trim() || !newMessageDraft.trim()">发送</button>
           </form>

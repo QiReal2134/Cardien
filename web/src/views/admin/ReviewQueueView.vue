@@ -2,21 +2,37 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import type { PostStatus } from '@shared/constants';
 import { api, ApiError, type ReviewQueueItem } from '@web/api/client';
+import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
-import { confirmAction } from '@web/composables/useConfirm';
+import { confirmAction, confirmState } from '@web/composables/useConfirm';
 import { escapeHtml } from '@web/utils/markdown';
 import { formatShanghaiFull } from '@web/utils/format';
 
+const auth = useAuthStore();
 const site = useSiteStore();
+
+type AdminPostStatusResponse = Awaited<ReturnType<typeof api.adminPostStatus>> & {
+  bannedAuthor?: boolean;
+};
 
 const statusFilter = ref<PostStatus>('pending');
 const items = ref<ReviewQueueItem[]>([]);
+const nextCursor = ref<string | null>(null);
+const hasMore = ref(false);
 const selectedIdx = ref(0);
 const loading = ref(false);
+const loadingMore = ref(false);
 const acting = ref(false);
 const rejectReason = ref('');
+let loadSeq = 0;
 
+const canBanUsers = computed(() => auth.canAdmin('manageUsers'));
 const currentItem = computed<ReviewQueueItem | null>(() => items.value[selectedIdx.value] ?? null);
+const emptyText = computed(() => {
+  if (statusFilter.value === 'folded') return '暂无已折叠内容';
+  if (statusFilter.value === 'rejected') return '暂无已驳回内容';
+  return '暂无待审核内容';
+});
 
 const RISK_TAG_LABELS: Record<string, { label: string; theme: 'danger' | 'warning' | 'primary' | 'default' }> = {
   bullying: { label: '疑似校园霸凌', theme: 'danger' },
@@ -29,49 +45,93 @@ const RISK_TAG_LABELS: Record<string, { label: string; theme: 'danger' | 'warnin
 };
 
 function highlightInternalHits(text: string, words?: string[]): string {
-  const safe = escapeHtml(text || '');
-  const list = (words || []).map((w) => w.trim()).filter(Boolean);
-  if (!list.length) return safe;
+  const raw = text || '';
+  const list = [...new Set((words || []).map((w) => w.trim()).filter(Boolean))].sort(
+    (a, b) => b.length - a.length
+  );
+  if (!list.length) return escapeHtml(raw);
   const pattern = list
-    .map((w) => escapeHtml(w).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
     .join('|');
   try {
-    return safe.replace(
-      new RegExp(`(${pattern})`, 'gi'),
-      '<mark style="background:var(--ds-color-danger-soft);color:var(--ds-color-danger);padding:0 3px;border-radius:3px;font-weight:600">$1</mark>'
-    );
+    const re = new RegExp(pattern, 'gi');
+    let out = '';
+    let lastIdx = 0;
+    for (const match of raw.matchAll(re)) {
+      const start = match.index ?? 0;
+      const matched = match[0] ?? '';
+      if (!matched) continue;
+      if (start > lastIdx) {
+        out += escapeHtml(raw.slice(lastIdx, start));
+      }
+      out += `<mark style="background:var(--ds-color-danger-soft);color:var(--ds-color-danger);padding:0 3px;border-radius:3px;font-weight:600">${escapeHtml(matched)}</mark>`;
+      lastIdx = start + matched.length;
+    }
+    if (lastIdx < raw.length) {
+      out += escapeHtml(raw.slice(lastIdx));
+    }
+    return out;
   } catch {
-    return safe;
+    return escapeHtml(raw);
   }
 }
 
 const loadError = ref('');
 
-async function loadQueue() {
-  loading.value = true;
-  loadError.value = '';
+async function loadQueue(reset = true) {
+  if (!reset && (loading.value || loadingMore.value || !hasMore.value || !nextCursor.value)) return;
+  const seq = ++loadSeq;
+  if (reset) {
+    loading.value = true;
+    loadingMore.value = false;
+    loadError.value = '';
+    nextCursor.value = null;
+    hasMore.value = false;
+  } else {
+    loadingMore.value = true;
+  }
   try {
-    const res = await api.adminReviewQueue({ status: statusFilter.value, limit: 50 });
-    items.value = res.items || [];
-    selectedIdx.value = 0;
+    const res = await api.adminReviewQueue({
+      status: statusFilter.value,
+      cursor: reset ? undefined : nextCursor.value || undefined,
+      limit: 50,
+    });
+    if (seq !== loadSeq) return;
+    const fetched = res.items || [];
+    if (reset) {
+      items.value = fetched;
+      selectedIdx.value = 0;
+    } else {
+      const seen = new Set(items.value.map((x) => x.id));
+      items.value = [...items.value, ...fetched.filter((x) => !seen.has(x.id))];
+    }
+    nextCursor.value = res.nextCursor ?? null;
+    hasMore.value = Boolean(res.hasMore && res.nextCursor);
   } catch (err) {
+    if (seq !== loadSeq) return;
     const msg = err instanceof ApiError ? err.message : '加载审核队列失败';
-    loadError.value = msg;
+    if (reset) loadError.value = msg;
     site.notify(msg, 'error');
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) {
+      loading.value = false;
+      loadingMore.value = false;
+    }
   }
 }
 
 async function handleAction(action: 'approve' | 'reject' | 'delete', banAuthor = false) {
   const item = currentItem.value;
   if (!item || acting.value) return;
+  if (banAuthor && !canBanUsers.value) return;
 
-  if (banAuthor) {
+  if (action === 'delete') {
     const ok = await confirmAction({
-      title: '删帖并封禁作者',
-      message: `确定永久删除帖子《${item.title || '无标题'}》并封禁作者「${item.authorName || '匿名/未知'}」吗？`,
-      confirmText: '删帖并封禁',
+      title: banAuthor ? '删帖并封禁作者' : '删除帖子',
+      message: banAuthor
+        ? `确定永久删除帖子《${item.title || '无标题'}》并封禁作者「${item.authorName || '匿名/未知'}」吗？`
+        : `确定永久删除帖子《${item.title || '无标题'}》吗？`,
+      confirmText: banAuthor ? '删帖并封禁' : '删帖',
       danger: true,
     });
     if (!ok) return;
@@ -79,23 +139,26 @@ async function handleAction(action: 'approve' | 'reject' | 'delete', banAuthor =
 
   acting.value = true;
   try {
-    await api.adminPostStatus({
+    const res = (await api.adminPostStatus({
       postId: item.id,
       action,
       reason: rejectReason.value.trim() || undefined,
       banAuthor,
-    });
+    })) as AdminPostStatusResponse;
     const label =
       action === 'approve'
         ? '已通过并补发作者经验'
-        : banAuthor
-          ? '已删帖并封禁作者'
-          : action === 'reject'
-            ? '已驳回隐藏'
-            : '已删除';
+        : action === 'reject'
+          ? '已驳回隐藏'
+          : res.bannedAuthor
+            ? '已删帖并封禁作者'
+            : '已删帖';
     site.notify(label, 'success', 2000);
     rejectReason.value = '';
-    items.value.splice(selectedIdx.value, 1);
+    const idx = items.value.findIndex((x) => x.id === item.id);
+    if (idx !== -1) {
+      items.value.splice(idx, 1);
+    }
     if (selectedIdx.value >= items.value.length) {
       selectedIdx.value = Math.max(0, items.value.length - 1);
     }
@@ -107,6 +170,7 @@ async function handleAction(action: 'approve' | 'reject' | 'delete', banAuthor =
 }
 
 function onKeydown(e: KeyboardEvent) {
+  if (confirmState.open || auth.authModalOpen) return;
   const tag = (document.activeElement as HTMLElement | null)?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.ctrlKey || e.metaKey || e.altKey) {
     return;
@@ -119,6 +183,7 @@ function onKeydown(e: KeyboardEvent) {
     e.preventDefault();
     void handleAction('reject', false);
   } else if (key === 'd') {
+    if (!canBanUsers.value) return;
     e.preventDefault();
     void handleAction('delete', true);
   } else if (key === 'j' || key === 'arrowdown') {
@@ -132,9 +197,11 @@ function onKeydown(e: KeyboardEvent) {
   }
 }
 
-watch(statusFilter, loadQueue);
+watch(statusFilter, () => {
+  void loadQueue(true);
+});
 onMounted(() => {
-  void loadQueue();
+  void loadQueue(true);
   window.addEventListener('keydown', onKeydown);
 });
 onUnmounted(() => {
@@ -154,10 +221,7 @@ onUnmounted(() => {
         </t-radio-group>
 
         <div class="flex items-center gap-3">
-          <span class="hidden sm:inline text-[0.75rem] text-[var(--ds-color-text-3)]">
-            快捷键：A 通过 · R 驳回 · D 删帖封禁 · J/K 切换
-          </span>
-          <t-button size="small" variant="outline" :loading="loading" @click="loadQueue">刷新</t-button>
+          <t-button size="small" variant="outline" :loading="loading" @click="loadQueue(true)">刷新</t-button>
         </div>
       </div>
     </t-card>
@@ -169,44 +233,47 @@ onUnmounted(() => {
 
       <div v-else-if="loadError" key="error" class="ds-card p-10 text-center flex flex-col items-center gap-3">
         <span class="text-[0.875rem] text-[var(--ds-color-danger)]">{{ loadError }}</span>
-        <t-button size="small" variant="outline" @click="loadQueue">重试</t-button>
+        <t-button size="small" variant="outline" @click="loadQueue(true)">重试</t-button>
       </div>
 
       <div v-else-if="!items.length" key="empty" class="ds-card p-10 text-center text-[0.875rem] text-[var(--ds-color-text-3)]">
-        暂无待审核内容
+        {{ emptyText }}
       </div>
 
       <!-- Split Review Workbench -->
       <div v-else key="workbench" class="grid grid-cols-1 lg:grid-cols-[320px_minmax(0,1fr)] gap-4 items-start">
         <!-- Queue List -->
-        <TransitionGroup
-          name="ds-list"
-          tag="div"
-          class="ds-card p-2 flex flex-col gap-1 max-h-[70dvh] overflow-y-auto relative"
-        >
-          <button
-            v-for="(item, idx) in items"
-            :key="item.id"
-            type="button"
-            class="w-full text-left p-3 rounded-[var(--ds-radius-md)] border-0 cursor-pointer transition-colors flex flex-col gap-1"
-            :style="
-              idx === selectedIdx
-                ? { background: 'var(--ds-color-brand-soft)', color: 'var(--ds-color-text)' }
-                : { background: 'transparent', color: 'var(--ds-color-text-2)' }
-            "
-            @click="selectedIdx = idx"
-          >
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-[0.8125rem] font-semibold truncate">{{ item.title || '无标题帖子' }}</span>
-              <t-tag v-if="item.reportCount" size="small" theme="danger" variant="light">
-                {{ item.reportCount }} 举报
-              </t-tag>
-            </div>
-            <div class="text-[0.75rem] text-[var(--ds-color-text-3)] truncate">
-              {{ item.authorName || '未知' }} · {{ formatShanghaiFull(item.createdAt) }}
-            </div>
-          </button>
-        </TransitionGroup>
+        <div class="ds-card p-2 flex flex-col gap-1 max-h-[70dvh] overflow-y-auto relative">
+          <TransitionGroup name="ds-list" tag="div" class="flex flex-col gap-1 relative">
+            <button
+              v-for="(item, idx) in items"
+              :key="item.id"
+              type="button"
+              class="w-full text-left p-3 rounded-[var(--ds-radius-md)] border-0 cursor-pointer transition-colors flex flex-col gap-1"
+              :style="
+                idx === selectedIdx
+                  ? { background: 'var(--ds-color-brand-soft)', color: 'var(--ds-color-text)' }
+                  : { background: 'transparent', color: 'var(--ds-color-text-2)' }
+              "
+              @click="selectedIdx = idx"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-[0.8125rem] font-semibold truncate">{{ item.title || '无标题帖子' }}</span>
+                <t-tag v-if="item.reportCount" size="small" theme="danger" variant="light">
+                  {{ item.reportCount }} 举报
+                </t-tag>
+              </div>
+              <div class="text-[0.75rem] text-[var(--ds-color-text-3)] truncate">
+                {{ item.authorName || '未知' }} · {{ formatShanghaiFull(item.createdAt) }}
+              </div>
+            </button>
+          </TransitionGroup>
+          <div v-if="hasMore" class="pt-1 flex justify-center">
+            <t-button size="small" variant="outline" :loading="loadingMore" @click="loadQueue(false)">
+              加载更多
+            </t-button>
+          </div>
+        </div>
 
         <!-- Focused Inspector -->
         <Transition name="ds-fade" mode="out-in">
@@ -259,14 +326,16 @@ onUnmounted(() => {
               />
 
               <!-- Attached Images -->
-              <div v-if="currentItem.media?.length" class="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                <img
-                  v-for="m in currentItem.media"
-                  :key="m.id"
-                  :src="m.url || ''"
-                  alt="待审图片"
-                  class="w-full h-36 object-cover rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)]"
-                />
+              <div v-if="currentItem.media?.some((m) => Boolean(m.url))" class="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                <template v-for="m in currentItem.media" :key="m.id">
+                  <img
+                    v-if="m.url"
+                    :src="m.url"
+                    referrerpolicy="no-referrer"
+                    alt="待审图片"
+                    class="w-full h-36 object-cover rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)]"
+                  />
+                </template>
               </div>
 
               <!-- Reason Input & Fast Action Buttons -->
@@ -283,8 +352,22 @@ onUnmounted(() => {
                   <t-button theme="warning" variant="outline" :loading="acting" @click="handleAction('reject', false)">
                     驳回 (R)
                   </t-button>
-                  <t-button theme="danger" :loading="acting" @click="handleAction('delete', true)">
+                  <t-button
+                    v-if="canBanUsers"
+                    theme="danger"
+                    :loading="acting"
+                    @click="handleAction('delete', true)"
+                  >
                     删帖封禁 (D)
+                  </t-button>
+                  <t-button
+                    v-else
+                    theme="danger"
+                    variant="outline"
+                    :loading="acting"
+                    @click="handleAction('delete', false)"
+                  >
+                    删帖
                   </t-button>
                 </div>
               </div>

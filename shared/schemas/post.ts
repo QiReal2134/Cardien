@@ -135,11 +135,12 @@ export const recommendQuerySchema = z.object({
   cursor: z.string().trim().max(256).optional(),
   limit: optionalIntParam(1, 50),
   block: z.string().trim().max(64).optional(),
+  includePinned: z.enum(['0', '1', 'true', 'false']).optional(),
 });
 
 export const recommendPinSchema = z.object({
-  targetType: z.enum(['timeline', 'vote'], {
-    errorMap: () => ({ message: 'targetType 仅支持 timeline 或 vote' }),
+  targetType: z.enum(['vote'], {
+    errorMap: () => ({ message: 'targetType 仅支持 vote' }),
   }),
   targetId: resourceIdSchema,
   expiresAt: z.string().datetime({ offset: true, message: 'expiresAt 需为合法 ISO 时间' }).nullable().optional(),

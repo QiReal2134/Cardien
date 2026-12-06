@@ -52,10 +52,28 @@ export const MODERATOR_PERMISSIONS: bigint =
   DEFAULT_USER_PERMISSIONS | PERM.PIN_POST | PERM.MODERATE_POST;
 
 /**
- * 常规后台管理员预设权限（不含 MANAGE_CONFIG）
+ * 常规后台管理员预设权限：仅用户管理与内容审核
+ * 板块管理与站点配置属于站长（super_admin）专属能力
  */
 export const ADMIN_PERMISSIONS: bigint =
-  MODERATOR_PERMISSIONS | PERM.ACCESS_ADMIN | PERM.MANAGE_BLOCK | PERM.MANAGE_USER;
+  MODERATOR_PERMISSIONS | PERM.ACCESS_ADMIN | PERM.MANAGE_USER;
+
+/**
+ * 禁言（isMuted）会一并剥夺的全部内容产出权限位：
+ * 评论、根帖与投票，避免被禁言用户继续发帖/投票刷存在感
+ */
+export const MUTE_STRIP_PERMS: bigint =
+  PERM.CREATE_COMMENT | PERM.CREATE_POST | PERM.CREATE_VOTE;
+
+/**
+ * 后台管理能力位：角色被降级为普通用户时必须一并回收，防止「降级但权限位残留」
+ */
+export const ADMIN_CAPABILITY_PERMS: bigint =
+  PERM.ACCESS_ADMIN |
+  PERM.MODERATE_POST |
+  PERM.MANAGE_USER |
+  PERM.MANAGE_BLOCK |
+  PERM.MANAGE_CONFIG;
 
 /**
  * 严格解析并按 38 位有效范围截断权限掩码
@@ -97,6 +115,18 @@ export function hasBlockPerm(memberPerm: PermInput, flag: bigint): boolean {
     return false;
   }
   return (parsePerm(memberPerm) & ALL_BLOCK_PERMISSIONS & flag) === flag;
+}
+
+/**
+ * 板块全量管理（新建/编辑/删除板块、访问全部私密板块）仅限站长（super_admin）
+ * 即使权限位被误授予普通管理员也必须拒绝
+ */
+export function canManageAllBlocks(
+  userPerm: PermInput,
+  role?: UserRole | string | null,
+): boolean {
+  if (role !== 'super_admin') return false;
+  return hasPerm(userPerm, PERM.MANAGE_BLOCK);
 }
 
 /* ==========================================================================
@@ -155,11 +185,29 @@ export type AdminCapKey = keyof typeof ADMIN_CAPS;
 export const ADMIN_CAP_KEYS = Object.keys(ADMIN_CAPS) as readonly AdminCapKey[];
 
 /**
- * 统一判定当前权限位是否满足指定的后台管理能力（默认 Fail-Closed）
+ * 站长（super_admin）专属能力：即使权限位被误授予普通管理员也必须拒绝
  */
-export function canAdminCap(userPerm: PermInput, cap: AdminCapKey): boolean {
+export const OWNER_ONLY_CAPS: readonly AdminCapKey[] = ['manageBlocks', 'manageConfig'];
+
+export function isOwnerOnlyCap(cap: AdminCapKey): boolean {
+  return OWNER_ONLY_CAPS.includes(cap);
+}
+
+/**
+ * 统一判定当前权限位是否满足指定的后台管理能力（默认 Fail-Closed）
+ * 站长专属能力无条件要求 role === 'super_admin'（未传 role 或非 super_admin 一律拒绝）
+ */
+export function canAdminCap(
+  userPerm: PermInput,
+  cap: AdminCapKey,
+  role?: UserRole | string | null,
+): boolean {
   const requirement = ADMIN_CAPS[cap] as AdminCapRequirement | undefined;
   if (!requirement) return false;
+
+  if (isOwnerOnlyCap(cap) && role !== 'super_admin') {
+    return false;
+  }
 
   const perm = parsePerm(userPerm);
   for (const flag of requirement.all) {
@@ -174,22 +222,25 @@ export function canAdminCap(userPerm: PermInput, cap: AdminCapKey): boolean {
 /** 别名导出，兼容架构文档中的 canCap 命名 */
 export const canCap = canAdminCap;
 
-export function getAdminCaps(userPerm: PermInput): Record<AdminCapKey, boolean> {
+export function getAdminCaps(
+  userPerm: PermInput,
+  role?: UserRole | string | null,
+): Record<AdminCapKey, boolean> {
   const perm = parsePerm(userPerm);
   return {
-    overview: canAdminCap(perm, 'overview'),
-    ipLogs: canAdminCap(perm, 'ipLogs'),
-    moderatePost: canAdminCap(perm, 'moderatePost'),
-    forbiddenWords: canAdminCap(perm, 'forbiddenWords'),
-    manageConfig: canAdminCap(perm, 'manageConfig'),
-    manageUsers: canAdminCap(perm, 'manageUsers'),
-    manageBlocks: canAdminCap(perm, 'manageBlocks'),
+    overview: canAdminCap(perm, 'overview', role),
+    ipLogs: canAdminCap(perm, 'ipLogs', role),
+    moderatePost: canAdminCap(perm, 'moderatePost', role),
+    forbiddenWords: canAdminCap(perm, 'forbiddenWords', role),
+    manageConfig: canAdminCap(perm, 'manageConfig', role),
+    manageUsers: canAdminCap(perm, 'manageUsers', role),
+    manageBlocks: canAdminCap(perm, 'manageBlocks', role),
   };
 }
 
-export function listAdminCaps(userPerm: PermInput): AdminCapKey[] {
+export function listAdminCaps(userPerm: PermInput, role?: UserRole | string | null): AdminCapKey[] {
   const perm = parsePerm(userPerm);
-  return ADMIN_CAP_KEYS.filter((cap) => canAdminCap(perm, cap));
+  return ADMIN_CAP_KEYS.filter((cap) => canAdminCap(perm, cap, role));
 }
 
 /* ==========================================================================

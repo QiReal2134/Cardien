@@ -12,7 +12,7 @@ import {
   type LevelInfo,
 } from '@shared/levels';
 import { computeNameColor } from '@shared/permissions';
-import type { DbClient, DbExecutor } from '../client.js';
+import type { DbClient, DbTransaction } from '../client.js';
 import { users } from '../schema.js';
 
 export interface BumpUserExpOptions {
@@ -41,7 +41,7 @@ export interface BumpUserExpResult extends LevelInfo {
  * - Composes inside post/comment/checkin transactions (CODE-REVIEW P1-9).
  */
 export async function bumpUserExp(
-  tx: DbExecutor,
+  tx: DbTransaction,
   userId: string,
   delta: number,
   options: BumpUserExpOptions = {},
@@ -129,7 +129,7 @@ export interface SetUserExpLevelInput {
  * inside a transaction while keeping `nameColor` synchronized.
  */
 export async function setUserExpAndLevel(
-  tx: DbExecutor,
+  tx: DbTransaction,
   userId: string,
   patch: SetUserExpLevelInput,
 ): Promise<BumpUserExpResult | null> {
@@ -154,7 +154,7 @@ export async function setUserExpAndLevel(
   const prevLevel = clampLevel(row.level ?? 1);
   const nextRole = patch.role ?? row.role;
   const targetExp = patch.exp !== undefined ? Math.max(0, Math.floor(Number(patch.exp) || 0)) : prevExp;
-  const minLevel = patch.level !== undefined ? clampLevel(patch.level) : 1;
+  const minLevel = patch.level !== undefined ? clampLevel(patch.level) : prevLevel;
   const levelInfo = computeLevelInfo(targetExp, minLevel);
   const nextNameColor = computeNameColor(nextRole, levelInfo.level);
   const now = patch.now ?? new Date();

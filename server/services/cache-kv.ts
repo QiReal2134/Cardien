@@ -11,6 +11,9 @@ export interface KvPutOptions {
   expirationTtl?: number;
 }
 
+import { sql } from 'drizzle-orm';
+import type { DbClient } from '../db/client.js';
+
 export interface KvStore {
   get(key: string): Promise<string | null>;
   put(key: string, value: string, options?: KvPutOptions): Promise<void>;
@@ -50,6 +53,12 @@ interface CounterEnvelope {
   expiresAt: number;
 }
 
+function normalizeTtlSeconds(ttlSeconds: number, fallback = 60): number {
+  return Number.isFinite(ttlSeconds) && ttlSeconds > 0
+    ? Math.max(1, Math.ceil(ttlSeconds))
+    : fallback;
+}
+
 function parseCounterEnvelope(raw: string | null, nowMs: number): { count: number; expiresAt: number } | null {
   if (!raw) return null;
   if (raw.startsWith('{')) {
@@ -84,6 +93,7 @@ export class MemoryKvStore implements KvStore {
   private readonly store = new Map<string, MemoryEntry>();
   private readonly maxEntries: number;
   private readonly now: () => number;
+  private lastPruneAt = 0;
 
   constructor(options: MemoryKvOptions = {}) {
     this.maxEntries = Math.max(16, Math.floor(options.maxEntries ?? 5000));
@@ -100,6 +110,7 @@ export class MemoryKvStore implements KvStore {
 
   pruneExpired(): number {
     const nowMs = this.now();
+    this.lastPruneAt = nowMs;
     let removed = 0;
     for (const [k, entry] of this.store.entries()) {
       if (entry.expiresAt !== null && entry.expiresAt <= nowMs) {
@@ -112,7 +123,10 @@ export class MemoryKvStore implements KvStore {
 
   private evictIfNeeded(): void {
     if (this.store.size < this.maxEntries) return;
-    this.pruneExpired();
+    const nowMs = this.now();
+    if (nowMs - this.lastPruneAt >= 5_000 || nowMs < this.lastPruneAt) {
+      this.pruneExpired();
+    }
     while (this.store.size >= this.maxEntries) {
       const oldestKey = this.store.keys().next().value;
       if (oldestKey === undefined) break;
@@ -138,10 +152,13 @@ export class MemoryKvStore implements KvStore {
 
   async put(key: string, value: string, options?: KvPutOptions): Promise<void> {
     const ttl = options?.expirationTtl;
-    const expiresAt =
-      typeof ttl === 'number' && Number.isFinite(ttl) && ttl > 0
-        ? this.now() + Math.ceil(ttl * 1000)
-        : null;
+    if (ttl !== undefined) {
+      if (typeof ttl !== 'number' || !Number.isFinite(ttl) || ttl <= 0) {
+        this.store.delete(key);
+        return;
+      }
+    }
+    const expiresAt = ttl !== undefined ? this.now() + Math.ceil(ttl * 1000) : null;
 
     if (this.store.has(key)) {
       this.store.delete(key);
@@ -156,7 +173,7 @@ export class MemoryKvStore implements KvStore {
   }
 
   async incrWithTtl(key: string, ttlSeconds: number, delta = 1): Promise<number> {
-    const safeTtlSec = Math.max(1, Math.ceil(ttlSeconds));
+    const safeTtlSec = normalizeTtlSeconds(ttlSeconds);
     const safeDelta = Number.isFinite(delta) ? delta : 1;
     const nowMs = this.now();
     const existing = this.store.get(key);
@@ -185,34 +202,85 @@ export class MemoryKvStore implements KvStore {
 
 /**
  * Adapter wrapping an EdgeOne Pages KV namespace binding behind `KvStore`.
+ * Includes a bounded L1 micro-cache for read-heavy cache keys (excluding rate-limit/lockout/sms keys)
+ * to minimize KV network round-trips under high concurrency.
  */
+const NO_L1_CACHE_PREFIXES = ['rl:', 'lockout:', 'sms:', 'ipflood:', 'ippending:'];
+
+function isL1CacheableKey(key: string): boolean {
+  for (const prefix of NO_L1_CACHE_PREFIXES) {
+    if (key.startsWith(prefix)) return false;
+  }
+  return true;
+}
+
 export class EdgeOneKvStore implements KvStore {
   private readonly binding: EdgeOneKvBinding;
   private readonly now: () => number;
   private readonly pendingIncr = new Map<string, Promise<unknown>>();
+  private readonly l1 = new Map<string, { value: string | null; expiresAt: number }>();
+  private readonly l1TtlMs: number;
+  private readonly l1MaxEntries: number;
 
-  constructor(binding: EdgeOneKvBinding, now: () => number = Date.now) {
+  constructor(
+    binding: EdgeOneKvBinding,
+    now: () => number = Date.now,
+    opts: { l1TtlMs?: number; l1MaxEntries?: number } = {}
+  ) {
     this.binding = binding;
     this.now = now;
+    this.l1TtlMs = Math.max(0, opts.l1TtlMs ?? 5_000);
+    this.l1MaxEntries = Math.max(32, opts.l1MaxEntries ?? 512);
+  }
+
+  private setL1(key: string, value: string | null, ttlMs: number): void {
+    if (ttlMs <= 0 || !isL1CacheableKey(key)) return;
+    if (this.l1.has(key)) {
+      this.l1.delete(key);
+    } else if (this.l1.size >= this.l1MaxEntries) {
+      const oldest = this.l1.keys().next().value;
+      if (oldest !== undefined) this.l1.delete(oldest);
+    }
+    this.l1.set(key, { value, expiresAt: this.now() + ttlMs });
   }
 
   async get(key: string): Promise<string | null> {
+    if (this.l1TtlMs > 0 && isL1CacheableKey(key)) {
+      const cached = this.l1.get(key);
+      if (cached) {
+        if (cached.expiresAt > this.now()) {
+          return cached.value;
+        }
+        this.l1.delete(key);
+      }
+    }
     const val = await this.binding.get(key);
-    return typeof val === 'string' ? val : null;
+    const resolved = typeof val === 'string' ? val : null;
+    this.setL1(key, resolved, this.l1TtlMs);
+    return resolved;
   }
 
   async put(key: string, value: string, options?: KvPutOptions): Promise<void> {
+    const strVal = String(value);
     const ttl = options?.expirationTtl;
-    if (typeof ttl === 'number' && Number.isFinite(ttl) && ttl > 0) {
-      await this.binding.put(key, String(value), {
-        expirationTtl: Math.max(1, Math.ceil(ttl)),
+    if (ttl !== undefined) {
+      if (typeof ttl !== 'number' || !Number.isFinite(ttl) || ttl <= 0) {
+        await this.delete(key);
+        return;
+      }
+      const safeTtl = Math.max(1, Math.ceil(ttl));
+      await this.binding.put(key, strVal, {
+        expirationTtl: safeTtl,
       });
+      this.setL1(key, strVal, Math.min(this.l1TtlMs, safeTtl * 1000));
     } else {
-      await this.binding.put(key, String(value));
+      await this.binding.put(key, strVal);
+      this.setL1(key, strVal, this.l1TtlMs);
     }
   }
 
   async delete(key: string): Promise<void> {
+    this.l1.delete(key);
     await this.binding.delete(key);
   }
 
@@ -222,7 +290,7 @@ export class EdgeOneKvStore implements KvStore {
     const next = prev
       .catch(() => {})
       .then(async () => {
-        const safeTtlSec = Math.max(1, Math.ceil(ttlSeconds));
+        const safeTtlSec = normalizeTtlSeconds(ttlSeconds);
         const safeDelta = Number.isFinite(delta) ? delta : 1;
         const nowMs = this.now();
         const raw = await this.get(key);
@@ -254,6 +322,45 @@ export class EdgeOneKvStore implements KvStore {
   }
 }
 
+/**
+ * Uses a PostgreSQL transaction-scoped advisory lock so counter updates are atomic across instances.
+ *
+ * WARNING: Avoid wrapping remote KV stores in a PostgreSQL transaction on high-QPS hot paths,
+ * as holding a DB connection across remote KV network round-trips can exhaust the connection pool.
+ */
+export class AtomicCounterKvStore implements KvStore {
+  constructor(
+    private readonly base: KvStore,
+    private readonly db: DbClient,
+    private readonly now: () => number = Date.now
+  ) {}
+
+  get(key: string): Promise<string | null> { return this.base.get(key); }
+  put(key: string, value: string, options?: KvPutOptions): Promise<void> {
+    return this.base.put(key, value, options);
+  }
+  delete(key: string): Promise<void> { return this.base.delete(key); }
+
+  async incrWithTtl(key: string, ttlSeconds: number, delta = 1): Promise<number> {
+    const safeTtlSec = normalizeTtlSeconds(ttlSeconds);
+    const safeDelta = Number.isFinite(delta) ? delta : 1;
+    return this.db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`kv-counter:${key}`}))`);
+      const raw = await this.base.get(key);
+      const nowMs = this.now();
+      const current = parseCounterEnvelope(raw, nowMs);
+      const nextCount = current ? current.count + safeDelta : safeDelta;
+      const expiresAt =
+        current && current.expiresAt > nowMs ? current.expiresAt : nowMs + safeTtlSec * 1000;
+      const envelope: CounterEnvelope = { __kvCounter: 1, count: nextCount, expiresAt };
+      await this.base.put(key, JSON.stringify(envelope), {
+        expirationTtl: Math.max(1, Math.ceil((expiresAt - nowMs) / 1000)),
+      });
+      return nextCount;
+    });
+  }
+}
+
 function isKvStore(candidate: unknown): candidate is KvStore {
   if (!candidate || typeof candidate !== 'object') return false;
   const obj = candidate as Record<string, unknown>;
@@ -275,6 +382,8 @@ function isEdgeOneKvBinding(candidate: unknown): candidate is EdgeOneKvBinding {
   );
 }
 
+let warnedProdMemoryKv = false;
+
 /**
  * Creates a `KvStore` from an EdgeOne KV binding (if provided) or falls back to
  * a bounded in-memory LRU store for local development and tests.
@@ -282,10 +391,23 @@ function isEdgeOneKvBinding(candidate: unknown): candidate is EdgeOneKvBinding {
 export function createKvStore(
   binding?: EdgeOneKvBinding | KvStore | null,
   memoryOptions?: MemoryKvOptions,
+  db?: DbClient,
 ): KvStore {
-  if (isKvStore(binding)) return binding;
-  if (isEdgeOneKvBinding(binding)) return new EdgeOneKvStore(binding, memoryOptions?.now);
-  return new MemoryKvStore(memoryOptions);
+  let store: KvStore;
+  if (isKvStore(binding)) {
+    store = binding;
+  } else if (isEdgeOneKvBinding(binding)) {
+    store = new EdgeOneKvStore(binding, memoryOptions?.now);
+  } else {
+    if (!warnedProdMemoryKv && typeof process !== 'undefined' && process.env?.NODE_ENV === 'production') {
+      warnedProdMemoryKv = true;
+      console.warn(
+        '[cache-kv] No EdgeOne KV binding provided in production; falling back to per-instance MemoryKvStore.',
+      );
+    }
+    store = new MemoryKvStore(memoryOptions);
+  }
+  return db ? new AtomicCounterKvStore(store, db, memoryOptions?.now) : store;
 }
 
 export async function kvGetJson<T>(kv: KvStore, key: string): Promise<T | null> {

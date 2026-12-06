@@ -21,7 +21,7 @@ const gallery = computed(() => {
   return props.src ? [props.src] : [];
 });
 
-const activeSrc = computed(() => gallery.value[currentIndex.value] || props.src);
+const activeSrc = computed(() => (props.src ? gallery.value[currentIndex.value] || props.src : null));
 const hasMultiple = computed(() => gallery.value.length > 1);
 const isOpen = computed(() => Boolean(props.src));
 
@@ -73,7 +73,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown));
   <Teleport to="body">
     <Transition name="ds-lightbox">
       <div
-        v-if="activeSrc"
+        v-if="isOpen && activeSrc"
         ref="dialogRef"
         tabindex="-1"
         class="fixed inset-0 z-[75] flex items-center justify-center p-4 bg-black/80 outline-none"
@@ -105,6 +105,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown));
       <img
         :src="activeSrc"
         :alt="alt || '图片预览'"
+        referrerpolicy="no-referrer"
         class="max-w-[94vw] max-h-[86dvh] object-contain rounded-[var(--ds-radius-md)] shadow-2xl select-none"
       />
 

@@ -6,12 +6,13 @@
 
 import { and, desc, eq, gt, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import { resolveUserTitles } from '@shared/levels';
-import { BLOCK_PERM, PERM, hasBlockPerm, hasPerm, type PermInput } from '@shared/permissions';
+import { BLOCK_PERM, PERM, canManageAllBlocks, hasBlockPerm, hasPerm, type PermInput } from '@shared/permissions';
 import type { DbExecutor } from '../client.js';
 import {
   blockMembers,
   blocks,
   pinnedItems,
+  postLikes,
   postVisibilityAllow,
   posts,
   users,
@@ -100,6 +101,8 @@ export interface SerializedPostItem {
   reportCount: number;
   liked: boolean;
   bookmarked: boolean;
+  hasVoted: boolean;
+  votedIndex: number | null;
   score?: number;
   createdAt: string;
   updatedAt: string;
@@ -128,6 +131,8 @@ export interface SerializePostUserState {
   liked?: boolean;
   bookmarked?: boolean;
   media?: unknown[];
+  /** 用户在该帖投票中选中的选项下标；未投票为 null / undefined */
+  votedIndex?: number | null;
 }
 
 export interface SerializePostOptions {
@@ -242,7 +247,7 @@ export async function preloadVisibilityContext(
 
   const needPrivateBlock =
     !preloadedMemberBlocks &&
-    !hasPerm(user.permissions, PERM.MANAGE_BLOCK) &&
+    !canManageAllBlocks(user.permissions, user.role) &&
     postRows.some((r) => Boolean(r.blockIsPrivate) && Boolean(r.blockId));
 
   const tasks: Promise<void>[] = [];
@@ -314,7 +319,7 @@ export async function canUserSeePost(
 
   if (postRow.blockIsPrivate) {
     if (!user) return false;
-    if (!hasPerm(user.permissions, PERM.MANAGE_BLOCK)) {
+    if (!canManageAllBlocks(user.permissions, user.role)) {
       if (!postRow.blockId) return false;
       if (ctx) {
         if (!ctx.memberBlockIds.has(postRow.blockId)) return false;
@@ -369,9 +374,46 @@ export function serializePostItem(
     reportCount: Number(row.reportCount ?? 0),
     liked: Boolean(userState.liked),
     bookmarked: Boolean(userState.bookmarked),
+    hasVoted: userState.votedIndex !== undefined && userState.votedIndex !== null,
+    votedIndex: userState.votedIndex ?? null,
     createdAt: toIsoString(row.createdAt),
     updatedAt: toIsoString(row.updatedAt),
   };
+}
+
+/**
+ * 批量预加载当前用户在若干帖子投票中的选项下标。
+ * 仅查询带 `pollJson` 的帖子；未投票的帖子不会出现在返回 Map 中。
+ */
+export async function preloadUserPollVotes(
+  db: DbExecutor,
+  rowsList: readonly { id: string; pollJson: PostPollJson | null }[],
+  userId: string | null | undefined,
+): Promise<Map<string, number>> {
+  const votedMap = new Map<string, number>();
+  if (!userId) return votedMap;
+
+  const pollPostIds = rowsList.filter((r) => Boolean(r.pollJson)).map((r) => r.id);
+  if (pollPostIds.length === 0) return votedMap;
+
+  for (let i = 0; i < pollPostIds.length; i += IN_CHUNK) {
+    const chunk = pollPostIds.slice(i, i + IN_CHUNK);
+    const rows = await db
+      .select({ targetId: postLikes.targetId, optionIndex: postLikes.optionIndex })
+      .from(postLikes)
+      .where(
+        and(
+          eq(postLikes.userId, userId),
+          eq(postLikes.targetType, 'poll'),
+          inArray(postLikes.targetId, chunk),
+        ),
+      );
+    for (const r of rows) {
+      votedMap.set(r.targetId, Number(r.optionIndex ?? 0));
+    }
+  }
+
+  return votedMap;
 }
 
 /**
@@ -440,13 +482,20 @@ export async function listActivePinned(
 
   const visCtx = await preloadVisibilityContext(db, postRows, user, preloadedMemberBlocks);
 
+  const effectiveOpts: SerializePostOptions = {
+    ...opts,
+    excerptLimit: opts.excerptLimit ?? 600,
+  };
+
+  const votedMap = await preloadUserPollVotes(db, postRows, user?.id);
+
   for (const row of postRows) {
     if (row.visibility === 'private') continue;
     if (!(await canUserSeePost(db, row, user, visCtx))) continue;
     const key = `post:${row.id}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push(serializePostItem(row, {}, opts));
+    out.push(serializePostItem(row, { votedIndex: votedMap.get(row.id) ?? null }, effectiveOpts));
     if (out.length >= 30) return out;
   }
 
@@ -460,7 +509,14 @@ export async function listActivePinned(
   const voteIds = extraList.filter((i) => i.targetType === 'vote').map((i) => i.targetId);
   const voteMap = new Map<
     string,
-    { id: string; title: string; optionsJson: string[]; expiresAt: Date | null; createdAt: Date }
+    {
+      id: string;
+      postId: string | null;
+      title: string;
+      optionsJson: string[];
+      expiresAt: Date | null;
+      createdAt: Date;
+    }
   >();
 
   if (voteIds.length) {
@@ -468,18 +524,21 @@ export async function listActivePinned(
       const voteRows = await db
         .select({
           id: votes.id,
+          postId: votes.postId,
           title: votes.title,
           optionsJson: votes.optionsJson,
           expiresAt: votes.expiresAt,
           createdAt: votes.createdAt,
         })
         .from(votes)
+        .leftJoin(users, eq(users.id, votes.authorId))
         .where(
           and(
             inArray(votes.id, chunk),
             eq(votes.isDeleted, false),
             eq(votes.isArchived, false),
             or(isNull(votes.expiresAt), gt(votes.expiresAt, now)),
+            or(isNull(users.isBanned), eq(users.isBanned, false)),
           ),
         );
       for (const r of voteRows) {
@@ -488,6 +547,39 @@ export async function listActivePinned(
     }
   }
 
+  /* 当置顶投票关联到帖子时，必须校验关联帖子的审核状态、可见性、私有板块权限与作者封禁状态 */
+  const linkedPostIds = [...voteMap.values()]
+    .map((v) => v.postId)
+    .filter((id): id is string => Boolean(id));
+  const linkedPostMap = new Map<string, PostVisibilityRow & { authorIsBanned: boolean | null }>();
+  if (linkedPostIds.length > 0) {
+    for (const chunk of chunkIds(linkedPostIds)) {
+      const lpRows = await db
+        .select({
+          id: posts.id,
+          authorId: posts.authorId,
+          blockId: posts.blockId,
+          visibility: posts.visibility,
+          status: posts.status,
+          isDeleted: posts.isDeleted,
+          isArchived: posts.isArchived,
+          blockIsPrivate: blocks.isPrivate,
+          authorIsBanned: users.isBanned,
+        })
+        .from(posts)
+        .leftJoin(users, eq(users.id, posts.authorId))
+        .leftJoin(blocks, eq(blocks.id, posts.blockId))
+        .where(inArray(posts.id, chunk));
+      for (const r of lpRows) {
+        linkedPostMap.set(r.id, r);
+      }
+    }
+  }
+  const linkedPostVisCtx =
+    linkedPostMap.size > 0
+      ? await preloadVisibilityContext(db, [...linkedPostMap.values()], user, preloadedMemberBlocks)
+      : null;
+
   for (const item of extraList) {
     const key = `${item.targetType}:${item.targetId}`;
     if (seen.has(key)) continue;
@@ -495,6 +587,18 @@ export async function listActivePinned(
     if (item.targetType === 'vote') {
       const vt = voteMap.get(item.targetId);
       if (!vt) continue;
+      if (vt.postId) {
+        const linkedPost = linkedPostMap.get(vt.postId);
+        if (
+          !linkedPost ||
+          linkedPost.authorIsBanned ||
+          linkedPost.status !== 'published' ||
+          linkedPost.visibility === 'private' ||
+          !(await canUserSeePost(db, linkedPost, user, linkedPostVisCtx))
+        ) {
+          continue;
+        }
+      }
       seen.add(key);
       out.push({
         type: 'vote',

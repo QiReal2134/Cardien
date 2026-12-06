@@ -3,11 +3,23 @@
    ========================================================================== */
 
 import type { MiddlewareHandler } from 'hono';
-import { ERROR_CODES } from '../../shared/constants';
+import { ERROR_CODES, SESSION_COOKIE_NAME } from '../../shared/constants';
 import { resolveTrustedOrigins, type AppEnv } from '../env';
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+function hasSessionCookie(request: Request): boolean {
+  const rawCookie = request.headers.get('cookie') || '';
+  if (!rawCookie) return false;
+  for (const part of rawCookie.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx !== -1 && part.slice(0, idx).trim() === SESSION_COOKIE_NAME) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function checkCsrfOrigin(request: Request, env: AppEnv): boolean {
   if (SAFE_METHODS.has(request.method)) return true;
@@ -51,7 +63,12 @@ export function checkCsrfOrigin(request: Request, env: AppEnv): boolean {
     }
   }
 
-  /* 非浏览器客户端（无 Origin / Referer）放行，配合下方严格 JSON Content-Type 门禁 */
+  /* 携带会话 Cookie 的写请求必须至少提供一项同源信号（Sec-Fetch-Site / Origin / Referer） */
+  if (!secFetchSite && hasSessionCookie(request)) {
+    return false;
+  }
+
+  /* 无会话 Cookie 的非浏览器客户端放行，配合下方严格 JSON Content-Type 门禁 */
   return true;
 }
 
@@ -61,6 +78,11 @@ export function hasStrictJsonContentType(request: Request): boolean {
   const ct = (request.headers.get('content-type') || '').trim().toLowerCase();
   if (ct) {
     return ct === 'application/json' || ct.startsWith('application/json;');
+  }
+
+  /* 携带会话 Cookie 的 POST 请求即使为空体也必须声明 application/json，阻断跨站简单表单/Beacon 写请求 */
+  if (request.method === 'POST' && hasSessionCookie(request)) {
+    return false;
   }
 
   const rawLen = (request.headers.get('content-length') || '').trim();

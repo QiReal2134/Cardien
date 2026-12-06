@@ -8,8 +8,10 @@ const router = useRouter();
 const site = useSiteStore();
 
 const loading = ref(true);
+const statusError = ref('');
 const initialized = ref(false);
 const setupTokenConfigured = ref(true);
+const setupTokenRequired = ref(true);
 const allowLocalSetup = ref(false);
 const guidance = ref('');
 
@@ -21,24 +23,39 @@ const loginWall = ref<'none' | 'soft' | 'hard'>('hard');
 const submitting = ref(false);
 const errorMsg = ref('');
 
-onMounted(async () => {
+type SetupStatusResponse = Awaited<ReturnType<typeof api.setupStatus>> & {
+  setupTokenRequired?: boolean;
+};
+
+async function loadSetupStatus() {
+  loading.value = true;
+  statusError.value = '';
   try {
-    const status = await api.setupStatus();
+    const status = (await api.setupStatus()) as SetupStatusResponse;
     initialized.value = status.initialized;
     setupTokenConfigured.value = status.setupTokenConfigured;
     allowLocalSetup.value = Boolean(status.allowLocalSetup);
+    setupTokenRequired.value =
+      typeof status.setupTokenRequired === 'boolean'
+        ? status.setupTokenRequired
+        : status.setupTokenConfigured || !allowLocalSetup.value;
     guidance.value = status.guidance || '';
     if (status.initialized) {
       router.replace('/');
     }
   } catch (err) {
-    errorMsg.value = err instanceof ApiError ? err.message : '无法获取初始化状态';
+    statusError.value = err instanceof ApiError ? err.message : '无法获取初始化状态';
   } finally {
     loading.value = false;
   }
+}
+
+onMounted(() => {
+  void loadSetupStatus();
 });
 
 async function submit() {
+  if (submitting.value) return;
   errorMsg.value = '';
   if (adminPassword.value.length < 8) {
     errorMsg.value = '站长密码至少 8 位';
@@ -47,13 +64,13 @@ async function submit() {
   submitting.value = true;
   try {
     await api.setupInitialize({
-      setupToken: setupToken.value.trim() || undefined,
+      setupToken: setupTokenRequired.value ? setupToken.value.trim() || undefined : undefined,
       siteName: siteName.value.trim() || '三初校园墙',
       adminStudentId: adminStudentId.value.trim(),
       adminPassword: adminPassword.value,
       loginWall: loginWall.value,
     });
-    site.notify('站点初始化完成，请使用站长账号登录', 'success');
+    site.notify('站点初始化完成', 'success');
     await site.loadBootstrap();
     router.replace('/');
   } catch (err) {
@@ -77,6 +94,11 @@ async function submit() {
           加载中…
         </div>
 
+        <div v-else-if="statusError" key="status-error" class="py-6 text-center flex flex-col items-center gap-3">
+          <p class="text-[0.875rem] text-[var(--ds-color-danger)]">{{ statusError }}</p>
+          <button type="button" class="ds-btn ds-btn--sm" @click="loadSetupStatus">重试</button>
+        </div>
+
         <div v-else key="ready" class="flex flex-col gap-4">
           <!-- P0-4 Fail-Fast Production Guidance -->
           <Transition name="ds-expand">
@@ -85,20 +107,20 @@ async function submit() {
               class="p-3.5 rounded-[var(--ds-radius-md)] text-[0.8125rem] leading-relaxed"
               style="background: var(--ds-color-danger-soft); color: var(--ds-color-danger)"
             >
-              {{ guidance || '缺少环境变量 SETUP_TOKEN，请配置后重试。' }}
+              {{ guidance || '缺少环境变量 SETUP_TOKEN' }}
             </div>
           </Transition>
 
           <form class="flex flex-col gap-3.5" @submit.prevent="submit">
             <Transition name="ds-expand">
-              <div v-if="!allowLocalSetup" class="flex flex-col gap-1">
-                <label class="text-[0.8125rem] font-semibold" for="setup-token">初始化令牌（SETUP_TOKEN）</label>
+              <div v-if="setupTokenRequired" class="flex flex-col gap-1">
+                <label class="text-[0.8125rem] font-semibold" for="setup-token">初始化令牌</label>
                 <input
                   id="setup-token"
                   v-model="setupToken"
                   type="password"
                   class="ds-input"
-                  placeholder="与环境变量 SETUP_TOKEN 一致"
+                  placeholder="请输入初始化令牌"
                   required
                 />
               </div>

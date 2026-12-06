@@ -7,7 +7,7 @@ import {
   type AdminCapKey,
   type PermFlag,
 } from '@shared/permissions';
-import { api, registerSessionExpiredHandler, type SessionUser } from '@web/api/client';
+import { api, clearApiCache, registerSessionExpiredHandler, type SessionUser } from '@web/api/client';
 import { usePrefsStore } from './prefs';
 
 export type AuthModalTab = 'login' | 'register';
@@ -44,7 +44,7 @@ export const useAuthStore = defineStore('auth', () => {
    */
   function canAdmin(cap: AdminCapKey): boolean {
     if (!user.value || sessionExpired.value) return false;
-    return canAdminCap(permMask.value, cap);
+    return canAdminCap(permMask.value, cap, user.value.role ?? null);
   }
 
   function applySessionUser(nextUser: SessionUser | null, nextPerms?: string): void {
@@ -54,6 +54,7 @@ export const useAuthStore = defineStore('auth', () => {
       if (prevUid && prevUid !== nextUser.id) {
         // Switching accounts on a shared machine: clear previous user's foreign drafts
         prefs.purgeOtherDrafts(nextUser.id);
+        clearApiCache();
       }
       user.value = nextUser;
       permissionsRaw.value = nextPerms ?? nextUser.permissions ?? '0';
@@ -77,20 +78,24 @@ export const useAuthStore = defineStore('auth', () => {
       return;
     }
     sessionExpired.value = true;
-    sessionExpiredNotice.value =
-      notice || '登录会话已过期，重新登录后即可继续操作（正在编辑的草稿已安全保留）';
+    sessionExpiredNotice.value = notice || '登录会话已过期，请重新登录';
     authModalTab.value = 'login';
     authModalOpen.value = true;
   }
 
   function openAuthModal(tab: AuthModalTab = 'login', notice = ''): void {
     authModalTab.value = tab;
-    if (notice) sessionExpiredNotice.value = notice;
+    if (!sessionExpired.value) {
+      sessionExpiredNotice.value = notice;
+    }
     authModalOpen.value = true;
   }
 
   function closeAuthModal(): void {
     authModalOpen.value = false;
+    if (!sessionExpired.value) {
+      sessionExpiredNotice.value = '';
+    }
   }
 
   async function fetchSession(): Promise<SessionUser | null> {
@@ -119,9 +124,20 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
+  async function sendPhoneCode(phone: string): Promise<{
+    sent: boolean;
+    expiresIn: number;
+    resendAfter: number;
+    devCode?: string;
+  }> {
+    return api.sendPhoneCode(phone.trim());
+  }
+
   async function register(payload: {
     name: string;
     studentId: string;
+    phone: string;
+    smsCode: string;
     password: string;
     inviteCode: string;
   }): Promise<SessionUser> {
@@ -130,6 +146,8 @@ export const useAuthStore = defineStore('auth', () => {
       const res = await api.register({
         name: payload.name.trim(),
         studentId: payload.studentId.trim(),
+        phone: payload.phone.trim(),
+        smsCode: payload.smsCode.trim(),
         password: payload.password,
         inviteCode: payload.inviteCode.trim(),
       });
@@ -155,6 +173,7 @@ export const useAuthStore = defineStore('auth', () => {
     } finally {
       prefs.clearComposeDraft(prevUid);
       prefs.purgeOtherDrafts(null);
+      clearApiCache();
       user.value = null;
       permissionsRaw.value = '0';
       lastKnownUid.value = null;
@@ -166,16 +185,24 @@ export const useAuthStore = defineStore('auth', () => {
   function updateLocalExpLevel(patch: {
     exp?: number;
     level?: number;
+    checkedInToday?: boolean;
     checkinStreak?: number;
     totalCheckins?: number;
+    todayLuck?: number | null;
+    todayLuckTier?: string;
+    dailyQuote?: string | null;
   }): void {
     if (!user.value) return;
     user.value = {
       ...user.value,
       ...(patch.exp !== undefined ? { exp: patch.exp } : {}),
       ...(patch.level !== undefined ? { level: patch.level } : {}),
+      ...(patch.checkedInToday !== undefined ? { checkedInToday: patch.checkedInToday } : {}),
       ...(patch.checkinStreak !== undefined ? { checkinStreak: patch.checkinStreak } : {}),
       ...(patch.totalCheckins !== undefined ? { totalCheckins: patch.totalCheckins } : {}),
+      ...(patch.todayLuck !== undefined ? { todayLuck: patch.todayLuck } : {}),
+      ...(patch.todayLuckTier !== undefined ? { todayLuckTier: patch.todayLuckTier } : {}),
+      ...(patch.dailyQuote !== undefined ? { dailyQuote: patch.dailyQuote } : {}),
     };
   }
 
@@ -205,6 +232,7 @@ export const useAuthStore = defineStore('auth', () => {
     closeAuthModal,
     fetchSession,
     login,
+    sendPhoneCode,
     register,
     explicitLogout,
     updateLocalExpLevel,

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { api } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
@@ -8,9 +8,10 @@ import { useSiteStore } from '@web/stores/site';
 import { formatRelativeTime } from '@web/utils/format';
 import IconSvg, { type IconName } from '@web/components/IconSvg.vue';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
-import AuthModal from '@web/components/AuthModal.vue';
-import FeedbackModal from '@web/components/FeedbackModal.vue';
 import ToastHost from '@web/components/ToastHost.vue';
+
+const AuthModal = defineAsyncComponent(() => import('@web/components/AuthModal.vue'));
+const FeedbackModal = defineAsyncComponent(() => import('@web/components/FeedbackModal.vue'));
 
 const route = useRoute();
 const router = useRouter();
@@ -22,8 +23,8 @@ const searchOpen = ref(Boolean(route.query.q));
 const searchInput = ref<HTMLInputElement | null>(null);
 const searchText = ref(String(route.query.q || ''));
 
-const unreadMessages = ref(0);
-const unreadNotifications = ref(0);
+const unreadMessages = computed(() => site.unreadMessages);
+const unreadNotifications = computed(() => site.unreadNotifications);
 const feedbackOpen = ref(false);
 
 function openFeedback() {
@@ -39,19 +40,8 @@ const notifLoading = ref(false);
 const notifError = ref('');
 const notifItems = ref<Array<{ id: string; title: string; body: string; link: string | null; isRead: boolean; createdAt: string }>>([]);
 
-async function refreshUnread() {
-  if (!auth.isLoggedIn) {
-    unreadMessages.value = 0;
-    unreadNotifications.value = 0;
-    return;
-  }
-  try {
-    const res = await api.getUnreadCounts();
-    unreadMessages.value = res.unreadMessages || 0;
-    unreadNotifications.value = res.unreadNotifications || 0;
-  } catch {
-    // ignore transient error
-  }
+async function refreshUnread(force = false) {
+  await site.refreshUnread(force);
 }
 
 async function loadNotifications() {
@@ -81,7 +71,7 @@ async function toggleNotifications() {
 async function markAllNotificationsRead() {
   try {
     await api.markNotificationsRead();
-    unreadNotifications.value = 0;
+    site.unreadNotifications = 0;
     notifItems.value = notifItems.value.map((n) => ({ ...n, isRead: true }));
   } catch (err) {
     site.notify(err instanceof Error ? err.message : '标记已读失败', 'error');
@@ -90,9 +80,13 @@ async function markAllNotificationsRead() {
 
 async function openNotification(n: { id: string; link: string | null; isRead: boolean }) {
   if (!n.isRead) {
+    const prevUnread = site.unreadNotifications;
     n.isRead = true;
-    unreadNotifications.value = Math.max(0, unreadNotifications.value - 1);
-    void api.markNotificationsRead(n.id);
+    site.unreadNotifications = Math.max(0, prevUnread - 1);
+    void api.markNotificationsRead(n.id).catch(() => {
+      n.isRead = false;
+      site.unreadNotifications = prevUnread;
+    });
   }
   notifOpen.value = false;
   if (n.link) {
@@ -229,19 +223,25 @@ function onGlobalKeydown(e: KeyboardEvent) {
     notifOpen.value = false;
     return;
   }
+  if (document.querySelector('[aria-modal="true"]')) {
+    return;
+  }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
     e.preventDefault();
     openSearch();
     return;
   }
+  const activeEl = document.activeElement as HTMLElement | null;
+  const activeTag = activeEl?.tagName;
   if (
     e.key === '/' &&
     !e.ctrlKey &&
     !e.metaKey &&
     !e.altKey &&
-    document.activeElement?.tagName !== 'INPUT' &&
-    document.activeElement?.tagName !== 'TEXTAREA' &&
-    !(document.activeElement as HTMLElement | null)?.isContentEditable
+    activeTag !== 'INPUT' &&
+    activeTag !== 'TEXTAREA' &&
+    activeTag !== 'SELECT' &&
+    !activeEl?.isContentEditable
   ) {
     e.preventDefault();
     openSearch();
@@ -253,13 +253,6 @@ function onGlobalPointerDown(e: PointerEvent) {
     notifOpen.value = false;
   }
 }
-
-watch(
-  () => auth.isLoggedIn,
-  () => {
-    void refreshUnread();
-  }
-);
 
 const railRef = ref<HTMLElement | null>(null);
 const railIndicator = ref<{ x: number; y: number; w: number; h: number; visible: boolean }>({
@@ -320,9 +313,11 @@ function updateNavIndicators() {
 
 watch(
   () => [route.fullPath, auth.isLoggedIn, auth.user?.role] as const,
-  () => {
+  ([nextPath], [prevPath]) => {
     notifOpen.value = false;
-    void refreshUnread();
+    const leavingOrEnteringMessages =
+      nextPath.startsWith('/messages') || Boolean(prevPath?.startsWith('/messages'));
+    void refreshUnread(leavingOrEnteringMessages);
     void nextTick(updateNavIndicators);
   },
   { flush: 'post' }
@@ -336,7 +331,6 @@ onMounted(() => {
   window.addEventListener('scroll', onWindowScroll, { passive: true });
   window.addEventListener('resize', updateNavIndicators, { passive: true });
   onWindowScroll();
-  void refreshUnread();
   void nextTick(updateNavIndicators);
   if (typeof ResizeObserver !== 'undefined') {
     navResizeObserver = new ResizeObserver(() => updateNavIndicators());
@@ -429,7 +423,7 @@ onUnmounted(() => {
             key="search-trigger"
             type="button"
             class="ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0"
-            title="搜索 (/ 或 Ctrl+K)"
+            title="搜索"
             aria-label="搜索"
             @click="openSearch"
           >
@@ -508,7 +502,7 @@ onUnmounted(() => {
                     :key="n.id"
                     type="button"
                     class="w-full px-3.5 py-2.5 border-0 text-left flex flex-col gap-0.5 cursor-pointer transition-colors hover:bg-[var(--ds-color-surface-soft)]"
-                    :style="{ background: n.isRead ? 'transparent' : 'var(--ds-color-brand-soft)' }"
+                    :class="n.isRead ? 'bg-transparent' : 'bg-[var(--ds-color-brand-soft)]'"
                     @click="openNotification(n)"
                   >
                     <div class="flex items-center justify-between gap-2">
@@ -610,7 +604,7 @@ onUnmounted(() => {
           transform: `translate3d(${railIndicator.x}px, ${railIndicator.y}px, 0)`,
         }"
       />
-      <nav class="rail-nav">
+      <nav class="rail-nav" aria-label="主要导航">
         <RouterLink
           v-for="item in primaryRailItems"
           :key="item.id"
@@ -627,7 +621,7 @@ onUnmounted(() => {
 
       <div class="rail-divider" aria-hidden="true" />
 
-      <nav class="rail-nav">
+      <nav class="rail-nav" aria-label="互动与管理导航">
         <RouterLink
           v-for="item in secondaryRailItems"
           :key="item.id"
@@ -737,8 +731,8 @@ onUnmounted(() => {
       </button>
     </Transition>
 
-    <AuthModal />
-    <FeedbackModal :open="feedbackOpen" @close="feedbackOpen = false" />
+    <AuthModal v-if="auth.authModalOpen" />
+    <FeedbackModal v-if="feedbackOpen" :open="feedbackOpen" @close="feedbackOpen = false" />
     <ToastHost />
   </div>
 </template>

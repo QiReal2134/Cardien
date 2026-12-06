@@ -1,25 +1,22 @@
 /* ==========================================================================
-   DB Seed · Default Blocks (discussion / confession) & Optional Dev Seed
-   All inserts are transactional and idempotent (`ON CONFLICT DO NOTHING`).
-   Never runs in production unless `force: true` is explicitly passed.
+   DB Seed · 仅供本地开发的演示数据（板块、用户、帖子）
+   所有插入均在事务内且幂等（`ON CONFLICT DO NOTHING`）。
+   生产环境永不执行，除非显式传入 `force: true`。
+   正式站点不预置任何板块或违禁词，全部由站长在后台创建。
    ========================================================================== */
 
 import { randomBytes, scrypt as scryptCb } from 'node:crypto';
 import { eq, sql } from 'drizzle-orm';
-import { DEFAULT_BLOCKS, DEFAULT_SITE_CONFIG } from '@shared/constants';
+import { DEFAULT_SITE_CONFIG } from '@shared/constants';
 import { ALL_PERMISSIONS, DEFAULT_USER_PERMISSIONS, computeNameColor } from '@shared/permissions';
-import type { DbClient, DbExecutor } from './client.js';
+import type { DbClient } from './client.js';
 import { SITE_CONFIG_KEY } from './queries/config.js';
-import { auditLogs, blocks, forbiddenWords, posts, siteConfig, users } from './schema.js';
+import { auditLogs, blocks, posts, siteConfig, users } from './schema.js';
 
-export { DEFAULT_BLOCKS };
-
-export const DEFAULT_FORBIDDEN_WORDS = [
-  { id: 'fw_1', word: '代考', category: 'general', action: 'block' as const },
-  { id: 'fw_2', word: '代写论文', category: 'general', action: 'block' as const },
-  { id: 'fw_3', word: '刷单', category: 'spam', action: 'review' as const },
-  { id: 'fw_4', word: '博彩', category: 'sensitive', action: 'block' as const },
-  { id: 'fw_5', word: '违禁测试词', category: 'general', action: 'review' as const },
+/** 仅开发演示使用的板块，不参与正式初始化 */
+const DEV_SEED_BLOCKS = [
+  { id: 'b_discussion', slug: 'discussion', name: '讨论', description: '', isAnonymous: false, isPrivate: false, sortOrder: 1 },
+  { id: 'b_confession', slug: 'confession', name: '表白墙', description: '', isAnonymous: true, isPrivate: false, sortOrder: 2 },
 ] as const;
 
 const SCRYPT_N = 16384;
@@ -38,29 +35,6 @@ function defaultScryptHash(password: string): Promise<string> {
       resolve(`scrypt$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt.toString('hex')}$${derivedKey.toString('hex')}`);
     });
   });
-}
-
-/**
- * Ensures the core campus blocks (`discussion`, `confession`) exist.
- * Idempotent and safe inside any setup or migration transaction.
- */
-export async function ensureDefaultBlocks(db: DbExecutor, createdAt: Date = new Date()): Promise<void> {
-  if (!DEFAULT_BLOCKS.length) return;
-  await db
-    .insert(blocks)
-    .values(
-      DEFAULT_BLOCKS.map((b) => ({
-        id: b.id,
-        slug: b.slug,
-        name: b.name,
-        description: b.description,
-        isAnonymous: b.isAnonymous,
-        isPrivate: b.isPrivate,
-        sortOrder: b.sortOrder,
-        createdAt,
-      })),
-    )
-    .onConflictDoNothing();
 }
 
 export interface EnsureSeededOptions {
@@ -190,8 +164,11 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
       ])
       .onConflictDoNothing();
 
-    /* 2. Default blocks */
-    await ensureDefaultBlocks(tx, at(-280));
+    /* 2. 开发演示板块（仅 AUTO_SEED 场景；正式站点由站长自行创建） */
+    await tx
+      .insert(blocks)
+      .values(DEV_SEED_BLOCKS.map((b) => ({ ...b, createdAt: at(-280) })))
+      .onConflictDoNothing();
 
     /* 3. Starter root posts (discussion, confession, + 1 pending review item) */
     await tx
@@ -332,24 +309,7 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
       ])
       .onConflictDoNothing();
 
-    /* 5. Default forbidden words */
-    await tx
-      .insert(forbiddenWords)
-      .values(
-        DEFAULT_FORBIDDEN_WORDS.map((fw) => ({
-          id: fw.id,
-          word: fw.word,
-          category: fw.category,
-          action: fw.action,
-          isEnabled: true,
-          createdBy: adminId,
-          createdAt: at(-180),
-          updatedAt: at(-180),
-        })),
-      )
-      .onConflictDoNothing();
-
-    /* 6. Audit logs */
+    /* 5. Audit logs */
     await tx
       .insert(auditLogs)
       .values([
@@ -376,7 +336,7 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
       ])
       .onConflictDoNothing();
 
-    /* 7. Mark site initialized atomically as the final step of the transaction */
+    /* 6. Mark site initialized atomically as the final step of the transaction */
     const initConfig = {
       ...DEFAULT_SITE_CONFIG,
       siteIntro: '',

@@ -18,7 +18,7 @@ import {
   getChatMessagesQuerySchema,
   sendChatMessageSchema,
 } from '../../shared/schemas/chat';
-import { getSiteConfigRow } from '../db/queries/config';
+import { getCachedSiteConfigRow } from '../db/queries/config';
 import { chatMessages, moderationLogs, users } from '../db/schema';
 import { checkRouteRateLimit } from '../middleware/rate-limit';
 import { sanitizeTextInput } from '../middleware/security';
@@ -97,7 +97,6 @@ function serializeChatMessage(
     roomId: DEFAULT_CHAT_ROOM_ID as ChatRoomId,
     authorId: row.authorId,
     authorName: row.authorName || '同学',
-    authorColor: color,
     authorNameColor: color,
     authorBadge: row.authorBadge || null,
     authorRole: row.authorRole || 'user',
@@ -107,7 +106,6 @@ function serializeChatMessage(
     authorTitles: titleInfo.titles,
     content: row.content,
     replyToId: row.replyToId,
-    replyTo: replyPreview,
     replyPreview,
     moderationStatus: row.moderationStatus,
     isDeleted: row.isDeleted,
@@ -134,7 +132,7 @@ export function createChatRoutes(deps: AppDeps) {
       })
       .from(chatMessages)
       .leftJoin(users, eq(users.id, chatMessages.authorId))
-      .where(inArray(chatMessages.id, unique));
+      .where(and(inArray(chatMessages.id, unique), eq(chatMessages.isDeleted, false), eq(chatMessages.moderationStatus, 'approved')));
 
     for (const r of rows) {
       map.set(r.id, r);
@@ -145,31 +143,56 @@ export function createChatRoutes(deps: AppDeps) {
   return new Hono<AppHonoEnv>()
     .get('/rooms', async (c) => {
       const nowMs = deps.now ? deps.now() : Date.now();
-      const since = new Date(nowMs - 10 * 60_000);
+      const statsCacheKey = 'chat:rooms:stats:v1';
 
-      const statsRows = await db
-        .select({
-          recentCount: sql<number>`COUNT(*)::int`,
-          activeUsers: sql<number>`COUNT(DISTINCT ${chatMessages.authorId})::int`,
-        })
-        .from(chatMessages)
-        .leftJoin(users, eq(users.id, chatMessages.authorId))
-        .where(
-          and(
-            eq(chatMessages.roomId, DEFAULT_CHAT_ROOM_ID),
-            eq(chatMessages.isDeleted, false),
-            gte(chatMessages.createdAt, since),
-            or(isNull(users.isBanned), eq(users.isBanned, false))
-          )
-        );
+      const loadStats = async (): Promise<{ recent: number; active: number }> => {
+        try {
+          const cached = await kv.get(statsCacheKey);
+          if (cached) {
+            const p = JSON.parse(cached) as { recent?: number; active?: number };
+            if (typeof p.recent === 'number' && typeof p.active === 'number') {
+              return { recent: p.recent, active: p.active };
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+        const since = new Date(nowMs - 10 * 60_000);
+        const statsRows = await db
+          .select({
+            recentCount: sql<number>`COUNT(*)::int`,
+            activeUsers: sql<number>`COUNT(DISTINCT ${chatMessages.authorId})::int`,
+          })
+          .from(chatMessages)
+          .leftJoin(users, eq(users.id, chatMessages.authorId))
+          .where(
+            and(
+              eq(chatMessages.roomId, DEFAULT_CHAT_ROOM_ID),
+              eq(chatMessages.isDeleted, false),
+              gte(chatMessages.createdAt, since),
+              or(isNull(users.isBanned), eq(users.isBanned, false))
+            )
+          );
+        const res = {
+          recent: Number(statsRows[0]?.recentCount ?? 0),
+          active: Number(statsRows[0]?.activeUsers ?? 0),
+        };
+        await kv.put(statsCacheKey, JSON.stringify(res), { expirationTtl: 15 }).catch(() => {});
+        return res;
+      };
 
-      const recent = Number(statsRows[0]?.recentCount ?? 0);
-      const active = Number(statsRows[0]?.activeUsers ?? 0);
+      const [stats, { config }] = await Promise.all([
+        loadStats(),
+        getCachedSiteConfigRow(db, kv),
+      ]);
+
+      const { recent, active } = stats;
+      const roomName = config.chatRoomName;
 
       return ok(c, {
         rooms: CHAT_ROOMS.map((room) => ({
           id: room.id,
-          name: room.name,
+          name: roomName,
           recentCount: recent,
           activeUsers: active,
           activeCount: active,
@@ -188,7 +211,7 @@ export function createChatRoutes(deps: AppDeps) {
       const { after, afterId, before, beforeId, recallAfter } = parsed.data;
 
       if (!user) {
-        const { initialized, config } = await getSiteConfigRow(db);
+        const { initialized, config } = await getCachedSiteConfigRow(db, kv);
         if (initialized && config.loginWall === 'soft') {
           if (before || beforeId || after || afterId || recallAfter) {
             return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录校园账号后再翻阅历史群聊记录', 401);
@@ -256,7 +279,7 @@ export function createChatRoutes(deps: AppDeps) {
         })
         .from(chatMessages)
         .leftJoin(users, eq(users.id, chatMessages.authorId))
-        .where(and(...conds))
+        .where(and(...conds, eq(chatMessages.isDeleted, false), eq(chatMessages.moderationStatus, 'approved')))
         .orderBy(
           ...(isAsc
             ? [asc(chatMessages.createdAt), asc(chatMessages.id)]
@@ -277,9 +300,18 @@ export function createChatRoutes(deps: AppDeps) {
         : minRecallMs;
       const recallSince = new Date(clampedRecallMs);
 
-      const [replyMap, activeRows, deletedRows] = await Promise.all([
-        loadReplyPreviewMap(ordered.map((r) => r.replyToId || '')),
-        db
+      const onlineCacheKey = `chat:online:${room}:v1`;
+      const loadOnlineCount = async (): Promise<number> => {
+        try {
+          const cached = await kv.get(onlineCacheKey);
+          if (cached !== null) {
+            const n = Number(cached);
+            if (Number.isFinite(n) && n >= 0) return n;
+          }
+        } catch {
+          /* ignore */
+        }
+        const activeRows = await db
           .select({ cnt: sql<number>`COUNT(DISTINCT ${chatMessages.authorId})::int` })
           .from(chatMessages)
           .leftJoin(users, eq(users.id, chatMessages.authorId))
@@ -290,7 +322,15 @@ export function createChatRoutes(deps: AppDeps) {
               gte(chatMessages.createdAt, activeSince),
               or(isNull(users.isBanned), eq(users.isBanned, false))
             )
-          ),
+          );
+        const cnt = Number(activeRows[0]?.cnt ?? 0);
+        await kv.put(onlineCacheKey, String(cnt), { expirationTtl: 15 }).catch(() => {});
+        return cnt;
+      };
+
+      const [replyMap, onlineCount, deletedRows] = await Promise.all([
+        loadReplyPreviewMap(ordered.map((r) => r.replyToId || '')),
+        loadOnlineCount(),
         db
           .select({
             id: chatMessages.id,
@@ -339,12 +379,10 @@ export function createChatRoutes(deps: AppDeps) {
       return ok(c, {
         room,
         items: messages,
-        messages,
         deletedIds,
         recalledMessages,
         hasMore,
-        onlineCount: Number(activeRows[0]?.cnt ?? 0),
-        serverTime: new Date(nowMs).toISOString(),
+        onlineCount,
       });
     })
 
@@ -419,12 +457,13 @@ export function createChatRoutes(deps: AppDeps) {
             id: chatMessages.id,
             roomId: chatMessages.roomId,
             isDeleted: chatMessages.isDeleted,
+            moderationStatus: chatMessages.moderationStatus,
           })
           .from(chatMessages)
           .where(eq(chatMessages.id, replyToId))
           .limit(1);
         const t = targets[0];
-        if (!t || t.isDeleted || t.roomId !== room) {
+        if (!t || t.isDeleted || t.moderationStatus !== 'approved' || t.roomId !== room) {
           replyToId = null;
         }
       }
@@ -477,7 +516,7 @@ export function createChatRoutes(deps: AppDeps) {
       });
 
       /* 第 2 层异步机审复核：高危内容自动撤回并广播 recall 事件 */
-      void (async () => {
+      const reviewTask = (async () => {
         try {
           const asyncMod = await moderation.moderateChatAsync({
             content: finalContent,
@@ -502,10 +541,12 @@ export function createChatRoutes(deps: AppDeps) {
             });
             await broadcastChatEvent(deps, room, 'recall_message', { id, roomId: room });
           }
-        } catch {
-          /* 异步复核隔离异常，不干扰主流程 */
+        } catch (err) {
+          console.error('[Chat moderation error]', { messageId: id, error: String(err) });
         }
       })();
+      if (deps.waitUntil) deps.waitUntil(reviewTask);
+      else await reviewTask;
 
       return ok(c, { message: serialized });
     })

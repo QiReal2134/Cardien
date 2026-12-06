@@ -40,12 +40,13 @@ import {
 } from '../../shared/schemas/post';
 import { isPgUniqueViolation, type DbExecutor } from '../db/client';
 import { ilikeEscaped } from '../db/escape';
-import { getSiteConfigRow } from '../db/queries/config';
+import { getCachedSiteConfigRow } from '../db/queries/config';
 import { bumpUserExp } from '../db/queries/exp';
 import {
   canUserSeePost,
   chunkIds,
   formatPostAuthor,
+  preloadUserPollVotes,
   preloadVisibilityContext,
   serializePostItem,
   type AuthUserContext,
@@ -68,19 +69,23 @@ import {
 } from '../db/schema';
 import type { AuthUser } from '../middleware/auth';
 import { checkRouteRateLimit } from '../middleware/rate-limit';
+import { canAdminCap, canManageAllBlocks } from '../../shared/permissions';
 import { sanitizeTextInput } from '../middleware/security';
 import { evaluateForbiddenWords } from '../services/moderation';
 import { randomId, randomNumericId } from '../services/password';
 import type { StorageService } from '../services/storage-r2';
 import {
   fail,
+  hasExecutionCtx,
   hydrateApprovedMediaMap,
+  invalidateBlocksCache,
   loadEnabledForbiddenWords,
   ok,
   parseJsonBody,
   parseQuery,
   resolveAdminUrl,
   resolveOwnSiteHostname,
+  scheduleBackground,
   writeAudit,
   type AppDeps,
   type AppHonoEnv,
@@ -220,7 +225,7 @@ function buildVisibilityWhereConditions(user: AuthUser | null): SQL[] {
     )!
   );
 
-  if (!hasPerm(user.permissions, PERM.MANAGE_BLOCK)) {
+  if (!canManageAllBlocks(user.permissions, user.role)) {
     const viewBit = Number(BLOCK_PERM.VIEW);
     conds.push(
       or(
@@ -242,10 +247,11 @@ async function preloadUserPostFlags(
   db: DbExecutor,
   rowsList: readonly FeedPostQueryRow[],
   user: AuthUser | null
-): Promise<{ likedSet: Set<string>; bmSet: Set<string> }> {
+): Promise<{ likedSet: Set<string>; bmSet: Set<string>; pollVoteMap: Map<string, number> }> {
   const likedSet = new Set<string>();
   const bmSet = new Set<string>();
-  if (!user || rowsList.length === 0) return { likedSet, bmSet };
+  const pollVoteMap = new Map<string, number>();
+  if (!user || rowsList.length === 0) return { likedSet, bmSet, pollVoteMap };
 
   const postIds = rowsList.map((r) => r.id);
   await Promise.all([
@@ -273,9 +279,13 @@ async function preloadUserPostFlags(
         for (const r of rows) bmSet.add(r.postId);
       }
     })(),
+    (async () => {
+      const voted = await preloadUserPollVotes(db, rowsList, user.id);
+      for (const [postId, optionIndex] of voted) pollVoteMap.set(postId, optionIndex);
+    })(),
   ]);
 
-  return { likedSet, bmSet };
+  return { likedSet, bmSet, pollVoteMap };
 }
 
 async function serializeVisiblePosts(
@@ -286,7 +296,7 @@ async function serializeVisiblePosts(
 ) {
   const authCtx = toAuthCtx(user);
   const allMediaIds = rowsList.flatMap((r) => (Array.isArray(r.mediaIds) ? r.mediaIds : []));
-  const [{ likedSet, bmSet }, visCtx, mediaMap] = await Promise.all([
+  const [{ likedSet, bmSet, pollVoteMap }, visCtx, mediaMap] = await Promise.all([
     preloadUserPostFlags(db, rowsList, user),
     preloadVisibilityContext(db, rowsList, authCtx),
     hydrateApprovedMediaMap(db, storage, allMediaIds),
@@ -298,7 +308,11 @@ async function serializeVisiblePosts(
     if (await canUserSeePost(db, r, authCtx, visCtx)) {
       const serialized = serializePostItem(
         r,
-        { liked: likedSet.has(r.id), bookmarked: bmSet.has(r.id) },
+        {
+          liked: likedSet.has(r.id),
+          bookmarked: bmSet.has(r.id),
+          votedIndex: pollVoteMap.get(r.id) ?? null,
+        },
         { excerptLimit: 600, includeReviewReason }
       );
       items.push(toFlatPostDto(serialized, mediaMap, r.authorRole, (r as { viewCount?: number }).viewCount));
@@ -327,8 +341,11 @@ async function findVisiblePublishedPost(
       isArchived: posts.isArchived,
       pollJson: posts.pollJson,
       blockIsPrivate: blocks.isPrivate,
+      blockIsAnonymous: blocks.isAnonymous,
+      blockSlug: blocks.slug,
     })
     .from(posts)
+    .innerJoin(users, eq(users.id, posts.authorId))
     .leftJoin(blocks, eq(blocks.id, posts.blockId))
     .where(
       and(
@@ -336,7 +353,8 @@ async function findVisiblePublishedPost(
         isNull(posts.parentId),
         eq(posts.isDeleted, false),
         eq(posts.isArchived, false),
-        eq(posts.status, 'published')
+        eq(posts.status, 'published'),
+        eq(users.isBanned, false)
       )
     )
     .limit(1);
@@ -400,6 +418,7 @@ export function createPostRoutes(deps: AppDeps) {
         let liked = false;
         let bookmarked = false;
         let hasVoted = false;
+        let votedIndex: number | null = null;
         let canPin = false;
         if (user) {
           const [lk, bm, vk, userCanPin] = await Promise.all([
@@ -421,7 +440,7 @@ export function createPostRoutes(deps: AppDeps) {
               .limit(1),
             row.pollJson
               ? db
-                  .select({ targetId: postLikes.targetId })
+                  .select({ optionIndex: postLikes.optionIndex })
                   .from(postLikes)
                   .where(
                     and(
@@ -437,16 +456,29 @@ export function createPostRoutes(deps: AppDeps) {
           liked = lk.length > 0;
           bookmarked = bm.length > 0;
           hasVoted = vk.length > 0;
+          votedIndex = vk.length > 0 ? Number(vk[0]?.optionIndex ?? 0) : null;
           canPin = userCanPin;
         }
 
-        const [viewUpdated] = await db
-          .update(posts)
-          .set({ viewCount: sql`${posts.viewCount} + 1` })
-          .where(eq(posts.id, id))
-          .returning({ viewCount: posts.viewCount });
-        const nextViewCount = Number(viewUpdated?.viewCount ?? (row.viewCount ?? 0) + 1);
-        if (VIEW_MILESTONES.has(nextViewCount) && row.authorId) {
+        const clientIp = c.get('clientIp') || 'unknown';
+        const viewerKey = user ? `u:${user.id}` : `ip:${clientIp}`;
+        const shouldCountView = !user || (
+          row.authorId !== user.id && !canAdminCap(user.permissions, 'moderatePost', user.role)
+        );
+        let viewUpdated: { viewCount: number } | undefined;
+        if (shouldCountView) {
+          const viewHits = await kv.incrWithTtl(`view:${id}:${viewerKey}`, 300).catch(() => 1);
+          if (viewHits === 1) {
+            const updatedRows = await db
+              .update(posts)
+              .set({ viewCount: sql`${posts.viewCount} + 1` })
+              .where(and(eq(posts.id, id), isNull(posts.parentId), eq(posts.status, 'published')))
+              .returning({ viewCount: posts.viewCount });
+            viewUpdated = updatedRows[0];
+          }
+        }
+        const nextViewCount = Number(viewUpdated?.viewCount ?? row.viewCount ?? 0);
+        if (viewUpdated && VIEW_MILESTONES.has(nextViewCount) && row.authorId) {
           await db
             .insert(notifications)
             .values({
@@ -470,16 +502,17 @@ export function createPostRoutes(deps: AppDeps) {
         const includeReviewReason = Boolean(user && hasPerm(user.permissions, PERM.MODERATE_POST));
         const serialized = serializePostItem(
           row,
-          { liked, bookmarked },
+          { liked, bookmarked, votedIndex },
           { includeReviewReason }
         );
         const postDto = toFlatPostDto(serialized, mediaMap, row.authorRole, nextViewCount);
 
         return ok(c, {
-          ...postDto,
+          id: postDto.id,
           post: postDto,
           canPin,
           hasVoted,
+          votedIndex,
         });
       }
 
@@ -568,7 +601,6 @@ export function createPostRoutes(deps: AppDeps) {
 
       return ok(c, {
         items,
-        posts: items,
         hasMore: nextOffset !== null,
         nextOffset,
       });
@@ -601,9 +633,12 @@ export function createPostRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.INVALID_INPUT, '正文需为 1–20000 个字符', 400);
       }
 
-      const blockSlugOrId = (body.block || body.blockId || 'discussion').trim();
+      const blockSlugOrId = (body.block || body.blockId || '').trim();
+      if (!blockSlugOrId) {
+        return fail(c, ERROR_CODES.INVALID_BLOCK, '请选择发布板块', 400);
+      }
       const [{ config }, blockRows] = await Promise.all([
-        getSiteConfigRow(db),
+        getCachedSiteConfigRow(db, kv),
         db
           .select()
           .from(blocks)
@@ -614,7 +649,7 @@ export function createPostRoutes(deps: AppDeps) {
       const block = blockRows[0];
       if (!block) return fail(c, ERROR_CODES.INVALID_BLOCK, '指定的版块不存在', 400);
 
-      if (block.isPrivate && !hasPerm(user.permissions, PERM.MANAGE_BLOCK)) {
+      if (block.isPrivate && !canManageAllBlocks(user.permissions, user.role)) {
         const bmRows = await db
           .select({ permissions: blockMembers.permissions })
           .from(blockMembers)
@@ -658,12 +693,16 @@ export function createPostRoutes(deps: AppDeps) {
         if (mediaRows.length !== mediaIds.length) {
           return fail(c, ERROR_CODES.MEDIA_NOT_READY, '部分图片不存在或尚未完成上传校验', 400);
         }
+        const requirePrivateMedia = body.visibility !== 'public' || Boolean(block.isPrivate);
         for (const m of mediaRows) {
           if (m.status === 'blocked') {
             return fail(c, ERROR_CODES.CONTENT_BLOCKED, '附件图片未通过内容安全审核', 400);
           }
           if (m.status === 'quarantine') {
             return fail(c, ERROR_CODES.MEDIA_NOT_READY, '图片尚未完成上传校验，请稍候重试', 400);
+          }
+          if (requirePrivateMedia && m.visibility !== 'private') {
+            return fail(c, ERROR_CODES.VALIDATION_ERROR, '私密帖子或私密板块仅支持附加私密图片', 400);
           }
           if (m.uploaderId !== user.id && !(m.status === 'approved' && m.visibility === 'public')) {
             return fail(c, ERROR_CODES.FORBIDDEN, '无权引用该图片资源', 403);
@@ -709,6 +748,7 @@ export function createPostRoutes(deps: AppDeps) {
         userPostCount,
         hasImages: mediaIds.length > 0,
         isSensitiveBlock: block.isAnonymous || block.slug === 'confession',
+        nightGuardOnlyAnonAndSensitive: true,
         bypassModeHold: isModerator,
         mode: config.moderationMode,
         nightGuardWindow: config.nightGuardWindow,
@@ -776,11 +816,16 @@ export function createPostRoutes(deps: AppDeps) {
         });
 
         if (modResult.shouldAlertAdmin) {
-          await moderation.notifyHighRisk({
+          const alertPromise = moderation.notifyHighRisk({
             result: modResult,
             targetType: 'post',
             adminUrl: resolveAdminUrl(env, '/admin/review'),
           });
+          if (hasExecutionCtx(c) || deps.waitUntil) {
+            scheduleBackground(c, deps, alertPromise);
+          } else {
+            await alertPromise.catch((err) => console.error('[webhook]', err));
+          }
         }
 
         /* 严禁向普通用户泄露具体命中词！仅返回脱敏大类提示 */
@@ -830,10 +875,24 @@ export function createPostRoutes(deps: AppDeps) {
             } as unknown as PostPollJson)
           : null;
 
-      const allowedUserIds =
-        body.visibility === 'selected'
-          ? [...new Set((body.allowedUserIds ?? []).filter((id) => id && id !== user.id))]
-          : [];
+      const requestedTargets = body.visibility === 'selected'
+        ? [...new Set((body.allowedUserIds ?? []).filter(Boolean))]
+        : [];
+      let allowedUserIds: string[] = [];
+      if (requestedTargets.length > 0) {
+        const targets = await db.select({ id: users.id }).from(users)
+          .where(or(inArray(users.id, requestedTargets), inArray(users.studentId, requestedTargets), inArray(users.email, requestedTargets)))
+          .limit(requestedTargets.length);
+        if (targets.length !== requestedTargets.length) {
+          return fail(c, ERROR_CODES.VALIDATION_ERROR, '指定可见范围包含无效的用户学号或 ID', 400);
+        }
+        allowedUserIds = targets.map((target) => target.id).filter((id) => id !== user.id);
+        if (allowedUserIds.length === 0) {
+          return fail(c, ERROR_CODES.VALIDATION_ERROR, '指定可见范围内没有有效的其他用户', 400);
+        }
+      } else if (body.visibility === 'selected') {
+        return fail(c, ERROR_CODES.VALIDATION_ERROR, '指定可见范围时请至少填写一位用户', 400);
+      }
 
       let pid = '';
       for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -869,6 +928,9 @@ export function createPostRoutes(deps: AppDeps) {
                 .select({ id: users.id })
                 .from(users)
                 .where(inArray(users.id, allowedUserIds));
+              if (validTargets.length !== allowedUserIds.length) {
+                throw new Error('SELECTED_VISIBILITY_TARGETS_CHANGED');
+              }
               if (validTargets.length > 0) {
                 await tx
                   .insert(postVisibilityAllow)
@@ -922,17 +984,29 @@ export function createPostRoutes(deps: AppDeps) {
           pid = candidate;
           break;
         } catch (err) {
+          if (err instanceof Error && err.message === 'SELECTED_VISIBILITY_TARGETS_CHANGED') {
+            return fail(c, ERROR_CODES.VALIDATION_ERROR, '指定可见范围包含无效或已变更的用户，请重新选择', 400);
+          }
           if (!isPgUniqueViolation(err) || attempt === 2) throw err;
         }
       }
 
+      if (postStatus === 'published') {
+        await invalidateBlocksCache(kv);
+      }
+
       if (modResult.shouldAlertAdmin) {
-        await moderation.notifyHighRisk({
+        const alertPromise = moderation.notifyHighRisk({
           result: modResult,
           targetType: 'post',
           targetId: pid,
           adminUrl: resolveAdminUrl(env, '/admin/review'),
         });
+        if (hasExecutionCtx(c) || deps.waitUntil) {
+          scheduleBackground(c, deps, alertPromise);
+        } else {
+          await alertPromise.catch((err) => console.error('[webhook]', err));
+        }
       }
 
       const createdRows = await db
@@ -951,7 +1025,7 @@ export function createPostRoutes(deps: AppDeps) {
       const postDto = toFlatPostDto(serialized, mediaMap, created.authorRole);
 
       return ok(c, {
-        ...postDto,
+        id: postDto.id,
         post: postDto,
         status: postStatus,
         needsReview: postStatus === 'pending',
@@ -1071,15 +1145,16 @@ export function createPostRoutes(deps: AppDeps) {
       const commentCond = and(
         eq(posts.parentId, postId),
         eq(posts.isDeleted, false),
+        eq(posts.isArchived, false),
         eq(posts.status, 'published'),
-        or(isNull(users.isBanned), eq(users.isBanned, false))
+        eq(users.isBanned, false)
       );
 
       const [countRows, rows] = await Promise.all([
         db
           .select({ c: sql<number>`COUNT(*)::int` })
           .from(posts)
-          .leftJoin(users, eq(users.id, posts.authorId))
+          .innerJoin(users, eq(users.id, posts.authorId))
           .where(commentCond),
         db
           .select({
@@ -1099,7 +1174,7 @@ export function createPostRoutes(deps: AppDeps) {
             authorIsBanned: users.isBanned,
           })
           .from(posts)
-          .leftJoin(users, eq(users.id, posts.authorId))
+          .innerJoin(users, eq(users.id, posts.authorId))
           .where(commentCond)
           .orderBy(asc(posts.createdAt))
           .limit(limit + 1)
@@ -1132,7 +1207,6 @@ export function createPostRoutes(deps: AppDeps) {
 
       return ok(c, {
         items,
-        comments: items,
         total,
         hasMore: nextOffset !== null,
         nextOffset,
@@ -1162,13 +1236,13 @@ export function createPostRoutes(deps: AppDeps) {
       }
 
       const [{ config }, parent] = await Promise.all([
-        getSiteConfigRow(db),
+        getCachedSiteConfigRow(db, kv),
         findVisiblePublishedPost(db, postId, user),
       ]);
       if (!parent) {
         return fail(c, ERROR_CODES.NOT_FOUND, '原帖不存在或不可评论', 404);
       }
-      if (parent.blockIsPrivate && !hasPerm(user.permissions, PERM.MANAGE_BLOCK)) {
+      if (parent.blockIsPrivate && !canManageAllBlocks(user.permissions, user.role)) {
         const bmRows = await db
           .select({ permissions: blockMembers.permissions })
           .from(blockMembers)
@@ -1191,6 +1265,8 @@ export function createPostRoutes(deps: AppDeps) {
         content: rawContent,
         userId: user.id,
         isAnonymous: isAnon,
+        isSensitiveBlock: Boolean(parent.blockIsAnonymous || parent.blockSlug === 'confession'),
+        nightGuardOnlyAnonAndSensitive: true,
         bypassModeHold: hasPerm(user.permissions, PERM.MODERATE_POST),
         mode: config.moderationMode,
         nightGuardWindow: config.nightGuardWindow,
@@ -1200,19 +1276,47 @@ export function createPostRoutes(deps: AppDeps) {
       });
 
       if (modResult.decision === 'block') {
-        await writeAudit(
-          db,
-          cmtAuditActor,
-          'block_forbidden_comment',
-          'post',
-          postId,
-          {
-            message: '评论触发内容安全拦截',
-            reasonSummary: modResult.internalDetail.reasonSummary,
+        await db.transaction(async (tx) => {
+          await tx.insert(moderationLogs).values({
+            id: randomId('mod'),
+            targetType: 'comment',
+            targetId: 'blocked_submission',
+            stage:
+              modResult.internalDetail.stages[modResult.internalDetail.stages.length - 1]?.stage ??
+              'local_ac',
+            decision: 'block',
             riskTags: modResult.internalDetail.riskTags,
-          },
-          now
-        );
+            rawSnapshot: rawContent.slice(0, 1000),
+            detail: modResult.internalDetail as unknown as Record<string, unknown>,
+            operatorId: null,
+            createdAt: now,
+          });
+          await writeAudit(
+            tx,
+            cmtAuditActor,
+            'block_forbidden_comment',
+            'post',
+            postId,
+            {
+              message: '评论触发内容安全拦截',
+              reasonSummary: modResult.internalDetail.reasonSummary,
+              riskTags: modResult.internalDetail.riskTags,
+            },
+            now
+          );
+        });
+        if (modResult.shouldAlertAdmin) {
+          const alertPromise = moderation.notifyHighRisk({
+            result: modResult,
+            targetType: 'comment',
+            adminUrl: resolveAdminUrl(env, '/admin/review'),
+          });
+          if (hasExecutionCtx(c) || deps.waitUntil) {
+            scheduleBackground(c, deps, alertPromise);
+          } else {
+            await alertPromise.catch((err) => console.error('[webhook]', err));
+          }
+        }
         return fail(
           c,
           ERROR_CODES.CONTENT_BLOCKED,
@@ -1286,6 +1390,28 @@ export function createPostRoutes(deps: AppDeps) {
           expResult = await bumpUserExp(tx, user.id, COMMENT_EXP_REWARD, { now });
         }
 
+        if (commentStatus === 'pending') {
+          for (const st of modResult.internalDetail.stages) {
+            await tx.insert(moderationLogs).values({
+              id: randomId('mod'),
+              targetType: 'comment',
+              targetId: cid,
+              stage: st.stage,
+              decision: st.decision,
+              riskTags: st.riskTags,
+              rawSnapshot: rawContent.slice(0, 1000),
+              detail: {
+                ...st.detail,
+                reasonSummary: modResult.internalDetail.reasonSummary,
+                appliedMode: modResult.internalDetail.appliedMode,
+                modeReason: modResult.internalDetail.modeReason,
+              },
+              operatorId: null,
+              createdAt: now,
+            });
+          }
+        }
+
         await writeAudit(
           tx,
           cmtAuditActor,
@@ -1304,12 +1430,17 @@ export function createPostRoutes(deps: AppDeps) {
       const expResult = txResult.expResult;
 
       if (modResult.shouldAlertAdmin) {
-        await moderation.notifyHighRisk({
+        const alertPromise = moderation.notifyHighRisk({
           result: modResult,
           targetType: 'comment',
           targetId: cid,
           adminUrl: resolveAdminUrl(env, '/admin/review'),
         });
+        if (hasExecutionCtx(c) || deps.waitUntil) {
+          scheduleBackground(c, deps, alertPromise);
+        } else {
+          await alertPromise.catch((err) => console.error('[webhook]', err));
+        }
       }
 
       const nextLevel = expResult ? expResult.level : user.level;
@@ -1362,7 +1493,7 @@ export function createPostRoutes(deps: AppDeps) {
       };
 
       return ok(c, {
-        ...commentDto,
+        id: commentDto.id,
         comment: commentDto,
         status: commentStatus,
         message: modResult.userMessage,
@@ -1405,6 +1536,7 @@ export function createPostRoutes(deps: AppDeps) {
           .returning({ targetId: postLikes.targetId });
 
         let liked = false;
+        let newlyLiked = false;
         if (deleted.length > 0) {
           await tx
             .update(posts)
@@ -1428,6 +1560,7 @@ export function createPostRoutes(deps: AppDeps) {
               .update(posts)
               .set({ likeCount: sql`${posts.likeCount} + 1` })
               .where(eq(posts.id, postId));
+            newlyLiked = true;
           }
           liked = true;
         }
@@ -1438,27 +1571,43 @@ export function createPostRoutes(deps: AppDeps) {
           .where(eq(posts.id, postId))
           .limit(1);
 
-        return { liked, likeCount: Number(updated[0]?.likeCount ?? 0) };
+        return { liked, newlyLiked, likeCount: Number(updated[0]?.likeCount ?? 0) };
       });
 
-      if (result.liked && target.authorId && target.authorId !== user.id) {
-        await db
-          .insert(notifications)
-          .values({
-            id: randomId('ntf'),
-            userId: target.authorId,
-            actorId: user.id,
-            type: 'like',
-            title: `${user.name} 赞了你的文章`,
-            body: target.title || '无标题',
-            link: `/post/${postId}`,
-            isRead: false,
-            createdAt: now,
-          })
-          .catch(() => {});
+      if (result.newlyLiked && target.authorId && target.authorId !== user.id) {
+        const postLink = `/post/${postId}`;
+        const existingNotif = await db
+          .select({ id: notifications.id })
+          .from(notifications)
+          .where(
+            and(
+              eq(notifications.userId, target.authorId),
+              eq(notifications.actorId, user.id),
+              eq(notifications.type, 'like'),
+              eq(notifications.link, postLink)
+            )
+          )
+          .limit(1)
+          .catch(() => []);
+        if (existingNotif.length === 0) {
+          await db
+            .insert(notifications)
+            .values({
+              id: randomId('ntf'),
+              userId: target.authorId,
+              actorId: user.id,
+              type: 'like',
+              title: `${user.name} 赞了你的文章`,
+              body: target.title || '无标题',
+              link: postLink,
+              isRead: false,
+              createdAt: now,
+            })
+            .catch(() => {});
+        }
       }
 
-      return ok(c, result);
+      return ok(c, { liked: result.liked, likeCount: result.likeCount });
     })
 
     .post('/bookmark', async (c) => {
@@ -1554,6 +1703,7 @@ export function createPostRoutes(deps: AppDeps) {
             userId: user.id,
             targetType: 'poll',
             targetId: postId,
+            optionIndex,
             createdAt: now,
           })
           .onConflictDoNothing()
@@ -1586,6 +1736,14 @@ export function createPostRoutes(deps: AppDeps) {
     /* 关键词与板块搜索（单源 escapeLike + ILIKE ESCAPE '!'，根治 P1-1 & P1-3） */
     .get('/search', async (c) => {
       const user = c.get('user');
+      const clientIp = c.get('clientIp') || 'unknown';
+      const nowMs = deps.now ? deps.now() : Date.now();
+      const rl = await checkRouteRateLimit(kv, 'search', user?.id ?? clientIp, 30, 60_000, nowMs);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSec));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '搜索过于频繁，请稍后再试', 429);
+      }
+
       const parsed = parseQuery(c, searchPostsQuerySchema);
       if (!parsed.ok) return parsed.response;
 
@@ -1629,25 +1787,34 @@ export function createPostRoutes(deps: AppDeps) {
         (CASE WHEN ${posts.isPinned} = TRUE THEN 10 ELSE 0 END)
       )`;
 
-      const rawList = await db
-        .select(POST_EXCERPT_SELECT_FIELDS)
-        .from(posts)
-        .leftJoin(users, eq(users.id, posts.authorId))
-        .leftJoin(blocks, eq(blocks.id, posts.blockId))
-        .where(and(...conds))
-        .orderBy(desc(scoreExpr), desc(posts.createdAt))
-        .limit(limit + 1)
-        .offset(offset);
+      const whereExpr = and(...conds);
+      const [countRows, rawList] = await Promise.all([
+        db
+          .select({ total: sql<number>`COUNT(*)::int` })
+          .from(posts)
+          .leftJoin(users, eq(users.id, posts.authorId))
+          .leftJoin(blocks, eq(blocks.id, posts.blockId))
+          .where(whereExpr),
+        db
+          .select(POST_EXCERPT_SELECT_FIELDS)
+          .from(posts)
+          .leftJoin(users, eq(users.id, posts.authorId))
+          .leftJoin(blocks, eq(blocks.id, posts.blockId))
+          .where(whereExpr)
+          .orderBy(desc(scoreExpr), desc(posts.createdAt))
+          .limit(limit + 1)
+          .offset(offset),
+      ]);
 
       const hasMore = rawList.length > limit;
       const sliced = hasMore ? rawList.slice(0, limit) : rawList;
       const nextOffset = hasMore && offset + limit <= 300 ? offset + limit : null;
       const items = await serializeVisiblePosts(db, storage, sliced, user);
+      const total = Math.max(items.length, Number(countRows[0]?.total ?? 0));
 
       return ok(c, {
         items,
-        posts: items,
-        total: items.length,
+        total,
         hasMore: nextOffset !== null,
         nextOffset,
       });
@@ -1697,13 +1864,17 @@ export function createPostRoutes(deps: AppDeps) {
           likeSum: sql<number>`COALESCE(SUM(${posts.likeCount}), 0)::int`,
         })
         .from(posts)
+        .leftJoin(blocks, eq(blocks.id, posts.blockId))
         .where(
           and(
             eq(posts.authorId, u.id),
             isNull(posts.parentId),
             eq(posts.isDeleted, false),
+            eq(posts.isArchived, false),
             eq(posts.status, 'published'),
-            eq(posts.isAnonymous, false)
+            eq(posts.visibility, 'public'),
+            eq(posts.isAnonymous, false),
+            or(isNull(blocks.isPrivate), eq(blocks.isPrivate, false))
           )
         );
 

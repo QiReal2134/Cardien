@@ -8,18 +8,19 @@ import { and, eq, gte, inArray, isNull, lt, ne, or, sql } from 'drizzle-orm';
 import {
   ERROR_CODES,
   IMAGE_MIME_TO_EXT,
+  MAX_IMAGE_SIZE_BYTES,
   MAX_UPLOADS_PER_DAY,
   PRESIGN_READ_EXPIRES_SEC,
   PRESIGN_UPLOAD_EXPIRES_SEC,
 } from '../../shared/constants';
-import { PERM, canAdminCap, hasPerm } from '../../shared/permissions';
+import { PERM, canAdminCap, canManageAllBlocks, hasPerm } from '../../shared/permissions';
 import {
   privateMediaParamSchema,
   uploadCompleteSchema,
   uploadPresignSchema,
 } from '../../shared/schemas/upload';
-import { canUserSeePost } from '../db/queries/pinned';
-import { blocks, mediaAssets, moderationLogs, posts } from '../db/schema';
+import { canUserSeePost, canUserViewPrivateBlock } from '../db/queries/pinned';
+import { blocks, mediaAssets, moderationLogs, posts, users } from '../db/schema';
 import { checkRouteRateLimit } from '../middleware/rate-limit';
 import { randomId } from '../services/password';
 import { buildQuarantineKey } from '../services/storage-r2';
@@ -35,6 +36,12 @@ import {
 const SHANGHAI_OFFSET_MS = 8 * 3600_000;
 const QUARANTINE_EXPIRE_MS = Math.max(300_000, PRESIGN_UPLOAD_EXPIRES_SEC * 5 * 1000);
 const PROCESSING_STALE_MS = 120_000;
+const IMS_BASE64_THRESHOLD_BYTES = 3 * 1024 * 1024;
+const VERIFIED_BLOCKLIST_PROVIDERS = ['tencent-ims', 'human', 'sha256_blocklist'] as const;
+
+class UploadQuotaError extends Error {
+  constructor(message: string) { super(message); this.name = 'UploadQuotaError'; }
+}
 
 function sha256BytesHex(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
@@ -71,6 +78,7 @@ export function createUploadRoutes(deps: AppDeps) {
       /* 1. 清理过期未完成 quarantine 记录（防预签名永久占用配额）并检查全站/个人配额 */
       const todayStart = getShanghaiTodayStart(nowMs);
       const quarantineActiveCutoff = new Date(nowMs - QUARANTINE_EXPIRE_MS);
+      const processingStaleCutoff = new Date(nowMs - PROCESSING_STALE_MS);
 
       try {
         const expiredRows = await db
@@ -79,23 +87,37 @@ export function createUploadRoutes(deps: AppDeps) {
           .where(
             and(
               eq(mediaAssets.status, 'quarantine'),
-              lt(mediaAssets.createdAt, quarantineActiveCutoff)
+              lt(mediaAssets.createdAt, quarantineActiveCutoff),
+              or(
+                isNull(mediaAssets.modProvider),
+                ne(mediaAssets.modProvider, 'processing'),
+                lt(mediaAssets.updatedAt, processingStaleCutoff)
+              )
             )
           )
           .limit(20);
         if (expiredRows.length > 0) {
-          await Promise.allSettled(expiredRows.map((r) => storage.deleteObject(r.r2Key)));
-          await db
-            .delete(mediaAssets)
-            .where(
-              and(
-                inArray(
-                  mediaAssets.id,
-                  expiredRows.map((r) => r.id)
-                ),
-                eq(mediaAssets.status, 'quarantine')
-              )
-            );
+          const deleteResults = await Promise.allSettled(
+            expiredRows.map((r) => storage.deleteObject(r.r2Key))
+          );
+          const deletedIds = expiredRows
+            .filter((_, idx) => deleteResults[idx]?.status === 'fulfilled')
+            .map((r) => r.id);
+          if (deletedIds.length > 0) {
+            await db
+              .delete(mediaAssets)
+              .where(
+                and(
+                  inArray(mediaAssets.id, deletedIds),
+                  eq(mediaAssets.status, 'quarantine'),
+                  or(
+                    isNull(mediaAssets.modProvider),
+                    ne(mediaAssets.modProvider, 'processing'),
+                    lt(mediaAssets.updatedAt, processingStaleCutoff)
+                  )
+                )
+              );
+          }
         }
       } catch {
         /* 尽力清理过期隔离记录，不阻断正常上传 */
@@ -121,7 +143,13 @@ export function createUploadRoutes(deps: AppDeps) {
         db
           .select({ id: mediaAssets.id })
           .from(mediaAssets)
-          .where(and(eq(mediaAssets.sha256, sha256), eq(mediaAssets.status, 'blocked')))
+          .where(
+            and(
+              eq(mediaAssets.sha256, sha256),
+              eq(mediaAssets.status, 'blocked'),
+              inArray(mediaAssets.modProvider, [...VERIFIED_BLOCKLIST_PROVIDERS])
+            )
+          )
           .limit(1),
       ]);
 
@@ -190,20 +218,49 @@ export function createUploadRoutes(deps: AppDeps) {
         expiresInSec: PRESIGN_UPLOAD_EXPIRES_SEC,
       });
 
-      await db.insert(mediaAssets).values({
-        id: mediaId,
-        uploaderId: user.id,
-        r2Key: presign.key,
-        sha256,
-        mimeType,
-        sizeBytes,
-        visibility,
-        status: 'quarantine',
-        modProvider: null,
-        modDetail: null,
-        createdAt: now,
-        updatedAt: now,
-      });
+      try {
+        await db.transaction(async (tx) => {
+        // 配额检查与插入必须在同一把跨实例锁内，Serverless 并发请求也不能超额。
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`upload-global`}))`);
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`upload-user:${user.id}`}))`);
+        const [daily, total] = await Promise.all([
+          tx.select({ cnt: sql<number>`COUNT(*)::int` }).from(mediaAssets)
+            .where(and(eq(mediaAssets.uploaderId, user.id), gte(mediaAssets.createdAt, todayStart))),
+          tx.select({ bytes: sql<number>`COALESCE(SUM(${mediaAssets.sizeBytes}), 0)::bigint` })
+            .from(mediaAssets)
+            .where(or(
+              inArray(mediaAssets.status, ['approved', 'review']),
+              and(eq(mediaAssets.status, 'quarantine'), gte(mediaAssets.createdAt, quarantineActiveCutoff))
+            )),
+        ]);
+        if (Number(daily[0]?.cnt ?? 0) >= MAX_UPLOADS_PER_DAY) {
+          throw new UploadQuotaError(`今日上传次数已达上限（${MAX_UPLOADS_PER_DAY} 张），请明天再试`);
+        }
+        if (env.MEDIA_MAX_TOTAL_BYTES > 0 && Number(total[0]?.bytes ?? 0) + sizeBytes > env.MEDIA_MAX_TOTAL_BYTES) {
+          throw new UploadQuotaError('全站图床存储配额已满，请联系管理员清理');
+        }
+        await tx.insert(mediaAssets).values({
+          id: mediaId,
+          uploaderId: user.id,
+          r2Key: presign.key,
+          sha256,
+          mimeType,
+          sizeBytes,
+          visibility,
+          status: 'quarantine',
+          modProvider: null,
+          modDetail: null,
+          createdAt: now,
+          updatedAt: now,
+        });
+        });
+      } catch (err) {
+        if (err instanceof UploadQuotaError) {
+          await storage.deleteObject(presign.key).catch(() => {});
+          return fail(c, ERROR_CODES.QUOTA_EXCEEDED, err.message, 429);
+        }
+        throw err;
+      }
 
       return ok(c, {
         deduplicated: false,
@@ -220,6 +277,9 @@ export function createUploadRoutes(deps: AppDeps) {
     .post('/complete', async (c) => {
       const user = c.get('user');
       if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
+      if (!hasPerm(user.permissions, PERM.CREATE_POST)) {
+        return fail(c, ERROR_CODES.FORBIDDEN, '当前账号暂无上传图片权限', 403);
+      }
 
       const nowMs = deps.now ? deps.now() : Date.now();
       const rl = await checkRouteRateLimit(kv, 'upload_complete', user.id, 30, 60_000, nowMs);
@@ -288,21 +348,11 @@ export function createUploadRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.CONFLICT, '图片正在审核处理中，请稍候重试', 409);
       }
 
-      /* 1. Magic Bytes 校验：严禁 SVG/HTML/JS/伪装扩展名 */
+      /* 1. Magic Bytes 校验：严禁 SVG/HTML/JS/伪装扩展名（不把未验真的客户端 sha256 写入全局黑名单，防止 DoS 投毒） */
       const magic = await storage.inspectObjectMagicBytes(asset.r2Key);
       if (!magic.valid || !magic.detectedMime) {
         await storage.deleteObject(asset.r2Key).catch(() => {});
         await db.transaction(async (tx) => {
-          await tx
-            .update(mediaAssets)
-            .set({
-              status: 'blocked',
-              modProvider: 'magic_bytes',
-              modDetail: { reason: magic.reason ?? 'invalid_magic_bytes', headerHex: magic.headerHex },
-              updatedAt: now,
-            })
-            .where(eq(mediaAssets.id, asset.id));
-
           await tx.insert(moderationLogs).values({
             id: randomId('mod'),
             targetType: 'media',
@@ -315,6 +365,7 @@ export function createUploadRoutes(deps: AppDeps) {
             operatorId: null,
             createdAt: now,
           });
+          await tx.delete(mediaAssets).where(eq(mediaAssets.id, asset.id));
         });
 
         return fail(
@@ -325,11 +376,17 @@ export function createUploadRoutes(deps: AppDeps) {
         );
       }
 
-      /* 2. 读取真实对象字节、重算 SHA-256 校验（防客户端伪造哈希绕过黑名单/污染去重）+ IMS 审核 */
+      /* 2. 读取真实对象字节（硬限制 MAX_IMAGE_SIZE_BYTES + 1）、重算 SHA-256 校验 + IMS 审核 */
       const [rules, rawBytes] = await Promise.all([
         loadEnabledForbiddenWords(db, kv),
-        storage.getObjectBytes(asset.r2Key),
+        storage.getObjectBytes(asset.r2Key, MAX_IMAGE_SIZE_BYTES + 1),
       ]);
+
+      if (rawBytes && rawBytes.byteLength > MAX_IMAGE_SIZE_BYTES) {
+        await storage.deleteObject(asset.r2Key).catch(() => {});
+        await db.delete(mediaAssets).where(eq(mediaAssets.id, asset.id));
+        return fail(c, ERROR_CODES.FILE_TOO_LARGE, '图片大小超出限制，请压缩后重试', 400);
+      }
 
       let verifiedSha256 = asset.sha256;
       if (rawBytes) {
@@ -338,7 +395,13 @@ export function createUploadRoutes(deps: AppDeps) {
         const actualBlocked = await db
           .select({ id: mediaAssets.id })
           .from(mediaAssets)
-          .where(and(eq(mediaAssets.sha256, actualSha256), eq(mediaAssets.status, 'blocked')))
+          .where(
+            and(
+              eq(mediaAssets.sha256, actualSha256),
+              eq(mediaAssets.status, 'blocked'),
+              inArray(mediaAssets.modProvider, [...VERIFIED_BLOCKLIST_PROVIDERS])
+            )
+          )
           .limit(1);
         if (actualBlocked.length > 0) {
           await storage.deleteObject(asset.r2Key).catch(() => {});
@@ -355,11 +418,34 @@ export function createUploadRoutes(deps: AppDeps) {
           return fail(c, ERROR_CODES.CONTENT_BLOCKED, '该图片未通过内容安全审核，暂无法上传', 400);
         }
       }
-      const fallbackReadUrl = rawBytes ? undefined : await storage.createPresignedReadUrl(asset.r2Key, 120);
+      if (!rawBytes) {
+        await db.update(mediaAssets).set({
+          status: 'review', modProvider: 'object_read_failed',
+          modDetail: { reason: 'object_read_failed' }, updatedAt: now,
+        }).where(eq(mediaAssets.id, asset.id));
+        return ok(c, {
+          mediaId: asset.id, status: 'review' as const, url: null,
+          visibility: asset.visibility, message: '图片校验暂时不可用，已转入人工审核',
+        });
+      }
+
+      let imsFileUrl: string | undefined;
+      if (rawBytes.byteLength > IMS_BASE64_THRESHOLD_BYTES) {
+        const candidateUrl = await storage
+          .createPresignedReadUrl(asset.r2Key, PRESIGN_READ_EXPIRES_SEC)
+          .catch(() => null);
+        if (
+          candidateUrl &&
+          candidateUrl.startsWith('https://') &&
+          !candidateUrl.startsWith('https://r2-mock.local.test/')
+        ) {
+          imsFileUrl = candidateUrl;
+        }
+      }
 
       const imgMod = await moderation.moderateImage({
-        fileBytes: rawBytes ?? undefined,
-        fileUrl: fallbackReadUrl,
+        fileBytes: imsFileUrl ? undefined : rawBytes,
+        fileUrl: imsFileUrl,
         dataId: asset.id,
         forbiddenWords: rules,
       });
@@ -514,54 +600,71 @@ export function createUploadRoutes(deps: AppDeps) {
         .limit(1);
 
       const asset = rows[0];
-      if (!asset || asset.status === 'blocked') {
+      if (!asset || asset.status === 'blocked' || asset.status === 'quarantine') {
         return fail(c, ERROR_CODES.NOT_FOUND, '图片不存在或无权访问', 404);
       }
 
-      const isAdminReviewer = canAdminCap(user.permissions, 'moderatePost');
+      const isAdminReviewer = canAdminCap(user.permissions, 'moderatePost', user.role);
+      const isGlobalBlockManager =
+        user.role === 'super_admin' || canManageAllBlocks(user.permissions, user.role);
       const isUploader = asset.uploaderId === user.id;
 
       let allowed = false;
-      if (isAdminReviewer || isUploader) {
+      if (isUploader) {
         allowed = true;
-      } else if (asset.status === 'approved') {
-        if (asset.visibility === 'public') {
-          allowed = true;
-        } else {
-          /* 查找引用该私密媒体的帖子并校验用户是否有权查看对应帖子 */
-          const refPosts = await db
-            .select({
-              id: posts.id,
-              authorId: posts.authorId,
-              blockId: posts.blockId,
-              visibility: posts.visibility,
-              status: posts.status,
-              isDeleted: posts.isDeleted,
-              isArchived: posts.isArchived,
-              blockIsPrivate: blocks.isPrivate,
-            })
-            .from(posts)
-            .leftJoin(blocks, eq(blocks.id, posts.blockId))
-            .where(
-              and(
-                isNull(posts.parentId),
-                eq(posts.isDeleted, false),
-                sql`${posts.mediaIds} @> ${JSON.stringify([mediaId])}::jsonb`
-              )
+      } else if (asset.status === 'review' && isAdminReviewer && isGlobalBlockManager) {
+        allowed = true;
+      } else if (asset.status === 'approved' && asset.visibility === 'public') {
+        allowed = true;
+      } else {
+        /* 查找引用该媒体的未删非封禁帖子并严格校验访问权限 */
+        const refPosts = await db
+          .select({
+            id: posts.id,
+            authorId: posts.authorId,
+            blockId: posts.blockId,
+            visibility: posts.visibility,
+            status: posts.status,
+            isDeleted: posts.isDeleted,
+            isArchived: posts.isArchived,
+            blockIsPrivate: blocks.isPrivate,
+          })
+          .from(posts)
+          .innerJoin(users, eq(users.id, posts.authorId))
+          .leftJoin(blocks, eq(blocks.id, posts.blockId))
+          .where(
+            and(
+              isNull(posts.parentId),
+              eq(posts.isDeleted, false),
+              eq(users.isBanned, false),
+              sql`${posts.mediaIds} @> ${JSON.stringify([mediaId])}::jsonb`
             )
-            .limit(10);
+          )
+          .limit(10);
 
-          for (const p of refPosts) {
+        for (const p of refPosts) {
+          if (
+            isAdminReviewer &&
+            (asset.status === 'review' || p.status === 'pending' || p.status === 'folded')
+          ) {
             if (
-              await canUserSeePost(db, p, {
-                id: user.id,
-                permissions: user.permissions,
-                role: user.role,
-              })
+              !p.blockIsPrivate ||
+              isGlobalBlockManager ||
+              (await canUserViewPrivateBlock(db, p.blockId, user.id))
             ) {
               allowed = true;
               break;
             }
+          } else if (
+            asset.status === 'approved' &&
+            (await canUserSeePost(db, p, {
+              id: user.id,
+              permissions: user.permissions,
+              role: user.role,
+            }))
+          ) {
+            allowed = true;
+            break;
           }
         }
       }

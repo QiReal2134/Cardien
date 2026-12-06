@@ -240,6 +240,8 @@ const TRAD_TO_SIMP_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ['餅', '饼'], ['駐', '驻'], ['駕', '驾'], ['騎', '骑'], ['驅', '驱'], ['驚', '惊'], ['髮', '发'],
   ['鬱', '郁'], ['魯', '鲁'], ['鮮', '鲜'], ['鳴', '鸣'], ['鴨', '鸭'], ['鴻', '鸿'], ['齊', '齐'],
   ['齋', '斋'], ['齒', '齿'], ['齡', '龄'], ['龜', '龟'],
+  ['姦', '奸'], ['毆', '殴'], ['綁', '绑'], ['褻', '亵'], ['販', '贩'], ['脅', '胁'], ['嚇', '吓'],
+  ['賄', '贿'], ['賂', '赂'], ['窺', '窥'], ['蕩', '荡'], ['髒', '脏'], ['誘', '诱'], ['癮', '瘾'],
 ];
 
 const TRAD_TO_SIMP_MAP = new Map<string, string>(TRAD_TO_SIMP_PAIRS);
@@ -268,14 +270,14 @@ export function foldConfusables(str: string): string {
 
 /**
  * Full normalization chain for text/word canonicalization:
- * NFKC -> Traditional-to-Simplified -> Cyrillic/Greek confusable folding
- * -> zero-width/invisible stripping -> lowercase.
+ * NFKD (compatibility + canonical decomposition) -> Traditional-to-Simplified
+ * -> Cyrillic/Greek confusable folding -> zero-width/invisible & combining-mark stripping -> lowercase.
  */
 export function normalizeText(raw: string | null | undefined): string {
   const s = String(raw ?? '');
   if (!s) return '';
-  const nfkc = s.normalize('NFKC');
-  const simp = toSimplifiedChinese(nfkc);
+  const nfkd = s.normalize('NFKD');
+  const simp = toSimplifiedChinese(nfkd);
   const folded = foldConfusables(simp);
   return folded.replace(ZERO_WIDTH_RE, '').toLowerCase();
 }
@@ -298,9 +300,29 @@ function isAsciiAlnumChar(ch: string | undefined): boolean {
   );
 }
 
-function hasAsciiWordBoundaries(norm: string, start: number, end: number): boolean {
+function isAsciiLetterChar(ch: string | undefined): boolean {
+  if (!ch) return false;
+  const code = ch.charCodeAt(0);
+  return (code >= 97 && code <= 122) || (code >= 65 && code <= 90);
+}
+
+/**
+ * 短 ASCII 词的词边界校验。
+ * - `allowDigitAdjacency`（规则本身含字母，如 `sb`）：仅相邻 ASCII 字母算越界，
+ *   因此 `sb666` / `加sb123` 仍会命中，而 `absbc` 不会误判。
+ * - 纯数字短规则（如 `110`）：保持严格字母数字边界，避免在长数字串中误报。
+ */
+function hasAsciiWordBoundaries(
+  norm: string,
+  start: number,
+  end: number,
+  allowDigitAdjacency: boolean,
+): boolean {
   const prev = start > 0 ? norm[start - 1] : undefined;
   const next = end < norm.length ? norm[end] : undefined;
+  if (allowDigitAdjacency) {
+    return !isAsciiLetterChar(prev) && !isAsciiLetterChar(next);
+  }
   return !isAsciiAlnumChar(prev) && !isAsciiAlnumChar(next);
 }
 
@@ -334,8 +356,8 @@ function buildMappedNormalized(orig: string): MappedNormalized {
     const charLen = cp > 0xffff ? 2 : 1;
     const rawChar = orig.slice(idx, idx + charLen);
 
-    const nfkc = rawChar.normalize('NFKC');
-    const simp = toSimplifiedChinese(nfkc);
+    const nfkd = rawChar.normalize('NFKD');
+    const simp = toSimplifiedChinese(nfkd);
     const folded = foldConfusables(simp).replace(ZERO_WIDTH_RE, '').toLowerCase();
 
     if (folded) {
@@ -368,6 +390,8 @@ interface CompiledPattern {
   category: ForbiddenWordCategory;
   action: ForbiddenWordAction;
   isShortAscii: boolean;
+  /** 短 ASCII 规则含字母时允许与数字相邻（防止 `sb666` 绕过）。 */
+  allowDigitAdjacency: boolean;
 }
 
 interface AcNode {
@@ -496,6 +520,14 @@ function applySpanReplacement(orig: string, spans: Array<[number, number]>): str
   return out;
 }
 
+export interface AcScanOptions {
+  /**
+   * When true, also runs a newline-collapsed pass for `block`/`review` rules so
+   * splitting a forbidden word with `\n`/`\r` (e.g. `刷\n单`) cannot bypass filtering.
+   */
+  collapseNewlines?: boolean;
+}
+
 /**
  * Compiled O(text_length) Aho-Corasick forbidden-word matcher supporting exact & collapsed
  * scanning, short-ASCII word boundary checks, and UTF-16 span-mapped `replace`.
@@ -521,6 +553,7 @@ export class AcAutomaton {
         ? (rule.category as ForbiddenWordCategory)
         : 'general';
       const shortAscii = isPureShortAscii(word);
+      const allowDigitAdjacency = shortAscii && /[a-z]/i.test(word);
 
       this.exactTrie.addPattern(word, {
         ruleIndex: idx,
@@ -529,6 +562,7 @@ export class AcAutomaton {
         category,
         action,
         isShortAscii: shortAscii,
+        allowDigitAdjacency,
       });
 
       const collapsedWord = word.replace(STRIP_SEP_GLOBAL_RE, '');
@@ -540,6 +574,7 @@ export class AcAutomaton {
           category,
           action,
           isShortAscii: shortAscii,
+          allowDigitAdjacency,
         });
       }
 
@@ -555,7 +590,11 @@ export class AcAutomaton {
    * Scans a single string in O(text_length), returning decision, unique rule hits,
    * and UTF-16 span-sanitized text (with ZWJ emoji preserved).
    */
-  scan(text: string | null | undefined, field: 'title' | 'content' | 'text' = 'text'): AcScanResult {
+  scan(
+    text: string | null | undefined,
+    field: 'title' | 'content' | 'text' = 'text',
+    options?: AcScanOptions,
+  ): AcScanResult {
     const orig = String(text ?? '');
     if (!orig || this.ruleCount === 0) {
       return { decision: 'pass', hits: [], words: [], sanitizedText: orig };
@@ -568,11 +607,14 @@ export class AcAutomaton {
 
     const hitByRuleIndex = new Map<number, AcMatchHit>();
     const replaceSpans: Array<[number, number]> = [];
-    let decision: AcDecision = 'pass';
+    const state: { decision: AcDecision } = { decision: 'pass' };
 
     const recordMatch = (pattern: CompiledPattern, nStart: number, nEnd: number): void => {
       if (nStart < 0 || nEnd <= nStart || nEnd > mapped.norm.length) return;
-      if (pattern.isShortAscii && !hasAsciiWordBoundaries(mapped.norm, nStart, nEnd)) {
+      if (
+        pattern.isShortAscii &&
+        !hasAsciiWordBoundaries(mapped.norm, nStart, nEnd, pattern.allowDigitAdjacency)
+      ) {
         return;
       }
 
@@ -585,8 +627,8 @@ export class AcAutomaton {
         });
       }
 
-      if (ACTION_PRIORITY[pattern.action] > ACTION_PRIORITY[decision]) {
-        decision = pattern.action;
+      if (ACTION_PRIORITY[pattern.action] > ACTION_PRIORITY[state.decision]) {
+        state.decision = pattern.action;
       }
 
       if (pattern.action === 'replace') {
@@ -612,13 +654,35 @@ export class AcAutomaton {
       recordMatch(m.pattern, nStart, nEnd);
     }
 
+    if (options?.collapseNewlines && state.decision !== 'block' && /[\r\n]/.test(mapped.collapsed)) {
+      let noNl = '';
+      const noNlToNorm: number[] = [];
+      for (let i = 0; i < mapped.collapsed.length; i += 1) {
+        const ch = mapped.collapsed[i];
+        if (ch !== '\n' && ch !== '\r') {
+          noNl += ch;
+          noNlToNorm.push(mapped.collapsedToNorm[i]);
+        }
+      }
+      if (noNl) {
+        const nlMatches = this.collapsedTrie.search(noNl);
+        for (let i = 0; i < nlMatches.length; i += 1) {
+          const m = nlMatches[i];
+          if (m.pattern.action !== 'block' && m.pattern.action !== 'review') continue;
+          const nStart = noNlToNorm[m.start];
+          const nEnd = noNlToNorm[m.end - 1] + 1;
+          recordMatch(m.pattern, nStart, nEnd);
+        }
+      }
+    }
+
     const hits = [...hitByRuleIndex.values()];
     const words = [...new Set(hits.map((h) => h.word))];
     const sanitizedText =
       replaceSpans.length > 0 ? applySpanReplacement(orig, replaceSpans) : orig;
 
     return {
-      decision,
+      decision: state.decision,
       hits,
       words,
       sanitizedText,
@@ -628,9 +692,12 @@ export class AcAutomaton {
   /**
    * Evaluates title + content together, computing aggregate decision and sanitized outputs.
    */
-  evaluate(payload: { title?: string; content?: string } = {}): AcEvaluateResult {
-    const titleRes = this.scan(payload.title ?? '', 'title');
-    const contentRes = this.scan(payload.content ?? '', 'content');
+  evaluate(
+    payload: { title?: string; content?: string } = {},
+    options?: AcScanOptions,
+  ): AcEvaluateResult {
+    const titleRes = this.scan(payload.title ?? '', 'title', options);
+    const contentRes = this.scan(payload.content ?? '', 'content', options);
 
     let decision: AcDecision = titleRes.decision;
     if (ACTION_PRIORITY[contentRes.decision] > ACTION_PRIORITY[decision]) {
@@ -656,11 +723,40 @@ export class AcAutomaton {
 }
 
 const automatonCache = new WeakMap<readonly ForbiddenWordRule[], AcAutomaton>();
+const AUTOMATON_LRU_MAX = 16;
+const automatonBySignature = new Map<string, AcAutomaton>();
+
+function buildRulesSignature(rules: readonly ForbiddenWordRule[]): string {
+  const parts: string[] = [];
+  for (let i = 0; i < rules.length; i += 1) {
+    const r = rules[i];
+    if (!r || r.isEnabled === false) continue;
+    parts.push(`${r.normalizedWord ?? r.word}\x1f${r.category ?? ''}\x1f${r.action ?? ''}`);
+  }
+  const joined = parts.join('\x1e');
+  return joined.length > 256 ? `${parts.length}:${sha256Hex(joined)}` : `${parts.length}:${joined}`;
+}
 
 export function compileForbiddenWords(rules: readonly ForbiddenWordRule[]): AcAutomaton {
-  const cached = automatonCache.get(rules);
-  if (cached) return cached;
+  const cachedByRef = automatonCache.get(rules);
+  if (cachedByRef) return cachedByRef;
+
+  const sig = buildRulesSignature(rules);
+  const cachedBySig = automatonBySignature.get(sig);
+  if (cachedBySig) {
+    // Refresh LRU recency
+    automatonBySignature.delete(sig);
+    automatonBySignature.set(sig, cachedBySig);
+    automatonCache.set(rules, cachedBySig);
+    return cachedBySig;
+  }
+
   const automaton = new AcAutomaton(rules);
+  if (automatonBySignature.size >= AUTOMATON_LRU_MAX) {
+    const oldestSig = automatonBySignature.keys().next().value;
+    if (oldestSig !== undefined) automatonBySignature.delete(oldestSig);
+  }
+  automatonBySignature.set(sig, automaton);
   automatonCache.set(rules, automaton);
   return automaton;
 }
@@ -668,12 +764,13 @@ export function compileForbiddenWords(rules: readonly ForbiddenWordRule[]): AcAu
 export function evaluateForbiddenWords(
   rulesOrAutomaton: readonly ForbiddenWordRule[] | AcAutomaton,
   payload: { title?: string; content?: string } = {},
+  options?: AcScanOptions,
 ): AcEvaluateResult {
   const automaton =
     rulesOrAutomaton instanceof AcAutomaton
       ? rulesOrAutomaton
       : compileForbiddenWords(rulesOrAutomaton);
-  return automaton.evaluate(payload);
+  return automaton.evaluate(payload, options);
 }
 
 /* ==========================================================================
@@ -732,13 +829,19 @@ export function isValidChinaIdCard(raw: string): boolean {
 const CN_ID_CARD_CANDIDATE_RE =
   /(?<![0-9])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9x](?![0-9])/gi;
 
+const CN_ID_CARD_SEPARATED_RE =
+  /(?<![0-9])[1-9](?:[\s.\-/·•_~|]{0,3}\d){16}[\s.\-/·•_~|]{0,3}[0-9x](?![0-9a-z])/gi;
+
 const CN_MOBILE_RE = /(?<![0-9])1[3-9]\d(?:[- ]?\d{4}){2}(?![0-9])/g;
 
+const CN_MOBILE_SEPARATED_RE =
+  /(?<![0-9])1[3-9](?:[\s.\-/·•_~|]{0,3}\d){9}(?![0-9])/g;
+
 const SPAM_DIVERSION_PATTERNS: ReadonlyArray<RegExp> = [
-  // Contact-add intent with WeChat/QQ/vx variants
-  /(?:加|联系|私信|咨询|详情|同号|主页|滴滴|戳|找)\s*(?:我|个|下|一下)?\s*(?:vx|v信|微信号?|威信|薇信|wechat|qq号?|扣扣|企鹅号?)/iu,
-  /(?:vx|v信|微信号|威信|薇信|wechat|扣扣|企鹅号|qq号|qq群)\s*[:：号=+]?\s*[a-z0-9_-]{4,}/iu,
-  /(?<![a-z0-9])(?:vx|v信)\s*[:：=+]\s*[a-z0-9_-]{3,}/iu,
+  // Contact-add intent with WeChat/QQ/vx variants (bounded quantifiers prevent ReDoS)
+  /(?:加|联系|私信|咨询|详情|同号|主页|滴滴|戳|找)(?:\s{0,6}(?:我|个|下|一下))?\s{0,6}(?:vx|v信|微信号?|威信|薇信|wechat|qq号?|扣扣|企鹅号?)/iu,
+  /(?:vx|v信|微信号|威信|薇信|wechat|扣扣|企鹅号|qq号|qq群)\s{0,6}(?:[:：号=+]\s{0,6})?[a-z0-9_-]{4,}/iu,
+  /(?<![a-z0-9])(?:vx|v信)\s{0,6}[:：=+]\s{0,6}[a-z0-9_-]{3,}/iu,
   /(?<![a-z0-9])(?:加v|加微|加q|v我|微信号|扣扣|企鹅号)(?![a-z0-9])/iu,
   // Common campus spam / gray-market keywords
   /(?:刷单|兼职日结|日结兼职|招代理|代理招募|刷课|代考|代写论文|代写作业|替课|校园贷|裸贷|套现|返现|帮点砍一刀|拉人进群|扫码领红包|高薪日结)/u,
@@ -765,52 +868,64 @@ export function detectCampusPatterns(text: string | null | undefined): CampusPat
   const hits: CampusPatternHit[] = [];
   const validIdRanges: Array<[number, number]> = [];
 
-  // 1. 18-digit China ID card (with strict checksum validation)
-  CN_ID_CARD_CANDIDATE_RE.lastIndex = 0;
-  let idMatch: RegExpExecArray | null;
+  // 1. 18-digit China ID card (contiguous & separator-obfuscated, with strict checksum validation)
   let idFound = false;
-  while ((idMatch = CN_ID_CARD_CANDIDATE_RE.exec(norm)) !== null) {
-    const candidate = idMatch[0];
-    if (isValidChinaIdCard(candidate)) {
-      validIdRanges.push([idMatch.index, idMatch.index + candidate.length]);
-      if (!idFound) {
-        hits.push({
-          code: 'cn_id_card',
-          category: 'privacy',
-          action: 'review',
-          maskedSample: maskIdCard(candidate),
-        });
-        idFound = true;
+  const checkIdRegex = (re: RegExp): void => {
+    re.lastIndex = 0;
+    let idMatch: RegExpExecArray | null;
+    while ((idMatch = re.exec(norm)) !== null) {
+      const stripped = idMatch[0].replace(/[^0-9xX]/g, '');
+      if (stripped.length === 18 && isValidChinaIdCard(stripped)) {
+        validIdRanges.push([idMatch.index, idMatch.index + idMatch[0].length]);
+        if (!idFound) {
+          hits.push({
+            code: 'cn_id_card',
+            category: 'privacy',
+            action: 'review',
+            maskedSample: maskIdCard(stripped),
+          });
+          idFound = true;
+        }
       }
     }
-  }
+  };
+  checkIdRegex(CN_ID_CARD_CANDIDATE_RE);
+  checkIdRegex(CN_ID_CARD_SEPARATED_RE);
 
-  // 2. Mainland China mobile numbers (skipping substrings overlapping validated ID cards)
-  CN_MOBILE_RE.lastIndex = 0;
-  let mobileMatch: RegExpExecArray | null;
-  while ((mobileMatch = CN_MOBILE_RE.exec(norm)) !== null) {
-    const start = mobileMatch.index;
-    const end = start + mobileMatch[0].length;
-    const overlapsId = validIdRanges.some(([s, e]) => start < e && end > s);
-    if (overlapsId) continue;
+  // 2. Mainland China mobile numbers (contiguous & separator-obfuscated, skipping validated ID ranges)
+  let mobileFound = false;
+  const checkMobileRegex = (re: RegExp): void => {
+    if (mobileFound) return;
+    re.lastIndex = 0;
+    let mobileMatch: RegExpExecArray | null;
+    while ((mobileMatch = re.exec(norm)) !== null) {
+      const start = mobileMatch.index;
+      const end = start + mobileMatch[0].length;
+      const overlapsId = validIdRanges.some(([s, e]) => start < e && end > s);
+      if (overlapsId) continue;
 
-    const digits = mobileMatch[0].replace(/[^0-9]/g, '');
-    if (digits.length === 11) {
-      hits.push({
-        code: 'cn_mobile',
-        category: 'privacy',
-        action: 'review',
-        maskedSample: maskMobile(digits),
-      });
-      break;
+      const digits = mobileMatch[0].replace(/[^0-9]/g, '');
+      if (digits.length === 11 && /^1[3-9]\d{9}$/.test(digits)) {
+        hits.push({
+          code: 'cn_mobile',
+          category: 'privacy',
+          action: 'review',
+          maskedSample: maskMobile(digits),
+        });
+        mobileFound = true;
+        break;
+      }
     }
-  }
+  };
+  checkMobileRegex(CN_MOBILE_RE);
+  checkMobileRegex(CN_MOBILE_SEPARATED_RE);
 
-  // 3. WeChat / QQ / campus spam diversion variants
+  // 3. WeChat / QQ / campus spam diversion variants (also checking newline-collapsed text)
   const collapsed = norm.replace(STRIP_SEP_GLOBAL_RE, '');
+  const collapsedNoNewlines = collapsed.replace(/[\r\n]+/g, '');
   let spamSample: string | null = null;
   for (const re of SPAM_DIVERSION_PATTERNS) {
-    const m = re.exec(norm) ?? re.exec(collapsed);
+    const m = re.exec(norm) ?? re.exec(collapsed) ?? re.exec(collapsedNoNewlines);
     if (m) {
       spamSample = m[0].slice(0, 24);
       break;
@@ -829,7 +944,7 @@ export function detectCampusPatterns(text: string | null | undefined): CampusPat
 }
 
 const EXTERNAL_URL_RE =
-  /(?:https?:\/\/[^\s<>"'`]+)|(?:(?<![a-z0-9@])www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+)|(?:(?<![a-z0-9@/.])[a-z0-9-]{2,}\.(?:com|cn|net|org|io|top|xyz|me|cc|tv|gg|vip|shop|club|site|online|app|dev)(?:\/[^\s<>"'`]*)?(?![a-z0-9-]))/gi;
+  /(?:https?:\/\/[^\s<>"'`]+)|(?:(?<![a-z0-9:/])\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[^\s<>"'`]*)?)|(?:(?<![a-z0-9@])www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+)|(?:(?<![a-z0-9@/.])[a-z0-9-]{2,}\.(?:com|cn|net|org|io|top|xyz|me|cc|tv|gg|vip|shop|club|site|online|app|dev|ly|co|ai|icu|hk|ru|to|link)(?:\/[^\s<>"'`]*)?(?![a-z0-9-]))/gi;
 
 /**
  * Detects whether text contains external URLs (used by `strict_anon` moderation policy).
@@ -838,17 +953,22 @@ export function hasExternalLinks(
   text: string | null | undefined,
   ownSiteHostname?: string,
 ): boolean {
-  const raw = String(text ?? '');
-  if (!raw) return false;
+  const normalized = normalizeText(text);
+  if (!normalized) return false;
 
   const ownHost = ownSiteHostname?.trim().toLowerCase();
   EXTERNAL_URL_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = EXTERNAL_URL_RE.exec(raw)) !== null) {
+  while ((m = EXTERNAL_URL_RE.exec(normalized)) !== null) {
     const candidate = m[0];
     if (ownHost) {
       try {
-        const parsed = new URL(candidate.startsWith('http') ? candidate : `https://${candidate}`);
+        const urlStr = /^https?:\/\//i.test(candidate)
+          ? candidate
+          : candidate.startsWith('//')
+            ? `https:${candidate}`
+            : `https://${candidate}`;
+        const parsed = new URL(urlStr);
         if (parsed.hostname.toLowerCase() === ownHost) continue;
       } catch {
         // treat unparseable match as external

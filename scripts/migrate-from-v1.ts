@@ -13,15 +13,18 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ALL_PERMISSIONS, computeNameColor, parsePerm, type UserRole } from '@shared/permissions';
+import { ALL_PERMISSIONS, PERM, computeNameColor, parsePerm, type UserRole } from '@shared/permissions';
 import { clampLevel } from '@shared/levels';
+import { IMAGE_MIME_TO_EXT } from '@shared/constants';
+import { detectImageMagicBytes, buildQuarantineKey, type StorageService } from '../server/services/storage-r2.js';
+import { createR2Storage } from '../server/services/storage-r2.js';
+import { parseEnv } from '../server/env.js';
 import {
   applyInitialSchemaToPg,
   createPgDb,
   type DbClient,
 } from '../server/db/client.js';
 import { normalizeConfig, SITE_CONFIG_KEY } from '../server/db/queries/config.js';
-import { ensureDefaultBlocks } from '../server/db/seed.js';
 import {
   auditLogs,
   blockMembers,
@@ -31,6 +34,7 @@ import {
   follows,
   forbiddenWords,
   ipAccessLogs,
+  mediaAssets,
   pinnedItems,
   postLikes,
   postVisibilityAllow,
@@ -51,6 +55,14 @@ interface SqliteStatement {
   all: (...params: unknown[]) => Record<string, unknown>[];
 }
 
+/**
+ * v1 历史数据归属板块（仅迁移期使用，站点本身不再预置板块）
+ */
+const LEGACY_BLOCKS = [
+  { id: 'b_discussion', slug: 'discussion', name: '讨论', description: '', isAnonymous: false, isPrivate: false, sortOrder: 1 },
+  { id: 'b_confession', slug: 'confession', name: '表白墙', description: '', isAnonymous: true, isPrivate: false, sortOrder: 2 },
+] as const;
+
 interface SqliteDatabaseLike {
   prepare: (sql: string) => SqliteStatement;
   close: () => void;
@@ -62,6 +74,9 @@ export interface MigrateFromV1Options {
   dryRun?: boolean;
   /** Default false: forces fresh secure v2 sessions. When true, hashes legacy tokens with SHA-256 into `sessions.token_hash`. */
   migrateSessions?: boolean;
+  /** Required when legacy posts contain media URLs. */
+  storage?: StorageService;
+  fetchFn?: typeof fetch;
 }
 
 export interface MigrateFromV1Stats {
@@ -85,6 +100,7 @@ export interface MigrateFromV1Stats {
   forbiddenWords: number;
   ipAccessLogs: number;
   auditLogs: number;
+  mediaAssets: number;
 }
 
 function toBool(val: unknown, fallback = false): boolean {
@@ -216,6 +232,91 @@ function readSqliteTable(sqlite: SqliteDatabaseLike, tableSet: ReadonlySet<strin
   return sqlite.prepare(`SELECT * FROM "${tableName}"`).all();
 }
 
+/** 旧媒体单文件硬上限（与 v2 上传上限一致）。 */
+const LEGACY_MEDIA_MAX_BYTES = 5 * 1024 * 1024;
+
+/** 非 `super_admin` 不得继承 v1 遗留的 owner-only 权限位。 */
+const OWNER_ONLY_PERM_MASK = PERM.MANAGE_BLOCK | PERM.MANAGE_CONFIG;
+
+/**
+ * SSRF 防护：旧库中的媒体 URL 由历史数据完全可控，下载前必须拒绝内网/回环/链路本地目标，
+ * 避免迁移脚本被用作内网探测或元数据服务读取跳板。
+ */
+function assertSafeLegacyMediaUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`旧媒体 URL 无法解析: ${rawUrl}`);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error(`旧媒体 URL 协议不受支持: ${rawUrl}`);
+  }
+  const host = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  let isPrivate = false;
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    isPrivate =
+      a === 0 || a === 10 || a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127);
+  } else if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === '::1' ||
+    host === '::' ||
+    host.startsWith('fe80:') ||
+    host.startsWith('fc') ||
+    host.startsWith('fd') ||
+    host.startsWith('::ffff:')
+  ) {
+    isPrivate = true;
+  }
+  if (isPrivate) {
+    throw new Error(`旧媒体 URL 指向内网或回环地址，已拒绝下载: ${rawUrl}`);
+  }
+  return parsed;
+}
+
+/**
+ * 流式限流读取响应体：超过 `maxBytes` 立即中断，避免恶意旧库 URL 触发无界内存分配。
+ */
+async function readBoundedResponseBytes(response: Response, maxBytes: number): Promise<Uint8Array> {
+  const body = response.body;
+  if (!body) {
+    const arr = new Uint8Array(await response.arrayBuffer());
+    if (arr.length > maxBytes) throw new Error('旧媒体超过 5 MiB 限制');
+    return arr;
+  }
+
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      const buf = value instanceof Uint8Array ? value : Buffer.from(value);
+      total += buf.length;
+      if (total > maxBytes) {
+        throw new Error('旧媒体超过 5 MiB 限制');
+      }
+      chunks.push(buf);
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  return new Uint8Array(Buffer.concat(chunks));
+}
+
 /**
  * Topologically orders posts so root posts (`parent_id IS NULL`) and parent comments
  * are always inserted before any child comments referencing `parent_id`.
@@ -336,6 +437,7 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
       forbiddenWords: rawWords.length,
       ipAccessLogs: rawIpLogs.length,
       auditLogs: rawAuditLogs.length,
+      mediaAssets: 0,
     };
 
     if (options.dryRun) {
@@ -347,7 +449,74 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
     /* 仅记录实际成功写入的 post / vote ID，避免缺失作者导致后续关联表外键违约回滚整次迁移 */
     const insertedPostIds = new Set<string>();
     const insertedVoteIds = new Set<string>();
+    const legacyMedia = new Map<string, string>();
+    const mediaJobs = new Map<string, { url: string; id: string; uploaderId: string; visibility: 'public' | 'private' }>();
+    const mediaRows: Array<typeof mediaAssets.$inferInsert> = [];
+    const uploadedKeys: string[] = [];
+    const resolveMediaIds = (raw: unknown, authorId: string, visibility: PostVisibility): string[] => {
+      const ids: string[] = [];
+      for (const value of parseMediaIds(raw)) {
+        const isUrl = /^https?:\/\//i.test(value);
+        const cached = legacyMedia.get(value);
+        if (cached) {
+          ids.push(cached);
+          continue;
+        }
+        if (!isUrl) {
+          ids.push(value);
+          continue;
+        }
+        if (!options.storage?.putObjectBytes) {
+          throw new Error('迁移包含旧媒体 URL，必须提供支持 putObjectBytes 的 storage 以导入媒体资产');
+        }
+        const legacyKey = createHash('sha256').update(`${visibility}:${authorId}:${value}`).digest('hex').slice(0, 24);
+        const record = { url: value, id: `med_legacy_${legacyKey}`, uploaderId: authorId, visibility: visibility === 'public' ? 'public' as const : 'private' as const };
+        if (record.visibility === 'public') legacyMedia.set(value, record.id);
+        mediaJobs.set(`${record.visibility}:${record.id}`, record);
+        ids.push(record.id);
+        mediaRows.push({ id: record.id, uploaderId: authorId, r2Key: '', sha256: '', mimeType: 'image/webp', sizeBytes: 0, visibility: record.visibility, status: 'review' });
+      }
+      return ids;
+    };
 
+    if (mediaRows.length === 0 && [...rootPosts, ...commentPosts, ...rawConfessions].some((p) => parseMediaIds(p.media_json).some((v) => /^https?:\/\//i.test(v)))) {
+      // Resolve first so missing storage fails before any network/database work.
+      for (const p of [...rootPosts, ...commentPosts, ...rawConfessions]) {
+        resolveMediaIds(p.media_json, String(p.author_id ?? ''), toPostVisibility(p.visibility));
+      }
+    }
+    const downloads = [...mediaJobs.values()];
+    try {
+      for (const record of downloads) {
+        const url = record.url;
+        const safeUrl = assertSafeLegacyMediaUrl(url);
+        const fetchFn = options.fetchFn ?? fetch;
+        const response = await fetchFn(safeUrl.toString(), {
+          signal: AbortSignal.timeout(30_000),
+          redirect: 'error',
+        });
+        if (!response.ok) throw new Error(`旧媒体下载失败 (${response.status}): ${url}`);
+        const bytes = await readBoundedResponseBytes(response, LEGACY_MEDIA_MAX_BYTES);
+        const magic = detectImageMagicBytes(bytes);
+        if (!magic.valid || !magic.detectedMime) throw new Error(`旧媒体不是受支持的图片: ${url}`);
+        if (bytes.length > LEGACY_MEDIA_MAX_BYTES) throw new Error(`旧媒体超过 5 MiB 限制: ${url}`);
+        const key = buildQuarantineKey(IMAGE_MIME_TO_EXT[magic.detectedMime], new Date(0), record.id);
+        await options.storage!.putObjectBytes!(key, bytes, magic.detectedMime);
+        uploadedKeys.push(key);
+        const row = mediaRows.find((item) => item.id === record.id)!;
+        row.r2Key = key;
+        row.sha256 = createHash('sha256').update(bytes).digest('hex');
+        row.mimeType = magic.detectedMime;
+        row.sizeBytes = bytes.length;
+        stats.mediaAssets += 1;
+      }
+    } catch (err) {
+      /* 下载/上传中途失败时清理已写入 R2 的对象，避免遗留孤儿文件 */
+      await Promise.allSettled(uploadedKeys.map((key) => options.storage!.deleteObject(key)));
+      throw err;
+    }
+
+    try {
     await options.db.transaction(async (tx) => {
       /* 1. site_config */
       for (const row of rawConfig) {
@@ -374,7 +543,9 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
         const role = toUserRole(u.role);
         const level = clampLevel(u.level ?? 1);
         const exp = Math.max(0, Math.floor(Number(u.exp ?? 0) || 0));
-        const permBig = parsePerm(u.permissions as string | number | bigint | null) & ALL_PERMISSIONS;
+        /* 非超管不得继承 v1 遗留的 owner-only 权限位（板块管理 / 站点配置） */
+        const rawPermBig = parsePerm(u.permissions as string | number | bigint | null) & ALL_PERMISSIONS;
+        const permBig = role === 'super_admin' ? rawPermBig : rawPermBig & ~OWNER_ONLY_PERM_MASK;
         await tx
           .insert(users)
           .values({
@@ -398,6 +569,10 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
             updatedAt: toDate(u.updated_at),
           })
           .onConflictDoNothing();
+      }
+
+      for (const row of mediaRows) {
+        await tx.insert(mediaAssets).values(row).onConflictDoNothing();
       }
 
       /* 3. sessions (optional: hash plaintext v1 token with SHA-256 into token_hash) */
@@ -425,8 +600,11 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
         }
       }
 
-      /* 4. blocks + ensure default blocks exist */
-      await ensureDefaultBlocks(tx);
+      /* 4. blocks + legacy target blocks for v1 posts */
+      await tx
+        .insert(blocks)
+        .values(LEGACY_BLOCKS.map((b) => ({ ...b, createdAt: new Date() })))
+        .onConflictDoNothing();
       blockIds.add('b_discussion');
       blockIds.add('b_confession');
 
@@ -490,7 +668,7 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
             parentId,
             title: String(p.title ?? ''),
             content: String(p.content ?? ''),
-            mediaIds: parseMediaIds(p.media_json),
+            mediaIds: resolveMediaIds(p.media_json, authorId, toPostVisibility(p.visibility)),
             pollJson: parsePollJson(p.poll_json),
             isAnonymous: toBool(p.is_anonymous, false),
             visibility: toPostVisibility(p.visibility),
@@ -534,7 +712,7 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
             parentId: null,
             title: '',
             content: String(cf.content ?? ''),
-            mediaIds: [],
+            mediaIds: resolveMediaIds(cf.media_json, authorId, 'public'),
             pollJson: null,
             isAnonymous: toBool(cf.is_anonymous, true),
             visibility: 'public',
@@ -782,6 +960,10 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
           .onConflictDoNothing();
       }
     });
+    } catch (err) {
+      await Promise.allSettled(uploadedKeys.map((key) => options.storage!.deleteObject(key)));
+      throw err;
+    }
 
     return stats;
   } finally {
@@ -851,11 +1033,20 @@ if (isDirectExecution) {
       if (args.applySchema && !args.dryRun) {
         await applyInitialSchemaToPg(handle.client);
       }
+      const env = parseEnv();
+      const storage = env.R2_ENDPOINT && env.R2_BUCKET && env.R2_ACCESS_KEY_ID && env.R2_SECRET_ACCESS_KEY
+        ? createR2Storage({
+            endpoint: env.R2_ENDPOINT, bucket: env.R2_BUCKET,
+            accessKeyId: env.R2_ACCESS_KEY_ID, secretAccessKey: env.R2_SECRET_ACCESS_KEY,
+            publicCdnOrigin: env.IMG_CDN_ORIGIN,
+          })
+        : undefined;
       const stats = await migrateSqliteToPg({
         sqlitePath: args.sqlitePath,
         db: handle.db,
         dryRun: args.dryRun,
         migrateSessions: args.migrateSessions,
+        storage,
       });
       console.log(JSON.stringify({ dryRun: args.dryRun, stats }, null, 2));
     } finally {

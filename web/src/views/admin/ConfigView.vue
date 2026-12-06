@@ -3,9 +3,13 @@ import { onMounted, ref, toRaw } from 'vue';
 import {
   DEFAULT_NIGHT_GUARD_WINDOW,
   DEFAULT_SITE_CONFIG,
+  FEEDBACK_CATEGORIES,
+  REPORT_REASON_CODES,
+  type FeedbackCategory,
   type LoginWallMode,
   type ModerationMode,
   type PosterSlide,
+  type ReportReasonCode,
   type SiteConfig,
 } from '@shared/constants';
 import { api, ApiError } from '@web/api/client';
@@ -15,28 +19,72 @@ const MAX_POSTER_SLIDES = 10;
 
 const site = useSiteStore();
 
-const form = ref<SiteConfig>({
-  ...DEFAULT_SITE_CONFIG,
-  recommendWeights: { ...DEFAULT_SITE_CONFIG.recommendWeights },
-  recommendTypeBonus: { ...DEFAULT_SITE_CONFIG.recommendTypeBonus },
-  posterSlides: DEFAULT_SITE_CONFIG.posterSlides.map((s) => ({ ...s })),
-});
+function cloneConfig(cfg: SiteConfig): SiteConfig {
+  return {
+    ...cfg,
+    recommendWeights: { ...cfg.recommendWeights },
+    recommendTypeBonus: { ...cfg.recommendTypeBonus },
+    posterSlides: (cfg.posterSlides || []).map((s) => ({ ...s })),
+    reportReasonLabels: { ...cfg.reportReasonLabels },
+    feedbackCategoryLabels: { ...cfg.feedbackCategoryLabels },
+  };
+}
+
+const form = ref<SiteConfig>(cloneConfig(DEFAULT_SITE_CONFIG));
 
 const loading = ref(false);
 const saving = ref(false);
 
 const LOGIN_WALL_OPTIONS: Array<{ value: LoginWallMode; label: string }> = [
-  { value: 'none', label: '开放浏览 (none)' },
-  { value: 'soft', label: '软登录墙 (soft)' },
-  { value: 'hard', label: '硬登录墙 (hard)' },
+  { value: 'none', label: '开放浏览' },
+  { value: 'soft', label: '软登录墙' },
+  { value: 'hard', label: '硬登录墙' },
 ];
 
 const MODERATION_OPTIONS: Array<{ value: ModerationMode; label: string }> = [
-  { value: 'normal', label: '常规 (normal)' },
-  { value: 'strict_anon', label: '严格匿名 (strict_anon)' },
-  { value: 'night_guard', label: '夜间托管 (night_guard)' },
-  { value: 'lockdown', label: '全站先审 (lockdown)' },
+  { value: 'normal', label: '常规' },
+  { value: 'strict_anon', label: '严格匿名' },
+  { value: 'night_guard', label: '夜间托管' },
+  { value: 'lockdown', label: '全站先审' },
 ];
+
+function isSafePosterUrl(raw: string): boolean {
+  if (raw.startsWith('/')) {
+    return !raw.startsWith('//');
+  }
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function hydrateFormConfig(cfg: Partial<SiteConfig>): SiteConfig {
+  return cloneConfig({
+    ...DEFAULT_SITE_CONFIG,
+    ...cfg,
+    recommendWeights: {
+      ...DEFAULT_SITE_CONFIG.recommendWeights,
+      ...(cfg.recommendWeights || {}),
+    },
+    recommendTypeBonus: {
+      ...DEFAULT_SITE_CONFIG.recommendTypeBonus,
+      ...(cfg.recommendTypeBonus || {}),
+    },
+    posterSlides: Array.isArray(cfg.posterSlides)
+      ? cfg.posterSlides.map((s) => ({ url: String(s?.url || ''), link: String(s?.link || '') }))
+      : DEFAULT_SITE_CONFIG.posterSlides.map((s) => ({ ...s })),
+    reportReasonLabels: {
+      ...DEFAULT_SITE_CONFIG.reportReasonLabels,
+      ...(cfg.reportReasonLabels || {}),
+    },
+    feedbackCategoryLabels: {
+      ...DEFAULT_SITE_CONFIG.feedbackCategoryLabels,
+      ...(cfg.feedbackCategoryLabels || {}),
+    },
+  });
+}
 
 let nextSlideUid = 1;
 const slideUidMap = new WeakMap<PosterSlide, number>();
@@ -67,21 +115,7 @@ async function loadConfig() {
   loadError.value = '';
   try {
     const cfg = await api.getConfig();
-    form.value = {
-      ...DEFAULT_SITE_CONFIG,
-      ...cfg,
-      recommendWeights: {
-        ...DEFAULT_SITE_CONFIG.recommendWeights,
-        ...(cfg.recommendWeights || {}),
-      },
-      recommendTypeBonus: {
-        ...DEFAULT_SITE_CONFIG.recommendTypeBonus,
-        ...(cfg.recommendTypeBonus || {}),
-      },
-      posterSlides: Array.isArray(cfg.posterSlides)
-        ? cfg.posterSlides.map((s) => ({ url: String(s?.url || ''), link: String(s?.link || '') }))
-        : DEFAULT_SITE_CONFIG.posterSlides.map((s) => ({ ...s })),
-    };
+    form.value = hydrateFormConfig(cfg);
     configLoaded.value = true;
   } catch (err) {
     const msg = err instanceof ApiError ? err.message : '加载失败';
@@ -93,6 +127,7 @@ async function loadConfig() {
 }
 
 async function saveConfig() {
+  if (saving.value) return;
   const win = form.value.nightGuardWindow.trim();
   if (!/^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/.test(win)) {
     site.notify('时段格式须为 HH:MM-HH:MM', 'warning');
@@ -103,6 +138,17 @@ async function saveConfig() {
     .map((s) => ({ url: s.url.trim(), link: s.link.trim() }))
     .filter((s) => s.url.length > 0)
     .slice(0, MAX_POSTER_SLIDES);
+
+  for (const slide of cleanedSlides) {
+    if (!isSafePosterUrl(slide.url)) {
+      site.notify('海报图片地址须为 https:// 或站内相对路径', 'warning');
+      return;
+    }
+    if (slide.link && !isSafePosterUrl(slide.link)) {
+      site.notify('海报跳转链接须为 https:// 或站内相对路径', 'warning');
+      return;
+    }
+  }
 
   saving.value = true;
   try {
@@ -118,9 +164,17 @@ async function saveConfig() {
       moderationMode: form.value.moderationMode,
       nightGuardWindow: win,
       studentIdHint: form.value.studentIdHint,
+      chatRoomName: form.value.chatRoomName,
+      reportReasonLabels: { ...form.value.reportReasonLabels },
+      feedbackCategoryLabels: { ...form.value.feedbackCategoryLabels },
     });
-    form.value.posterSlides = cleanedSlides;
-    site.applyConfig(res.config || { ...form.value, posterSlides: cleanedSlides });
+    if (res.config) {
+      form.value = hydrateFormConfig(res.config);
+      site.applyConfig(res.config);
+    } else {
+      form.value.posterSlides = cleanedSlides;
+      site.applyConfig({ ...form.value, posterSlides: cleanedSlides });
+    }
     site.notify('已保存', 'success');
   } catch (err) {
     site.notify(err instanceof ApiError ? err.message : '保存失败', 'error');
@@ -221,7 +275,36 @@ onMounted(loadConfig);
       </div>
     </t-card>
 
-    <t-card title="登录墙" :bordered="true">
+    <t-card title="文案" :bordered="true" :loading="loading">
+      <div class="flex flex-col gap-4">
+        <div class="max-w-[320px]">
+          <div class="text-[0.8125rem] font-semibold mb-1.5">聊天室名称</div>
+          <t-input v-model="form.chatRoomName" :maxlength="24" />
+        </div>
+
+        <div>
+          <div class="text-[0.8125rem] font-semibold mb-1.5">举报理由</div>
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
+            <div v-for="code in REPORT_REASON_CODES" :key="code" class="flex items-center gap-2">
+              <code class="text-[0.6875rem] text-[var(--ds-color-text-3)] w-28 shrink-0 truncate">{{ code }}</code>
+              <t-input v-model="form.reportReasonLabels[code as ReportReasonCode]" :maxlength="40" />
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="text-[0.8125rem] font-semibold mb-1.5">反馈分类</div>
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
+            <div v-for="cat in FEEDBACK_CATEGORIES" :key="cat" class="flex items-center gap-2">
+              <code class="text-[0.6875rem] text-[var(--ds-color-text-3)] w-28 shrink-0 truncate">{{ cat }}</code>
+              <t-input v-model="form.feedbackCategoryLabels[cat as FeedbackCategory]" :maxlength="40" />
+            </div>
+          </div>
+        </div>
+      </div>
+    </t-card>
+
+    <t-card title="登录墙" :bordered="true" :loading="loading">
       <t-radio-group v-model="form.loginWall" variant="default-filled">
         <t-radio-button v-for="opt in LOGIN_WALL_OPTIONS" :key="opt.value" :value="opt.value">
           {{ opt.label }}
@@ -229,7 +312,7 @@ onMounted(loadConfig);
       </t-radio-group>
     </t-card>
 
-    <t-card title="内容审核" :bordered="true">
+    <t-card title="内容审核" :bordered="true" :loading="loading">
       <div class="flex flex-col gap-4">
         <t-radio-group v-model="form.moderationMode" variant="default-filled">
           <t-radio-button v-for="opt in MODERATION_OPTIONS" :key="opt.value" :value="opt.value">

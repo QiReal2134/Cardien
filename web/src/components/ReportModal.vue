@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, toRef, watch } from 'vue';
+import { computed, ref, toRef, watch } from 'vue';
 import {
   REPORT_REASON_CODES,
   REPORT_REASON_LABELS,
@@ -29,6 +29,10 @@ const submitting = ref(false);
 const errorMsg = ref('');
 const dialogRef = ref<HTMLElement | null>(null);
 
+const reasonLabels = computed(
+  () => site.config.reportReasonLabels ?? REPORT_REASON_LABELS
+);
+
 useModalA11y(toRef(props, 'open'), dialogRef, {
   onClose: () => emit('close'),
 });
@@ -45,7 +49,7 @@ watch(
 );
 
 async function submit() {
-  if (!props.targetId) return;
+  if (submitting.value || !props.targetId) return;
   submitting.value = true;
   errorMsg.value = '';
   try {
@@ -101,7 +105,7 @@ async function submit() {
               "
             >
               <input v-model="reasonCode" type="radio" :value="code" class="accent-[var(--ds-color-brand)]" />
-              <span>{{ REPORT_REASON_LABELS[code] }}</span>
+              <span>{{ reasonLabels[code] }}</span>
             </label>
           </div>
 
@@ -120,6 +124,7 @@ async function submit() {
           <Transition name="ds-expand">
             <p
               v-if="errorMsg"
+              role="alert"
               class="px-3 py-2 rounded-[var(--ds-radius-sm)] text-[0.8125rem]"
               style="background: var(--ds-color-danger-soft); color: var(--ds-color-danger)"
             >

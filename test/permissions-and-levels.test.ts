@@ -142,7 +142,22 @@ describe('unified ADMIN_CAPS (P1-8 single source of truth)', () => {
       expect(ADMIN_CAPS[cap].all).toContain(PERM.ACCESS_ADMIN);
       const withoutAdmin = ALL_PERMISSIONS & ~PERM.ACCESS_ADMIN;
       expect(canAdminCap(withoutAdmin, cap)).toBe(false);
-      expect(canAdminCap(ALL_PERMISSIONS, cap)).toBe(true);
+      expect(canAdminCap(withoutAdmin, cap, 'super_admin')).toBe(false);
+      // 站长专属能力也必须显式传入 super_admin 才放行
+      expect(canAdminCap(ALL_PERMISSIONS, cap, 'super_admin')).toBe(true);
+    }
+  });
+
+  it('owner-only caps are fail-closed without an explicit super_admin role', () => {
+    for (const cap of ['manageBlocks', 'manageConfig'] as const) {
+      expect(canAdminCap(ALL_PERMISSIONS, cap)).toBe(false);
+      expect(canAdminCap(ALL_PERMISSIONS, cap, undefined)).toBe(false);
+      expect(canAdminCap(ALL_PERMISSIONS, cap, null)).toBe(false);
+      expect(canAdminCap(ALL_PERMISSIONS, cap, 'admin')).toBe(false);
+      expect(canAdminCap(ALL_PERMISSIONS, cap, 'user')).toBe(false);
+      expect(canAdminCap(ALL_PERMISSIONS, cap, 'super_admin')).toBe(true);
+      expect(getAdminCaps(ALL_PERMISSIONS)[cap]).toBe(false);
+      expect(getAdminCaps(ALL_PERMISSIONS, 'super_admin')[cap]).toBe(true);
     }
   });
 
@@ -162,12 +177,12 @@ describe('unified ADMIN_CAPS (P1-8 single source of truth)', () => {
   });
 
   it('manageConfig / manageUsers / manageBlocks require their specific bit', () => {
-    expect(canAdminCap(PERM.ACCESS_ADMIN | PERM.MANAGE_USER, 'manageConfig')).toBe(false);
-    expect(canAdminCap(PERM.ACCESS_ADMIN | PERM.MANAGE_CONFIG, 'manageConfig')).toBe(true);
+    expect(canAdminCap(PERM.ACCESS_ADMIN | PERM.MANAGE_USER, 'manageConfig', 'super_admin')).toBe(false);
+    expect(canAdminCap(PERM.ACCESS_ADMIN | PERM.MANAGE_CONFIG, 'manageConfig', 'super_admin')).toBe(true);
     expect(canAdminCap(PERM.ACCESS_ADMIN | PERM.MANAGE_CONFIG, 'manageUsers')).toBe(false);
     expect(canAdminCap(PERM.ACCESS_ADMIN | PERM.MANAGE_USER, 'manageUsers')).toBe(true);
-    expect(canAdminCap(PERM.ACCESS_ADMIN | PERM.MANAGE_BLOCK, 'manageBlocks')).toBe(true);
-    expect(canAdminCap(PERM.ACCESS_ADMIN, 'manageBlocks')).toBe(false);
+    expect(canAdminCap(PERM.ACCESS_ADMIN | PERM.MANAGE_BLOCK, 'manageBlocks', 'super_admin')).toBe(true);
+    expect(canAdminCap(PERM.ACCESS_ADMIN, 'manageBlocks', 'super_admin')).toBe(false);
   });
 
   it('unknown cap is denied; canCap alias is identical', () => {

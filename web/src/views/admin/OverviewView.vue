@@ -8,9 +8,18 @@ import { formatShanghaiFull } from '@web/utils/format';
 const auth = useAuthStore();
 const site = useSiteStore();
 
+type IpLogRow = IpAccessLogItem & {
+  hitCount?: number;
+  blockedCount?: number;
+};
+
+type OverviewResponse = AdminOverviewData & {
+  ipLogs?: IpLogRow[];
+};
+
 const loading = ref(true);
-const overview = ref<AdminOverviewData | null>(null);
-const ipLogs = ref<IpAccessLogItem[]>([]);
+const overview = ref<OverviewResponse | null>(null);
+const ipLogs = ref<IpLogRow[]>([]);
 const ipLoading = ref(false);
 
 const canViewIpLogs = computed(() => auth.canAdmin('ipLogs'));
@@ -24,37 +33,47 @@ const ipColumns = [
   { colKey: 'ip', title: '来源 IP', width: 150 },
   { colKey: 'method', title: '方法', width: 80 },
   { colKey: 'path', title: '请求路径', ellipsis: true },
-  { colKey: 'status', title: '状态', width: 90 },
-  { colKey: 'createdAt', title: '时间（东八区）', width: 165 },
+  { colKey: 'status', title: '请求 / 拦截', width: 130 },
+  { colKey: 'createdAt', title: '时间', width: 165 },
 ];
 
 const overviewError = ref('');
 const ipError = ref('');
 
+async function refreshIpLogs() {
+  if (!canViewIpLogs.value) return;
+  ipLoading.value = true;
+  ipError.value = '';
+  try {
+    const res = await api.adminIpLogs({ limit: 50 });
+    ipLogs.value = (res.items || res.logs || []) as IpLogRow[];
+  } catch (err) {
+    ipError.value = err instanceof ApiError ? err.message : '加载 IP 日志失败';
+  } finally {
+    ipLoading.value = false;
+  }
+}
+
 async function loadData() {
   loading.value = true;
   overviewError.value = '';
+  ipError.value = '';
   try {
-    overview.value = await api.adminOverview();
+    const res = (await api.adminOverview()) as OverviewResponse;
+    overview.value = res;
+    if (canViewIpLogs.value) {
+      if (Array.isArray(res.ipLogs)) {
+        ipLogs.value = res.ipLogs;
+      } else {
+        await refreshIpLogs();
+      }
+    }
   } catch (err) {
     const msg = err instanceof ApiError ? err.message : '加载后台概览失败';
     overviewError.value = msg;
     site.notify(msg, 'error');
   } finally {
     loading.value = false;
-  }
-
-  if (canViewIpLogs.value) {
-    ipLoading.value = true;
-    ipError.value = '';
-    try {
-      const res = await api.adminIpLogs({ limit: 50 });
-      ipLogs.value = res.items || res.logs || [];
-    } catch (err) {
-      ipError.value = err instanceof ApiError ? err.message : '加载 IP 日志失败';
-    } finally {
-      ipLoading.value = false;
-    }
   }
 }
 
@@ -107,7 +126,7 @@ onMounted(loadData);
 
     <!-- 7-Day Trend + Audit Feed -->
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-      <t-card title="7 日趋势" :bordered="true">
+      <t-card title="7 日趋势" :bordered="true" :loading="loading">
         <Transition name="ds-fade" mode="out-in">
           <div
             v-if="overview?.trend?.length"
@@ -132,7 +151,7 @@ onMounted(loadData);
         </Transition>
       </t-card>
 
-      <t-card title="审计日志" :bordered="true">
+      <t-card title="审计日志" :bordered="true" :loading="loading">
         <Transition name="ds-fade" mode="out-in">
           <div v-if="overview?.auditLogs?.length" key="audit-list" class="flex flex-col divide-y divide-[var(--ds-color-border)] max-h-[220px] overflow-y-auto">
             <div v-for="log in overview.auditLogs.slice(0, 12)" :key="log.id" class="py-2.5 flex items-center justify-between gap-2 text-[0.8125rem]">
@@ -156,13 +175,13 @@ onMounted(loadData);
     <!-- IP Access Logs Table (Strictly Gated by canAdmin('ipLogs')) -->
     <t-card v-if="canViewIpLogs" title="IP 访问日志" :bordered="true">
       <template #actions>
-        <t-button size="small" variant="outline" :loading="ipLoading" @click="loadData">刷新</t-button>
+        <t-button size="small" variant="outline" :loading="ipLoading" @click="refreshIpLogs">刷新</t-button>
       </template>
 
       <Transition name="ds-expand">
         <t-alert v-if="ipError" theme="error" :message="ipError" class="mb-3">
           <template #operation>
-            <t-button size="small" variant="outline" @click="loadData">重试</t-button>
+            <t-button size="small" variant="outline" @click="refreshIpLogs">重试</t-button>
           </template>
         </t-alert>
       </Transition>
@@ -172,19 +191,30 @@ onMounted(loadData);
           row-key="id"
           :data="ipLogs"
           :columns="ipColumns"
-          :loading="ipLoading"
+          :loading="ipLoading || loading"
           size="small"
           stripe
           hover
           empty="暂无 IP 日志记录"
         >
           <template #status="{ row }">
-            <t-tag :theme="row.blocked || (row.status && row.status >= 400) ? 'danger' : 'success'" variant="light" size="small">
-              {{ row.status ?? (row.blocked ? '已拦截' : '200') }}
+            <t-tag
+              :theme="(row.blockedCount ?? 0) > 0 || row.blocked ? 'danger' : 'success'"
+              variant="light"
+              size="small"
+              class="tabular-nums"
+            >
+              {{
+                (row.blockedCount ?? 0) > 0
+                  ? `${row.hitCount ?? row.count ?? 0} 次 / 拦截 ${row.blockedCount}`
+                  : row.blocked
+                    ? `${row.hitCount ?? row.count ?? 0} 次 / 已拦截`
+                    : `${row.hitCount ?? row.count ?? 0} 次`
+              }}
             </t-tag>
           </template>
           <template #createdAt="{ row }">
-            <span class="tabular-nums text-[0.75rem]">{{ formatShanghaiFull(row.createdAt || row.lastSeenAt) }}</span>
+            <span class="tabular-nums text-[0.75rem]">{{ formatShanghaiFull(row.lastSeenAt || row.createdAt) }}</span>
           </template>
         </t-table>
       </div>

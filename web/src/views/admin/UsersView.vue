@@ -1,13 +1,16 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { PERM, parsePerm, type PermKey, type UserRole } from '@shared/permissions';
 import { SPECIAL_TITLE_VALUES } from '@shared/levels';
 import { api, ApiError, type AdminUserItem } from '@web/api/client';
 import { useSiteStore } from '@web/stores/site';
+import { useAuthStore } from '@web/stores/auth';
 import { confirmAction } from '@web/composables/useConfirm';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
 
 const site = useSiteStore();
+const auth = useAuthStore();
+const canManageIdentity = computed(() => auth.user?.role === 'super_admin');
 
 const users = ref<AdminUserItem[]>([]);
 const loading = ref(false);
@@ -109,17 +112,21 @@ async function saveEdit() {
       userId: editingUser.value.id,
       level: editLevel.value,
       exp: editExp.value,
-      specialTitle: editSpecialTitle.value || null,
-      role: editRole.value,
-      permissions: nextMask.toString(),
+      ...(canManageIdentity.value
+        ? {
+            specialTitle: editSpecialTitle.value || null,
+            role: editRole.value,
+            permissions: nextMask.toString(),
+          }
+        : {}),
     });
     if (res.user) {
       const idx = users.value.findIndex((u) => u.id === res.user.id);
-      if (idx !== -1) users.value[idx] = res.user;
+      if (idx !== -1) users.value[idx] = { ...users.value[idx], ...res.user };
     } else {
       await loadUsers();
     }
-    site.notify('用户信息与 38 位权限已更新', 'success');
+    site.notify('已更新', 'success');
     editOpen.value = false;
   } catch (err) {
     site.notify(err instanceof ApiError ? err.message : '更新用户信息失败', 'error');
@@ -180,7 +187,7 @@ onMounted(loadUsers);
                 :theme="row.role === 'super_admin' ? 'warning' : row.role === 'admin' ? 'danger' : 'default'"
                 variant="light"
               >
-                {{ row.role }}
+                {{ row.role === 'super_admin' ? '超级管理员' : row.role === 'admin' ? '管理员' : '普通用户' }}
               </t-tag>
               <t-tag v-if="row.specialTitle" size="small" theme="primary" variant="outline">
                 {{ row.specialTitle }}
@@ -228,7 +235,7 @@ onMounted(loadUsers);
             <t-input-number v-model="editLevel" :min="1" :max="6" style="width: 100%" />
           </div>
           <div>
-            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">经验值（EXP）</div>
+            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">经验值</div>
             <t-input-number v-model="editExp" :min="0" :max="10000000" style="width: 100%" />
           </div>
         </div>
@@ -236,15 +243,15 @@ onMounted(loadUsers);
         <div class="grid grid-cols-2 gap-3">
           <div>
             <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">角色</div>
-            <t-select v-model="editRole">
-              <t-option value="user" label="普通用户 (user)" />
-              <t-option value="admin" label="管理员 (admin)" />
-              <t-option value="super_admin" label="超级管理员 (super_admin)" />
+            <t-select v-model="editRole" :disabled="!canManageIdentity">
+              <t-option value="user" label="普通用户" />
+              <t-option value="admin" label="管理员" />
+              <t-option value="super_admin" label="超级管理员" />
             </t-select>
           </div>
           <div>
             <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">特殊称号</div>
-            <t-select v-model="editSpecialTitle" clearable placeholder="无特殊称号">
+            <t-select v-model="editSpecialTitle" :disabled="!canManageIdentity" clearable placeholder="无特殊称号">
               <t-option v-for="t in SPECIAL_TITLE_VALUES" :key="t" :value="t" :label="t" />
             </t-select>
           </div>
@@ -262,7 +269,8 @@ onMounted(loadUsers);
                 v-model="selectedPerms"
                 type="checkbox"
                 :value="p.key"
-                class="accent-[var(--ds-color-brand)]"
+                :disabled="!canManageIdentity"
+                class="accent-[var(--ds-color-brand)] disabled:opacity-50"
               />
               <span>{{ p.label }}</span>
             </label>

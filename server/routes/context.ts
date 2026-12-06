@@ -4,16 +4,17 @@
 
 import type { Context } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
-import { and, eq, inArray, lte } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, lte, or, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import { ERROR_CODES } from '../../shared/constants';
 import type { AppEnv } from '../env';
 import type { DbClient, DbExecutor } from '../db/client';
-import { auditLogs, forbiddenWords, mediaAssets, sessions } from '../db/schema';
+import { auditLogs, blocks, forbiddenWords, mediaAssets, posts, sessions, users } from '../db/schema';
 import type { KvStore } from '../services/cache-kv';
 import type { ForbiddenWordRule, ModerationService } from '../services/moderation';
 import { randomId } from '../services/password';
 import type { StorageService } from '../services/storage-r2';
+import type { SmsSender } from '../services/sms';
 import type { AuthSession, AuthUser } from '../middleware/auth';
 
 export type RealtimeBroadcastFn = (
@@ -26,12 +27,14 @@ export interface AppDeps {
   db: DbClient;
   kv: KvStore;
   storage: StorageService;
+  smsSender: SmsSender;
   env: AppEnv;
   moderation: ModerationService;
   now?: () => number;
   resolveSocketIp?: (req: Request) => string | undefined;
   realtimeBroadcast?: RealtimeBroadcastFn;
   fetchFn?: typeof fetch;
+  waitUntil?: (promise: Promise<unknown>) => void;
 }
 
 export interface AppVariables {
@@ -47,6 +50,39 @@ export type AppHonoEnv = {
 };
 
 export type AppContext = Context<AppHonoEnv>;
+
+export function hasExecutionCtx(c: Context): boolean {
+  try {
+    const ctx = c.executionCtx;
+    return Boolean(ctx && typeof ctx.waitUntil === 'function');
+  } catch {
+    return false;
+  }
+}
+
+export function scheduleBackground(
+  c: Context,
+  deps: Pick<AppDeps, 'waitUntil'>,
+  promise: Promise<unknown>
+): void {
+  const safePromise = promise.catch((err) => {
+    console.error('[bg-task]', err);
+  });
+  try {
+    const ctx = c.executionCtx;
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(safePromise);
+      return;
+    }
+  } catch {
+    /* non-worker runtime (Vitest/Node) */
+  }
+  if (deps.waitUntil) {
+    deps.waitUntil(safePromise);
+    return;
+  }
+  void safePromise;
+}
 
 export function ok<T>(c: Context, data: T, status: ContentfulStatusCode = 200) {
   return c.json({ success: true as const, data }, status);
@@ -242,6 +278,113 @@ export async function invalidateForbiddenWordsCache(kv?: KvStore | null): Promis
   }
 }
 
+export const BLOCKS_SUMMARY_CACHE_KEY = 'blocks:summary:v1';
+const BLOCKS_SUMMARY_CACHE_TTL_SEC = 30;
+
+export interface CachedBlockSummary {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  isAnonymous: boolean;
+  isPrivate: boolean;
+  sortOrder: number;
+  postCount: number;
+  createdAt: string;
+}
+
+/**
+ * 批量聚合查询全部板块与公开帖计数（用单次 GROUP BY 替代每行相关子查询，并带 30s KV 缓存）。
+ */
+export async function loadBlocksWithPostCounts(
+  db: DbExecutor,
+  kv?: KvStore | null
+): Promise<CachedBlockSummary[]> {
+  if (kv) {
+    try {
+      const cached = await kv.get(BLOCKS_SUMMARY_CACHE_KEY);
+      if (cached) {
+        const parsed = JSON.parse(cached) as CachedBlockSummary[];
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      /* ignore cache miss */
+    }
+  }
+
+  const [blockRows, countRows] = await Promise.all([
+    db
+      .select({
+        id: blocks.id,
+        slug: blocks.slug,
+        name: blocks.name,
+        description: blocks.description,
+        isAnonymous: blocks.isAnonymous,
+        isPrivate: blocks.isPrivate,
+        sortOrder: blocks.sortOrder,
+        createdAt: blocks.createdAt,
+      })
+      .from(blocks)
+      .orderBy(asc(blocks.sortOrder), asc(blocks.createdAt)),
+    db
+      .select({
+        blockId: posts.blockId,
+        cnt: sql<number>`COUNT(*)::int`,
+      })
+      .from(posts)
+      .leftJoin(users, eq(users.id, posts.authorId))
+      .where(
+        and(
+          isNull(posts.parentId),
+          eq(posts.isDeleted, false),
+          eq(posts.isArchived, false),
+          eq(posts.status, 'published'),
+          eq(posts.visibility, 'public'),
+          or(isNull(users.isBanned), eq(users.isBanned, false))
+        )
+      )
+      .groupBy(posts.blockId),
+  ]);
+
+  const countByBlock = new Map<string, number>();
+  for (const r of countRows) {
+    if (r.blockId) countByBlock.set(r.blockId, Number(r.cnt ?? 0));
+  }
+
+  const summary: CachedBlockSummary[] = blockRows.map((b) => ({
+    id: b.id,
+    slug: b.slug,
+    name: b.name,
+    description: b.description,
+    isAnonymous: b.isAnonymous,
+    isPrivate: b.isPrivate,
+    sortOrder: b.sortOrder,
+    postCount: countByBlock.get(b.id) ?? 0,
+    createdAt: b.createdAt instanceof Date ? b.createdAt.toISOString() : String(b.createdAt),
+  }));
+
+  if (kv) {
+    try {
+      await kv.put(BLOCKS_SUMMARY_CACHE_KEY, JSON.stringify(summary), {
+        expirationTtl: BLOCKS_SUMMARY_CACHE_TTL_SEC,
+      });
+    } catch {
+      /* ignore cache write failure */
+    }
+  }
+
+  return summary;
+}
+
+export async function invalidateBlocksCache(kv?: KvStore | null): Promise<void> {
+  if (!kv) return;
+  try {
+    await kv.delete(BLOCKS_SUMMARY_CACHE_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
 export async function cleanupExpiredSessions(db: DbExecutor, now: Date = new Date()): Promise<void> {
   try {
     await db.delete(sessions).where(lte(sessions.expiresAt, now));
@@ -316,6 +459,30 @@ export async function broadcastChatEvent(
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function recountParentComments(
+  db: DbExecutor,
+  parentId: string | null
+): Promise<void> {
+  if (!parentId) return;
+  const rows = await db
+    .select({ cnt: sql<number>`COUNT(*)::int` })
+    .from(posts)
+    .innerJoin(users, eq(users.id, posts.authorId))
+    .where(
+      and(
+        eq(posts.parentId, parentId),
+        eq(posts.status, 'published'),
+        eq(posts.isDeleted, false),
+        eq(posts.isArchived, false),
+        eq(users.isBanned, false)
+      )
+    );
+  await db
+    .update(posts)
+    .set({ commentCount: Number(rows[0]?.cnt ?? 0) })
+    .where(eq(posts.id, parentId));
 }
 
 export interface HydratedMediaItem {

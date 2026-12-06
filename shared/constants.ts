@@ -59,36 +59,7 @@ export type AdminPostAction = (typeof ADMIN_POST_ACTIONS)[number];
 export const PIN_TARGET_TYPES = ['post', 'timeline', 'vote'] as const;
 export type PinTargetType = (typeof PIN_TARGET_TYPES)[number];
 
-export interface DefaultBlockSpec {
-  readonly id: string;
-  readonly slug: string;
-  readonly name: string;
-  readonly description: string;
-  readonly isAnonymous: boolean;
-  readonly isPrivate: boolean;
-  readonly sortOrder: number;
-}
-
-export const DEFAULT_BLOCKS: readonly DefaultBlockSpec[] = [
-  {
-    id: 'b_discussion',
-    slug: 'discussion',
-    name: '讨论',
-    description: '学习交流、校园生活与自由讨论',
-    isAnonymous: false,
-    isPrivate: false,
-    sortOrder: 1,
-  },
-  {
-    id: 'b_confession',
-    slug: 'confession',
-    name: '表白墙',
-    description: '实名或匿名表达心意与祝福',
-    isAnonymous: true,
-    isPrivate: false,
-    sortOrder: 2,
-  },
-] as const;
+/* 板块不再预设：站点初始化后由站长在后台自行新建 */
 
 export const MAX_POST_TITLE_LENGTH = 80;
 export const MAX_POST_CONTENT_LENGTH = 20_000;
@@ -111,6 +82,9 @@ export const MAX_SESSIONS_PER_USER = 5;
 export const SESSION_REMEMBER_MAX_AGE_SEC = 14 * 86400;
 export const SESSION_SHORT_MAX_AGE_SEC = 86400;
 export const MAX_JSON_BODY_BYTES = 256 * 1024; // 256 KB
+export const PHONE_VERIFICATION_CODE_TTL_SEC = 5 * 60;
+export const PHONE_VERIFICATION_RESEND_COOLDOWN_SEC = 60;
+export const PHONE_VERIFICATION_MAX_ATTEMPTS = 5;
 
 export const RESERVED_NICKNAMES: readonly string[] = [
   '站长',
@@ -220,7 +194,7 @@ export const CHAT_ROOMS: readonly ChatRoomMeta[] = [
 
 export const CHAT_ROOM_SET: ReadonlySet<string> = new Set<string>(CHAT_ROOM_IDS);
 export const CHAT_MAX_MESSAGE_LENGTH = 500;
-export const CHAT_MODERATION_STATUSES = ['approved', 'pending', 'recalled'] as const;
+export const CHAT_MODERATION_STATUSES = ['approved', 'pending', 'recalled', 'blocked'] as const;
 export type ChatModerationStatus = (typeof CHAT_MODERATION_STATUSES)[number];
 
 /* ---------- 图片上传与 R2 媒体白名单（严禁 SVG） ---------- */
@@ -304,6 +278,12 @@ export interface SiteConfig {
   nightGuardWindow: string;
   recommendWeights: RecommendWeights;
   recommendTypeBonus: RecommendTypeBonus;
+  /** 聊天室显示名称（站长可改） */
+  chatRoomName: string;
+  /** 举报理由文案（键为固定理由码，文案由站长维护） */
+  reportReasonLabels: Record<ReportReasonCode, string>;
+  /** 反馈分类文案（键为固定分类码，文案由站长维护） */
+  feedbackCategoryLabels: Record<FeedbackCategory, string>;
 }
 
 export const DEFAULT_RECOMMEND_WEIGHTS: Readonly<RecommendWeights> = {
@@ -338,6 +318,9 @@ export const DEFAULT_SITE_CONFIG: Readonly<SiteConfig> = {
   nightGuardWindow: DEFAULT_NIGHT_GUARD_WINDOW,
   recommendWeights: { ...DEFAULT_RECOMMEND_WEIGHTS },
   recommendTypeBonus: { ...DEFAULT_RECOMMEND_TYPE_BONUS },
+  chatRoomName: '公共聊天室',
+  reportReasonLabels: { ...REPORT_REASON_LABELS },
+  feedbackCategoryLabels: { ...FEEDBACK_CATEGORY_LABELS },
 };
 
 /* ---------- 统一错误码 ---------- */
@@ -350,6 +333,11 @@ export const ERROR_CODES = {
   INVALID_CREDENTIALS: 'INVALID_CREDENTIALS',
   USER_BANNED: 'USER_BANNED',
   ACCOUNT_EXISTS: 'ACCOUNT_EXISTS',
+  INVALID_PHONE: 'INVALID_PHONE',
+  PHONE_ALREADY_REGISTERED: 'PHONE_ALREADY_REGISTERED',
+  INVALID_PHONE_CODE: 'INVALID_PHONE_CODE',
+  PHONE_CODE_EXPIRED: 'PHONE_CODE_EXPIRED',
+  SMS_SEND_FAILED: 'SMS_SEND_FAILED',
   INVALID_INVITE_CODE: 'INVALID_INVITE_CODE',
   INVITE_QUOTA_EXCEEDED: 'INVITE_QUOTA_EXCEEDED',
   INVALID_EMAIL_DOMAIN: 'INVALID_EMAIL_DOMAIN',
@@ -410,6 +398,11 @@ export const ERROR_CODE_MESSAGES: Readonly<Record<ErrorCode, string>> = {
   INVALID_CREDENTIALS: '账号或密码不正确，请核对后重试',
   USER_BANNED: '该账号已被限制登录',
   ACCOUNT_EXISTS: '该学号或邮箱已注册，请直接登录',
+  INVALID_PHONE: '请输入有效的 11 位手机号',
+  PHONE_ALREADY_REGISTERED: '该手机号已注册，请直接登录',
+  INVALID_PHONE_CODE: '短信验证码不正确或已使用',
+  PHONE_CODE_EXPIRED: '短信验证码已过期，请重新获取',
+  SMS_SEND_FAILED: '短信发送失败，请稍后重试',
   INVALID_INVITE_CODE: '注册邀请码无效或缺失',
   INVITE_QUOTA_EXCEEDED: '邀请次数已用尽或超出可用额度',
   INVALID_EMAIL_DOMAIN: '仅支持指定校园邮箱域名注册',

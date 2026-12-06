@@ -10,13 +10,14 @@ import { createPgDb, createPgliteDb, type DbHandle } from './db/client';
 import { getSiteConfigRow } from './db/queries/config';
 import { users } from './db/schema';
 import { createApp } from './app';
+import { flushIpAccessLogs } from './middleware/rate-limit';
 
 async function startLocalServer(): Promise<void> {
   const env = parseEnv(process.env as RawEnvInput);
 
   let dbHandle: DbHandle;
   if (env.DATABASE_URL) {
-    dbHandle = createPgDb(env.DATABASE_URL);
+    dbHandle = createPgDb(env.DATABASE_URL, { max: env.DB_POOL_MAX });
     console.info('[dev:api] Connected to PostgreSQL via DATABASE_URL');
   } else {
     dbHandle = await createPgliteDb({
@@ -84,6 +85,7 @@ async function startLocalServer(): Promise<void> {
   const shutdown = async (signal: string) => {
     console.info(`[dev:api] Received ${signal}, shutting down...`);
     server.close();
+    await flushIpAccessLogs(dbHandle.db).catch(() => {});
     await dbHandle.close().catch(() => {});
     process.exit(0);
   };

@@ -35,8 +35,11 @@ import {
   resolveUserTitles,
 } from '../../shared/levels';
 import {
+  ADMIN_CAPABILITY_PERMS,
+  MUTE_STRIP_PERMS,
   PERM,
   canAdminCap,
+  canManageAllBlocks,
   computeNameColor,
   getAdminCaps,
   hasPerm,
@@ -46,6 +49,7 @@ import {
 } from '../../shared/permissions';
 import {
   adminCreateBlockSchema,
+  adminDeleteBlockSchema,
   adminForbiddenWordsCreateSchema,
   adminForbiddenWordsDeleteSchema,
   adminForbiddenWordsTestSchema,
@@ -72,13 +76,13 @@ import {
   mediaAssets,
   moderationLogs,
   pinnedItems,
-  postVisibilityAllow,
   posts,
   sessions,
   users,
 } from '../db/schema';
 import type { AuthUser } from '../middleware/auth';
 import { invalidateLoginWallCache } from '../middleware/login-wall';
+import { flushIpAccessLogs } from '../middleware/rate-limit';
 import { sanitizeTextInput } from '../middleware/security';
 import {
   detectCampusPatterns,
@@ -89,12 +93,14 @@ import { randomId } from '../services/password';
 import {
   cleanupExpiredSessions,
   fail,
+  invalidateBlocksCache,
   invalidateForbiddenWordsCache,
   loadEnabledForbiddenWords,
   ok,
   parseJsonBody,
   parseQuery,
   readSafeJsonBody,
+  recountParentComments,
   writeAudit,
   type AppContext,
   type AppDeps,
@@ -114,7 +120,7 @@ function requireAdminCap(
       response: fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录管理员账号', 401),
     };
   }
-  if (!canAdminCap(user.permissions, cap)) {
+  if (!canAdminCap(user.permissions, cap, user.role)) {
     return {
       ok: false,
       response: fail(c, ERROR_CODES.FORBIDDEN, '当前账号无权执行该后台管理操作', 403),
@@ -128,6 +134,7 @@ async function fetchIpStatsAndLogs(
   limit = 50,
   blockedOnly = false
 ) {
+  await flushIpAccessLogs(db as Parameters<typeof flushIpAccessLogs>[0]);
   const [rows, summaryRows] = await Promise.all([
     db
       .select()
@@ -175,12 +182,8 @@ function buildAdminPostScopeConditions(
   canManageBlocks: boolean,
   viewableBlockIds: Set<string> | null
 ): SQL[] {
-  const conds: SQL[] = [
-    or(
-      and(ne(posts.visibility, 'private'), ne(posts.visibility, 'selected')),
-      eq(posts.authorId, user.id)
-    )!,
-  ];
+  // 审核入口必须能查看所有可见性，否则待审私密帖会永久无法处理。
+  const conds: SQL[] = [];
 
   if (!canManageBlocks) {
     const allowed = viewableBlockIds ? [...viewableBlockIds] : [];
@@ -223,9 +226,9 @@ export function createAdminRoutes(deps: AppDeps) {
       const now = new Date(nowMs);
       await cleanupExpiredSessions(db, now);
 
-      const canModerate = canAdminCap(user.permissions, 'moderatePost');
-      const canManageBlocks = canAdminCap(user.permissions, 'manageBlocks');
-      const canViewIpLogs = canAdminCap(user.permissions, 'ipLogs');
+      const canModerate = canAdminCap(user.permissions, 'moderatePost', user.role);
+      const canManageBlocks = canAdminCap(user.permissions, 'manageBlocks', user.role);
+      const canViewIpLogs = canAdminCap(user.permissions, 'ipLogs', user.role);
 
       const todayStartMs =
         Math.floor((nowMs + SHANGHAI_OFFSET_MS) / 86400_000) * 86400_000 - SHANGHAI_OFFSET_MS;
@@ -444,7 +447,7 @@ export function createAdminRoutes(deps: AppDeps) {
           createdAt: p.createdAt instanceof Date ? p.createdAt.toISOString() : String(p.createdAt),
           updatedAt: p.updatedAt instanceof Date ? p.updatedAt.toISOString() : String(p.updatedAt),
         })),
-        caps: getAdminCaps(user.permissions),
+        caps: getAdminCaps(user.permissions, user.role),
       });
     })
 
@@ -461,8 +464,8 @@ export function createAdminRoutes(deps: AppDeps) {
       const limit = parsed.data.limit ?? 30;
       const cursor = parseReviewCursor(parsed.data.cursor);
 
-      const canManageBlocks = canAdminCap(user.permissions, 'manageBlocks');
-      const canManageUsers = canAdminCap(user.permissions, 'manageUsers');
+      const canManageBlocks = canAdminCap(user.permissions, 'manageBlocks', user.role);
+      const canManageUsers = canAdminCap(user.permissions, 'manageUsers', user.role);
       const viewableBlocks = !canManageBlocks ? await loadViewableBlockIds(db, user.id) : null;
       const scopeConds = buildAdminPostScopeConditions(user, canManageBlocks, viewableBlocks);
 
@@ -678,21 +681,11 @@ export function createAdminRoutes(deps: AppDeps) {
       if (!postRow) return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在', 404);
 
       /* 越权访问私密板块/private/selected 统一返回 404，防止 ID 枚举 */
-      if (postRow.blockIsPrivate && !hasPerm(user.permissions, PERM.MANAGE_BLOCK)) {
+      if (postRow.blockIsPrivate && !canManageAllBlocks(user.permissions, user.role)) {
         const canView = await canUserViewPrivateBlock(db, postRow.blockId, user.id);
         if (!canView) return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在', 404);
       }
-      if (postRow.visibility === 'private' && postRow.authorId !== user.id) {
-        return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在', 404);
-      }
-      if (postRow.visibility === 'selected' && postRow.authorId !== user.id) {
-        const allow = await db
-          .select({ postId: postVisibilityAllow.postId })
-          .from(postVisibilityAllow)
-          .where(and(eq(postVisibilityAllow.postId, postRow.id), eq(postVisibilityAllow.userId, user.id)))
-          .limit(1);
-        if (allow.length === 0) return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在', 404);
-      }
+      // moderatePost 是审核权限，不受普通帖子可见性限制。
 
       if (postRow.isDeleted && action !== 'delete') {
         return fail(c, ERROR_CODES.NOT_FOUND, '帖子已删除，无法执行该操作', 404);
@@ -764,6 +757,15 @@ export function createAdminRoutes(deps: AppDeps) {
             if (upd.length === 0) return { kind: 'not_found' };
           }
 
+          /* 审批恢复后清零举报计数，并按实际可见评论重算父帖 commentCount（覆盖 folded/pending 恢复） */
+          await tx
+            .update(posts)
+            .set({ reportCount: 0, updatedAt: now })
+            .where(eq(posts.id, id));
+          if (postRow.parentId) {
+            await recountParentComments(tx, postRow.parentId);
+          }
+
           if (Array.isArray(postRow.mediaIds) && postRow.mediaIds.length > 0) {
             const reviewMedias = await tx
               .select({
@@ -813,11 +815,12 @@ export function createAdminRoutes(deps: AppDeps) {
             .set({ status: 'resolved', resolvedBy: user.id, resolvedAt: now })
             .where(
               and(
-                eq(contentReports.targetType, 'post'),
+                eq(contentReports.targetType, postRow.parentId ? 'comment' : 'post'),
                 eq(contentReports.targetId, id),
                 eq(contentReports.status, 'open')
               )
             );
+          await recountParentComments(tx, postRow.parentId);
           nextStatus = 'rejected';
         } else if (action === 'archive') {
           const upd = await tx
@@ -844,13 +847,13 @@ export function createAdminRoutes(deps: AppDeps) {
             .set({ status: 'resolved', resolvedBy: user.id, resolvedAt: now })
             .where(
               and(
-                eq(contentReports.targetType, 'post'),
+                eq(contentReports.targetType, postRow.parentId ? 'comment' : 'post'),
                 eq(contentReports.targetId, id),
                 eq(contentReports.status, 'open')
               )
             );
 
-          if (banAuthor && postRow.authorId && postRow.authorId !== user.id && canAdminCap(user.permissions, 'manageUsers')) {
+          if (banAuthor && postRow.authorId && postRow.authorId !== user.id && canAdminCap(user.permissions, 'manageUsers', user.role)) {
             const authorRows = await tx
               .select({ id: users.id, role: users.role, permissions: users.permissions })
               .from(users)
@@ -872,6 +875,9 @@ export function createAdminRoutes(deps: AppDeps) {
           }
         }
 
+        if (postRow.parentId && (action === 'delete' || action === 'archive')) {
+          await recountParentComments(tx, postRow.parentId);
+        }
         await tx.insert(moderationLogs).values({
           id: randomId('mod'),
           targetType: 'post',
@@ -909,6 +915,7 @@ export function createAdminRoutes(deps: AppDeps) {
       }
 
       /* 事务提交成功后再将隔离区媒体转正并更新 media_assets，失败则保持 review 可重试 */
+      let pendingMediaCount = 0;
       for (const m of reviewMediasToPromote) {
         try {
           const safeMime =
@@ -923,12 +930,14 @@ export function createAdminRoutes(deps: AppDeps) {
             .update(mediaAssets)
             .set({ r2Key: promoted.key, status: 'approved', updatedAt: now })
             .where(and(eq(mediaAssets.id, m.id), eq(mediaAssets.status, 'review')));
-        } catch {
-          /* 保留 review 原状态，后续可重试 */
+        } catch (err) {
+          pendingMediaCount += 1;
+          console.error('[Media promotion failed]', { mediaId: m.id, error: String(err) });
         }
       }
 
-      return ok(c, { id, action, updated: true, status: nextStatus, bannedAuthor });
+      await invalidateBlocksCache(kv);
+      return ok(c, { id, action, updated: true, status: nextStatus, bannedAuthor, pendingMediaCount });
     })
 
     /* 5. 更新站点配置（支持 4 档审核策略与夜间托管时段） */
@@ -940,7 +949,7 @@ export function createAdminRoutes(deps: AppDeps) {
       const parsed = await parseJsonBody(c, adminUpdateConfigSchema);
       if (!parsed.ok) return parsed.response;
 
-      const saved = await saveSiteConfig(db, parsed.data, true);
+      const saved = await saveSiteConfig(db, parsed.data, true, kv);
       await invalidateLoginWallCache(kv);
       await writeAudit(
         db,
@@ -966,7 +975,7 @@ export function createAdminRoutes(deps: AppDeps) {
       const parsed = await parseJsonBody(c, adminUpdateConfigSchema);
       if (!parsed.ok) return parsed.response;
 
-      const saved = await saveSiteConfig(db, parsed.data, true);
+      const saved = await saveSiteConfig(db, parsed.data, true, kv);
       await invalidateLoginWallCache(kv);
       await writeAudit(
         db,
@@ -1406,6 +1415,7 @@ export function createAdminRoutes(deps: AppDeps) {
         throw err;
       }
 
+      await invalidateBlocksCache(kv);
       return ok(c, {
         id,
         slug,
@@ -1455,7 +1465,56 @@ export function createAdminRoutes(deps: AppDeps) {
         );
       });
 
+      await invalidateBlocksCache(kv);
       return ok(c, { id, slug: existing.slug, ...next, updated: true });
+    })
+
+    /* 删除板块：仍有帖子归属时拒绝，避免历史内容失去归属 */
+    .delete('/blocks', async (c) => {
+      const gate = requireAdminCap(c, 'manageBlocks');
+      if (!gate.ok) return gate.response;
+      const { user } = gate;
+
+      const parsed = await parseJsonBody(c, adminDeleteBlockSchema);
+      if (!parsed.ok) return parsed.response;
+      const { id } = parsed.data;
+
+      const existingRows = await db
+        .select({ id: blocks.id, slug: blocks.slug, name: blocks.name })
+        .from(blocks)
+        .where(eq(blocks.id, id))
+        .limit(1);
+      const existing = existingRows[0];
+      if (!existing) return fail(c, ERROR_CODES.NOT_FOUND, '板块不存在', 404);
+
+      const postRows = await db
+        .select({ c: sql<number>`COUNT(*)::int` })
+        .from(posts)
+        .where(eq(posts.blockId, id));
+      const postCount = Number(postRows[0]?.c ?? 0);
+      if (postCount > 0) {
+        return fail(
+          c,
+          ERROR_CODES.CONFLICT,
+          `该板块下仍有 ${postCount} 条内容，请先迁移或删除后再删除板块`,
+          409
+        );
+      }
+
+      await db.transaction(async (tx) => {
+        await tx.delete(blocks).where(eq(blocks.id, id));
+        await writeAudit(
+          tx,
+          { id: user.id, name: user.name },
+          'delete_block',
+          'block',
+          id,
+          { message: `删除板块「${existing.name}」(${existing.slug})` }
+        );
+      });
+
+      await invalidateBlocksCache(kv);
+      return ok(c, { id, deleted: true });
     });
 }
 
@@ -1528,14 +1587,23 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
       return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可直接编辑权限掩码', 403);
     }
     nextPermBig = parsePerm(body.permissions);
+    /* 禁止站长把自己锁死在后台之外：自身权限掩码不得丢失 ACCESS_ADMIN */
+    if (target.id === user.id && !hasPerm(nextPermBig, PERM.ACCESS_ADMIN)) {
+      return fail(c, ERROR_CODES.INVALID_OPERATION, '不能移除当前登录账号的后台访问权限', 400);
+    }
   }
   if (typeof body.isMuted === 'boolean') {
     if (target.id === user.id && body.isMuted) {
       return fail(c, ERROR_CODES.INVALID_OPERATION, '不能禁言当前登录的管理员账号', 400);
     }
+    /* 禁言覆盖评论、根帖与投票三类内容产出，避免被禁言用户继续发帖/投票 */
     nextPermBig = body.isMuted
-      ? nextPermBig & ~PERM.CREATE_COMMENT
-      : nextPermBig | PERM.CREATE_COMMENT;
+      ? nextPermBig & ~MUTE_STRIP_PERMS
+      : nextPermBig | MUTE_STRIP_PERMS;
+  }
+  /* 角色被降级为普通用户且未显式重设权限时，必须回收残留的后台管理能力位 */
+  if (nextRole === 'user' && target.role !== 'user' && body.permissions === undefined) {
+    nextPermBig = nextPermBig & ~ADMIN_CAPABILITY_PERMS;
   }
   const nextMuted = !hasPerm(nextPermBig, PERM.CREATE_COMMENT);
 

@@ -1,3 +1,5 @@
+export { isValidPostId } from '@shared/constants';
+
 const SHANGHAI_FULL_FMT = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai',
   year: 'numeric',
@@ -50,40 +52,6 @@ export function formatRelativeTime(input: string | number | Date | null | undefi
   return SHANGHAI_DATE_FMT.format(d).replace(/\//g, '-');
 }
 
-export function isValidPostId(id: string | number | null | undefined): boolean {
-  const s = String(id ?? '').trim();
-  return /^[a-zA-Z0-9_-]{1,64}$/.test(s);
-}
-
-const ERROR_CODE_ZH: Record<string, string> = {
-  UNAUTHORIZED: '请先登录后再操作',
-  SESSION_EXPIRED: '登录已过期，请重新登录（正在编辑的内容已保留）',
-  FORBIDDEN: '你暂时没有执行该操作的权限',
-  USER_BANNED: '当前账号已被限制使用，请联系管理员',
-  RATE_LIMITED: '操作太快啦，请稍后再试',
-  ACCOUNT_LOCKED: '尝试次数过多，请稍后再试或检查账号密码',
-  INVALID_CREDENTIALS: '账号或密码不正确',
-  VALIDATION_ERROR: '提交的内容格式有误，请检查后重试',
-  CONTENT_BLOCKED: '内容疑似包含不当或隐私信息，请修改后重试',
-  NOT_FOUND: '未找到对应内容或已被删除',
-  CONFLICT: '操作发生冲突，已同步最新状态',
-  LOGIN_WALL: '当前站点需登录后继续浏览',
-  SETUP_TOKEN_REQUIRED: '需要管理员初始化令牌（SETUP_TOKEN）',
-  UPLOAD_REJECTED: '图片未通过安全检查，请更换合规图片重试',
-  QUOTA_EXCEEDED: '上传配额已达上限，请稍后再试',
-  NETWORK_ERROR: '网络连接异常，请检查网络后重试',
-};
-
-export function translateErrorMessage(code?: string, fallback?: string): string {
-  if (fallback && /[\u4e00-\u9fa5]/.test(fallback)) {
-    return fallback;
-  }
-  if (code && ERROR_CODE_ZH[code]) {
-    return ERROR_CODE_ZH[code];
-  }
-  return fallback || '请求失败，请稍后重试';
-}
-
 const PRESET_HEX_TO_TOKEN: Record<string, string> = {
   '#5E5E5E': 'var(--ds-name-lv1)',
   '#008858': 'var(--ds-name-lv2)',
@@ -109,7 +77,9 @@ export function resolveAdaptiveNameColor(
     if (PRESET_HEX_TO_TOKEN[normalized]) {
       return PRESET_HEX_TO_TOKEN[normalized];
     }
-    return rawColor;
+    if (/^#[0-9A-F]{6}$/.test(normalized)) {
+      return normalized;
+    }
   }
   if (role === 'super_admin') return 'var(--ds-name-super-admin)';
   if (role === 'admin') return 'var(--ds-name-admin)';

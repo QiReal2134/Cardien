@@ -15,6 +15,7 @@ export type ThemePreference = 'light' | 'dark';
 export type { PerfMode, PerfTier };
 
 const THEME_STORAGE_KEY = 'rippling.theme.v2';
+const LEGACY_THEME_STORAGE_KEY = 'rippling.theme.v1';
 const MOTION_STORAGE_KEY = 'rippling.motion.v2';
 const PERF_STORAGE_KEY = 'rippling.perf.v2';
 const DRAFT_KEY_PREFIX = 'rippling.compose.draft.v2:';
@@ -204,11 +205,25 @@ export function purgeForeignComposeDrafts(
 
 export const usePrefsStore = defineStore('prefs', () => {
   const storage = safeStorage();
-  const savedTheme = storage?.getItem(THEME_STORAGE_KEY);
+  let savedTheme = storage?.getItem(THEME_STORAGE_KEY);
+  if (savedTheme !== 'light' && savedTheme !== 'dark') {
+    const legacyTheme = storage?.getItem(LEGACY_THEME_STORAGE_KEY);
+    if (legacyTheme === 'light' || legacyTheme === 'dark') {
+      savedTheme = legacyTheme;
+      try {
+        storage?.setItem(THEME_STORAGE_KEY, legacyTheme);
+        storage?.removeItem(LEGACY_THEME_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+    }
+  }
   const hasExplicitTheme = ref<boolean>(savedTheme === 'light' || savedTheme === 'dark');
   const themePref = ref<ThemePreference>(savedTheme === 'dark' ? 'dark' : 'light');
   const siteDefaultTheme = ref<SiteTheme>('light');
   const reduceMotion = ref<boolean>(storage?.getItem(MOTION_STORAGE_KEY) === 'reduce');
+  const osReducedMotion = ref<boolean>(prefersReducedMotionMedia());
+  const osReducedTransparency = ref<boolean>(prefersReducedTransparencyMedia());
 
   const savedPerf = storage?.getItem(PERF_STORAGE_KEY);
   const perfMode = ref<PerfMode>(
@@ -230,12 +245,12 @@ export const usePrefsStore = defineStore('prefs', () => {
   const glassEnabled = computed<boolean>(() => {
     if (resolvedPerfTier.value === 'low') return false;
     if (!supportsBackdropFilter()) return false;
-    if (prefersReducedTransparencyMedia()) return false;
+    if (osReducedTransparency.value) return false;
     return true;
   });
 
   const richMotionEnabled = computed<boolean>(() => {
-    if (reduceMotion.value || prefersReducedMotionMedia()) return false;
+    if (reduceMotion.value || osReducedMotion.value) return false;
     return resolvedPerfTier.value === 'high';
   });
 
@@ -249,12 +264,17 @@ export const usePrefsStore = defineStore('prefs', () => {
     root.setAttribute('theme-mode', mode);
     root.setAttribute('data-perf', tier);
     root.setAttribute('data-glass', glassEnabled.value ? 'on' : 'off');
-    if (reduceMotion.value || prefersReducedMotionMedia() || tier === 'low') {
+    if (reduceMotion.value || osReducedMotion.value || tier === 'low') {
       root.setAttribute('data-motion', 'reduce');
     } else if (tier === 'balanced') {
       root.setAttribute('data-motion', 'reduced');
     } else {
       root.removeAttribute('data-motion');
+    }
+    const themeColor = mode === 'dark' ? '#0f0f12' : '#ffffff';
+    const themeMetas = document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]');
+    for (const meta of themeMetas) {
+      meta.setAttribute('content', themeColor);
     }
   }
 
@@ -277,7 +297,7 @@ export const usePrefsStore = defineStore('prefs', () => {
 
     const prefersReduce =
       reduceMotion.value ||
-      prefersReducedMotionMedia() ||
+      osReducedMotion.value ||
       resolvedPerfTier.value === 'low';
 
     const docWithVT = document as Document & {
@@ -382,6 +402,11 @@ export const usePrefsStore = defineStore('prefs', () => {
     if (listenerInitialized || typeof window === 'undefined') return;
     listenerInitialized = true;
 
+    const syncOsMediaPrefs = () => {
+      osReducedMotion.value = prefersReducedMotionMedia();
+      osReducedTransparency.value = prefersReducedTransparencyMedia();
+      applyDomTheme();
+    };
     const queries = [
       '(prefers-reduced-motion: reduce)',
       '(prefers-reduced-transparency: reduce)',
@@ -390,7 +415,7 @@ export const usePrefsStore = defineStore('prefs', () => {
     for (const q of queries) {
       try {
         const mq = window.matchMedia(q);
-        mq.addEventListener?.('change', () => applyDomTheme());
+        mq.addEventListener?.('change', syncOsMediaPrefs);
       } catch {
         // ignore unsupported media query
       }

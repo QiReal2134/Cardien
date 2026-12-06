@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import { api, ApiError, type PollData, type PostItem } from '@web/api/client';
 import { resolveUserTitles } from '@shared/levels';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
-import { extractPlainExcerpt, highlightSearchHtml } from '@web/utils/markdown';
+import { extractPlainExcerpt, highlightSearchHtml } from '@web/utils/text';
 import { formatRelativeTime, resolveAdaptiveNameColor } from '@web/utils/format';
 import AvatarBadge from './AvatarBadge.vue';
 import IconSvg from './IconSvg.vue';
@@ -27,10 +27,33 @@ const site = useSiteStore();
 const localLiked = ref(Boolean(props.post.liked));
 const localLikeCount = ref(Number(props.post.likeCount ?? 0));
 const localBookmarked = ref(Boolean(props.post.bookmarked));
+const liking = ref(false);
+const bookmarking = ref(false);
 const likePop = ref(false);
 const bookmarkPop = ref(false);
 const localPoll = ref<PollData | null>(props.post.poll ? { ...props.post.poll } : null);
+const localHasVoted = ref(
+  Boolean(props.post.hasVoted ?? props.post.poll?.hasVoted) ||
+    (props.post.votedIndex ?? props.post.poll?.votedIndex ?? props.post.poll?.userVote ?? props.post.poll?.myVote ?? null) !== null
+);
+const localVotedIndex = ref<number | null>(
+  props.post.votedIndex ?? props.post.poll?.votedIndex ?? props.post.poll?.userVote ?? props.post.poll?.myVote ?? null
+);
 const votingIdx = ref<number | null>(null);
+
+watch(
+  () => props.post,
+  (next) => {
+    localLiked.value = Boolean(next.liked);
+    localLikeCount.value = Number(next.likeCount ?? 0);
+    localBookmarked.value = Boolean(next.bookmarked);
+    localPoll.value = next.poll ? { ...next.poll } : null;
+    localVotedIndex.value =
+      next.votedIndex ?? next.poll?.votedIndex ?? next.poll?.userVote ?? next.poll?.myVote ?? null;
+    localHasVoted.value =
+      Boolean(next.hasVoted ?? next.poll?.hasVoted) || localVotedIndex.value !== null;
+  }
+);
 
 const displayName = computed(() =>
   props.post.isAnonymous ? '匿名同学' : props.post.authorName || '校园同学'
@@ -60,13 +83,20 @@ const pollTotalVotes = computed(() => {
   return (localPoll.value.options || []).reduce((acc, o) => acc + Number(o.votes ?? o.count ?? 0), 0);
 });
 
-const myPollVote = computed(() => localPoll.value?.userVote ?? localPoll.value?.myVote ?? null);
+const myPollVote = computed(
+  () => localVotedIndex.value ?? localPoll.value?.votedIndex ?? localPoll.value?.userVote ?? localPoll.value?.myVote ?? null
+);
+const hasPollResult = computed(
+  () => localHasVoted.value || myPollVote.value !== null || Boolean(localPoll.value?.expired)
+);
 
 async function onLike() {
   if (!auth.isLoggedIn) {
     auth.openAuthModal('login', '登录后即可点赞互动');
     return;
   }
+  if (liking.value) return;
+  liking.value = true;
   const prevLiked = localLiked.value;
   const prevCount = localLikeCount.value;
   localLiked.value = !prevLiked;
@@ -81,10 +111,17 @@ async function onLike() {
     const res = await api.toggleLike(props.post.id);
     localLiked.value = res.liked;
     localLikeCount.value = res.likeCount;
+    emit('updated', {
+      ...props.post,
+      liked: res.liked,
+      likeCount: res.likeCount,
+    });
   } catch (err) {
     localLiked.value = prevLiked;
     localLikeCount.value = prevCount;
     site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
+  } finally {
+    liking.value = false;
   }
 }
 
@@ -93,6 +130,8 @@ async function onBookmark() {
     auth.openAuthModal('login', '登录后即可收藏帖子');
     return;
   }
+  if (bookmarking.value) return;
+  bookmarking.value = true;
   const prev = localBookmarked.value;
   localBookmarked.value = !prev;
   if (localBookmarked.value) {
@@ -104,10 +143,16 @@ async function onBookmark() {
   try {
     const res = await api.toggleBookmark(props.post.id);
     localBookmarked.value = res.bookmarked;
+    emit('updated', {
+      ...props.post,
+      bookmarked: res.bookmarked,
+    });
     site.notify(res.bookmarked ? '已加入收藏' : '已取消收藏', 'success', 2000);
   } catch (err) {
     localBookmarked.value = prev;
     site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
+  } finally {
+    bookmarking.value = false;
   }
 }
 
@@ -116,12 +161,27 @@ async function onVote(idx: number) {
     auth.openAuthModal('login', '登录后即可参与投票');
     return;
   }
-  if (votingIdx.value !== null || myPollVote.value !== null || localPoll.value?.expired) return;
+  if (votingIdx.value !== null || hasPollResult.value) return;
   votingIdx.value = idx;
   try {
     const res = await api.castVote({ postId: props.post.id, optionIndex: idx });
     if (res.poll) {
-      localPoll.value = res.poll;
+      const votedIndex = res.votedIndex ?? res.poll.votedIndex ?? idx;
+      const nextPoll: PollData = {
+        ...res.poll,
+        userVote: res.poll.userVote ?? votedIndex,
+        votedIndex,
+        hasVoted: true,
+      };
+      localPoll.value = nextPoll;
+      localVotedIndex.value = votedIndex;
+      localHasVoted.value = true;
+      emit('updated', {
+        ...props.post,
+        poll: nextPoll,
+        hasVoted: true,
+        votedIndex,
+      });
     }
     site.notify('投票成功', 'success', 2000);
   } catch (err) {
@@ -129,9 +189,21 @@ async function onVote(idx: number) {
       // Fixes P2 #32: always resync poll from server on 409 conflict instead of freezing at 0 votes
       try {
         const fresh = await api.getPost(props.post.id);
-        if (fresh.post?.poll) localPoll.value = fresh.post.poll;
+        if (fresh.post?.poll) {
+          localPoll.value = { ...fresh.post.poll };
+        }
+        localVotedIndex.value =
+          fresh.votedIndex ?? fresh.post?.votedIndex ?? fresh.post?.poll?.votedIndex ?? null;
+        localHasVoted.value = Boolean(fresh.hasVoted ?? fresh.post?.hasVoted ?? true);
+        if (fresh.post) {
+          emit('updated', {
+            ...fresh.post,
+            hasVoted: localHasVoted.value,
+            votedIndex: localVotedIndex.value,
+          });
+        }
       } catch {
-        // ignore
+        localHasVoted.value = true;
       }
       site.notify('你已投过票，已同步最新票数', 'info');
     } else {
@@ -220,7 +292,9 @@ function optionPct(votes: number): number {
         v-for="img in post.media.slice(0, 6)"
         :key="img.id"
         type="button"
-        class="group/thumb relative aspect-[16/10] overflow-hidden rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] bg-[var(--ds-color-surface-soft)] p-0 cursor-zoom-in transition-[border-color,transform] duration-150 hover:border-[var(--ds-color-border-hover)] active:scale-[0.985]"
+        :disabled="!img.url"
+        class="group/thumb relative aspect-[16/10] overflow-hidden rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] bg-[var(--ds-color-surface-soft)] p-0 transition-[border-color,transform] duration-150"
+        :class="img.url ? 'cursor-zoom-in hover:border-[var(--ds-color-border-hover)] active:scale-[0.985]' : 'cursor-default'"
         @click="img.url && emit('previewImage', img.url)"
       >
         <img
@@ -229,6 +303,7 @@ function optionPct(votes: number): number {
           alt="帖子附图"
           loading="lazy"
           decoding="async"
+          referrerpolicy="no-referrer"
           class="w-full h-full object-cover transition-transform duration-300 ease-out group-hover/thumb:scale-[1.03]"
         />
         <span v-else class="text-[0.75rem] text-[var(--ds-color-text-3)] flex items-center justify-center h-full">
@@ -260,13 +335,13 @@ function optionPct(votes: number): number {
             background: 'var(--ds-color-surface)',
             borderColor: myPollVote === idx ? 'var(--ds-color-brand)' : 'var(--ds-color-border)',
           }"
-          :disabled="votingIdx !== null || myPollVote !== null || Boolean(localPoll.expired)"
+          :disabled="votingIdx !== null || hasPollResult"
           @click="onVote(idx)"
         >
           <span
             class="absolute inset-0 origin-left pointer-events-none transition-transform duration-300 ease-[var(--ds-ease)]"
             :style="{
-              transform: `scaleX(${myPollVote !== null || localPoll.expired ? optionPct(Number(opt.votes ?? opt.count ?? 0)) / 100 : 0})`,
+              transform: `scaleX(${hasPollResult ? optionPct(Number(opt.votes ?? opt.count ?? 0)) / 100 : 0})`,
               background: myPollVote === idx ? 'var(--ds-color-brand-soft)' : 'var(--ds-color-surface-sink)',
             }"
           />
@@ -275,7 +350,7 @@ function optionPct(votes: number): number {
           </span>
           <Transition name="ds-fade">
             <span
-              v-if="myPollVote !== null || localPoll.expired"
+              v-if="hasPollResult"
               class="relative z-10 text-[0.75rem] font-semibold tabular-nums shrink-0"
               :style="{ color: myPollVote === idx ? 'var(--ds-color-brand-text)' : 'var(--ds-color-text-3)' }"
             >
@@ -292,6 +367,7 @@ function optionPct(votes: number): number {
         <button
           type="button"
           class="ds-btn ds-btn--ghost ds-btn--sm tabular-nums"
+          :aria-busy="liking"
           :style="localLiked ? { color: 'var(--ds-color-danger)' } : undefined"
           @click="onLike"
         >
@@ -316,6 +392,7 @@ function optionPct(votes: number): number {
         <button
           type="button"
           class="ds-btn ds-btn--ghost ds-btn--sm"
+          :aria-busy="bookmarking"
           :style="localBookmarked ? { color: 'var(--ds-color-brand-text)' } : undefined"
           :aria-label="localBookmarked ? '取消收藏' : '收藏'"
           @click="onBookmark"
