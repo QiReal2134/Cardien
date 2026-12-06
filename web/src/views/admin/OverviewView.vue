@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
-import { api, ApiError, type AdminOverviewData, type IpAccessLogItem } from '@web/api/client';
+import { api, ApiError, type AdminOverviewData, type IpAccessLogItem, type UpdateCheckResult } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { formatShanghaiFull } from '@web/utils/format';
@@ -23,6 +23,34 @@ const ipLogs = ref<IpLogRow[]>([]);
 const ipLoading = ref(false);
 
 const canViewIpLogs = computed(() => auth.canAdmin('ipLogs'));
+
+/* 手动检查更新：仅站长可见（manageConfig 为 owner-only 能力） */
+const canCheckUpdate = computed(() => auth.canAdmin('manageConfig'));
+const updateChecking = ref(false);
+const updateResult = ref<UpdateCheckResult | null>(null);
+const updateError = ref('');
+
+const updateStatusText = computed(() => {
+  const r = updateResult.value;
+  if (!r) return '';
+  if (!r.reachable) return r.error || '检查失败';
+  if (r.hasUpdate) return `发现新版本 v${r.latestVersion}`;
+  return '已是最新版本';
+});
+
+async function checkUpdate() {
+  if (!canCheckUpdate.value || updateChecking.value) return;
+  updateChecking.value = true;
+  updateError.value = '';
+  try {
+    updateResult.value = await api.adminCheckUpdate();
+  } catch (err) {
+    updateResult.value = null;
+    updateError.value = err instanceof ApiError ? err.message : '检查更新失败';
+  } finally {
+    updateChecking.value = false;
+  }
+}
 
 const trendMax = computed(() => {
   const list = overview.value?.trend || [];
@@ -89,6 +117,56 @@ onMounted(loadData);
         </template>
       </t-alert>
     </Transition>
+
+    <!-- 系统更新（站长专属） -->
+    <t-card v-if="canCheckUpdate" title="系统更新" :bordered="true">
+      <template #actions>
+        <t-button size="small" theme="primary" :loading="updateChecking" @click="checkUpdate">
+          检查更新
+        </t-button>
+      </template>
+
+      <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-[0.8125rem]">
+        <span class="text-[var(--ds-color-text-3)]">
+          当前版本
+          <span class="text-[var(--ds-color-text)] font-semibold tabular-nums">
+            {{ updateResult?.currentVersion ? `v${updateResult.currentVersion}` : '—' }}
+          </span>
+        </span>
+
+        <template v-if="updateResult">
+          <span class="text-[var(--ds-color-text-3)]">
+            最新版本
+            <span class="text-[var(--ds-color-text)] font-semibold tabular-nums">
+              {{ updateResult.latestVersion ? `v${updateResult.latestVersion}` : '—' }}
+            </span>
+          </span>
+          <t-tag
+            :theme="!updateResult.reachable ? 'warning' : updateResult.hasUpdate ? 'primary' : 'success'"
+            variant="light"
+            size="small"
+          >
+            {{ updateStatusText }}
+          </t-tag>
+          <a
+            v-if="updateResult.releaseUrl"
+            :href="updateResult.releaseUrl"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="text-[var(--ds-color-brand-text)] no-underline hover:underline"
+          >
+            更新说明
+          </a>
+          <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
+            {{ formatShanghaiFull(updateResult.checkedAt) }}
+          </span>
+        </template>
+      </div>
+
+      <Transition name="ds-expand">
+        <t-alert v-if="updateError" theme="error" :message="updateError" class="mt-3" />
+      </Transition>
+    </t-card>
 
     <!-- 4 KPI Cards -->
     <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">

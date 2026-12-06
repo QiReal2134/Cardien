@@ -82,7 +82,7 @@ import {
 } from '../db/schema';
 import type { AuthUser } from '../middleware/auth';
 import { invalidateLoginWallCache } from '../middleware/login-wall';
-import { flushIpAccessLogs } from '../middleware/rate-limit';
+import { checkRouteRateLimit, flushIpAccessLogs } from '../middleware/rate-limit';
 import { sanitizeTextInput } from '../middleware/security';
 import {
   detectCampusPatterns,
@@ -90,6 +90,7 @@ import {
   normalizeWord,
 } from '../services/moderation';
 import { randomId } from '../services/password';
+import { checkForUpdate } from '../services/update-check';
 import {
   cleanupExpiredSessions,
   fail,
@@ -1517,6 +1518,30 @@ export function createAdminRoutes(deps: AppDeps) {
 
       await invalidateBlocksCache(kv);
       return ok(c, { id, deleted: true });
+    })
+
+    /* 手动检查更新：站长专属（manageConfig 为 owner-only 能力），纯只读
+       不执行任何更新动作——更新由 deploy/update.sh 在服务进程外完成（见 RELEASE.md） */
+    .get('/update-check', async (c) => {
+      const gate = requireAdminCap(c, 'manageConfig');
+      if (!gate.ok) return gate.response;
+
+      const clientIp = c.get('clientIp') || 'unknown';
+      const nowMs = deps.now ? deps.now() : Date.now();
+      const rl = await checkRouteRateLimit(kv, 'admin-update-check', clientIp, 6, 60_000, nowMs);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSec));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '检查更新过于频繁，请稍后再试', 429);
+      }
+
+      const result = await checkForUpdate({
+        fetchFn: deps.fetchFn,
+        repo: env.UPDATE_CHECK_REPO,
+        now: deps.now,
+      });
+
+      c.header('Cache-Control', 'no-store');
+      return ok(c, result);
     });
 }
 

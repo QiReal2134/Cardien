@@ -1,0 +1,208 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createApp } from '@server/app';
+import { createPgliteDb, type PgliteDbHandle } from '@server/db/client';
+import { sessions, users } from '@server/db/schema';
+import { MemoryKvStore } from '@server/services/cache-kv';
+import { randomId, randomToken, sha256Hex } from '@server/services/password';
+import { MemoryStorageService } from '@server/services/storage-r2';
+import {
+  checkForUpdate,
+  compareSemver,
+  isNewerVersion,
+  normalizeRepo,
+  parseSemver,
+  readCurrentVersion,
+} from '@server/services/update-check';
+import { ADMIN_PERMISSIONS, ALL_PERMISSIONS } from '@shared/permissions';
+
+const ORIGIN = 'https://wall.school.test';
+const TOKEN = 'c'.repeat(48);
+
+describe('update-check · 语义化版本比对', () => {
+  it('解析 v 前缀与预发布标识', () => {
+    expect(parseSemver('v2.3.0')).toEqual({ major: 2, minor: 3, patch: 0, prerelease: '' });
+    expect(parseSemver('2.3.0-beta.1')?.prerelease).toBe('beta.1');
+    expect(parseSemver('not-a-version')).toBeNull();
+    expect(parseSemver(42)).toBeNull();
+  });
+
+  it('compareSemver 按主次补丁与预发布排序', () => {
+    expect(compareSemver(parseSemver('2.4.0')!, parseSemver('2.3.9')!)).toBeGreaterThan(0);
+    expect(compareSemver(parseSemver('2.3.0')!, parseSemver('2.3.0')!)).toBe(0);
+    /* 正式版高于预发布版 */
+    expect(compareSemver(parseSemver('2.3.0')!, parseSemver('2.3.0-rc.1')!)).toBeGreaterThan(0);
+  });
+
+  it('isNewerVersion 仅在严格更新时为真，无法解析时 Fail-Closed', () => {
+    expect(isNewerVersion('2.4.0', '2.3.0')).toBe(true);
+    expect(isNewerVersion('2.3.0', '2.3.0')).toBe(false);
+    expect(isNewerVersion('2.2.0', '2.3.0')).toBe(false);
+    expect(isNewerVersion('bad', '2.3.0')).toBe(false);
+  });
+
+  it('normalizeRepo 拒绝非法仓库并回退默认值', () => {
+    expect(normalizeRepo('QiReal2134/Cardien')).toBe('QiReal2134/Cardien');
+    expect(normalizeRepo('https://evil.example/x')).toBe('QiReal2134/Cardien');
+    expect(normalizeRepo('')).toBe('QiReal2134/Cardien');
+  });
+
+  it('readCurrentVersion 读到 package.json 的版本号', async () => {
+    const version = await readCurrentVersion();
+    expect(version).toMatch(/^\d+\.\d+\.\d+/);
+  });
+});
+
+describe('update-check · checkForUpdate', () => {
+  it('发现新版本时返回 hasUpdate 与产物地址', async () => {
+    const fetchFn = (async () =>
+      new Response(
+        JSON.stringify({
+          tag_name: 'v9.9.9',
+          html_url: 'https://github.com/QiReal2134/Cardien/releases/tag/v9.9.9',
+          name: 'Cardien v9.9.9',
+          published_at: '2026-12-06T10:00:00Z',
+          body: 'notes',
+          assets: [
+            {
+              name: 'cardien-web-dist-v9.9.9.tar.gz',
+              browser_download_url:
+                'https://github.com/QiReal2134/Cardien/releases/download/v9.9.9/cardien-web-dist-v9.9.9.tar.gz',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as unknown as typeof fetch;
+
+    const result = await checkForUpdate({ fetchFn, currentVersion: '2.3.0' });
+    expect(result.reachable).toBe(true);
+    expect(result.latestVersion).toBe('9.9.9');
+    expect(result.hasUpdate).toBe(true);
+    expect(result.assetUrl).toContain('cardien-web-dist-v9.9.9.tar.gz');
+    expect(result.error).toBeNull();
+  });
+
+  it('同版本时 hasUpdate 为 false', async () => {
+    const fetchFn = (async () =>
+      new Response(JSON.stringify({ tag_name: 'v2.3.0' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })) as unknown as typeof fetch;
+
+    const result = await checkForUpdate({ fetchFn, currentVersion: '2.3.0' });
+    expect(result.reachable).toBe(true);
+    expect(result.hasUpdate).toBe(false);
+  });
+
+  it('网络异常收敛为 reachable=false 且不抛出', async () => {
+    const fetchFn = (async () => {
+      throw new Error('ENOTFOUND api.github.com');
+    }) as unknown as typeof fetch;
+
+    const result = await checkForUpdate({ fetchFn, currentVersion: '2.3.0' });
+    expect(result.reachable).toBe(false);
+    expect(result.error).toBeTruthy();
+    expect(result.hasUpdate).toBe(false);
+  });
+
+  it('GitHub 返回 403 时提示限流', async () => {
+    const fetchFn = (async () => new Response('rate limited', { status: 403 })) as unknown as typeof fetch;
+    const result = await checkForUpdate({ fetchFn, currentVersion: '2.3.0' });
+    expect(result.reachable).toBe(false);
+    expect(result.error).toContain('限流');
+  });
+});
+
+describe('GET /api/admin/update-check · 鉴权', () => {
+  let handle: PgliteDbHandle;
+  let app: ReturnType<typeof createApp>;
+  let ownerCookie = '';
+  let adminCookie = '';
+
+  async function addUser(id: string, permissions: bigint, role: 'admin' | 'super_admin') {
+    await handle.db.insert(users).values({
+      id,
+      username: id.replace(/[^a-z0-9_]/g, '_').slice(0, 32),
+      name: id,
+      passwordHash: 'unused',
+      permissions,
+      role,
+      level: 1,
+      exp: 0,
+    });
+    const token = randomToken();
+    await handle.db.insert(sessions).values({
+      id: randomId('s'),
+      tokenHash: sha256Hex(token),
+      userId: id,
+      expiresAt: new Date(Date.now() + 3600_000),
+      createdAt: new Date(),
+    });
+    return `cardien_session=${token}`;
+  }
+
+  beforeAll(async () => {
+    handle = await createPgliteDb({ applySchema: true });
+    app = createApp({
+      db: handle.db,
+      storage: new MemoryStorageService(),
+      kv: new MemoryKvStore(),
+      env: { NODE_ENV: 'production', SETUP_TOKEN: TOKEN, SITE_ORIGIN: ORIGIN, IP_RATE_LIMIT: 1000 },
+      fetchFn: (async () =>
+        new Response(JSON.stringify({ tag_name: 'v9.9.9' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })) as unknown as typeof fetch,
+    });
+
+    const init = await app.request(`${ORIGIN}/api/setup/initialize`, {
+      method: 'POST',
+      headers: {
+        Origin: ORIGIN,
+        'Sec-Fetch-Site': 'same-origin',
+        'Content-Type': 'application/json',
+        'x-setup-token': TOKEN,
+      },
+      body: JSON.stringify({ adminUsername: 'owner', adminPassword: 'OwnerPassword123!' }),
+    });
+    expect(init.status).toBe(200);
+
+    ownerCookie = await addUser('owner-2', ALL_PERMISSIONS, 'super_admin');
+    adminCookie = await addUser('admin-1', ADMIN_PERMISSIONS, 'admin');
+  });
+
+  afterAll(async () => {
+    await handle?.close?.();
+  });
+
+  async function get(cookie?: string) {
+    const response = await app.request(`${ORIGIN}/api/admin/update-check`, {
+      method: 'GET',
+      headers: {
+        Origin: ORIGIN,
+        'Sec-Fetch-Site': 'same-origin',
+        'EO-Connecting-IP': '203.0.113.88',
+        ...(cookie ? { Cookie: cookie } : {}),
+      },
+    });
+    return { status: response.status, body: (await response.json()) as any };
+  }
+
+  it('未登录返回 401', async () => {
+    const res = await get();
+    expect(res.status).toBe(401);
+  });
+
+  it('普通管理员返回 403（站长专属）', async () => {
+    const res = await get(adminCookie);
+    expect(res.status).toBe(403);
+  });
+
+  it('站长返回版本比对结果', async () => {
+    const res = await get(ownerCookie);
+    expect(res.status).toBe(200);
+    expect(res.body.success).toBe(true);
+    expect(res.body.data.reachable).toBe(true);
+    expect(res.body.data.latestVersion).toBe('9.9.9');
+    expect(typeof res.body.data.currentVersion).toBe('string');
+  });
+});

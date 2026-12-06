@@ -91,6 +91,9 @@ export const envSchema = z.object({
   LLM_MOD_API_KEY: optionalTrimmedString(''),
   LLM_MOD_MODEL: optionalTrimmedString('qwen-turbo'),
   ADMIN_WEBHOOK_URL: optionalTrimmedString(''),
+
+  /* 手动检查更新：GitHub 仓库（owner/repo），留空则用内置默认仓库 */
+  UPDATE_CHECK_REPO: optionalTrimmedString(''),
 });
 
 export type AppEnv = z.infer<typeof envSchema>;

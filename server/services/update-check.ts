@@ -1,0 +1,209 @@
+/* ==========================================================================
+   Update Check Service · 手动检查更新（纯只读）
+   --------------------------------------------------------------------------
+   设计约束（见 RELEASE.md）：
+     - 服务进程内【不做】任何更新动作：不 git pull、不装依赖、不编译、不替换 web/dist；
+     - 这里只做一件事：读本地 package.json 版本 → 查 GitHub Release 最新 tag → 比对语义化版本；
+     - 真正的更新由 deploy/update.sh 在服务进程外以 `sudo -u cardien` 执行。
+   ========================================================================== */
+
+import { readFile } from 'node:fs/promises';
+
+export const DEFAULT_UPDATE_REPO = 'QiReal2134/Cardien';
+
+/** 前端预编译产物命名模板，与 deploy/update.sh 的 ASSET_TEMPLATE 保持一致 */
+const ASSET_TEMPLATE = 'cardien-web-dist-v%s.tar.gz';
+const NOTES_MAX_LENGTH = 2000;
+const DEFAULT_TIMEOUT_MS = 8_000;
+const REPO_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+
+export interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  /** 预发布标识（不含前导 '-'），正式版为空串 */
+  prerelease: string;
+}
+
+/** 解析 `v2.3.0` / `2.3.0` / `2.3.0-beta.1`，非法返回 null */
+export function parseSemver(raw: unknown): ParsedSemver | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/^v/i, '');
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(trimmed);
+  if (!match) return null;
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: match[4] || '',
+  };
+}
+
+/** 语义化版本比较：a > b 返回正数，a < b 返回负数，相等返回 0 */
+export function compareSemver(a: ParsedSemver, b: ParsedSemver): number {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  if (a.patch !== b.patch) return a.patch - b.patch;
+  /* 正式版 > 预发布版；两个预发布版按标识字典序比较 */
+  if (!a.prerelease && b.prerelease) return 1;
+  if (a.prerelease && !b.prerelease) return -1;
+  if (a.prerelease === b.prerelease) return 0;
+  return a.prerelease < b.prerelease ? -1 : 1;
+}
+
+/** latest 是否严格新于 current（任一方无法解析时返回 false，Fail-Closed） */
+export function isNewerVersion(latest: unknown, current: unknown): boolean {
+  const l = parseSemver(latest);
+  const c = parseSemver(current);
+  if (!l || !c) return false;
+  return compareSemver(l, c) > 0;
+}
+
+/** 读取本地 package.json 的 version 字段（读不到时返回空串，由调用方降级展示） */
+export async function readCurrentVersion(): Promise<string> {
+  try {
+    const raw = await readFile(new URL('../../package.json', import.meta.url), 'utf8');
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    return typeof parsed.version === 'string' ? parsed.version.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+export function normalizeRepo(raw?: string | null): string {
+  const trimmed = (raw || '').trim();
+  return REPO_PATTERN.test(trimmed) ? trimmed : DEFAULT_UPDATE_REPO;
+}
+
+export interface UpdateCheckResult {
+  repo: string;
+  currentVersion: string;
+  latestVersion: string | null;
+  hasUpdate: boolean;
+  /** 远端是否可达；false 时 error 给出原因，UI 直接展示 */
+  reachable: boolean;
+  error: string | null;
+  checkedAt: string;
+  releaseUrl: string | null;
+  releaseName: string | null;
+  publishedAt: string | null;
+  notes: string | null;
+  /** 与当前版本匹配的预编译前端产物下载地址（无则 null） */
+  assetUrl: string | null;
+}
+
+export interface CheckForUpdateOptions {
+  fetchFn?: typeof fetch;
+  repo?: string | null;
+  currentVersion?: string;
+  timeoutMs?: number;
+  now?: () => number;
+}
+
+function truncateNotes(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim();
+  if (!text) return null;
+  return text.length > NOTES_MAX_LENGTH ? `${text.slice(0, NOTES_MAX_LENGTH)}…` : text;
+}
+
+function pickAssetUrl(assets: unknown, version: string): string | null {
+  if (!Array.isArray(assets) || !version) return null;
+  const expected = ASSET_TEMPLATE.replace('%s', version);
+  for (const asset of assets) {
+    if (!asset || typeof asset !== 'object') continue;
+    const name = (asset as { name?: unknown }).name;
+    const url = (asset as { browser_download_url?: unknown }).browser_download_url;
+    if (name === expected && typeof url === 'string' && url.startsWith('https://')) {
+      return url;
+    }
+  }
+  return null;
+}
+
+/**
+ * 查询 GitHub Release 最新版本并与本地版本比对。
+ * 任何网络/解析失败都收敛为 `reachable: false` + error 文案，绝不抛出，避免后台按钮报错无提示。
+ */
+export async function checkForUpdate(opts: CheckForUpdateOptions = {}): Promise<UpdateCheckResult> {
+  const repo = normalizeRepo(opts.repo);
+  const currentVersion =
+    opts.currentVersion !== undefined ? opts.currentVersion : await readCurrentVersion();
+  const nowMs = opts.now ? opts.now() : Date.now();
+  const fetchFn = opts.fetchFn ?? fetch;
+
+  const base: UpdateCheckResult = {
+    repo,
+    currentVersion,
+    latestVersion: null,
+    hasUpdate: false,
+    reachable: false,
+    error: null,
+    checkedAt: new Date(nowMs).toISOString(),
+    releaseUrl: null,
+    releaseName: null,
+    publishedAt: null,
+    notes: null,
+    assetUrl: null,
+  };
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+
+  try {
+    const response = await fetchFn(`https://api.github.com/repos/${repo}/releases/latest`, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': 'cardien-update-check',
+      },
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      base.error =
+        response.status === 404
+          ? '未找到任何已发布版本'
+          : response.status === 403
+            ? 'GitHub 接口限流，请稍后再试'
+            : `GitHub 接口返回异常（HTTP ${response.status}）`;
+      return base;
+    }
+
+    const payload = (await response.json()) as {
+      tag_name?: unknown;
+      html_url?: unknown;
+      name?: unknown;
+      published_at?: unknown;
+      body?: unknown;
+      assets?: unknown;
+    };
+
+    const tag = typeof payload.tag_name === 'string' ? payload.tag_name.trim() : '';
+    const latest = parseSemver(tag);
+    if (!latest) {
+      base.error = '远端版本号格式无法识别';
+      return base;
+    }
+
+    const latestVersion = tag.replace(/^v/i, '');
+    return {
+      ...base,
+      reachable: true,
+      latestVersion,
+      hasUpdate: isNewerVersion(latestVersion, currentVersion),
+      releaseUrl: typeof payload.html_url === 'string' ? payload.html_url : null,
+      releaseName: typeof payload.name === 'string' && payload.name.trim() ? payload.name : tag,
+      publishedAt: typeof payload.published_at === 'string' ? payload.published_at : null,
+      notes: truncateNotes(payload.body),
+      assetUrl: pickAssetUrl(payload.assets, latestVersion),
+    };
+  } catch (err) {
+    const aborted = err instanceof Error && err.name === 'AbortError';
+    base.error = aborted ? '检查更新超时，请稍后重试' : '无法连接 GitHub，请检查服务器出网情况';
+    return base;
+  } finally {
+    clearTimeout(timer);
+  }
+}

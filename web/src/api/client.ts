@@ -278,6 +278,21 @@ export interface AdminOverviewData {
   caps?: Partial<Record<AdminCapKey, boolean>>;
 }
 
+export interface UpdateCheckResult {
+  repo: string;
+  currentVersion: string;
+  latestVersion: string | null;
+  hasUpdate: boolean;
+  reachable: boolean;
+  error: string | null;
+  checkedAt: string;
+  releaseUrl: string | null;
+  releaseName: string | null;
+  publishedAt: string | null;
+  notes: string | null;
+  assetUrl: string | null;
+}
+
 export interface ReviewQueueItem {
   id: string;
   targetType?: 'post' | 'comment';
@@ -364,6 +379,8 @@ export interface RequestOptions {
   signal?: AbortSignal;
   /** Suppress triggering global 401 session-expired handler (e.g. initial session probe) */
   silentAuth?: boolean;
+  /** 强制取最新数据：跳过 ETag 复用与同 URL 并发合并（手动刷新类操作） */
+  fresh?: boolean;
 }
 
 function buildUrl(path: string, query?: RequestOptions['query']): string {
@@ -419,7 +436,7 @@ async function performApiRequest<T>(
     serializedBody = '{}';
   }
 
-  const cachedEntry = method === 'GET' ? etagCache.get(url) : undefined;
+  const cachedEntry = method === 'GET' && !opts.fresh ? etagCache.get(url) : undefined;
   if (cachedEntry) {
     headers['If-None-Match'] = cachedEntry.etag;
   }
@@ -546,8 +563,12 @@ export async function apiRequest<T>(path: string, opts: RequestOptions = {}): Pr
   const method = opts.method ?? 'GET';
   const url = buildUrl(path, opts.query);
 
+  if (opts.fresh) {
+    etagCache.delete(url);
+  }
+
   /* 同 URL 并发 GET 请求去重合并（避免路由切换或组件挂载时重复拉取） */
-  if (method === 'GET' && !opts.signal) {
+  if (method === 'GET' && !opts.signal && !opts.fresh) {
     const existing = inFlightGets.get(url);
     if (existing) {
       return existing as Promise<T>;
@@ -865,6 +886,7 @@ export const api = {
 
   // Admin
   adminOverview: () => apiRequest<AdminOverviewData>('/api/admin/overview'),
+  adminCheckUpdate: () => apiRequest<UpdateCheckResult>('/api/admin/update-check', { fresh: true }),
   adminIpLogs: (params: { limit?: number; blockedOnly?: boolean } = {}) =>
     apiRequest<{ items: IpAccessLogItem[]; logs?: IpAccessLogItem[] }>('/api/admin/ip-logs', { query: params }),
   adminReviewQueue: (params: { status?: PostStatus | 'all'; cursor?: string; limit?: number } = {}) =>

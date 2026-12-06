@@ -298,7 +298,8 @@ export async function getCachedSiteConfigRow(
           return {
             initialized: parsed.initialized,
             updatedAt: parsed.updatedAt,
-            config: parsed.config,
+            /* 缓存可能由旧版本写入（缺少后加的字段），必须重新归一化后再返回 */
+            config: normalizeConfig(parsed.config),
           };
         }
       }
