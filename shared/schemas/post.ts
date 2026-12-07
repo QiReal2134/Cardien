@@ -28,6 +28,11 @@ export const postIdSchema = z
 
 export const resourceIdSchema = z.string().trim().min(1, '缺少资源 ID').max(64, 'ID 长度超出上限');
 
+export const commentIdSchema = z
+  .string()
+  .trim()
+  .regex(/^c_[0-9a-f]{20}$/, '无效的评论 ID');
+
 export const getPostQuerySchema = z.object({
   id: postIdSchema.optional(),
   saved: z.enum(['0', '1']).optional(),
@@ -93,6 +98,18 @@ export const createCommentSchema = z.object({
     .min(1, '评论内容不能为空')
     .max(MAX_COMMENT_LENGTH, `评论内容最多 ${MAX_COMMENT_LENGTH} 个字符`),
   isAnonymous: z.boolean().optional(),
+  /** 回复某条评论（必须属于同一帖子）；缺省为直接评论帖子 */
+  replyToId: commentIdSchema.optional(),
+});
+
+export const updatePostVisibilitySchema = z.object({
+  id: postIdSchema,
+  visibility: z.enum(POST_VISIBILITIES),
+  allowedUserIds: z.array(resourceIdSchema).max(100, '可见白名单最多 100 人').optional(),
+});
+
+export const deletePostSchema = z.object({
+  id: postIdSchema,
 });
 
 export const toggleLikeSchema = z
@@ -173,6 +190,8 @@ export type CreatePostInput = z.infer<typeof createPostSchema>;
 export type PinPostInput = z.infer<typeof pinPostSchema>;
 export type GetCommentsQuery = z.infer<typeof getCommentsQuerySchema>;
 export type CreateCommentInput = z.infer<typeof createCommentSchema>;
+export type UpdatePostVisibilityInput = z.infer<typeof updatePostVisibilitySchema>;
+export type DeletePostInput = z.infer<typeof deletePostSchema>;
 export type ToggleLikeInput = z.infer<typeof toggleLikeSchema>;
 export type ToggleBookmarkInput = z.infer<typeof toggleBookmarkSchema>;
 export type CastVoteInput = z.infer<typeof castVoteSchema>;

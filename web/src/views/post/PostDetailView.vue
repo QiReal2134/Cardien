@@ -2,13 +2,16 @@
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api, ApiError, type CommentItem, type PollData, type PostItem } from '@web/api/client';
+import type { PostVisibility } from '@shared/constants';
 import { PERM } from '@shared/permissions';
 import { resolveUserTitles } from '@shared/levels';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
+import { confirmAction } from '@web/composables/useConfirm';
 import { renderSafeMarkdown } from '@web/utils/markdown';
 import { formatRelativeTime, formatShanghaiFull, isValidPostId, resolveAdaptiveNameColor } from '@web/utils/format';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
+import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
 import IconSvg from '@web/components/IconSvg.vue';
 
 const ReportModal = defineAsyncComponent(() => import('@web/components/ReportModal.vue'));
@@ -33,6 +36,17 @@ const commentAnon = ref(false);
 const commentSubmitting = ref(false);
 const commentsHasMore = ref(false);
 const loadingMoreComments = ref(false);
+const replyTarget = ref<{ id: string; name: string } | null>(null);
+const replyInput = ref('');
+const replySubmitting = ref(false);
+const isOwner = ref(false);
+const visPanelOpen = ref(false);
+const visDraft = ref<PostVisibility>('public');
+const visAllowedText = ref('');
+const visSaving = ref(false);
+const visError = ref('');
+const deleting = ref(false);
+const hiding = ref(false);
 const votingIdx = ref<number | null>(null);
 const hasVoted = ref(false);
 const votedOptionIdx = ref<number | null>(null);
@@ -45,6 +59,7 @@ type PostDetailResponse = Awaited<ReturnType<typeof api.getPost>> & {
   hasVoted?: boolean;
   canPin?: boolean;
   votedIndex?: number | null;
+  isOwner?: boolean;
 };
 
 type CastVoteResponse = Awaited<ReturnType<typeof api.castVote>> & {
@@ -99,6 +114,10 @@ const authorTitles = computed(() =>
 
 const canPin = computed(() => serverCanPin.value || auth.can(PERM.PIN_POST));
 
+const canModerate = computed(() => auth.canAdmin('moderatePost'));
+
+const showAdminHide = computed(() => canModerate.value && post.value?.status === 'published');
+
 const pollTotal = computed(() => {
   const p = post.value?.poll;
   if (!p) return 0;
@@ -144,6 +163,7 @@ async function loadPostAndComments() {
     ]);
     if (seq !== loadSeq) return;
     post.value = postRes.post;
+    isOwner.value = Boolean(postRes.isOwner);
     hasVoted.value = Boolean(postRes.hasVoted ?? postRes.post?.hasVoted);
     votedOptionIdx.value =
       postRes.votedIndex ?? postRes.post?.votedIndex ?? postRes.post?.poll?.votedIndex ?? null;
@@ -270,7 +290,7 @@ async function submitComment() {
       site.notify('评论已提交，审核通过后展示', 'info');
     } else {
       if (res.comment) {
-        comments.value.push(res.comment);
+        comments.value.push({ ...res.comment, replies: res.comment.replies ?? [] });
         post.value.commentCount = Number(post.value.commentCount ?? 0) + 1;
       } else {
         await loadPostAndComments();
@@ -281,6 +301,177 @@ async function submitComment() {
     site.notify(err instanceof ApiError ? err.message : '发布评论失败', 'error');
   } finally {
     commentSubmitting.value = false;
+  }
+}
+
+function commentDisplayName(c: CommentItem): string {
+  return c.isAnonymous ? '匿名同学' : c.authorName || '校园同学';
+}
+
+function openReply(c: CommentItem) {
+  if (!auth.isLoggedIn) {
+    auth.openAuthModal('login', '请先登录');
+    return;
+  }
+  replyTarget.value = { id: c.id, name: commentDisplayName(c) };
+  replyInput.value = '';
+}
+
+function cancelReply() {
+  replyTarget.value = null;
+  replyInput.value = '';
+}
+
+function isReplyingTo(c: CommentItem): boolean {
+  if (!replyTarget.value) return false;
+  if (replyTarget.value.id === c.id) return true;
+  return (c.replies ?? []).some((r) => r.id === replyTarget.value?.id);
+}
+
+function appendReplyToTree(comment: CommentItem) {
+  const targetId = comment.replyToId || '';
+  let root = comments.value.find((r) => r.id === targetId);
+  if (!root) {
+    root = comments.value.find((r) => (r.replies ?? []).some((x) => x.id === targetId));
+  }
+  if (!root) {
+    void loadPostAndComments();
+    return;
+  }
+  if (!root.replies) root.replies = [];
+  if (!root.replies.some((x) => x.id === comment.id)) root.replies.push(comment);
+}
+
+async function submitReply() {
+  if (!post.value || !replyTarget.value || replySubmitting.value) return;
+  const text = replyInput.value.trim();
+  if (!text) return;
+
+  replySubmitting.value = true;
+  try {
+    const res = await api.createComment({
+      postId: post.value.id,
+      content: text,
+      isAnonymous: commentAnon.value,
+      replyToId: replyTarget.value.id,
+    });
+    if (res.status === 'pending') {
+      site.notify('回复已提交，审核通过后展示', 'info');
+    } else if (res.comment) {
+      appendReplyToTree(res.comment);
+      post.value.commentCount = Number(post.value.commentCount ?? 0) + 1;
+      site.notify('回复发布成功 +5 EXP', 'success', 2400);
+    } else {
+      await loadPostAndComments();
+    }
+    cancelReply();
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '发布回复失败', 'error');
+  } finally {
+    replySubmitting.value = false;
+  }
+}
+
+function onReplyKeydown(e: KeyboardEvent) {
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+    e.preventDefault();
+    void submitReply();
+  }
+}
+
+/* ---------- 作者：修改可见范围 / 删除帖子 ---------- */
+
+function openVisibilityPanel() {
+  if (!post.value) return;
+  visDraft.value = (post.value.visibility ?? 'public') as PostVisibility;
+  visAllowedText.value = '';
+  visError.value = '';
+  visPanelOpen.value = true;
+}
+
+async function saveVisibility() {
+  if (!post.value || visSaving.value) return;
+  const allowedUserIds =
+    visDraft.value === 'selected'
+      ? visAllowedText.value
+          .split(/[\s,，;；]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined;
+
+  if (visDraft.value === 'selected' && (!allowedUserIds || allowedUserIds.length === 0)) {
+    visError.value = '请填写至少一位用户的手机号、昵称或 ID';
+    return;
+  }
+
+  visSaving.value = true;
+  visError.value = '';
+  try {
+    const res = await api.updatePostVisibility({
+      postId: post.value.id,
+      visibility: visDraft.value,
+      allowedUserIds,
+    });
+    if (post.value) post.value.visibility = res.visibility;
+    visPanelOpen.value = false;
+    site.notify('可见范围已更新', 'success');
+  } catch (err) {
+    visError.value = err instanceof ApiError ? err.message : '修改失败';
+  } finally {
+    visSaving.value = false;
+  }
+}
+
+async function onDeletePost() {
+  if (!post.value || deleting.value) return;
+  const confirmed = await confirmAction({
+    title: '删除帖子',
+    message: '删除后无法恢复，评论与置顶将一并下架。',
+    confirmText: '删除',
+    danger: true,
+  });
+  if (!confirmed) return;
+
+  deleting.value = true;
+  try {
+    await api.deletePost(post.value.id);
+    site.notify('帖子已删除', 'success');
+    void router.push('/');
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '删除失败', 'error');
+  } finally {
+    deleting.value = false;
+  }
+}
+
+/* ---------- 管理员：强制隐藏并送后台复审 ---------- */
+
+async function onAdminHide() {
+  if (!post.value || hiding.value) return;
+  const confirmed = await confirmAction({
+    title: '强制隐藏并送复审',
+    message: '该帖子将立即从前台隐藏，并进入后台复审队列。',
+    confirmText: '隐藏并送审',
+    danger: true,
+  });
+  if (!confirmed) return;
+
+  hiding.value = true;
+  try {
+    const res = await api.adminPostStatus({
+      postId: post.value.id,
+      action: 'hide',
+      reason: '管理员强制隐藏，等待复审',
+    });
+    if (post.value) {
+      post.value.status = res.status ?? 'pending';
+      post.value.isPinned = false;
+    }
+    site.notify('已隐藏并送入复审队列', 'success');
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
+  } finally {
+    hiding.value = false;
   }
 }
 
@@ -341,6 +532,13 @@ watch(
     commentInput.value = '';
     commentAnon.value = false;
     commentSubmitting.value = false;
+    replyTarget.value = null;
+    replyInput.value = '';
+    replySubmitting.value = false;
+    isOwner.value = false;
+    visPanelOpen.value = false;
+    visAllowedText.value = '';
+    visError.value = '';
     readProgress.value = 0;
     reportTarget.value = null;
     lightboxSrc.value = null;
@@ -373,7 +571,7 @@ onUnmounted(() => {
       <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="goBack">
         <IconSvg name="back" :size="16" /> 返回
       </button>
-      <div class="flex items-center gap-1.5">
+      <div class="flex items-center gap-1.5 flex-wrap justify-end">
         <button
           type="button"
           class="ds-btn ds-btn--ghost ds-btn--sm"
@@ -395,6 +593,30 @@ onUnmounted(() => {
             <IconSvg name="pin" :size="14" /> {{ post.isPinned ? '取消置顶' : '置顶' }}
           </button>
         </Transition>
+        <template v-if="post && isOwner">
+          <button type="button" class="ds-btn ds-btn--sm" @click="openVisibilityPanel">
+            <IconSvg name="lock" :size="14" /> 可见范围
+          </button>
+          <button
+            type="button"
+            class="ds-btn ds-btn--sm"
+            :style="{ color: 'var(--ds-color-danger)', borderColor: 'var(--ds-color-danger)' }"
+            :disabled="deleting"
+            @click="onDeletePost"
+          >
+            <IconSvg name="trash" :size="14" /> {{ deleting ? '删除中…' : '删除' }}
+          </button>
+        </template>
+        <button
+          v-if="post && showAdminHide"
+          type="button"
+          class="ds-btn ds-btn--sm"
+          :style="{ color: 'var(--ds-color-danger)', borderColor: 'var(--ds-color-danger)' }"
+          :disabled="hiding"
+          @click="onAdminHide"
+        >
+          <IconSvg name="eye-off" :size="14" /> {{ hiding ? '处理中…' : '隐藏并送审' }}
+        </button>
       </div>
     </div>
 
@@ -470,6 +692,7 @@ onUnmounted(() => {
                   <span v-if="authorTitles?.specialTitle" class="ds-badge ds-badge--accent">
                     {{ authorTitles.specialTitle }}
                   </span>
+                  <CustomTitleBadges v-if="!post.isAnonymous" :titles="post.authorCustomTitles" />
                 </div>
                 <div class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
                   发布于 {{ formatShanghaiFull(post.createdAt) }}
@@ -563,6 +786,47 @@ onUnmounted(() => {
                 </span>
               </Transition>
             </button>
+          </div>
+
+          <!-- Visibility Editor (author only) -->
+          <div
+            v-if="visPanelOpen"
+            class="p-3.5 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] flex flex-col gap-2.5"
+            style="background: var(--ds-color-surface-soft)"
+          >
+            <div class="flex flex-wrap items-center gap-2">
+              <label
+                v-for="opt in [
+                  { val: 'public', label: '全校公开' },
+                  { val: 'private', label: '仅自己可见' },
+                  { val: 'selected', label: '指定同学可见' },
+                ] as const"
+                :key="opt.val"
+                class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[var(--ds-radius-md)] border text-[0.8125rem] cursor-pointer"
+                :style="
+                  visDraft === opt.val
+                    ? { background: 'var(--ds-color-brand-soft)', borderColor: 'var(--ds-color-brand)', color: 'var(--ds-color-brand-text)' }
+                    : { background: 'var(--ds-color-surface)', borderColor: 'var(--ds-color-border)', color: 'var(--ds-color-text-2)' }
+                "
+              >
+                <input v-model="visDraft" type="radio" :value="opt.val" class="accent-[var(--ds-color-brand)]" />
+                {{ opt.label }}
+              </label>
+            </div>
+            <input
+              v-if="visDraft === 'selected'"
+              v-model="visAllowedText"
+              type="text"
+              class="ds-input"
+              placeholder="手机号 / 昵称 / 用户 ID"
+            />
+            <p v-if="visError" class="text-[0.75rem] text-[var(--ds-color-danger)]">{{ visError }}</p>
+            <div class="flex items-center justify-end gap-2">
+              <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="visPanelOpen = false">取消</button>
+              <button type="button" class="ds-btn ds-btn--primary ds-btn--sm" :disabled="visSaving" @click="saveVisibility">
+                {{ visSaving ? '保存中…' : '保存' }}
+              </button>
+            </div>
           </div>
 
           <!-- Action Footer -->
@@ -664,39 +928,131 @@ onUnmounted(() => {
               tag="div"
               class="flex flex-col divide-y divide-[var(--ds-color-border)]"
             >
-              <div v-for="c in comments" :key="c.id" class="group/c py-3.5 first:pt-1 last:pb-1 flex gap-3">
-                <AvatarBadge
-                  :name="c.isAnonymous ? '匿名同学' : c.authorName"
-                  :role="c.authorRole"
-                  :level="c.authorLevel"
-                  :name-color="c.authorNameColor"
-                  :anonymous="Boolean(c.isAnonymous)"
-                  size="sm"
-                  :show-level="!c.isAnonymous"
-                />
-                <div class="flex-1 min-w-0 flex flex-col gap-1">
-                  <div class="flex items-center justify-between gap-2 flex-wrap">
-                    <div class="flex items-center gap-1.5">
-                      <span
-                        class="text-[0.8125rem] font-semibold"
-                        :style="!c.isAnonymous && c.authorNameColor ? { color: resolveAdaptiveNameColor(c.authorNameColor, c.authorRole, c.authorLevel) } : undefined"
-                      >
-                        {{ c.isAnonymous ? '匿名同学' : c.authorName || '校园同学' }}
-                      </span>
-                      <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
-                        {{ formatRelativeTime(c.createdAt) }}
-                      </span>
+              <div v-for="c in comments" :key="c.id" class="group/c py-3.5 first:pt-1 last:pb-1 flex flex-col gap-2.5">
+                <div class="flex gap-3">
+                  <AvatarBadge
+                    :name="c.isAnonymous ? '匿名同学' : c.authorName"
+                    :role="c.authorRole"
+                    :level="c.authorLevel"
+                    :name-color="c.authorNameColor"
+                    :anonymous="Boolean(c.isAnonymous)"
+                    size="sm"
+                    :show-level="!c.isAnonymous"
+                  />
+                  <div class="flex-1 min-w-0 flex flex-col gap-1">
+                    <div class="flex items-center justify-between gap-2 flex-wrap">
+                      <div class="flex items-center gap-1.5">
+                        <span
+                          class="text-[0.8125rem] font-semibold"
+                          :style="!c.isAnonymous && c.authorNameColor ? { color: resolveAdaptiveNameColor(c.authorNameColor, c.authorRole, c.authorLevel) } : undefined"
+                        >
+                          {{ commentDisplayName(c) }}
+                        </span>
+                        <CustomTitleBadges v-if="!c.isAnonymous" :titles="c.authorCustomTitles" size="sm" />
+                        <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
+                          {{ formatRelativeTime(c.createdAt) }}
+                        </span>
+                      </div>
+                      <div class="flex items-center gap-3">
+                        <button
+                          type="button"
+                          class="text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-brand-text)] border-0 bg-transparent cursor-pointer sm:opacity-0 sm:group-hover/c:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
+                          @click="openReply(c)"
+                        >
+                          回复
+                        </button>
+                        <button
+                          type="button"
+                          class="text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] border-0 bg-transparent cursor-pointer sm:opacity-0 sm:group-hover/c:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
+                          @click="openReport('comment', c.id)"
+                        >
+                          举报
+                        </button>
+                      </div>
                     </div>
+                    <div class="md-prose !text-[0.875rem]" v-html="renderSafeMarkdown(c.content)" />
+                  </div>
+                </div>
+
+                <!-- Replies -->
+                <div
+                  v-if="c.replies && c.replies.length"
+                  class="ml-4 pl-3 sm:ml-9 sm:pl-4 border-l border-[var(--ds-color-border)] flex flex-col gap-3"
+                >
+                  <div v-for="r in c.replies" :key="r.id" class="group/r flex gap-2.5">
+                    <AvatarBadge
+                      :name="r.isAnonymous ? '匿名同学' : r.authorName"
+                      :role="r.authorRole"
+                      :level="r.authorLevel"
+                      :name-color="r.authorNameColor"
+                      :anonymous="Boolean(r.isAnonymous)"
+                      size="xs"
+                    />
+                    <div class="flex-1 min-w-0 flex flex-col gap-1">
+                      <div class="flex items-center justify-between gap-2 flex-wrap">
+                        <div class="flex items-center gap-1.5 flex-wrap">
+                          <span
+                            class="text-[0.8125rem] font-semibold"
+                            :style="!r.isAnonymous && r.authorNameColor ? { color: resolveAdaptiveNameColor(r.authorNameColor, r.authorRole, r.authorLevel) } : undefined"
+                          >
+                            {{ commentDisplayName(r) }}
+                          </span>
+                          <span v-if="r.replyToName" class="text-[0.75rem] text-[var(--ds-color-text-3)]">
+                            回复 @{{ r.replyToName }}
+                          </span>
+                          <CustomTitleBadges v-if="!r.isAnonymous" :titles="r.authorCustomTitles" size="sm" />
+                          <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
+                            {{ formatRelativeTime(r.createdAt) }}
+                          </span>
+                        </div>
+                        <div class="flex items-center gap-3">
+                          <button
+                            type="button"
+                            class="text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-brand-text)] border-0 bg-transparent cursor-pointer sm:opacity-0 sm:group-hover/r:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
+                            @click="openReply(r)"
+                          >
+                            回复
+                          </button>
+                          <button
+                            type="button"
+                            class="text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] border-0 bg-transparent cursor-pointer sm:opacity-0 sm:group-hover/r:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
+                            @click="openReport('comment', r.id)"
+                          >
+                            举报
+                          </button>
+                        </div>
+                      </div>
+                      <div class="md-prose !text-[0.8125rem]" v-html="renderSafeMarkdown(r.content)" />
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Reply Composer -->
+                <form
+                  v-if="isReplyingTo(c)"
+                  class="ml-4 pl-3 sm:ml-9 sm:pl-4 flex flex-col gap-2"
+                  @submit.prevent="submitReply"
+                >
+                  <textarea
+                    v-model="replyInput"
+                    rows="2"
+                    maxlength="1000"
+                    class="ds-textarea"
+                    :aria-label="`回复 ${replyTarget?.name || ''}`"
+                    :placeholder="`回复 @${replyTarget?.name || ''}…`"
+                    @keydown="onReplyKeydown"
+                  />
+                  <div class="flex items-center justify-end gap-2">
+                    <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="cancelReply">取消</button>
                     <button
-                      type="button"
-                      class="text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] border-0 bg-transparent cursor-pointer sm:opacity-0 sm:group-hover/c:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
-                      @click="openReport('comment', c.id)"
+                      type="submit"
+                      class="ds-btn ds-btn--primary ds-btn--sm"
+                      :disabled="replySubmitting || !replyInput.trim()"
                     >
-                      举报
+                      <IconSvg name="send" :size="14" /> {{ replySubmitting ? '发送中…' : '发送回复' }}
                     </button>
                   </div>
-                  <div class="md-prose !text-[0.875rem]" v-html="renderSafeMarkdown(c.content)" />
-                </div>
+                </form>
               </div>
             </TransitionGroup>
           </Transition>

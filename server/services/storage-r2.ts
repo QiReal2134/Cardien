@@ -112,6 +112,15 @@ export interface StorageService {
   getObjectBytes(key: string, maxBytes?: number): Promise<Uint8Array | null>;
   /** Server-side import path used by migrations; keys must be quarantine keys. */
   putObjectBytes?(key: string, bytes: Uint8Array, contentType: string): Promise<void>;
+  /**
+   * 在 `approved/public/` 与 `approved/private/` 之间迁移已转正对象。
+   * 帖子改为「仅自己 / 指定可见」时必须把附带图片移出公开 CDN 目录，否则旧公开链接仍可访问。
+   */
+  moveApprovedObject?(
+    key: string,
+    visibility: MediaVisibility,
+    contentType?: AllowedImageMime,
+  ): Promise<PromoteResult>;
 }
 
 const SAFE_STORAGE_KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9/_.-]{0,511}$/;
@@ -437,6 +446,23 @@ function buildApprovedKey(quarantineKey: string, visibility: MediaVisibility): s
   return `approved/${visibility}/${relative}`;
 }
 
+/** `approved/{visibility}/{relative}` → 目标可见性下的新 key（源 key 非法时抛错） */
+function buildMovedApprovedKey(approvedKey: string, visibility: MediaVisibility): string {
+  if (!isSafeStorageKey(approvedKey) || !approvedKey.startsWith('approved/')) {
+    throw new Error('moveApprovedObject requires a valid approved/ key');
+  }
+  const rest = approvedKey.slice('approved/'.length);
+  const slash = rest.indexOf('/');
+  if (slash <= 0) {
+    throw new Error('Invalid approved object key');
+  }
+  const relative = rest.slice(slash + 1);
+  if (!relative || relative.startsWith('/')) {
+    throw new Error('Invalid approved object key');
+  }
+  return `approved/${visibility}/${relative}`;
+}
+
 /**
  * Production S3-compatible Cloudflare R2 storage service.
  */
@@ -605,6 +631,60 @@ export class R2StorageService implements StorageService {
     );
   }
 
+  async moveApprovedObject(
+    key: string,
+    visibility: MediaVisibility,
+    contentType?: AllowedImageMime,
+  ): Promise<PromoteResult> {
+    const destKey = buildMovedApprovedKey(key, visibility);
+    if (destKey === key) {
+      return {
+        key,
+        visibility,
+        publicUrl: visibility === 'public' ? this.getPublicUrl(key) : null,
+      };
+    }
+
+    const verifiedMime =
+      contentType && ALLOWED_IMAGE_MIMES.has(contentType)
+        ? contentType
+        : 'application/octet-stream';
+
+    await this.client.send(
+      new CopyObjectCommand({
+        Bucket: this.bucket,
+        CopySource: encodeCopySource(this.bucket, key),
+        Key: destKey,
+        MetadataDirective: 'REPLACE',
+        ContentType: verifiedMime,
+        CacheControl:
+          visibility === 'public'
+            ? 'public, max-age=31536000, immutable'
+            : 'private, no-store',
+      }),
+    );
+
+    try {
+      await this.client.send(
+        new DeleteObjectCommand({
+          Bucket: this.bucket,
+          Key: key,
+        }),
+      );
+    } catch (err) {
+      console.warn(
+        `[storage-r2] Failed to delete source object "${key}" after moving to "${destKey}":`,
+        err instanceof Error ? err.message : err,
+      );
+    }
+
+    return {
+      key: destKey,
+      visibility,
+      publicUrl: visibility === 'public' ? this.getPublicUrl(destKey) : null,
+    };
+  }
+
   async createPresignedReadUrl(
     key: string,
     expiresInSec: number = DEFAULT_READ_EXPIRES_SEC,
@@ -760,6 +840,40 @@ export class MemoryStorageService implements StorageService {
 
   async deleteObject(key: string): Promise<void> {
     this.objects.delete(key);
+  }
+
+  async moveApprovedObject(
+    key: string,
+    visibility: MediaVisibility,
+    contentType?: AllowedImageMime,
+  ): Promise<PromoteResult> {
+    const destKey = buildMovedApprovedKey(key, visibility);
+    if (destKey === key) {
+      return {
+        key,
+        visibility,
+        publicUrl: visibility === 'public' ? this.getPublicUrl(key) : null,
+      };
+    }
+    const existing = this.objects.get(key);
+    if (!existing) {
+      throw new Error(`Approved object not found: ${key}`);
+    }
+    const verifiedMime =
+      contentType && ALLOWED_IMAGE_MIMES.has(contentType)
+        ? contentType
+        : 'application/octet-stream';
+    this.objects.set(destKey, {
+      bytes: new Uint8Array(existing.bytes),
+      contentType: verifiedMime,
+    });
+    this.objects.delete(key);
+
+    return {
+      key: destKey,
+      visibility,
+      publicUrl: visibility === 'public' ? this.getPublicUrl(destKey) : null,
+    };
   }
 
   async createPresignedReadUrl(

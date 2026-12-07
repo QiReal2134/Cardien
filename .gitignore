@@ -27,3 +27,6 @@ cardien-web-dist-*.zip
 
 # 本地调试截图 / 临时产物
 .tmp-shots/
+
+# 本地 PGlite 验证库（临时目录，勿入库）
+.tmp-pglite-verify/

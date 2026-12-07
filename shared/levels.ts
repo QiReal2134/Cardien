@@ -153,6 +153,13 @@ export interface UserTitlesResult {
   titles: string[];
 }
 
+/** 管理员自建的称号徽标（名称 + 颜色），随作者信息一并透出 */
+export interface CustomTitleBadge {
+  id: string;
+  name: string;
+  color: string;
+}
+
 /**
  * 解析用户的双称号结构：等级称号 (Lv1~Lv6) 与特殊称号 (Admin / dev) 可共存
  */

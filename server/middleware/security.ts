@@ -109,6 +109,10 @@ export function normalizeValidIp(candidate: unknown): string {
   return '';
 }
 
+/** 生产环境缺失可信 IP 头的累计次数（仅用于采样告警，不影响请求处理） */
+let missingTrustedIpHeaderCount = 0;
+const MISSING_TRUSTED_IP_WARN_INTERVAL = 200;
+
 /**
  * 可信客户端真实 IP 提取（根治 CODE-REVIEW P1-5）：
  * - 生产环境仅信任受信任反向代理覆写的 `EO-Connecting-IP`（单机部署由 Nginx 用
@@ -132,6 +136,21 @@ export function getClientIp(
     const first = eoRaw.split(',')[0]?.trim() ?? '';
     const validEo = normalizeValidIp(first);
     if (validEo) return validEo;
+  }
+
+  /* 生产环境缺可信头 = Nginx 未按要求覆写 EO-Connecting-IP。
+     此时全站真实 IP 折叠为 'unknown'，IP 限流与账号锁定会整体失效（rate-limit.ts 对
+     'unknown' 直接跳过账号锁定）。这无法在启动期检测（头只在请求到达时存在），
+     因此在这里做采样告警：每 200 次缺失打印一次，既能发现配置漂移又不刷爆 journal。 */
+  if (env.NODE_ENV === 'production') {
+    missingTrustedIpHeaderCount += 1;
+    if (missingTrustedIpHeaderCount % MISSING_TRUSTED_IP_WARN_INTERVAL === 1) {
+      console.warn(
+        `[security][WARN] 请求缺少可信头 EO-Connecting-IP（累计 ${missingTrustedIpHeaderCount} 次）。` +
+          '请确认 Nginx 已配置 proxy_set_header EO-Connecting-IP $remote_addr；' +
+          '否则 IP 限流与账号锁定将失效。'
+      );
+    }
   }
 
   return 'unknown';

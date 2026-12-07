@@ -5,9 +5,10 @@
    ========================================================================== */
 
 import { and, desc, eq, gt, inArray, isNull, ne, or, sql } from 'drizzle-orm';
-import { resolveUserTitles } from '@shared/levels';
+import { resolveUserTitles, type CustomTitleBadge } from '@shared/levels';
 import { BLOCK_PERM, PERM, canManageAllBlocks, hasBlockPerm, hasPerm, type PermInput } from '@shared/permissions';
 import type { DbExecutor } from '../client.js';
+import { loadCustomTitlesForUsers } from './custom-titles.js';
 import {
   blockMembers,
   blocks,
@@ -75,7 +76,11 @@ export interface SerializedAuthor {
   levelTitle: string | null;
   specialTitle: string | null;
   titles: string[];
+  /** 管理员授予的自定义称号（名称 + 颜色） */
+  customTitles: CustomTitleBadge[];
   isAnonymous: boolean;
+  /** 仅站长可见：匿名帖真实作者昵称（其他角色恒为 null） */
+  realName?: string | null;
 }
 
 export interface SerializedPostItem {
@@ -138,6 +143,10 @@ export interface SerializePostUserState {
 export interface SerializePostOptions {
   excerptLimit?: number;
   includeReviewReason?: boolean;
+  /** 按 authorId 预加载好的自定义称号映射 */
+  customTitleMap?: ReadonlyMap<string, CustomTitleBadge[]>;
+  /** 站长（super_admin）为 true 时，在匿名作者上附带真实昵称 */
+  revealAnonymousAuthor?: boolean;
 }
 
 export function chunkIds(ids: readonly string[], size: number = IN_CHUNK): string[][] {
@@ -185,17 +194,21 @@ export async function canUserViewPrivateBlock(
   return Boolean(mem && hasBlockPerm(mem.permissions, BLOCK_PERM.VIEW));
 }
 
-export function formatPostAuthor(row: {
-  isAnonymous: boolean;
-  authorId: string;
-  authorName?: string | null;
-  authorColor?: string | null;
-  authorBadge?: string | null;
-  authorLevel?: number | null;
-  authorRole?: string | null;
-  authorSpecialTitle?: string | null;
-  authorIsBanned?: boolean | null;
-}): SerializedAuthor {
+export function formatPostAuthor(
+  row: {
+    isAnonymous: boolean;
+    authorId: string;
+    authorName?: string | null;
+    authorColor?: string | null;
+    authorBadge?: string | null;
+    authorLevel?: number | null;
+    authorRole?: string | null;
+    authorSpecialTitle?: string | null;
+    authorIsBanned?: boolean | null;
+  },
+  customTitles: readonly CustomTitleBadge[] = [],
+  revealAnonymous = false,
+): SerializedAuthor {
   if (row.isAnonymous) {
     return {
       id: null,
@@ -206,7 +219,9 @@ export function formatPostAuthor(row: {
       levelTitle: null,
       specialTitle: null,
       titles: [],
+      customTitles: [],
       isAnonymous: true,
+      realName: revealAnonymous ? (row.authorName || null) : null,
     };
   }
   const titleInfo = resolveUserTitles({
@@ -225,6 +240,7 @@ export function formatPostAuthor(row: {
     levelTitle: titleInfo.levelTitle,
     specialTitle: titleInfo.specialTitle,
     titles: titleInfo.titles,
+    customTitles: [...customTitles],
     isAnonymous: false,
   };
 }
@@ -363,7 +379,7 @@ export function serializePostItem(
     block: row.blockId
       ? { id: row.blockId, name: row.blockName || '未分类', slug: row.blockSlug || '' }
       : null,
-    author: formatPostAuthor(row),
+    author: formatPostAuthor(row, opts.customTitleMap?.get(row.authorId) ?? [], opts.revealAnonymousAuthor === true),
     visibility: row.visibility,
     isPinned: Boolean(row.isPinned),
     isArchived: Boolean(row.isArchived),
@@ -488,6 +504,9 @@ export async function listActivePinned(
   };
 
   const votedMap = await preloadUserPollVotes(db, postRows, user?.id);
+  const customTitleMap =
+    effectiveOpts.customTitleMap ?? (await loadCustomTitlesForUsers(db, postRows.map((r) => r.authorId)));
+  const optsWithTitles: SerializePostOptions = { ...effectiveOpts, customTitleMap };
 
   for (const row of postRows) {
     if (row.visibility === 'private') continue;
@@ -495,7 +514,7 @@ export async function listActivePinned(
     const key = `post:${row.id}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push(serializePostItem(row, { votedIndex: votedMap.get(row.id) ?? null }, effectiveOpts));
+    out.push(serializePostItem(row, { votedIndex: votedMap.get(row.id) ?? null }, optsWithTitles));
     if (out.length >= 30) return out;
   }
 

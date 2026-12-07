@@ -114,6 +114,12 @@ const routes: RouteRecordRaw[] = [
         meta: { layout: 'admin', adminCap: 'manageUsers', title: '用户与权限' },
       },
       {
+        path: 'titles',
+        name: 'admin-titles',
+        component: () => import('@web/views/admin/TitlesView.vue'),
+        meta: { layout: 'admin', adminCap: 'manageUsers', title: '称号库' },
+      },
+      {
         path: 'config',
         name: 'admin-config',
         component: () => import('@web/views/admin/ConfigView.vue'),

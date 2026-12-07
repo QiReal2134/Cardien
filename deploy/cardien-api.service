@@ -56,8 +56,13 @@ SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 
 # 仅放开必需的写入路径（构建产物、运行期临时目录）
+# 注意：不要加回 /var/www/cardien/.pglite-data —— 生产走 PostgreSQL（见 prod-server.ts），
+# PGlite 仅用于本地测试；放开它属于多余的写权限（最小权限原则）。
 ReadWritePaths=/var/www/cardien/web/dist
-ReadWritePaths=/var/www/cardien/.pglite-data
+
+# 后台一键更新的状态/触发目录：systemd 自动创建 /var/lib/cardien 并放开写入
+# （ProtectSystem=strict 下必须显式放行，否则 API 写不了 request.json）
+StateDirectory=cardien
 
 # ---- 资源限制 ---------------------------------------------------------------
 LimitNOFILE=65535

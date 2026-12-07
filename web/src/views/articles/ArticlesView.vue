@@ -8,6 +8,7 @@ import { resolveUserTitles } from '@shared/levels';
 import { extractPlainExcerpt, highlightSearchHtml } from '@web/utils/text';
 import { formatRelativeTime, resolveAdaptiveNameColor } from '@web/utils/format';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
+import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
 import IconSvg from '@web/components/IconSvg.vue';
 
 const ReportModal = defineAsyncComponent(() => import('@web/components/ReportModal.vue'));
@@ -532,6 +533,11 @@ onUnmounted(() => {
                 <span v-if="!post.isAnonymous && post.authorLevel" class="hidden sm:inline text-[0.75rem] opacity-75 tabular-nums">
                   Lv{{ post.authorLevel }}
                 </span>
+                <CustomTitleBadges
+                  v-if="!post.isAnonymous"
+                  :titles="post.authorCustomTitles"
+                  size="sm"
+                />
                 <span v-if="authorSpecialTitle(post)" class="ds-badge ds-badge--accent !h-[18px] !text-[0.6875rem]">
                   {{ authorSpecialTitle(post) }}
                 </span>

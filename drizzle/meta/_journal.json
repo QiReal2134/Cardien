@@ -50,6 +50,20 @@
       "when": 1741305600000,
       "tag": "0006_drop_student_identity",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1741392000000,
+      "tag": "0007_custom_titles_and_handle",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1741478400000,
+      "tag": "0008_comment_reply",
+      "breakpoints": true
     }
   ]
 }

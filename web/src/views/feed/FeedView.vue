@@ -11,6 +11,7 @@ import { formatRelativeTime, resolveAdaptiveNameColor } from '@web/utils/format'
 import PosterCarousel from '@web/components/PosterCarousel.vue';
 import CheckinHeroWidget from '@web/components/CheckinHeroWidget.vue';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
+import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
 import IconSvg from '@web/components/IconSvg.vue';
 
 const ReportModal = defineAsyncComponent(() => import('@web/components/ReportModal.vue'));
@@ -57,6 +58,61 @@ const pwdFormOpen = ref(false);
 const currentPassword = ref('');
 const newPassword = ref('');
 const pwdSubmitting = ref(false);
+
+// Profile (nickname + @handle) form inside /me
+const profileFormOpen = ref(false);
+const profileNickname = ref('');
+const profileUsername = ref('');
+const profileError = ref('');
+const profileSubmitting = ref(false);
+
+const usernameCooldownDays = computed(() => {
+  const changedAt = auth.user?.usernameChangedAt;
+  if (!changedAt) return 0;
+  const ms = Date.parse(changedAt);
+  if (!Number.isFinite(ms)) return 0;
+  const remain = Math.ceil((ms + 30 * 86400_000 - Date.now()) / 86400_000);
+  return Math.max(0, remain);
+});
+
+function openProfileForm() {
+  profileNickname.value = auth.user?.name ?? '';
+  profileUsername.value = auth.user?.username ?? '';
+  profileError.value = '';
+  profileFormOpen.value = true;
+}
+
+async function handleSaveProfile() {
+  if (!auth.user || profileSubmitting.value) return;
+  profileError.value = '';
+
+  const nextNickname = profileNickname.value.trim();
+  const nextUsername = profileUsername.value.trim().toLowerCase();
+  if (!nextNickname) {
+    profileError.value = '昵称不能为空';
+    return;
+  }
+
+  const payload: { nickname?: string; username?: string } = {};
+  if (nextNickname !== auth.user.name) payload.nickname = nextNickname;
+  if (nextUsername && nextUsername !== (auth.user.username ?? '')) payload.username = nextUsername;
+
+  if (Object.keys(payload).length === 0) {
+    profileFormOpen.value = false;
+    return;
+  }
+
+  profileSubmitting.value = true;
+  try {
+    await auth.updateProfile(payload);
+    site.notify('资料已更新', 'success');
+    profileFormOpen.value = false;
+  } catch (err) {
+    profileError.value = err instanceof ApiError ? err.message : '保存失败';
+  } finally {
+    profileSubmitting.value = false;
+  }
+}
 
 const activeBlock = computed(() =>
   typeof route.query.block === 'string' ? route.query.block.trim() : ''
@@ -509,6 +565,7 @@ onUnmounted(() => {
                       <span v-if="userTitles?.specialTitle" class="ds-badge ds-badge--accent">
                         {{ userTitles.specialTitle }}
                       </span>
+                      <CustomTitleBadges :titles="auth.user.customTitles" />
                     </div>
                     <p class="text-[0.8125rem] text-[var(--ds-color-text-3)] mt-0.5 tabular-nums flex items-center gap-x-3 gap-y-0.5 flex-wrap">
                       <span>@{{ auth.user.username || '—' }}</span>
@@ -528,6 +585,9 @@ onUnmounted(() => {
                   </button>
                   <button type="button" class="ds-btn ds-btn--sm" @click="pwdFormOpen = !pwdFormOpen">
                     修改密码
+                  </button>
+                  <button type="button" class="ds-btn ds-btn--sm" @click="openProfileForm">
+                    修改资料
                   </button>
                   <button type="button" class="ds-btn ds-btn--danger ds-btn--sm" @click="handleLogout">
                     <IconSvg name="logout" :size="14" /> 退出登录
@@ -549,6 +609,48 @@ onUnmounted(() => {
                   />
                 </div>
               </div>
+
+              <Transition name="ds-expand">
+                <form
+                  v-if="profileFormOpen"
+                  class="pt-4 border-t border-[var(--ds-color-border)] grid grid-cols-1 sm:grid-cols-2 gap-3"
+                  @submit.prevent="handleSaveProfile"
+                >
+                  <input
+                    v-model="profileNickname"
+                    type="text"
+                    maxlength="24"
+                    class="ds-input"
+                    placeholder="昵称"
+                    aria-label="昵称"
+                    required
+                  />
+                  <input
+                    v-model="profileUsername"
+                    type="text"
+                    maxlength="32"
+                    class="ds-input"
+                    placeholder="@ 名称"
+                    aria-label="@ 名称"
+                    :disabled="usernameCooldownDays > 0"
+                  />
+                  <Transition name="ds-expand">
+                    <p
+                      v-if="profileError"
+                      class="sm:col-span-2 px-3 py-2 rounded-[var(--ds-radius-sm)] text-[0.8125rem]"
+                      style="background: var(--ds-color-danger-soft); color: var(--ds-color-danger)"
+                    >
+                      {{ profileError }}
+                    </p>
+                  </Transition>
+                  <div class="sm:col-span-2 flex justify-end gap-2">
+                    <button type="button" class="ds-btn ds-btn--sm" @click="profileFormOpen = false; profileError = ''">取消</button>
+                    <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm" :disabled="profileSubmitting">
+                      {{ profileSubmitting ? '保存中…' : '保存' }}
+                    </button>
+                  </div>
+                </form>
+              </Transition>
 
               <Transition name="ds-expand">
                 <form
@@ -801,6 +903,11 @@ onUnmounted(() => {
                 <span v-if="!post.isAnonymous && post.authorLevel" class="hidden sm:inline text-[0.75rem] opacity-75 tabular-nums">
                   Lv{{ post.authorLevel }}
                 </span>
+                <CustomTitleBadges
+                  v-if="!post.isAnonymous"
+                  :titles="post.authorCustomTitles"
+                  size="sm"
+                />
                 <span v-if="authorSpecialTitle(post)" class="ds-badge ds-badge--accent !h-[18px] !text-[0.6875rem]">
                   {{ authorSpecialTitle(post) }}
                 </span>

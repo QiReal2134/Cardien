@@ -9,9 +9,9 @@ import {
   ERROR_CODES,
   MAX_SESSIONS_PER_USER,
   PHONE_VERIFICATION_MAX_ATTEMPTS,
-  RESERVED_NICKNAME_SET,
   SESSION_REMEMBER_MAX_AGE_SEC,
   SESSION_SHORT_MAX_AGE_SEC,
+  USERNAME_CHANGE_COOLDOWN_DAYS,
 } from '../../shared/constants';
 import { getUserInviteQuota } from '../../shared/levels';
 import { DEFAULT_USER_PERMISSIONS, computeNameColor } from '../../shared/permissions';
@@ -21,6 +21,7 @@ import {
   loginSchema,
   registerSchema,
   sendPhoneCodeSchema,
+  updateProfileSchema,
 } from '../../shared/schemas/auth';
 import { isPgUniqueViolation, type DbTransaction } from '../db/client';
 import { getCachedSiteConfigRow } from '../db/queries/config';
@@ -41,8 +42,13 @@ import {
   getAuthLockoutState,
   recordAuthFailure,
 } from '../middleware/rate-limit';
-import { isLoopbackIp, sanitizeNickname, sanitizeTextInput } from '../middleware/security';
-import { evaluateForbiddenWords, foldConfusables } from '../services/moderation';
+import { isLoopbackIp, sanitizeTextInput } from '../middleware/security';
+import {
+  deriveHandleBase,
+  isUsableHandle,
+  validateNicknameWithRules,
+  type NicknameCheck,
+} from '../services/profile';
 import { SmsDeliveryError } from '../services/sms';
 import {
   hashPassword,
@@ -76,6 +82,41 @@ function generateInviteCodeString(): string {
     out += INVITE_ALPHABET[bytes[i]! % INVITE_ALPHABET.length];
   }
   return out;
+}
+
+const NICKNAME_MAX_LENGTH = 24;
+
+/** 为基串找一个未被占用的 @handle（冲突时追加 _序号） */
+async function allocateHandle(
+  db: AppDeps['db'],
+  base: string,
+  excludeUserId?: string,
+): Promise<string | null> {
+  const seed = deriveHandleBase(base);
+  if (!isUsableHandle(seed)) return null;
+
+  for (let n = 0; n <= 9999; n += 1) {
+    const suffix = n === 0 ? '' : `_${n}`;
+    const candidate = `${seed.slice(0, Math.max(1, 32 - suffix.length))}${suffix}`;
+    const dup = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.username, candidate))
+      .limit(1);
+    if (dup.length === 0 || (excludeUserId && dup[0]!.id === excludeUserId)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+async function validateNickname(
+  db: AppDeps['db'],
+  kv: AppDeps['kv'],
+  raw: unknown,
+): Promise<NicknameCheck> {
+  const rules = await loadEnabledForbiddenWords(db, kv);
+  return validateNicknameWithRules(raw, rules);
 }
 
 class InviteConsumeError extends Error {
@@ -478,26 +519,27 @@ export function createAuthRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.RATE_LIMITED, '该手机号注册尝试过于频繁，请稍后再试', 429);
       }
 
-      const name = sanitizeNickname(body.nickname || body.name || '');
-      if (!name || name.length > 24) {
-        return fail(c, ERROR_CODES.INVALID_INPUT, '昵称需为 1–24 个有效字符', 400);
+      const nameCheck = await validateNickname(db, kv, body.nickname || body.name || '');
+      if (!nameCheck.ok) {
+        return fail(c, nameCheck.code, nameCheck.message, 400);
       }
-      if (RESERVED_NICKNAME_SET.has(foldConfusables(name).toLowerCase())) {
-        return fail(c, ERROR_CODES.RESERVED_NAME, '该昵称为系统保留名称，请更换其他昵称', 400);
-      }
-
-      const rules = await loadEnabledForbiddenWords(db, kv);
-      const nameMod = evaluateForbiddenWords(rules, { content: name });
-      if (nameMod.decision !== 'pass') {
-        return fail(c, ERROR_CODES.FORBIDDEN_WORD, '昵称疑似包含不当词汇，请更换其他昵称', 400);
-      }
+      const name = nameCheck.name;
 
       const inviteCodeInput = (body.inviteCode || '').trim().toUpperCase();
       if (!inviteCodeInput) {
         return fail(c, ERROR_CODES.INVALID_INVITE_CODE, '请输入有效邀请码', 403);
       }
 
-      const username = body.username;
+      /* 未显式指定 @handle 时，由昵称派生（冲突自动加序号） */
+      const username = body.username ?? (await allocateHandle(db, name));
+      if (!username) {
+        return fail(
+          c,
+          ERROR_CODES.INVALID_INPUT,
+          '无法从该昵称生成 @ 名称，请换一个昵称或手动指定 @ 名称',
+          400,
+        );
+      }
 
       const dup = await db
         .select({ id: users.id })
@@ -505,7 +547,7 @@ export function createAuthRoutes(deps: AppDeps) {
         .where(eq(users.username, username))
         .limit(1);
       if (dup.length > 0) {
-        return fail(c, ERROR_CODES.ACCOUNT_EXISTS, '该用户名已被占用，请更换', 409);
+        return fail(c, ERROR_CODES.ACCOUNT_EXISTS, '该 @ 名称已被占用，请更换', 409);
       }
 
       const phoneDup = await db
@@ -714,6 +756,102 @@ export function createAuthRoutes(deps: AppDeps) {
         permissions: authUser.permissions,
         expiresAt: expiresAt.toISOString(),
       });
+    })
+
+    .post('/profile', async (c) => {
+      const user = c.get('user');
+      if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
+      if (user.isBanned) return fail(c, ERROR_CODES.USER_BANNED, '账号已被封禁', 403);
+
+      const clientIp = c.get('clientIp') || 'unknown';
+      const nowMs = deps.now ? deps.now() : Date.now();
+
+      const rl = await checkRouteRateLimit(kv, 'auth_profile', user.id, 20, 60_000, nowMs);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSec));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '修改过于频繁，请稍后再试', 429);
+      }
+
+      const parsed = await parseJsonBody(c, updateProfileSchema);
+      if (!parsed.ok) return parsed.response;
+      const body = parsed.data;
+
+      const patch: Partial<typeof users.$inferInsert> = { updatedAt: new Date(nowMs) };
+      const changes: string[] = [];
+
+      /* 1. 昵称：随时可改 */
+      const rawNickname = body.nickname ?? body.name;
+      if (rawNickname !== undefined) {
+        const nameCheck = await validateNickname(db, kv, rawNickname);
+        if (!nameCheck.ok) return fail(c, nameCheck.code, nameCheck.message, 400);
+        if (nameCheck.name !== user.name) {
+          patch.name = nameCheck.name;
+          changes.push(`昵称「${user.name}」→「${nameCheck.name}」`);
+        }
+      }
+
+      /* 2. @handle：30 天一次 */
+      if (body.username !== undefined && body.username !== user.username) {
+        const lastChangedMs = user.usernameChangedAt ? Date.parse(user.usernameChangedAt) : NaN;
+        if (Number.isFinite(lastChangedMs)) {
+          const cooldownMs = USERNAME_CHANGE_COOLDOWN_DAYS * 86400_000;
+          const elapsed = nowMs - lastChangedMs;
+          if (elapsed < cooldownMs) {
+            const remainDays = Math.max(1, Math.ceil((cooldownMs - elapsed) / 86400_000));
+            return fail(
+              c,
+              ERROR_CODES.USERNAME_CHANGE_COOLDOWN,
+              `@ 名称每 ${USERNAME_CHANGE_COOLDOWN_DAYS} 天只能修改一次，还需等待 ${remainDays} 天`,
+              429,
+            );
+          }
+        }
+
+        const dup = await db
+          .select({ id: users.id })
+          .from(users)
+          .where(eq(users.username, body.username))
+          .limit(1);
+        if (dup.length > 0 && dup[0]!.id !== user.id) {
+          return fail(c, ERROR_CODES.ACCOUNT_EXISTS, '该 @ 名称已被占用，请更换', 409);
+        }
+
+        patch.username = body.username;
+        patch.usernameChangedAt = new Date(nowMs);
+        changes.push(`@ 名称「@${user.username}」→「@${body.username}」`);
+      }
+
+      if (changes.length === 0) {
+        return ok(c, { updated: false, user: toPublicAuthUser(user) });
+      }
+
+      const [updated] = await db
+        .update(users)
+        .set(patch)
+        .where(eq(users.id, user.id))
+        .returning();
+
+      if (!updated) {
+        return fail(c, ERROR_CODES.INTERNAL_ERROR, '保存失败，请稍后重试', 500);
+      }
+
+      await writeAudit(
+        db,
+        { id: user.id, name: updated.name },
+        'update_profile',
+        'user',
+        user.id,
+        { message: `用户自助修改资料：${changes.join('；')}` },
+        new Date(nowMs),
+      );
+
+      const nextUser = serializeAuthUser(
+        { ...updated, customTitles: user.customTitles },
+        null,
+        nowMs,
+      );
+
+      return ok(c, { updated: true, user: toPublicAuthUser(nextUser) });
     })
 
     .post('/password', async (c) => {

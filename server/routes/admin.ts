@@ -21,6 +21,7 @@ import {
 } from 'drizzle-orm';
 import {
   ERROR_CODES,
+  MAX_CUSTOM_TITLES_PER_USER,
   PRESIGN_READ_EXPIRES_SEC,
   type PostStatus,
 } from '../../shared/constants';
@@ -57,6 +58,11 @@ import {
   adminIpLogsQuerySchema,
   adminPostStatusSchema,
   adminReviewQueueQuerySchema,
+  adminTitleCreateSchema,
+  adminTitleDeleteSchema,
+  adminTitleGrantSchema,
+  adminTitleRevokeSchema,
+  adminTitleUpdateSchema,
   adminUpdateBlockSchema,
   adminUpdateConfigSchema,
   adminUpdateUserSchema,
@@ -65,19 +71,23 @@ import {
 import { isPgUniqueViolation, type DbExecutor } from '../db/client';
 import { ilikeEscaped } from '../db/escape';
 import { saveSiteConfig } from '../db/queries/config';
+import { loadCustomTitlesForUsers } from '../db/queries/custom-titles';
 import { bumpUserExp } from '../db/queries/exp';
 import { canUserViewPrivateBlock, loadViewableBlockIds } from '../db/queries/pinned';
 import {
   auditLogs,
   blocks,
   contentReports,
+  customTitles,
   forbiddenWords,
   ipAccessLogs,
   mediaAssets,
   moderationLogs,
+  notifications,
   pinnedItems,
   posts,
   sessions,
+  userCustomTitles,
   users,
 } from '../db/schema';
 import type { AuthUser } from '../middleware/auth';
@@ -90,7 +100,14 @@ import {
   normalizeWord,
 } from '../services/moderation';
 import { randomId } from '../services/password';
+import { validateNicknameWithRules } from '../services/profile';
 import { checkForUpdate } from '../services/update-check';
+import {
+  isUpdateDirWritable,
+  readUpdateStatus,
+  requestUpdate,
+  resolveUpdateStateDir,
+} from '../services/update-apply';
 import {
   cleanupExpiredSessions,
   fail,
@@ -833,6 +850,42 @@ export function createAdminRoutes(deps: AppDeps) {
           await tx
             .delete(pinnedItems)
             .where(and(eq(pinnedItems.targetType, 'post'), eq(pinnedItems.targetId, id)));
+        } else if (action === 'hide') {
+          /* 强制隐藏并送回复审：状态转 pending（前台立即不可见，后台复审队列可见） */
+          const upd = await tx
+            .update(posts)
+            .set({
+              status: 'pending',
+              isPinned: false,
+              isArchived: false,
+              reviewReason: rejectReason || '管理员强制隐藏，等待复审',
+              updatedAt: now,
+            })
+            .where(and(eq(posts.id, id), eq(posts.isDeleted, false)))
+            .returning({ id: posts.id });
+          if (upd.length === 0) return { kind: 'not_found' };
+
+          await tx
+            .delete(pinnedItems)
+            .where(and(eq(pinnedItems.targetType, 'post'), eq(pinnedItems.targetId, id)));
+
+          if (postRow.authorId && postRow.authorId !== user.id) {
+            await tx
+              .insert(notifications)
+              .values({
+                id: randomId('ntf'),
+                userId: postRow.authorId,
+                actorId: null,
+                type: 'system',
+                title: postRow.parentId ? '你的评论已被管理员隐藏并转入复审' : '你的帖子已被管理员隐藏并转入复审',
+                body: rejectReason || '内容正在复审，通过后恢复展示',
+                link: postRow.parentId ? null : `/post/${id}`,
+                isRead: false,
+                createdAt: now,
+              })
+              .catch(() => {});
+          }
+          nextStatus = 'pending';
         } else if (action === 'delete') {
           const upd = await tx
             .update(posts)
@@ -876,7 +929,7 @@ export function createAdminRoutes(deps: AppDeps) {
           }
         }
 
-        if (postRow.parentId && (action === 'delete' || action === 'archive')) {
+        if (postRow.parentId && (action === 'delete' || action === 'archive' || action === 'hide')) {
           await recountParentComments(tx, postRow.parentId);
         }
         await tx.insert(moderationLogs).values({
@@ -884,7 +937,8 @@ export function createAdminRoutes(deps: AppDeps) {
           targetType: 'post',
           targetId: id,
           stage: 'human',
-          decision: action === 'approve' ? 'approve' : 'reject',
+          decision:
+            action === 'approve' ? 'approve' : action === 'hide' ? 'review' : 'reject',
           riskTags: [],
           rawSnapshot: null,
           detail: { action, reason: rejectReason || null, bannedAuthor },
@@ -1319,6 +1373,7 @@ export function createAdminRoutes(deps: AppDeps) {
           specialTitle: users.specialTitle,
           permissions: users.permissions,
           isBanned: users.isBanned,
+          invitedBy: users.invitedBy,
           lastCheckinDate: users.lastCheckinDate,
           checkinStreak: users.checkinStreak,
           totalCheckins: users.totalCheckins,
@@ -1328,6 +1383,49 @@ export function createAdminRoutes(deps: AppDeps) {
         .where(whereCond)
         .orderBy(desc(users.createdAt))
         .limit(limit);
+
+      const customTitleMap = await loadCustomTitlesForUsers(
+        db,
+        rows.map((r) => r.id),
+      );
+
+      /* 邀请人信息（注册时填写的邀请码归属者）：仅本接口的 manageUsers 门禁内可见 */
+      const inviterIds = [
+        ...new Set(rows.map((r) => r.invitedBy).filter((v): v is string => Boolean(v))),
+      ];
+      const inviterMap = new Map<string, { id: string; name: string; username: string | null }>();
+      if (inviterIds.length > 0) {
+        const inviterRows = await db
+          .select({ id: users.id, name: users.name, username: users.username })
+          .from(users)
+          .where(inArray(users.id, inviterIds));
+        for (const r of inviterRows) inviterMap.set(r.id, r);
+      }
+
+      /* 注册时实际使用的邀请码：取自 register 审计日志 detail.inviteCode */
+      const inviteCodeMap = new Map<string, string>();
+      if (rows.length > 0) {
+        const registerLogs = await db
+          .select({ targetId: auditLogs.targetId, detail: auditLogs.detail })
+          .from(auditLogs)
+          .where(
+            and(
+              eq(auditLogs.action, 'register'),
+              eq(auditLogs.targetType, 'user'),
+              inArray(
+                auditLogs.targetId,
+                rows.map((r) => r.id),
+              ),
+            ),
+          );
+        for (const log of registerLogs) {
+          if (!log.targetId || inviteCodeMap.has(log.targetId)) continue;
+          const det = log.detail;
+          if (!det || typeof det !== 'object') continue;
+          const code = (det as { inviteCode?: unknown }).inviteCode;
+          if (typeof code === 'string' && code) inviteCodeMap.set(log.targetId, code);
+        }
+      }
 
       const items = rows.map((u) => {
         const levelInfo = computeLevelInfo(u.exp, u.level);
@@ -1342,6 +1440,7 @@ export function createAdminRoutes(deps: AppDeps) {
         const targetIsMuted = !hasPerm(u.permissions, PERM.CREATE_COMMENT);
         const canEdit = isSuperAdmin || (u.role === 'user' && !targetHasAdminAccess);
         const canBan = canEdit && u.id !== user.id;
+        const inviter = u.invitedBy ? inviterMap.get(u.invitedBy) ?? null : null;
 
         return {
           id: u.id,
@@ -1354,6 +1453,11 @@ export function createAdminRoutes(deps: AppDeps) {
           canEdit,
           canBan,
           canMute: canBan,
+          invitedBy: u.invitedBy ?? null,
+          inviter: inviter
+            ? { id: inviter.id, name: inviter.name, username: inviter.username ?? null }
+            : null,
+          inviteCode: inviteCodeMap.get(u.id) ?? null,
           level: levelInfo.level,
           exp: levelInfo.exp,
           levelInfo,
@@ -1362,6 +1466,7 @@ export function createAdminRoutes(deps: AppDeps) {
           specialTitle: titleInfo.specialTitle,
           levelTitle: titleInfo.levelTitle,
           titles: titleInfo.titles,
+          customTitles: customTitleMap.get(u.id) ?? [],
           isBanned: u.isBanned,
           isMuted: targetIsMuted,
           lastCheckinDate: u.lastCheckinDate || null,
@@ -1376,6 +1481,311 @@ export function createAdminRoutes(deps: AppDeps) {
 
     .patch('/users', async (c) => handleUpdateAdminUser(c, deps))
     .put('/users', async (c) => handleUpdateAdminUser(c, deps))
+
+    /* 7.1 自定义称号库：先建称号（名称 + 颜色），再批量授予 / 收回 */
+    .get('/titles', async (c) => {
+      const gate = requireAdminCap(c, 'manageUsers');
+      if (!gate.ok) return gate.response;
+
+      const rows = await db
+        .select({
+          id: customTitles.id,
+          name: customTitles.name,
+          color: customTitles.color,
+          createdAt: customTitles.createdAt,
+          holderCount: sql<number>`(
+            SELECT COUNT(*)::int FROM ${userCustomTitles} uct
+            WHERE uct.title_id = ${customTitles.id}
+          )`,
+        })
+        .from(customTitles)
+        .orderBy(asc(customTitles.createdAt));
+
+      return ok(c, {
+        items: rows.map((r) => ({
+          id: r.id,
+          name: r.name,
+          color: r.color,
+          holderCount: Number(r.holderCount ?? 0),
+          createdAt: r.createdAt instanceof Date ? r.createdAt.toISOString() : String(r.createdAt),
+        })),
+      });
+    })
+
+    .post('/titles', async (c) => {
+      const gate = requireAdminCap(c, 'manageUsers');
+      if (!gate.ok) return gate.response;
+      const { user } = gate;
+
+      const parsed = await parseJsonBody(c, adminTitleCreateSchema);
+      if (!parsed.ok) return parsed.response;
+      const { name, color } = parsed.data;
+
+      const rules = await loadEnabledForbiddenWords(db, deps.kv);
+      const nameMod = evaluateForbiddenWords(rules, { content: name });
+      if (nameMod.decision !== 'pass') {
+        return fail(c, ERROR_CODES.FORBIDDEN_WORD, '称号名称疑似包含不当词汇', 400);
+      }
+
+      const id = randomId('ttl');
+      const now = new Date();
+      try {
+        await db.transaction(async (tx) => {
+          await tx.insert(customTitles).values({
+            id,
+            name,
+            color: color.toUpperCase(),
+            createdBy: user.id,
+            createdAt: now,
+            updatedAt: now,
+          });
+          await writeAudit(
+            tx,
+            { id: user.id, name: user.name },
+            'create_title',
+            'custom_title',
+            id,
+            { message: `新建称号「${name}」(${color.toUpperCase()})` },
+            now,
+          );
+        });
+      } catch (err) {
+        if (isPgUniqueViolation(err)) {
+          return fail(c, ERROR_CODES.CONFLICT, '已存在同名称号，请换一个名称', 409);
+        }
+        throw err;
+      }
+
+      return ok(c, { id, name, color: color.toUpperCase(), holderCount: 0 }, 201);
+    })
+
+    .patch('/titles', async (c) => {
+      const gate = requireAdminCap(c, 'manageUsers');
+      if (!gate.ok) return gate.response;
+      const { user } = gate;
+
+      const parsed = await parseJsonBody(c, adminTitleUpdateSchema);
+      if (!parsed.ok) return parsed.response;
+      const { id, name, color } = parsed.data;
+
+      const existingRows = await db.select().from(customTitles).where(eq(customTitles.id, id)).limit(1);
+      const existing = existingRows[0];
+      if (!existing) return fail(c, ERROR_CODES.NOT_FOUND, '称号不存在', 404);
+
+      if (name !== undefined) {
+        const rules = await loadEnabledForbiddenWords(db, deps.kv);
+        const nameMod = evaluateForbiddenWords(rules, { content: name });
+        if (nameMod.decision !== 'pass') {
+          return fail(c, ERROR_CODES.FORBIDDEN_WORD, '称号名称疑似包含不当词汇', 400);
+        }
+      }
+
+      const next = {
+        name: name ?? existing.name,
+        color: (color ?? existing.color).toUpperCase(),
+        updatedAt: new Date(),
+      };
+
+      try {
+        await db.transaction(async (tx) => {
+          await tx.update(customTitles).set(next).where(eq(customTitles.id, id));
+          await writeAudit(
+            tx,
+            { id: user.id, name: user.name },
+            'update_title',
+            'custom_title',
+            id,
+            { message: `更新称号「${next.name}」(${next.color})` },
+            next.updatedAt,
+          );
+        });
+      } catch (err) {
+        if (isPgUniqueViolation(err)) {
+          return fail(c, ERROR_CODES.CONFLICT, '已存在同名称号，请换一个名称', 409);
+        }
+        throw err;
+      }
+
+      return ok(c, { id, name: next.name, color: next.color, updated: true });
+    })
+
+    .delete('/titles', async (c) => {
+      const gate = requireAdminCap(c, 'manageUsers');
+      if (!gate.ok) return gate.response;
+      const { user } = gate;
+
+      const parsed = await parseJsonBody(c, adminTitleDeleteSchema);
+      if (!parsed.ok) return parsed.response;
+      const { id } = parsed.data;
+
+      const [deleted] = await db
+        .delete(customTitles)
+        .where(eq(customTitles.id, id))
+        .returning({ id: customTitles.id, name: customTitles.name });
+
+      if (!deleted) return fail(c, ERROR_CODES.NOT_FOUND, '称号不存在', 404);
+
+      await writeAudit(
+        db,
+        { id: user.id, name: user.name },
+        'delete_title',
+        'custom_title',
+        id,
+        { message: `删除称号「${deleted.name}」及其全部授予记录` },
+        new Date(),
+      );
+
+      return ok(c, { id, deleted: true });
+    })
+
+    .post('/titles/grant', async (c) => {
+      const gate = requireAdminCap(c, 'manageUsers');
+      if (!gate.ok) return gate.response;
+      const { user } = gate;
+
+      const parsed = await parseJsonBody(c, adminTitleGrantSchema);
+      if (!parsed.ok) return parsed.response;
+      const { titleId, userIds } = parsed.data;
+
+      const [title] = await db.select().from(customTitles).where(eq(customTitles.id, titleId)).limit(1);
+      if (!title) return fail(c, ERROR_CODES.NOT_FOUND, '称号不存在', 404);
+
+      const uniqueIds = [...new Set(userIds)];
+      const targets = await db
+        .select({ id: users.id, role: users.role, permissions: users.permissions })
+        .from(users)
+        .where(inArray(users.id, uniqueIds));
+      if (targets.length === 0) return fail(c, ERROR_CODES.NOT_FOUND, '未找到目标用户', 404);
+
+      if (user.role !== 'super_admin') {
+        const blocked = targets.find(
+          (t) => t.role !== 'user' || hasPerm(t.permissions, PERM.ACCESS_ADMIN),
+        );
+        if (blocked) {
+          return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可向管理员或后台账号授予称号', 403);
+        }
+      }
+
+      /* 单人持有上限校验 + 授予必须在同一事务内完成。
+         原实现先在事务外统计 held，再进事务插入，两个并发请求会读到同一份 held
+         并各自插入，导致单人持有数突破 MAX_CUSTOM_TITLES_PER_USER。
+         改为：事务内先对【每个目标用户】取事务级 advisory 锁，再在锁内重新统计与插入。
+         - 锁按用户而非按称号：上限是按人算的，并发授予【不同称号】给同一用户同样会超限；
+         - 锁按 id 升序获取：避免两个请求各自持有对方需要的锁而互相等待（死锁）。 */
+      const now = new Date();
+      const { toGrant, skipped } = await db.transaction(async (tx) => {
+        for (const uid of [...uniqueIds].sort()) {
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`title-grant-user:${uid}`}))`);
+        }
+
+        const held = await tx
+          .select({ userId: userCustomTitles.userId, cnt: sql<number>`COUNT(*)::int` })
+          .from(userCustomTitles)
+          .where(inArray(userCustomTitles.userId, uniqueIds))
+          .groupBy(userCustomTitles.userId);
+        const heldMap = new Map(held.map((r) => [r.userId, Number(r.cnt ?? 0)]));
+
+        const existing = await tx
+          .select({ userId: userCustomTitles.userId })
+          .from(userCustomTitles)
+          .where(
+            and(
+              eq(userCustomTitles.titleId, titleId),
+              inArray(userCustomTitles.userId, uniqueIds),
+            ),
+          );
+        const alreadyHas = new Set(existing.map((r) => r.userId));
+
+        const grantIds = targets
+          .map((t) => t.id)
+          .filter((id) => !alreadyHas.has(id) && (heldMap.get(id) ?? 0) < MAX_CUSTOM_TITLES_PER_USER);
+
+        if (grantIds.length > 0) {
+          await tx
+            .insert(userCustomTitles)
+            .values(
+              grantIds.map((uid) => ({
+                userId: uid,
+                titleId,
+                grantedBy: user.id,
+                grantedAt: now,
+              })),
+            )
+            .onConflictDoNothing();
+          await writeAudit(
+            tx,
+            { id: user.id, name: user.name },
+            'grant_title',
+            'custom_title',
+            titleId,
+            {
+              message: `授予称号「${title.name}」给 ${grantIds.length} 位用户`,
+              userIds: grantIds,
+            },
+            now,
+          );
+        }
+
+        return {
+          toGrant: grantIds,
+          skipped: uniqueIds.filter((id) => !grantIds.includes(id)),
+        };
+      });
+
+      return ok(c, { granted: toGrant.length, skipped, titleId });
+    })
+
+    .post('/titles/revoke', async (c) => {
+      const gate = requireAdminCap(c, 'manageUsers');
+      if (!gate.ok) return gate.response;
+      const { user } = gate;
+
+      const parsed = await parseJsonBody(c, adminTitleRevokeSchema);
+      if (!parsed.ok) return parsed.response;
+      const { titleId, userIds } = parsed.data;
+
+      const [title] = await db.select().from(customTitles).where(eq(customTitles.id, titleId)).limit(1);
+      if (!title) return fail(c, ERROR_CODES.NOT_FOUND, '称号不存在', 404);
+
+      const uniqueIds = [...new Set(userIds)];
+      if (user.role !== 'super_admin') {
+        const targets = await db
+          .select({ id: users.id, role: users.role, permissions: users.permissions })
+          .from(users)
+          .where(inArray(users.id, uniqueIds));
+        const blocked = targets.find(
+          (t) => t.role !== 'user' || hasPerm(t.permissions, PERM.ACCESS_ADMIN),
+        );
+        if (blocked) {
+          return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可收回管理员或后台账号的称号', 403);
+        }
+      }
+
+      const now = new Date();
+      const revoked = await db.transaction(async (tx) => {
+        const removed = await tx
+          .delete(userCustomTitles)
+          .where(
+            and(
+              eq(userCustomTitles.titleId, titleId),
+              inArray(userCustomTitles.userId, uniqueIds),
+            ),
+          )
+          .returning({ userId: userCustomTitles.userId });
+        await writeAudit(
+          tx,
+          { id: user.id, name: user.name },
+          'revoke_title',
+          'custom_title',
+          titleId,
+          { message: `收回称号「${title.name}」，影响 ${removed.length} 位用户`, userIds: uniqueIds },
+          now,
+        );
+        return removed.length;
+      });
+
+      return ok(c, { revoked, titleId });
+    })
 
     /* 8. 板块管理 */
     .post('/blocks', async (c) => {
@@ -1542,6 +1952,85 @@ export function createAdminRoutes(deps: AppDeps) {
 
       c.header('Cache-Control', 'no-store');
       return ok(c, result);
+    })
+
+    /* 一键更新状态：站长专属，只读（进度由 update-runner.sh 写入 status.json） */
+    .get('/update-status', async (c) => {
+      const gate = requireAdminCap(c, 'manageConfig');
+      if (!gate.ok) return gate.response;
+
+      const dir = resolveUpdateStateDir(env.UPDATE_STATE_DIR);
+      const [status, configured] = await Promise.all([
+        readUpdateStatus(dir, deps.now ? deps.now() : Date.now()),
+        isUpdateDirWritable(dir),
+      ]);
+
+      c.header('Cache-Control', 'no-store');
+      return ok(c, { configured, status });
+    })
+
+    /* 触发一键更新：站长专属。仅写触发文件，真正的更新由 systemd cardien-update.path 接管 */
+    .post('/update-apply', async (c) => {
+      const gate = requireAdminCap(c, 'manageConfig');
+      if (!gate.ok) return gate.response;
+      const { user } = gate;
+
+      const clientIp = c.get('clientIp') || 'unknown';
+      const nowMs = deps.now ? deps.now() : Date.now();
+      const rl = await checkRouteRateLimit(kv, 'admin-update-apply', clientIp, 3, 300_000, nowMs);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSec));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '触发更新过于频繁，请稍后再试', 429);
+      }
+
+      const body = await readSafeJsonBody(c);
+      if (body === null) {
+        return fail(c, ERROR_CODES.VALIDATION_ERROR, '请求体 JSON 格式非法', 400);
+      }
+      const targetTag = typeof body.targetTag === 'string' ? body.targetTag.trim() : '';
+      if (targetTag && !/^v?\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(targetTag)) {
+        return fail(c, ERROR_CODES.VALIDATION_ERROR, '目标版本号格式非法', 400);
+      }
+
+      const dir = resolveUpdateStateDir(env.UPDATE_STATE_DIR);
+      const result = await requestUpdate({
+        dir,
+        requestedBy: user.name || user.id,
+        targetTag: targetTag || null,
+        now: deps.now,
+      });
+
+      if (!result.ok) {
+        if (result.reason === 'in_progress') {
+          return fail(c, ERROR_CODES.UPDATE_IN_PROGRESS, result.message, 409, {
+            status: result.status,
+          });
+        }
+        const status = result.reason === 'not_configured' ? 503 : 500;
+        return fail(
+          c,
+          result.reason === 'not_configured'
+            ? ERROR_CODES.UPDATE_UNAVAILABLE
+            : ERROR_CODES.INTERNAL_ERROR,
+          result.message,
+          status
+        );
+      }
+
+      await writeAudit(
+        db,
+        { id: user.id, name: user.name },
+        'trigger_update',
+        'system',
+        null,
+        {
+          message: `触发一键更新${targetTag ? `（目标 ${targetTag}）` : ''}`,
+          requestId: result.request.id,
+        },
+        new Date(nowMs)
+      );
+
+      return ok(c, { triggered: true, request: result.request }, 202);
     });
 }
 
@@ -1567,6 +2056,16 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
     if (target.role !== 'user' || hasPerm(target.permissions, PERM.ACCESS_ADMIN)) {
       return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可修改管理员或后台账号属性', 403);
     }
+  }
+
+  let nextName = target.name;
+  if (body.name !== undefined) {
+    const rules = await loadEnabledForbiddenWords(db, deps.kv);
+    const nameCheck = validateNicknameWithRules(body.name, rules);
+    if (!nameCheck.ok) {
+      return fail(c, ERROR_CODES[nameCheck.code as keyof typeof ERROR_CODES] ?? nameCheck.code, nameCheck.message, 400);
+    }
+    nextName = nameCheck.name;
   }
 
   let nextSpecialTitle = target.specialTitle;
@@ -1664,6 +2163,7 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
         role: nextRole,
         level: nextLevel,
         exp: nextExp,
+        name: nextName,
         nameColor: nextColor,
         specialTitle: nextSpecialTitle,
         isBanned: nextBanned,
@@ -1695,7 +2195,7 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
       'user',
       targetId,
       {
-        message: `调整用户「${target.name}」：${titleInfo.titles.join(' + ')}${statusTags.length ? `（${statusTags.join('、')}）` : ''}`,
+        message: `调整用户「${nextName}」：${titleInfo.titles.join(' + ')}${statusTags.length ? `（${statusTags.join('、')}）` : ''}`,
         isBanned: nextBanned,
         isMuted: nextMuted,
         level: levelInfo.level,
@@ -1718,7 +2218,7 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
     id: target.id,
     username: target.username,
     phone: user.role === 'super_admin' ? target.phone : null,
-    name: target.name,
+    name: nextName,
     role: nextRole,
     permissions: nextPermBig.toString(),
     level: levelInfo.level,
@@ -1728,6 +2228,7 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
     specialTitle: titleInfo.specialTitle,
     levelTitle: titleInfo.levelTitle,
     titles: titleInfo.titles,
+    customTitles: await loadCustomTitlesForUsers(db, [targetId]).then((m) => m.get(targetId) ?? []),
     isBanned: nextBanned,
     isMuted: nextMuted,
   };

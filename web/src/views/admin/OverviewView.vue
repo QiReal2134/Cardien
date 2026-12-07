@@ -1,6 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
-import { api, ApiError, type AdminOverviewData, type IpAccessLogItem, type UpdateCheckResult } from '@web/api/client';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
+import {
+  api,
+  ApiError,
+  type AdminOverviewData,
+  type IpAccessLogItem,
+  type UpdateCheckResult,
+  type UpdateStatusPayload,
+} from '@web/api/client';
+import { confirmAction } from '@web/composables/useConfirm';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { formatShanghaiFull } from '@web/utils/format';
@@ -24,11 +32,24 @@ const ipLoading = ref(false);
 
 const canViewIpLogs = computed(() => auth.canAdmin('ipLogs'));
 
-/* 手动检查更新：仅站长可见（manageConfig 为 owner-only 能力） */
+/* 系统更新：仅站长可见（manageConfig 为 owner-only 能力） */
 const canCheckUpdate = computed(() => auth.canAdmin('manageConfig'));
 const updateChecking = ref(false);
 const updateResult = ref<UpdateCheckResult | null>(null);
 const updateError = ref('');
+
+/* 一键更新：API 只写触发文件，进度由 update-runner.sh 写回 status.json */
+const updateConfigured = ref<boolean | null>(null);
+const updateStatus = ref<UpdateStatusPayload | null>(null);
+const updateApplying = ref(false);
+const updateRestarting = ref(false);
+const showUpdateLog = ref(false);
+let updatePollTimer: ReturnType<typeof setInterval> | null = null;
+
+const updateInProgress = computed(() => {
+  const state = updateStatus.value?.state;
+  return updateApplying.value || state === 'queued' || state === 'running';
+});
 
 const updateStatusText = computed(() => {
   const r = updateResult.value;
@@ -36,6 +57,15 @@ const updateStatusText = computed(() => {
   if (!r.reachable) return r.error || '检查失败';
   if (r.hasUpdate) return `发现新版本 v${r.latestVersion}`;
   return '已是最新版本';
+});
+
+const applyStateTag = computed(() => {
+  const s = updateStatus.value;
+  if (!s || s.state === 'idle') return null;
+  if (s.state === 'failed') return { theme: 'danger' as const, text: s.message || '更新失败' };
+  if (s.state === 'success') return { theme: 'success' as const, text: s.message || '更新完成' };
+  if (updateRestarting.value) return { theme: 'primary' as const, text: '服务重启中' };
+  return { theme: 'primary' as const, text: s.message || '更新中' };
 });
 
 async function checkUpdate() {
@@ -49,6 +79,81 @@ async function checkUpdate() {
     updateError.value = err instanceof ApiError ? err.message : '检查更新失败';
   } finally {
     updateChecking.value = false;
+  }
+}
+
+async function loadUpdateStatus() {
+  if (!canCheckUpdate.value) return;
+  try {
+    const res = await api.adminUpdateStatus();
+    updateConfigured.value = res.configured;
+    updateStatus.value = res.status;
+    updateRestarting.value = false;
+    return res.status.state;
+  } catch {
+    /* API 正在重启时请求必然失败：视为「重启中」，继续轮询等待恢复 */
+    updateRestarting.value = true;
+    return null;
+  }
+}
+
+function stopUpdatePolling() {
+  if (updatePollTimer) {
+    clearInterval(updatePollTimer);
+    updatePollTimer = null;
+  }
+}
+
+function startUpdatePolling() {
+  stopUpdatePolling();
+  updatePollTimer = setInterval(() => {
+    void (async () => {
+      const state = await loadUpdateStatus();
+      if (state === 'success' || state === 'failed') {
+        stopUpdatePolling();
+        if (state === 'success') {
+          site.notify('更新完成', 'success');
+          /* 重启后版本已变化，重新比对一次 */
+          void checkUpdate();
+        }
+      }
+    })();
+  }, 2000);
+}
+
+async function applyUpdate() {
+  if (!canCheckUpdate.value || updateInProgress.value) return;
+  const latest = updateResult.value?.latestVersion;
+  const confirmed = await confirmAction({
+    title: '立即更新',
+    message: latest ? `将更新到 v${latest}，期间服务会短暂重启` : '将更新到最新版本，期间服务会短暂重启',
+    confirmText: '更新',
+    danger: true,
+  });
+  if (!confirmed) return;
+
+  updateApplying.value = true;
+  updateError.value = '';
+  try {
+    await api.adminApplyUpdate(latest ? { targetTag: `v${latest}` } : {});
+    updateStatus.value = {
+      state: 'queued',
+      step: 'queued',
+      message: '已提交更新请求',
+      requestId: null,
+      startedAt: null,
+      finishedAt: null,
+      updatedAt: new Date().toISOString(),
+      fromVersion: updateResult.value?.currentVersion ?? null,
+      toVersion: latest ?? null,
+      logTail: null,
+      stale: false,
+    };
+    startUpdatePolling();
+  } catch (err) {
+    updateError.value = err instanceof ApiError ? err.message : '触发更新失败';
+  } finally {
+    updateApplying.value = false;
   }
 }
 
@@ -105,7 +210,16 @@ async function loadData() {
   }
 }
 
-onMounted(loadData);
+onMounted(() => {
+  void loadData();
+  /* 若上次更新被中断（如刷新页面），恢复进度轮询 */
+  void (async () => {
+    const state = await loadUpdateStatus();
+    if (state === 'queued' || state === 'running') startUpdatePolling();
+  })();
+});
+
+onUnmounted(stopUpdatePolling);
 </script>
 
 <template>
@@ -121,9 +235,27 @@ onMounted(loadData);
     <!-- 系统更新（站长专属） -->
     <t-card v-if="canCheckUpdate" title="系统更新" :bordered="true">
       <template #actions>
-        <t-button size="small" theme="primary" :loading="updateChecking" @click="checkUpdate">
-          检查更新
-        </t-button>
+        <div class="flex items-center gap-2">
+          <t-button
+            size="small"
+            variant="outline"
+            :loading="updateChecking"
+            :disabled="updateInProgress"
+            @click="checkUpdate"
+          >
+            检查更新
+          </t-button>
+          <t-button
+            v-if="updateResult?.hasUpdate"
+            size="small"
+            theme="primary"
+            :loading="updateApplying"
+            :disabled="updateInProgress || updateConfigured === false"
+            @click="applyUpdate"
+          >
+            立即更新
+          </t-button>
+        </div>
       </template>
 
       <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-[0.8125rem]">
@@ -161,7 +293,35 @@ onMounted(loadData);
             {{ formatShanghaiFull(updateResult.checkedAt) }}
           </span>
         </template>
+
+        <t-tag v-if="updateConfigured === false" theme="warning" variant="light" size="small">
+          自动更新未部署
+        </t-tag>
       </div>
+
+      <!-- 更新进度 -->
+      <div v-if="applyStateTag" class="mt-3 flex flex-wrap items-center gap-2 text-[0.8125rem]">
+        <t-tag :theme="applyStateTag.theme" variant="light" size="small">
+          {{ applyStateTag.text }}
+        </t-tag>
+        <span v-if="updateStatus?.toVersion" class="text-[var(--ds-color-text-3)] tabular-nums">
+          {{ updateStatus.fromVersion ? `v${updateStatus.fromVersion} → ` : '' }}v{{ updateStatus.toVersion }}
+        </span>
+        <t-button
+          v-if="updateStatus?.logTail"
+          size="small"
+          variant="text"
+          @click="showUpdateLog = !showUpdateLog"
+        >
+          {{ showUpdateLog ? '收起日志' : '查看日志' }}
+        </t-button>
+      </div>
+
+      <pre
+        v-if="showUpdateLog && updateStatus?.logTail"
+        class="mt-2 max-h-[220px] overflow-auto rounded-[var(--ds-radius-md)] p-3 text-[0.75rem] leading-relaxed whitespace-pre-wrap break-all"
+        style="background: var(--ds-color-surface); color: var(--ds-color-text-2)"
+      >{{ updateStatus.logTail }}</pre>
 
       <Transition name="ds-expand">
         <t-alert v-if="updateError" theme="error" :message="updateError" class="mt-3" />

@@ -5,6 +5,8 @@
 import { z } from 'zod';
 import {
   ADMIN_POST_ACTIONS,
+  CUSTOM_TITLE_COLOR_PATTERN,
+  CUSTOM_TITLE_NAME_MAX_LENGTH,
   FEEDBACK_CATEGORIES,
   FORBIDDEN_WORD_ACTIONS,
   FORBIDDEN_WORD_CATEGORIES,
@@ -16,7 +18,7 @@ import {
   REPORT_REASON_CODES,
   SITE_THEMES,
 } from '../constants';
-import { postIdSchema } from './post';
+import { commentIdSchema, postIdSchema } from './post';
 
 const optionalIntParam = (min: number, max: number) =>
   z.preprocess(
@@ -102,10 +104,7 @@ export const adminUpdateConfigSchema = z.object({
   credits: z.array(creditEntrySchema).max(MAX_CREDIT_ENTRIES).optional(),
 });
 
-export const commentIdSchema = z
-  .string()
-  .trim()
-  .regex(/^c_[0-9a-f]{20}$/, '无效的评论 ID');
+export { commentIdSchema };
 
 export const postOrCommentIdSchema = z.union([postIdSchema, commentIdSchema], {
   errorMap: () => ({ message: '无效的帖子或评论 ID' }),
@@ -186,6 +185,8 @@ export const adminUpdateUserSchema = z
     id: z.string().trim().min(1).max(64).optional(),
     userId: z.string().trim().min(1).max(64).optional(),
     specialTitle: z.union([z.enum(['Admin', 'dev', 'Ownner', 'Owner']), z.literal(''), z.null()]).optional(),
+    /** 管理员代改昵称 */
+    name: z.string().trim().min(1, '昵称不能为空').max(24, '昵称最多 24 个字符').optional(),
     isBanned: z.boolean().optional(),
     isMuted: z.boolean().optional(),
     exp: z.coerce.number().int().min(0).max(10_000_000).optional(),
@@ -197,6 +198,44 @@ export const adminUpdateUserSchema = z
     message: '缺少用户 ID',
     path: ['id'],
   });
+
+/* ---------- 自定义称号库 ---------- */
+
+const customTitleNameSchema = z
+  .string()
+  .trim()
+  .min(1, '称号名称不能为空')
+  .max(CUSTOM_TITLE_NAME_MAX_LENGTH, `称号名称最多 ${CUSTOM_TITLE_NAME_MAX_LENGTH} 个字符`);
+
+const customTitleColorSchema = z
+  .string()
+  .trim()
+  .regex(CUSTOM_TITLE_COLOR_PATTERN, '称号颜色需为 #RRGGBB 格式');
+
+export const adminTitleCreateSchema = z.object({
+  name: customTitleNameSchema,
+  color: customTitleColorSchema,
+});
+
+export const adminTitleUpdateSchema = z.object({
+  id: z.string().trim().min(1, '缺少称号 ID').max(64),
+  name: customTitleNameSchema.optional(),
+  color: customTitleColorSchema.optional(),
+});
+
+export const adminTitleDeleteSchema = z.object({
+  id: z.string().trim().min(1, '缺少称号 ID').max(64),
+});
+
+export const adminTitleGrantSchema = z.object({
+  titleId: z.string().trim().min(1, '缺少称号 ID').max(64),
+  userIds: z.array(z.string().trim().min(1).max(64)).min(1, '请至少选择一位用户').max(200, '单次最多授予 200 位用户'),
+});
+
+export const adminTitleRevokeSchema = z.object({
+  titleId: z.string().trim().min(1, '缺少称号 ID').max(64),
+  userIds: z.array(z.string().trim().min(1).max(64)).min(1, '请至少选择一位用户').max(200, '单次最多收回 200 位用户'),
+});
 
 export const adminCreateBlockSchema = z.object({
   slug: z
@@ -237,6 +276,9 @@ export type AdminForbiddenWordsDeleteInput = z.infer<typeof adminForbiddenWordsD
 export type AdminForbiddenWordsTestInput = z.infer<typeof adminForbiddenWordsTestSchema>;
 export type AdminUsersQuery = z.infer<typeof adminUsersQuerySchema>;
 export type AdminUpdateUserInput = z.infer<typeof adminUpdateUserSchema>;
+export type AdminTitleCreateInput = z.infer<typeof adminTitleCreateSchema>;
+export type AdminTitleUpdateInput = z.infer<typeof adminTitleUpdateSchema>;
+export type AdminTitleGrantInput = z.infer<typeof adminTitleGrantSchema>;
 export type AdminCreateBlockInput = z.infer<typeof adminCreateBlockSchema>;
 export type AdminUpdateBlockInput = z.infer<typeof adminUpdateBlockSchema>;
 export type AdminDeleteBlockInput = z.infer<typeof adminDeleteBlockSchema>;

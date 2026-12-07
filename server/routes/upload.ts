@@ -209,21 +209,20 @@ export function createUploadRoutes(deps: AppDeps) {
         });
       }
 
-      /* 3. 签发 quarantine/ 60s 预签名直传 URL */
+      /* 3. 配额校验 + 签发 quarantine/ 60s 预签名直传 URL
+         签发必须在配额锁【之内】：早前版本先签发 URL 再进事务校验配额，
+         配额冲突时虽然删了 key，但已下发给客户端的 URL 在 60 秒内仍可上传，
+         产生无 media_assets 记录的孤儿对象。
+         `createPresignedUploadUrl` 是本地签名（getSignedUrl 无网络往返），
+         放进事务不会拉长锁持有时间。 */
       const now = new Date(nowMs);
       const mediaId = randomId('med');
       const ext = IMAGE_MIME_TO_EXT[mimeType] ?? 'webp';
       const quarantineKey = buildQuarantineKey(ext, now, mediaId);
 
-      const presign = await storage.createPresignedUploadUrl({
-        key: quarantineKey,
-        contentType: mimeType,
-        contentLength: sizeBytes,
-        expiresInSec: PRESIGN_UPLOAD_EXPIRES_SEC,
-      });
-
+      let presign: Awaited<ReturnType<typeof storage.createPresignedUploadUrl>>;
       try {
-        await db.transaction(async (tx) => {
+        presign = await db.transaction(async (tx) => {
         // 配额检查与插入必须在同一把跨实例锁内，Serverless 并发请求也不能超额。
         await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`upload-global`}))`);
         await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`upload-user:${user.id}`}))`);
@@ -243,10 +242,17 @@ export function createUploadRoutes(deps: AppDeps) {
         if (env.MEDIA_MAX_TOTAL_BYTES > 0 && Number(total[0]?.bytes ?? 0) + sizeBytes > env.MEDIA_MAX_TOTAL_BYTES) {
           throw new UploadQuotaError('全站图床存储配额已满，请联系管理员清理');
         }
+        /* 配额已确认，签发 URL；此时任何失败都不会留下可上传的孤儿 URL */
+        const signed = await storage.createPresignedUploadUrl({
+          key: quarantineKey,
+          contentType: mimeType,
+          contentLength: sizeBytes,
+          expiresInSec: PRESIGN_UPLOAD_EXPIRES_SEC,
+        });
         await tx.insert(mediaAssets).values({
           id: mediaId,
           uploaderId: user.id,
-          r2Key: presign.key,
+          r2Key: signed.key,
           sha256,
           mimeType,
           sizeBytes,
@@ -257,10 +263,10 @@ export function createUploadRoutes(deps: AppDeps) {
           createdAt: now,
           updatedAt: now,
         });
+        return signed;
         });
       } catch (err) {
         if (err instanceof UploadQuotaError) {
-          await storage.deleteObject(presign.key).catch(() => {});
           return fail(c, ERROR_CODES.QUOTA_EXCEEDED, err.message, 429);
         }
         throw err;

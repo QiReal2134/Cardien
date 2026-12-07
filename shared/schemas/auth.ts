@@ -8,13 +8,19 @@ import {
   MAX_PASSWORD_LENGTH,
   MIN_PASSWORD_LENGTH,
   SITE_THEMES,
+  USERNAME_PATTERN,
 } from '../constants';
 
+/**
+ * @handle（username）：1–32 位字母 / 数字 / 下划线 / 中文。
+ * 不允许手机号形态，避免与手机号登录产生歧义。
+ */
 export const usernameSchema = z
   .string()
   .trim()
   .toLowerCase()
-  .regex(/^[a-z0-9_]{3,32}$/, '用户名需为 3–32 位小写字母、数字或下划线');
+  .regex(USERNAME_PATTERN, '@ 名称需为 1–32 位字母、数字、下划线或中文')
+  .refine((v) => !/^1[3-9]\d{9}$/.test(v), '@ 名称不能使用手机号格式');
 
 export const loginSchema = z.object({
   account: z.string().trim().min(1, '请输入手机号或用户名').max(64, '账号长度不能超过 64 位'),
@@ -33,7 +39,8 @@ export const sendPhoneCodeSchema = z.object({
 
 export const registerSchema = z
   .object({
-    username: usernameSchema,
+    /** 可省略：省略时由昵称自动派生 @handle */
+    username: usernameSchema.optional(),
     phone: phoneSchema,
     smsCode: z.string().trim().regex(/^\d{6}$/, '请输入 6 位短信验证码'),
     password: z
@@ -47,6 +54,18 @@ export const registerSchema = z
   })
   .refine((data) => Boolean(data.nickname || data.name), {
     message: '请输入有效昵称（1–24 个字符）',
+    path: ['nickname'],
+  });
+
+/** 用户自助修改昵称（name）与 @handle（username，30 天一次） */
+export const updateProfileSchema = z
+  .object({
+    nickname: z.string().trim().min(1, '昵称不能为空').max(24, '昵称最多 24 个字符').optional(),
+    name: z.string().trim().min(1, '昵称不能为空').max(24, '昵称最多 24 个字符').optional(),
+    username: usernameSchema.optional(),
+  })
+  .refine((data) => Boolean(data.nickname || data.name || data.username), {
+    message: '请至少提交一项需要修改的内容',
     path: ['nickname'],
   });
 
@@ -93,6 +112,7 @@ export const createInviteCodeSchema = z.object({
 
 export type LoginInput = z.infer<typeof loginSchema>;
 export type RegisterInput = z.infer<typeof registerSchema>;
+export type UpdateProfileInput = z.infer<typeof updateProfileSchema>;
 export type ChangePasswordInput = z.infer<typeof changePasswordSchema>;
 export type SetupInitializeInput = z.infer<typeof setupInitializeSchema>;
 export type CreateInviteCodeInput = z.infer<typeof createInviteCodeSchema>;

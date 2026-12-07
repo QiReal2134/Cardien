@@ -1,6 +1,6 @@
 {
   "name": "cardien-v2",
-  "version": "2.5.1",
+  "version": "2.6.0",
   "private": true,
   "type": "module",
   "description": "三初校园墙（Cardien）v2.0 — 单机部署（Nginx + Node/Hono + 自建 PostgreSQL）+ Vue 3 + Drizzle ORM",
@@ -17,6 +17,7 @@
     "test:watch": "vitest",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
+    "db:migrate-runtime": "tsx scripts/migrate-runtime.ts",
     "db:migrate-v1": "tsx scripts/migrate-from-v1.ts"
   },
   "dependencies": {

@@ -4,7 +4,7 @@
    ========================================================================== */
 
 import { Hono } from 'hono';
-import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
 import {
   ERROR_CODES,
   isValidPostId,
@@ -17,6 +17,7 @@ import {
   getShanghaiDateKey,
   getShanghaiYesterdayKey,
   resolveUserTitles,
+  type CustomTitleBadge,
 } from '../../shared/levels';
 import {
   BLOCK_PERM,
@@ -24,12 +25,14 @@ import {
   computeNameColor,
   hasBlockPerm,
   hasPerm,
+  isSiteOwner,
   parsePerm,
 } from '../../shared/permissions';
 import {
   castVoteSchema,
   createCommentSchema,
   createPostSchema,
+  deletePostSchema,
   getCommentsQuerySchema,
   getPostQuerySchema,
   getUserProfileQuerySchema,
@@ -37,10 +40,12 @@ import {
   searchPostsQuerySchema,
   toggleBookmarkSchema,
   toggleLikeSchema,
+  updatePostVisibilitySchema,
 } from '../../shared/schemas/post';
-import { isPgUniqueViolation, type DbExecutor } from '../db/client';
+import { isPgUniqueViolation, type DbClient, type DbExecutor } from '../db/client';
 import { ilikeEscaped } from '../db/escape';
 import { getCachedSiteConfigRow } from '../db/queries/config';
+import { loadCustomTitlesForUsers } from '../db/queries/custom-titles';
 import { resolveUserIdentifiers } from '../db/queries/user-lookup';
 import { bumpUserExp } from '../db/queries/exp';
 import {
@@ -88,6 +93,7 @@ import {
   resolveOwnSiteHostname,
   scheduleBackground,
   writeAudit,
+  type AppContext,
   type AppDeps,
   type AppHonoEnv,
   type HydratedMediaItem,
@@ -157,7 +163,10 @@ function toFlatPostDto(
     authorLevel: item.author.level,
     authorNameColor: item.author.nameColor,
     authorSpecialTitle: item.author.specialTitle,
+    authorCustomTitles: item.author.customTitles,
     isAnonymous: item.author.isAnonymous,
+    /** 仅站长下发：匿名帖真实作者昵称 */
+    authorRealName: item.author.realName ?? null,
   };
 }
 
@@ -297,13 +306,15 @@ async function serializeVisiblePosts(
 ) {
   const authCtx = toAuthCtx(user);
   const allMediaIds = rowsList.flatMap((r) => (Array.isArray(r.mediaIds) ? r.mediaIds : []));
-  const [{ likedSet, bmSet, pollVoteMap }, visCtx, mediaMap] = await Promise.all([
+  const [{ likedSet, bmSet, pollVoteMap }, visCtx, mediaMap, customTitleMap] = await Promise.all([
     preloadUserPostFlags(db, rowsList, user),
     preloadVisibilityContext(db, rowsList, authCtx),
     hydrateApprovedMediaMap(db, storage, allMediaIds),
+    loadCustomTitlesForUsers(db, rowsList.map((r) => r.authorId)),
   ]);
 
   const includeReviewReason = Boolean(user && hasPerm(user.permissions, PERM.MODERATE_POST));
+  const revealAnonymousAuthor = Boolean(user && isSiteOwner(user.role));
   const items = [];
   for (const r of rowsList) {
     if (await canUserSeePost(db, r, authCtx, visCtx)) {
@@ -314,7 +325,7 @@ async function serializeVisiblePosts(
           bookmarked: bmSet.has(r.id),
           votedIndex: pollVoteMap.get(r.id) ?? null,
         },
-        { excerptLimit: 600, includeReviewReason }
+        { excerptLimit: 600, includeReviewReason, customTitleMap, revealAnonymousAuthor }
       );
       items.push(toFlatPostDto(serialized, mediaMap, r.authorRole, (r as { viewCount?: number }).viewCount));
     }
@@ -379,6 +390,147 @@ async function canPinPost(
     .where(and(eq(blockMembers.blockId, blockId), eq(blockMembers.userId, user.id)))
     .limit(1);
   return Boolean(rows[0] && hasBlockPerm(rows[0].permissions, BLOCK_PERM.PIN_POST));
+}
+
+type VisibilityTargetsResult =
+  | { ok: true; ids: string[] }
+  | { ok: false; response: Response };
+
+/**
+ * 解析「指定可见范围」的用户标识（ID / 用户名 / 手机号 / 昵称）。
+ * 昵称重名返回 409 + 候选列表；无有效目标返回 400。发帖与发布后改可见性共用。
+ */
+async function resolveSelectedVisibilityTargets(
+  c: AppContext,
+  db: DbClient,
+  requestedTargets: readonly string[],
+  selfId: string
+): Promise<VisibilityTargetsResult> {
+  const targets = [...new Set(requestedTargets.map((v) => String(v || '').trim()).filter(Boolean))];
+  if (targets.length === 0) {
+    return {
+      ok: false,
+      response: fail(c, ERROR_CODES.VALIDATION_ERROR, '指定可见范围时请至少填写一位用户', 400),
+    };
+  }
+
+  const resolved = await resolveUserIdentifiers(db, targets);
+  const ambiguous: string[] = [];
+  const unresolved: string[] = [];
+  const ids: string[] = [];
+  for (const key of targets) {
+    const candidates = resolved.get(key) ?? [];
+    if (candidates.length === 0) unresolved.push(key);
+    else if (candidates.length > 1) ambiguous.push(key);
+    else ids.push(candidates[0]!.id);
+  }
+
+  if (unresolved.length > 0) {
+    return {
+      ok: false,
+      response: fail(
+        c,
+        ERROR_CODES.VALIDATION_ERROR,
+        `指定可见范围包含无效的用户：${unresolved.slice(0, 5).join('、')}`,
+        400
+      ),
+    };
+  }
+  if (ambiguous.length > 0) {
+    const detail = ambiguous.slice(0, 5).map((key) => ({
+      input: key,
+      candidates: (resolved.get(key) ?? []).map((item) => ({
+        id: item.id,
+        name: item.name,
+        username: item.username,
+      })),
+    }));
+    return {
+      ok: false,
+      response: fail(
+        c,
+        ERROR_CODES.VALIDATION_ERROR,
+        `以下昵称对应多位用户，请改用用户名或手机号：${ambiguous.slice(0, 5).join('、')}`,
+        409,
+        { ambiguous: detail }
+      ),
+    };
+  }
+
+  const allowedUserIds = ids.filter((id) => id !== selfId);
+  if (allowedUserIds.length === 0) {
+    return {
+      ok: false,
+      response: fail(c, ERROR_CODES.VALIDATION_ERROR, '指定可见范围内没有有效的其他用户', 400),
+    };
+  }
+  return { ok: true, ids: allowedUserIds };
+}
+
+interface CommentQueryRow {
+  id: string;
+  parentId: string | null;
+  replyToId: string | null;
+  authorId: string;
+  content: string;
+  isAnonymous: boolean;
+  status: string;
+  createdAt: Date | string;
+  authorName: string | null;
+  authorColor: string | null;
+  authorBadge: string | null;
+  authorLevel: number | null;
+  authorRole: string | null;
+  authorSpecialTitle: string | null;
+  authorIsBanned: boolean | null;
+}
+
+const COMMENT_SELECT_FIELDS = {
+  id: posts.id,
+  parentId: posts.parentId,
+  replyToId: posts.replyToId,
+  authorId: posts.authorId,
+  content: posts.content,
+  isAnonymous: posts.isAnonymous,
+  status: posts.status,
+  createdAt: posts.createdAt,
+  authorName: users.name,
+  authorColor: users.nameColor,
+  authorBadge: users.badge,
+  authorLevel: users.level,
+  authorRole: users.role,
+  authorSpecialTitle: users.specialTitle,
+  authorIsBanned: users.isBanned,
+};
+
+function toCommentDto(
+  r: CommentQueryRow,
+  postId: string,
+  replyToName: string | null = null,
+  customTitleMap?: ReadonlyMap<string, CustomTitleBadge[]>,
+  revealAnonymous = false,
+) {
+  const author = formatPostAuthor(r, customTitleMap?.get(r.authorId) ?? [], revealAnonymous);
+  return {
+    id: r.id,
+    postId,
+    content: r.content,
+    author,
+    authorId: author.id,
+    authorName: author.name,
+    authorRole: r.isAnonymous ? null : r.authorRole,
+    authorLevel: author.level,
+    authorNameColor: author.nameColor,
+    authorSpecialTitle: author.specialTitle,
+    authorCustomTitles: author.customTitles,
+    isAnonymous: author.isAnonymous,
+    /** 仅站长下发：匿名评论真实作者昵称 */
+    authorRealName: author.realName ?? null,
+    status: r.status,
+    replyToId: r.replyToId ?? null,
+    replyToName,
+    createdAt: r.createdAt instanceof Date ? r.createdAt.toISOString() : String(r.createdAt),
+  };
 }
 
 export function createPostRoutes(deps: AppDeps) {
@@ -501,10 +653,15 @@ export function createPostRoutes(deps: AppDeps) {
           Array.isArray(row.mediaIds) ? row.mediaIds : []
         );
         const includeReviewReason = Boolean(user && hasPerm(user.permissions, PERM.MODERATE_POST));
+        const customTitleMap = await loadCustomTitlesForUsers(db, [row.authorId]);
         const serialized = serializePostItem(
           row,
           { liked, bookmarked, votedIndex },
-          { includeReviewReason }
+          {
+            includeReviewReason,
+            customTitleMap,
+            revealAnonymousAuthor: Boolean(user && isSiteOwner(user.role)),
+          }
         );
         const postDto = toFlatPostDto(serialized, mediaMap, row.authorRole, nextViewCount);
 
@@ -514,6 +671,7 @@ export function createPostRoutes(deps: AppDeps) {
           canPin,
           hasVoted,
           votedIndex,
+          isOwner: Boolean(user && row.authorId === user.id),
         });
       }
 
@@ -876,52 +1034,16 @@ export function createPostRoutes(deps: AppDeps) {
             } as unknown as PostPollJson)
           : null;
 
-      const requestedTargets = body.visibility === 'selected'
-        ? [...new Set((body.allowedUserIds ?? []).filter(Boolean))]
-        : [];
       let allowedUserIds: string[] = [];
-      if (requestedTargets.length > 0) {
-        const resolved = await resolveUserIdentifiers(db, requestedTargets);
-        const ambiguous: string[] = [];
-        const unresolved: string[] = [];
-        const ids: string[] = [];
-        for (const key of requestedTargets) {
-          const candidates = resolved.get(key) ?? [];
-          if (candidates.length === 0) unresolved.push(key);
-          else if (candidates.length > 1) ambiguous.push(key);
-          else ids.push(candidates[0]!.id);
-        }
-        if (unresolved.length > 0) {
-          return fail(
-            c,
-            ERROR_CODES.VALIDATION_ERROR,
-            `指定可见范围包含无效的用户：${unresolved.slice(0, 5).join('、')}`,
-            400
-          );
-        }
-        if (ambiguous.length > 0) {
-          const detail = ambiguous.slice(0, 5).map((key) => ({
-            input: key,
-            candidates: (resolved.get(key) ?? []).map((item) => ({
-              id: item.id,
-              name: item.name,
-              username: item.username,
-            })),
-          }));
-          return fail(
-            c,
-            ERROR_CODES.VALIDATION_ERROR,
-            `以下昵称对应多位用户，请改用用户名或手机号：${ambiguous.slice(0, 5).join('、')}`,
-            409,
-            { ambiguous: detail }
-          );
-        }
-        allowedUserIds = ids.filter((id) => id !== user.id);
-        if (allowedUserIds.length === 0) {
-          return fail(c, ERROR_CODES.VALIDATION_ERROR, '指定可见范围内没有有效的其他用户', 400);
-        }
-      } else if (body.visibility === 'selected') {
-        return fail(c, ERROR_CODES.VALIDATION_ERROR, '指定可见范围时请至少填写一位用户', 400);
+      if (body.visibility === 'selected') {
+        const targets = await resolveSelectedVisibilityTargets(
+          c,
+          db,
+          body.allowedUserIds ?? [],
+          user.id
+        );
+        if (!targets.ok) return targets.response;
+        allowedUserIds = targets.ids;
       }
 
       let pid = '';
@@ -1051,7 +1173,12 @@ export function createPostRoutes(deps: AppDeps) {
       if (!created) return fail(c, ERROR_CODES.INTERNAL_ERROR, '帖子创建后读取失败', 500);
 
       const mediaMap = await hydrateApprovedMediaMap(db, storage, mediaIds);
-      const serialized = serializePostItem(created, {}, { includeReviewReason: false });
+      const customTitleMap = await loadCustomTitlesForUsers(db, [created.authorId]);
+      const serialized = serializePostItem(created, {}, {
+        includeReviewReason: false,
+        customTitleMap,
+        revealAnonymousAuthor: isSiteOwner(user.role),
+      });
       const postDto = toFlatPostDto(serialized, mediaMap, created.authorRole);
 
       return ok(c, {
@@ -1133,6 +1260,274 @@ export function createPostRoutes(deps: AppDeps) {
       return ok(c, { pinned: nextPinned });
     })
 
+    /* 作者修改已发布帖子的可见范围（公开 / 仅自己 / 指定同学） */
+    .patch('/post', async (c) => {
+      const user = c.get('user');
+      if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
+
+      const nowMs = deps.now ? deps.now() : Date.now();
+      const rl = await checkRouteRateLimit(kv, 'update_post_visibility', user.id, 20, 60_000, nowMs);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSec));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '操作过于频繁，请稍后再试', 429);
+      }
+
+      const parsed = await parseJsonBody(c, updatePostVisibilitySchema);
+      if (!parsed.ok) return parsed.response;
+      const { id, visibility: nextVisibility } = parsed.data;
+
+      const rows = await db
+        .select({
+          id: posts.id,
+          authorId: posts.authorId,
+          title: posts.title,
+          visibility: posts.visibility,
+          isAnonymous: posts.isAnonymous,
+          isDeleted: posts.isDeleted,
+          isArchived: posts.isArchived,
+          mediaIds: posts.mediaIds,
+        })
+        .from(posts)
+        .where(and(eq(posts.id, id), isNull(posts.parentId)))
+        .limit(1);
+
+      const row = rows[0];
+      if (!row || row.isDeleted || row.isArchived) {
+        return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在或已删除', 404);
+      }
+      if (row.authorId !== user.id) {
+        return fail(c, ERROR_CODES.FORBIDDEN, '只能修改自己发布的帖子', 403);
+      }
+
+      let allowedUserIds: string[] = [];
+      if (nextVisibility === 'selected') {
+        const targets = await resolveSelectedVisibilityTargets(
+          c,
+          db,
+          parsed.data.allowedUserIds ?? [],
+          user.id
+        );
+        if (!targets.ok) return targets.response;
+        allowedUserIds = targets.ids;
+      }
+
+      /* 改为非公开时，附带的公开图片必须移出公开 CDN 目录，否则旧公开链接仍可访问 */
+      const mediaIds = Array.isArray(row.mediaIds) ? row.mediaIds.filter(Boolean) : [];
+      const mediaToMove: Array<{ id: string; r2Key: string; mimeType: string }> = [];
+      if (nextVisibility !== 'public' && mediaIds.length > 0) {
+        const assets = await db
+          .select({
+            id: mediaAssets.id,
+            r2Key: mediaAssets.r2Key,
+            visibility: mediaAssets.visibility,
+            status: mediaAssets.status,
+            mimeType: mediaAssets.mimeType,
+          })
+          .from(mediaAssets)
+          .where(inArray(mediaAssets.id, mediaIds));
+
+        for (const a of assets) {
+          if (a.visibility === 'public' && a.status !== 'blocked' && a.r2Key.startsWith('approved/public/')) {
+            mediaToMove.push({ id: a.id, r2Key: a.r2Key, mimeType: a.mimeType });
+          }
+        }
+
+        if (mediaToMove.length > 0 && typeof storage.moveApprovedObject !== 'function') {
+          return fail(
+            c,
+            ERROR_CODES.VALIDATION_ERROR,
+            '帖子附带的公开图片无法转为私密，请先删除图片后再修改可见范围',
+            400
+          );
+        }
+      }
+
+      const movedMedia: Array<{ id: string; r2Key: string }> = [];
+      for (const m of mediaToMove) {
+        try {
+          const safeMime =
+            m.mimeType === 'image/webp' ||
+            m.mimeType === 'image/jpeg' ||
+            m.mimeType === 'image/png' ||
+            m.mimeType === 'image/gif'
+              ? m.mimeType
+              : undefined;
+          const moved = await storage.moveApprovedObject!(m.r2Key, 'private', safeMime);
+          movedMedia.push({ id: m.id, r2Key: moved.key });
+        } catch (err) {
+          console.warn('[post] moveApprovedObject failed', {
+            mediaId: m.id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          return fail(
+            c,
+            ERROR_CODES.STORAGE_UNAVAILABLE,
+            '图片转为私密失败，可见范围未修改，请稍后重试',
+            503
+          );
+        }
+      }
+
+      const now = new Date(nowMs);
+      const auditActor = row.isAnonymous
+        ? { id: null, name: '匿名同学' }
+        : { id: user.id, name: user.name };
+
+      const updated = await db.transaction(async (tx) => {
+        const res = await tx
+          .update(posts)
+          .set({ visibility: nextVisibility, updatedAt: now })
+          .where(
+            and(
+              eq(posts.id, id),
+              eq(posts.authorId, user.id),
+              isNull(posts.parentId),
+              eq(posts.isDeleted, false),
+              eq(posts.isArchived, false)
+            )
+          )
+          .returning({ id: posts.id });
+
+        if (res.length === 0) return false;
+
+        await tx.delete(postVisibilityAllow).where(eq(postVisibilityAllow.postId, id));
+        if (allowedUserIds.length > 0) {
+          const validTargets = await tx
+            .select({ id: users.id })
+            .from(users)
+            .where(inArray(users.id, allowedUserIds));
+          if (validTargets.length !== allowedUserIds.length) {
+            throw new Error('SELECTED_VISIBILITY_TARGETS_CHANGED');
+          }
+          await tx
+            .insert(postVisibilityAllow)
+            .values(validTargets.map((u) => ({ postId: id, userId: u.id })))
+            .onConflictDoNothing();
+        }
+
+        for (const mv of movedMedia) {
+          await tx
+            .update(mediaAssets)
+            .set({ r2Key: mv.r2Key, visibility: 'private', updatedAt: now })
+            .where(eq(mediaAssets.id, mv.id));
+        }
+
+        await writeAudit(
+          tx,
+          auditActor,
+          'update_post_visibility',
+          'post',
+          id,
+          {
+            message: `将《${String(row.title || '').slice(0, 24)}》可见范围改为 ${nextVisibility}`,
+            visibility: nextVisibility,
+            allowedCount: allowedUserIds.length,
+            movedMedia: movedMedia.length,
+          },
+          now
+        );
+        return true;
+      }).catch((err) => {
+        if (err instanceof Error && err.message === 'SELECTED_VISIBILITY_TARGETS_CHANGED') {
+          return 'targets_changed' as const;
+        }
+        throw err;
+      });
+
+      if (updated === 'targets_changed') {
+        return fail(c, ERROR_CODES.VALIDATION_ERROR, '指定可见范围包含无效或已变更的用户，请重新选择', 400);
+      }
+      if (!updated) {
+        return fail(c, ERROR_CODES.CONFLICT, '帖子状态已变更，请刷新后重试', 409);
+      }
+
+      return ok(c, { id, visibility: nextVisibility, allowedUserIds });
+    })
+
+    /* 作者删除自己的帖子（软删除，连同评论与置顶记录一并下架） */
+    .delete('/post', async (c) => {
+      const user = c.get('user');
+      if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
+
+      const nowMs = deps.now ? deps.now() : Date.now();
+      const rl = await checkRouteRateLimit(kv, 'delete_own_post', user.id, 20, 60_000, nowMs);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSec));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '操作过于频繁，请稍后再试', 429);
+      }
+
+      const parsed = await parseJsonBody(c, deletePostSchema);
+      if (!parsed.ok) return parsed.response;
+      const { id } = parsed.data;
+
+      const rows = await db
+        .select({
+          id: posts.id,
+          authorId: posts.authorId,
+          title: posts.title,
+          isAnonymous: posts.isAnonymous,
+          isDeleted: posts.isDeleted,
+        })
+        .from(posts)
+        .where(and(eq(posts.id, id), isNull(posts.parentId)))
+        .limit(1);
+
+      const row = rows[0];
+      if (!row) return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在或已删除', 404);
+      if (row.authorId !== user.id) {
+        return fail(c, ERROR_CODES.FORBIDDEN, '只能删除自己发布的帖子', 403);
+      }
+      if (row.isDeleted) return ok(c, { deleted: true, id, alreadyDeleted: true });
+
+      const now = new Date(nowMs);
+      const auditActor = row.isAnonymous
+        ? { id: null, name: '匿名同学' }
+        : { id: user.id, name: user.name };
+
+      const deleted = await db.transaction(async (tx) => {
+        const res = await tx
+          .update(posts)
+          .set({ isDeleted: true, isPinned: false, updatedAt: now })
+          .where(
+            and(
+              eq(posts.id, id),
+              eq(posts.authorId, user.id),
+              isNull(posts.parentId),
+              eq(posts.isDeleted, false)
+            )
+          )
+          .returning({ id: posts.id });
+        if (res.length === 0) return false;
+
+        await tx
+          .update(posts)
+          .set({ isDeleted: true, updatedAt: now })
+          .where(and(eq(posts.parentId, id), eq(posts.isDeleted, false)));
+
+        await tx
+          .delete(pinnedItems)
+          .where(and(eq(pinnedItems.targetType, 'post'), eq(pinnedItems.targetId, id)));
+
+        await writeAudit(
+          tx,
+          auditActor,
+          'delete_own_post',
+          'post',
+          id,
+          { message: `删除自己的帖子《${String(row.title || '').slice(0, 24)}》` },
+          now
+        );
+        return true;
+      });
+
+      if (!deleted) {
+        return fail(c, ERROR_CODES.CONFLICT, '帖子状态已变更，请刷新后重试', 409);
+      }
+
+      await invalidateBlocksCache(kv);
+      return ok(c, { deleted: true, id });
+    })
+
     .get('/post/comments', async (c) => {
       const user = c.get('user');
       const parsed = parseQuery(c, getCommentsQuerySchema);
@@ -1180,6 +1575,7 @@ export function createPostRoutes(deps: AppDeps) {
         eq(users.isBanned, false)
       );
 
+      /* 分页只针对根评论；回复随所属根评论一次性带回（单帖回复硬顶 1000 条） */
       const [countRows, rows] = await Promise.all([
         db
           .select({ c: sql<number>`COUNT(*)::int` })
@@ -1187,25 +1583,10 @@ export function createPostRoutes(deps: AppDeps) {
           .innerJoin(users, eq(users.id, posts.authorId))
           .where(commentCond),
         db
-          .select({
-            id: posts.id,
-            parentId: posts.parentId,
-            authorId: posts.authorId,
-            content: posts.content,
-            isAnonymous: posts.isAnonymous,
-            status: posts.status,
-            createdAt: posts.createdAt,
-            authorName: users.name,
-            authorColor: users.nameColor,
-            authorBadge: users.badge,
-            authorLevel: users.level,
-            authorRole: users.role,
-            authorSpecialTitle: users.specialTitle,
-            authorIsBanned: users.isBanned,
-          })
+          .select(COMMENT_SELECT_FIELDS)
           .from(posts)
           .innerJoin(users, eq(users.id, posts.authorId))
-          .where(commentCond)
+          .where(and(commentCond, isNull(posts.replyToId)))
           .orderBy(asc(posts.createdAt))
           .limit(limit + 1)
           .offset(offset),
@@ -1216,24 +1597,59 @@ export function createPostRoutes(deps: AppDeps) {
       const total = Number(countRows[0]?.c ?? 0);
       const nextOffset = hasMore && offset + sliced.length <= 2000 ? offset + sliced.length : null;
 
-      const items = sliced.map((r) => {
-        const author = formatPostAuthor(r);
-        return {
-          id: r.id,
-          postId,
-          content: r.content,
-          author,
-          authorId: author.id,
-          authorName: author.name,
-          authorRole: r.isAnonymous ? null : r.authorRole,
-          authorLevel: author.level,
-          authorNameColor: author.nameColor,
-          authorSpecialTitle: author.specialTitle,
-          isAnonymous: author.isAnonymous,
-          status: r.status,
-          createdAt: r.createdAt instanceof Date ? r.createdAt.toISOString() : String(r.createdAt),
-        };
-      });
+      const replyRows: CommentQueryRow[] = sliced.length
+        ? await db
+            .select(COMMENT_SELECT_FIELDS)
+            .from(posts)
+            .innerJoin(users, eq(users.id, posts.authorId))
+            .where(and(commentCond, isNotNull(posts.replyToId)))
+            .orderBy(asc(posts.createdAt))
+            .limit(1000)
+        : [];
+
+      /* 回复可能指向另一条回复：沿 replyToId 向上归并到根评论 */
+      const rowById = new Map<string, CommentQueryRow>();
+      for (const r of sliced) rowById.set(r.id, r);
+      for (const r of replyRows) rowById.set(r.id, r);
+
+      const customTitleMap = await loadCustomTitlesForUsers(
+        db,
+        [...sliced, ...replyRows].map((r) => r.authorId),
+      );
+
+      const rootIdOf = (r: CommentQueryRow): string => {
+        let cur = r;
+        const seen = new Set<string>([r.id]);
+        for (let depth = 0; depth < 20; depth += 1) {
+          if (!cur.replyToId) return cur.id;
+          const parent = rowById.get(cur.replyToId);
+          if (!parent || seen.has(parent.id)) return cur.id;
+          seen.add(parent.id);
+          cur = parent;
+        }
+        return cur.id;
+      };
+
+      const repliesByRoot = new Map<string, ReturnType<typeof toCommentDto>[]>();
+      const revealAnonymousAuthor = Boolean(user && isSiteOwner(user.role));
+      for (const r of replyRows) {
+        const rootId = rootIdOf(r);
+        if (!rowById.has(rootId) || rootId === r.id) continue;
+        const target = rowById.get(r.replyToId ?? '');
+        const replyToName = target
+          ? target.isAnonymous
+            ? '匿名同学'
+            : target.authorName || '校园同学'
+          : null;
+        const list = repliesByRoot.get(rootId) ?? [];
+        list.push(toCommentDto(r, postId, replyToName, customTitleMap, revealAnonymousAuthor));
+        repliesByRoot.set(rootId, list);
+      }
+
+      const items = sliced.map((r) => ({
+        ...toCommentDto(r, postId, null, customTitleMap, revealAnonymousAuthor),
+        replies: repliesByRoot.get(r.id) ?? [],
+      }));
 
       return ok(c, {
         items,
@@ -1271,6 +1687,46 @@ export function createPostRoutes(deps: AppDeps) {
       ]);
       if (!parent) {
         return fail(c, ERROR_CODES.NOT_FOUND, '原帖不存在或不可评论', 404);
+      }
+
+      /* 回复目标必须是同一帖子下未删除、已发布的评论 */
+      const replyToId = parsed.data.replyToId ?? null;
+      let replyTarget: { id: string; authorId: string; isAnonymous: boolean; authorName: string | null } | null = null;
+      if (replyToId) {
+        const targetRows = await db
+          .select({
+            id: posts.id,
+            parentId: posts.parentId,
+            authorId: posts.authorId,
+            isAnonymous: posts.isAnonymous,
+            isDeleted: posts.isDeleted,
+            isArchived: posts.isArchived,
+            status: posts.status,
+            authorName: users.name,
+            authorIsBanned: users.isBanned,
+          })
+          .from(posts)
+          .innerJoin(users, eq(users.id, posts.authorId))
+          .where(eq(posts.id, replyToId))
+          .limit(1);
+
+        const target = targetRows[0];
+        if (
+          !target ||
+          target.parentId !== postId ||
+          target.isDeleted ||
+          target.isArchived ||
+          target.status !== 'published' ||
+          target.authorIsBanned
+        ) {
+          return fail(c, ERROR_CODES.NOT_FOUND, '回复的评论不存在或已删除', 404);
+        }
+        replyTarget = {
+          id: target.id,
+          authorId: target.authorId,
+          isAnonymous: target.isAnonymous,
+          authorName: target.authorName,
+        };
       }
       if (parent.blockIsPrivate && !canManageAllBlocks(user.permissions, user.role)) {
         const bmRows = await db
@@ -1388,6 +1844,7 @@ export function createPostRoutes(deps: AppDeps) {
           authorId: user.id,
           blockId: parent.blockId,
           parentId: postId,
+          replyToId: replyTarget?.id ?? null,
           title: '',
           content: finalContent,
           mediaIds: [],
@@ -1459,6 +1916,24 @@ export function createPostRoutes(deps: AppDeps) {
       }
       const expResult = txResult.expResult;
 
+      /* 回复提醒：通知被回复者（匿名回复不暴露回复者身份） */
+      if (replyTarget && replyTarget.authorId !== user.id) {
+        await db
+          .insert(notifications)
+          .values({
+            id: randomId('ntf'),
+            userId: replyTarget.authorId,
+            actorId: isAnon ? null : user.id,
+            type: 'reply',
+            title: `${isAnon ? '匿名同学' : user.name} 回复了你的评论`,
+            body: finalContent.slice(0, 120),
+            link: `/post/${postId}`,
+            isRead: false,
+            createdAt: now,
+          })
+          .catch(() => {});
+      }
+
       if (modResult.shouldAlertAdmin) {
         const alertPromise = moderation.notifyHighRisk({
           result: modResult,
@@ -1492,7 +1967,9 @@ export function createPostRoutes(deps: AppDeps) {
             levelTitle: null,
             specialTitle: null,
             titles: [] as string[],
+            customTitles: [] as CustomTitleBadge[],
             isAnonymous: true,
+            realName: isSiteOwner(user.role) ? user.name : null,
           }
         : {
             id: user.id,
@@ -1503,7 +1980,9 @@ export function createPostRoutes(deps: AppDeps) {
             levelTitle: titles.levelTitle,
             specialTitle: titles.specialTitle,
             titles: titles.titles,
+            customTitles: user.customTitles,
             isAnonymous: false,
+            realName: null,
           };
 
       const commentDto = {
@@ -1517,8 +1996,17 @@ export function createPostRoutes(deps: AppDeps) {
         authorLevel: author.level,
         authorNameColor: author.nameColor,
         authorSpecialTitle: author.specialTitle,
+        authorCustomTitles: author.customTitles,
         isAnonymous: author.isAnonymous,
+        /** 仅站长下发：匿名评论真实作者昵称 */
+        authorRealName: author.realName ?? null,
         status: commentStatus,
+        replyToId: replyTarget?.id ?? null,
+        replyToName: replyTarget
+          ? replyTarget.isAnonymous
+            ? '匿名同学'
+            : replyTarget.authorName || '校园同学'
+          : null,
         createdAt: now.toISOString(),
       };
 
@@ -1936,6 +2424,7 @@ export function createPostRoutes(deps: AppDeps) {
         specialTitle: titleInfo.specialTitle,
         levelTitle: titleInfo.levelTitle,
         titles: titleInfo.titles,
+        customTitles: await loadCustomTitlesForUsers(db, [u.id]).then((m) => m.get(u.id) ?? []),
         isBanned: u.isBanned,
         checkinStreak: activeStreak,
         totalCheckins: Number(u.totalCheckins || 0),

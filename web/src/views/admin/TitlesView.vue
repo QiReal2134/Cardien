@@ -1,0 +1,212 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue';
+import { CUSTOM_TITLE_COLOR_PRESETS, MAX_CUSTOM_TITLES_PER_USER } from '@shared/constants';
+import { api, ApiError, type CustomTitleItem } from '@web/api/client';
+import { useSiteStore } from '@web/stores/site';
+import { confirmAction } from '@web/composables/useConfirm';
+
+const site = useSiteStore();
+
+const titles = ref<CustomTitleItem[]>([]);
+const loading = ref(false);
+const loadError = ref('');
+
+const newName = ref('');
+const newColor = ref<string>(CUSTOM_TITLE_COLOR_PRESETS[0]!);
+const creating = ref(false);
+
+const editingId = ref('');
+const editName = ref('');
+const editColor = ref('');
+const saving = ref(false);
+
+const columns = computed(() => [
+  { colKey: 'name', title: '称号', width: 200 },
+  { colKey: 'color', title: '颜色', width: 120 },
+  { colKey: 'holderCount', title: '持有者', width: 100 },
+  { colKey: 'ops', title: '操作', width: 140 },
+]);
+
+async function loadTitles() {
+  loading.value = true;
+  loadError.value = '';
+  try {
+    const res = await api.adminListTitles();
+    titles.value = res.items || [];
+  } catch (err) {
+    const msg = err instanceof ApiError ? err.message : '加载称号库失败';
+    loadError.value = msg;
+    site.notify(msg, 'error');
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function createTitle() {
+  const name = newName.value.trim();
+  if (!name) {
+    site.notify('请输入称号名称', 'warning');
+    return;
+  }
+  creating.value = true;
+  try {
+    await api.adminCreateTitle({ name, color: newColor.value });
+    newName.value = '';
+    site.notify('已创建称号', 'success');
+    await loadTitles();
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '创建失败', 'error');
+  } finally {
+    creating.value = false;
+  }
+}
+
+function startEdit(row: CustomTitleItem) {
+  editingId.value = row.id;
+  editName.value = row.name;
+  editColor.value = row.color;
+}
+
+function cancelEdit() {
+  editingId.value = '';
+}
+
+async function saveEdit() {
+  if (!editingId.value) return;
+  saving.value = true;
+  try {
+    await api.adminUpdateTitle({
+      id: editingId.value,
+      name: editName.value.trim(),
+      color: editColor.value,
+    });
+    site.notify('已更新', 'success');
+    editingId.value = '';
+    await loadTitles();
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '更新失败', 'error');
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function removeTitle(row: CustomTitleItem) {
+  const ok = await confirmAction({
+    title: '删除称号',
+    message: `确定删除称号「${row.name}」吗？已授予的 ${row.holderCount ?? 0} 位用户会同时失去该称号。`,
+    confirmText: '删除',
+    danger: true,
+  });
+  if (!ok) return;
+
+  try {
+    await api.adminDeleteTitle(row.id);
+    site.notify('已删除', 'success');
+    await loadTitles();
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '删除失败', 'error');
+  }
+}
+
+onMounted(loadTitles);
+</script>
+
+<template>
+  <div class="flex flex-col gap-4">
+    <t-card title="称号库" :bordered="true">
+      <template #actions>
+        <t-button size="small" :loading="loading" @click="loadTitles">刷新</t-button>
+      </template>
+
+      <p class="mb-3 text-[0.8125rem] text-[var(--ds-color-text-3)]">
+        先在此创建称号（名称 + 颜色），再到「用户」页选中用户批量授予。每位用户最多持有 {{ MAX_CUSTOM_TITLES_PER_USER }} 个称号。
+      </p>
+
+      <div class="flex flex-wrap items-center gap-2 mb-4">
+        <t-input
+          v-model="newName"
+          size="small"
+          maxlength="12"
+          placeholder="称号名称"
+          class="!w-[160px]"
+          @enter="createTitle"
+        />
+        <t-color-picker v-model="newColor" size="small" :swatch-colors="[...CUSTOM_TITLE_COLOR_PRESETS]" />
+        <span
+          class="ds-badge"
+          :style="{
+            color: newColor,
+            backgroundColor: `color-mix(in srgb, ${newColor} 14%, transparent)`,
+            borderColor: `color-mix(in srgb, ${newColor} 36%, transparent)`,
+          }"
+        >
+          {{ newName.trim() || '预览' }}
+        </span>
+        <t-button size="small" theme="primary" :loading="creating" @click="createTitle">新建</t-button>
+      </div>
+
+      <Transition name="ds-expand">
+        <t-alert v-if="loadError" theme="error" :message="loadError" class="mb-3" />
+      </Transition>
+
+      <div class="overflow-x-auto">
+        <t-table
+          row-key="id"
+          :data="titles"
+          :columns="columns"
+          :loading="loading"
+          size="small"
+          stripe
+          hover
+          empty="暂未创建称号"
+        >
+          <template #name="{ row }">
+            <span
+              class="ds-badge"
+              :style="{
+                color: row.color,
+                backgroundColor: `color-mix(in srgb, ${row.color} 14%, transparent)`,
+                borderColor: `color-mix(in srgb, ${row.color} 36%, transparent)`,
+              }"
+            >
+              {{ row.name }}
+            </span>
+          </template>
+          <template #color="{ row }">
+            <span class="tabular-nums text-[0.8125rem]">{{ row.color }}</span>
+          </template>
+          <template #holderCount="{ row }">
+            <span class="tabular-nums text-[0.8125rem]">{{ row.holderCount ?? 0 }} 人</span>
+          </template>
+          <template #ops="{ row }">
+            <div class="flex items-center gap-2">
+              <t-button size="small" variant="text" theme="primary" @click="startEdit(row)">编辑</t-button>
+              <t-button size="small" variant="text" theme="danger" @click="removeTitle(row)">删除</t-button>
+            </div>
+          </template>
+        </t-table>
+      </div>
+    </t-card>
+
+    <t-dialog
+      :visible="Boolean(editingId)"
+      header="编辑称号"
+      width="min(420px, 92vw)"
+      confirm-btn="保存"
+      :confirm-loading="saving"
+      @confirm="saveEdit"
+      @close="cancelEdit"
+    >
+      <div class="flex flex-col gap-3">
+        <div>
+          <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">名称</div>
+          <t-input v-model="editName" maxlength="12" />
+        </div>
+        <div>
+          <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">颜色</div>
+          <t-color-picker v-model="editColor" :swatch-colors="[...CUSTOM_TITLE_COLOR_PRESETS]" />
+        </div>
+      </div>
+    </t-dialog>
+  </div>
+</template>

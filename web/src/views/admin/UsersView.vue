@@ -2,11 +2,13 @@
 import { computed, onMounted, ref } from 'vue';
 import { PERM, parsePerm, type PermKey, type UserRole } from '@shared/permissions';
 import { SPECIAL_TITLE_VALUES } from '@shared/levels';
-import { api, ApiError, type AdminUserItem } from '@web/api/client';
+import { MAX_CUSTOM_TITLES_PER_USER } from '@shared/constants';
+import { api, ApiError, type AdminUserItem, type CustomTitleItem } from '@web/api/client';
 import { useSiteStore } from '@web/stores/site';
 import { useAuthStore } from '@web/stores/auth';
 import { confirmAction } from '@web/composables/useConfirm';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
+import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
 
 const site = useSiteStore();
 const auth = useAuthStore();
@@ -23,8 +25,14 @@ const editLevel = ref(1);
 const editExp = ref(0);
 const editSpecialTitle = ref<string>('');
 const editRole = ref<UserRole>('user');
+const editName = ref('');
 const selectedPerms = ref<PermKey[]>([]);
 const saving = ref(false);
+
+// Custom title library + grant state
+const titleLibrary = ref<CustomTitleItem[]>([]);
+const selectedTitleId = ref('');
+const granting = ref(false);
 
 const PERM_LABELS: Array<{ key: PermKey; label: string }> = [
   { key: 'ENTER_SITE', label: '访问站点' },
@@ -45,6 +53,7 @@ const columns = computed(() => [
   { colKey: 'username', title: canManageIdentity.value ? '用户名 / 手机号' : '用户名', width: 160, ellipsis: true },
   { colKey: 'role', title: '角色与称号', width: 150 },
   { colKey: 'level', title: '等级 / EXP', width: 130 },
+  { colKey: 'inviter', title: '邀请人', width: 170, ellipsis: true },
   { colKey: 'isBanned', title: '封禁', width: 90 },
   { colKey: 'ops', title: '操作', width: 100 },
 ]);
@@ -94,10 +103,60 @@ function openEdit(row: AdminUserItem) {
   editExp.value = row.exp ?? 0;
   editSpecialTitle.value = row.specialTitle || '';
   editRole.value = row.role;
+  editName.value = row.name;
 
   const mask = parsePerm(row.permissions);
   selectedPerms.value = PERM_LABELS.filter((p) => (mask & PERM[p.key]) === PERM[p.key]).map((p) => p.key);
   editOpen.value = true;
+}
+
+async function loadTitleLibrary() {
+  try {
+    const res = await api.adminListTitles();
+    titleLibrary.value = res.items || [];
+  } catch {
+    /* 称号库不可用时静默降级，不阻断用户管理 */
+  }
+}
+
+async function grantTitle() {
+  const target = editingUser.value;
+  if (!target || !selectedTitleId.value || granting.value) return;
+  granting.value = true;
+  try {
+    const res = await api.adminGrantTitle({ titleId: selectedTitleId.value, userIds: [target.id] });
+    if (res.granted === 0) {
+      site.notify('该用户已持有此称号或已达持有上限', 'warning');
+    } else {
+      site.notify('已授予称号', 'success');
+    }
+    await refreshUser(target.id);
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '授予失败', 'error');
+  } finally {
+    granting.value = false;
+  }
+}
+
+async function revokeTitle(titleId: string) {
+  const target = editingUser.value;
+  if (!target || granting.value) return;
+  granting.value = true;
+  try {
+    await api.adminRevokeTitle({ titleId, userIds: [target.id] });
+    site.notify('已收回称号', 'success');
+    await refreshUser(target.id);
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '收回失败', 'error');
+  } finally {
+    granting.value = false;
+  }
+}
+
+async function refreshUser(userId: string) {
+  await loadUsers();
+  const fresh = users.value.find((u) => u.id === userId);
+  if (fresh) editingUser.value = fresh;
 }
 
 async function saveEdit() {
@@ -108,10 +167,12 @@ async function saveEdit() {
     for (const k of selectedPerms.value) {
       nextMask |= PERM[k];
     }
+    const nextName = editName.value.trim();
     const res = await api.adminUpdateUser({
       userId: editingUser.value.id,
       level: editLevel.value,
       exp: editExp.value,
+      ...(nextName && nextName !== editingUser.value.name ? { name: nextName } : {}),
       ...(canManageIdentity.value
         ? {
             specialTitle: editSpecialTitle.value || null,
@@ -135,7 +196,10 @@ async function saveEdit() {
   }
 }
 
-onMounted(loadUsers);
+onMounted(() => {
+  void loadUsers();
+  void loadTitleLibrary();
+});
 </script>
 
 <template>
@@ -198,10 +262,22 @@ onMounted(loadUsers);
               <t-tag v-if="row.specialTitle" size="small" theme="primary" variant="outline">
                 {{ row.specialTitle }}
               </t-tag>
+              <CustomTitleBadges :titles="row.customTitles" size="sm" />
             </div>
           </template>
           <template #level="{ row }">
             <span class="tabular-nums text-[0.8125rem]">Lv{{ row.level }} · {{ row.exp }} EXP</span>
+          </template>
+          <template #inviter="{ row }">
+            <div v-if="row.inviter" class="flex flex-col leading-tight">
+              <span class="truncate">{{ row.inviter.name }}</span>
+              <span class="text-[0.75rem] text-[var(--ds-color-text-3)] truncate">
+                @{{ row.inviter.username || '—' }}
+                <template v-if="row.inviteCode"> · {{ row.inviteCode }}</template>
+              </span>
+            </div>
+            <span v-else-if="row.invitedBy" class="text-[0.8125rem] text-[var(--ds-color-text-3)]">邀请人已注销</span>
+            <span v-else class="text-[0.8125rem] text-[var(--ds-color-text-3)]">—</span>
           </template>
           <template #isBanned="{ row }">
             <t-switch
@@ -235,6 +311,26 @@ onMounted(loadUsers);
       @confirm="saveEdit"
     >
       <div class="flex flex-col gap-4">
+        <div>
+          <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">昵称</div>
+          <t-input v-model="editName" maxlength="24" placeholder="昵称" />
+        </div>
+
+        <div>
+          <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">邀请人</div>
+          <div class="text-[0.8125rem]">
+            <template v-if="editingUser?.inviter">
+              {{ editingUser.inviter.name }}
+              <span class="text-[var(--ds-color-text-3)]">@{{ editingUser.inviter.username || '—' }}</span>
+              <span v-if="editingUser.inviteCode" class="text-[var(--ds-color-text-3)]">
+                · 邀请码 {{ editingUser.inviteCode }}
+              </span>
+            </template>
+            <span v-else-if="editingUser?.invitedBy" class="text-[var(--ds-color-text-3)]">邀请人已注销</span>
+            <span v-else class="text-[var(--ds-color-text-3)]">无</span>
+          </div>
+        </div>
+
         <div class="grid grid-cols-2 gap-3">
           <div>
             <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">等级（1–6）</div>
@@ -281,6 +377,54 @@ onMounted(loadUsers);
               <span>{{ p.label }}</span>
             </label>
           </div>
+        </div>
+
+        <div class="pt-3 border-t border-[var(--ds-color-border)]">
+          <div class="text-[0.75rem] mb-2 text-[var(--ds-color-text-3)]">
+            自定义称号（{{ (editingUser?.customTitles?.length ?? 0) }}/{{ MAX_CUSTOM_TITLES_PER_USER }}）
+          </div>
+          <div v-if="editingUser?.customTitles?.length" class="flex flex-wrap gap-1.5 mb-2">
+            <span
+              v-for="t in editingUser.customTitles"
+              :key="t.id"
+              class="ds-badge"
+              :style="{
+                color: t.color,
+                backgroundColor: `color-mix(in srgb, ${t.color} 14%, transparent)`,
+                borderColor: `color-mix(in srgb, ${t.color} 36%, transparent)`,
+              }"
+            >
+              {{ t.name }}
+              <button
+                type="button"
+                class="border-0 bg-transparent p-0 ml-1 cursor-pointer opacity-60 hover:opacity-100"
+                :disabled="granting"
+                aria-label="收回称号"
+                @click="revokeTitle(t.id)"
+              >
+                ×
+              </button>
+            </span>
+          </div>
+          <p v-else class="text-[0.75rem] text-[var(--ds-color-text-3)] mb-2">暂未持有自定义称号</p>
+
+          <div class="flex items-center gap-2">
+            <t-select v-model="selectedTitleId" placeholder="选择要授予的称号" class="flex-1" clearable>
+              <t-option v-for="t in titleLibrary" :key="t.id" :value="t.id" :label="t.name" />
+            </t-select>
+            <t-button
+              size="small"
+              theme="primary"
+              :loading="granting"
+              :disabled="!selectedTitleId"
+              @click="grantTitle"
+            >
+              授予
+            </t-button>
+          </div>
+          <p v-if="!titleLibrary.length" class="mt-2 text-[0.75rem] text-[var(--ds-color-text-3)]">
+            称号库为空，请先到「称号库」页创建称号。
+          </p>
         </div>
       </div>
     </t-dialog>

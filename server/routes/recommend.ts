@@ -48,6 +48,8 @@ function enrichFlatPostFields(
     authorNameColor: item.author.nameColor,
     authorSpecialTitle: item.author.specialTitle,
     isAnonymous: item.author.isAnonymous,
+    /** 仅站长下发：匿名帖真实作者昵称 */
+    authorRealName: item.author.realName ?? null,
   };
 }
 

@@ -148,16 +148,41 @@ sudo nginx -t && sudo systemctl reload nginx
 sudo -u cardien /var/www/cardien/deploy/update.sh
 ```
 
-脚本依次执行：拉取 `origin/main` → `npm ci --omit=dev` → 从 GitHub Release 下载**预编译**前端产物并原子替换 `web/dist` → `npm run db:migrate` → 重启 `cardien-api`。
+脚本依次执行：拉取 `origin/main` → `npm ci --omit=dev` → 从 GitHub Release 下载**预编译**前端产物并原子替换 `web/dist` → 应用数据库迁移（`scripts/migrate-runtime.ts`）→ 重启 `cardien-api`。
 
 **服务器不编译前端**：产物由发布方在本地/CI 编译后随 Release 上传（`cardien-web-dist-v<版本>.tar.gz`，顶层目录 `dist/`）。
 全量 `node_modules` 实测 548 MB，而产物仅 1.6 MB；且 `cardien-api.service` 的 `MemoryMax=1G` 撑不住 Vite 编译峰值。
 
-> 注意：`db:migrate` 依赖 `drizzle-kit`（devDependency），`--omit=dev` 后不可用。
-> 需将 `drizzle-kit` 移入 `dependencies`，或改用 `server/db/client.ts` 的 `applyInitialSchemaToPg`。
+> 迁移使用 `scripts/migrate-runtime.ts`（drizzle-orm 运行时 `migrate()`），**不依赖** devDependency 的 `drizzle-kit`，
+> 因此 `--omit=dev` 下可用；它按 `_journal.json` 顺序只应用未迁移项，不会全量重放。
 > 详见 [`RELEASE.md`](./RELEASE.md)「已知的坑」。
 
 **数据安全**：迁移全部幂等，只新增结构与索引，不删除既有数据；站点自定义内容（板块、聊天室名、举报理由、违禁词、轮播图）存于数据库 `site_config`，图片存于 R2，环境变量文件不在仓库内——更新过程均不触碰。
+
+### 后台一键更新（可选，需一次性安装触发单元）
+
+管理后台 → 概览 → 「系统更新」卡片：点「检查更新」比对版本，有新版本时点「立即更新」即可自动完成上面的整套流程，并在卡片上展示进度与日志。
+
+API 进程运行在 `NoNewPrivileges=true` + `ProtectSystem=strict` 下，**不能**自己 git / 装依赖 / 重启，所以采用「触发文件 + systemd path 单元」：
+
+```
+后台点「立即更新」→ API 原子写 /var/lib/cardien/update/request.json
+  → cardien-update.path（PathChanged）命中
+  → cardien-update.service（root）→ 以 cardien 身份跑 deploy/update.sh
+  → root 重启 cardien-api → 进度全程写回 status.json 供后台轮询
+```
+
+首次安装（只需一次，需 root）：
+
+```bash
+sudo bash /var/www/cardien/deploy/install-update-units.sh
+```
+
+脚本会创建状态目录、安装 `cardien-update.service` / `cardien-update.path`、给 `cardien-api.service` 追加 `StateDirectory=cardien`（否则 `ProtectSystem=strict` 下 API 写不了状态目录）、`daemon-reload` 并启用 path 单元。
+
+未安装时后台会显示「自动更新未部署」，此时「立即更新」按钮禁用，仍可手动执行 `deploy/update.sh`。
+
+自定义状态目录：设置 `UPDATE_STATE_DIR` 后，必须同步修改 `deploy/cardien-update.path` 的 `PathChanged` 与 `cardien-update.service` 的 `Environment=UPDATE_STATE_DIR=…`。
 
 ## 常用脚本
 
@@ -170,16 +195,20 @@ sudo -u cardien /var/www/cardien/deploy/update.sh
 | `npm run typecheck` | 全仓执行 `tsc --noEmit` 类型检查（不含 `.vue`；仅本地） |
 | `npm test` | 运行全部 Vitest 单元与 PGlite 集成测试（仅本地） |
 | `npm run db:generate` | 根据 `server/db/schema.ts` 生成 Drizzle 迁移 |
-| `npm run db:migrate` | 按 `drizzle/meta/_journal.json` 顺序执行 `drizzle/*.sql` |
+| `npm run db:migrate` | 本地开发用：按 `drizzle/meta/_journal.json` 顺序执行 `drizzle/*.sql`（需 devDependency 的 drizzle-kit） |
+| `npm run db:migrate-runtime` | 生产用：同效果但不依赖 drizzle-kit，`--omit=dev` 后可用 |
 | `npm run db:migrate-v1` | 从 v1.x 迁移历史数据至 v2.0 PostgreSQL |
 
 ## 数据库迁移说明
 
 - `drizzle/` 下的 SQL 全部**幂等**（`IF NOT EXISTS` / `ON CONFLICT` / `DO $$ ... EXCEPTION`），可重复执行。
-- 本地开发与测试使用 `server/db/client.ts` 的 `applyInitialSchemaToPglite()` / `applyInitialSchemaToPg()`，按文件名排序拼接全部迁移；
-  `npm run db:migrate` 则通过 `drizzle-kit` 读取 `drizzle/meta/_journal.json` 逐个执行并记录哈希到 `drizzle.__drizzle_migrations`。
-- 生产环境**不会在启动时自动应用迁移**，必须显式执行 `npm run db:migrate`（`deploy/update.sh` 已内置该步骤）。
-- 新增索引/约束请**追加新的迁移文件**（如 `0006_xxx.sql`）并在 `meta/_journal.json` 追加对应条目，不要修改历史迁移文件内容。
+- **执行顺序的唯一权威是 `drizzle/meta/_journal.json`**（`server/db/client.ts` 的 `readAllMigrationSql()` 按 `entries[].idx` 拼接），
+  不是文件名排序——新增迁移必须同时在 `_journal.json` 追加条目，否则会被漏掉。
+- 本地开发与测试使用 `server/db/client.ts` 的 `applyInitialSchemaToPglite()` / `applyInitialSchemaToPg()`，在单事务内执行全部迁移；
+  生产增量更新使用 `scripts/migrate-runtime.ts`（drizzle-orm 运行时 `migrate()`，按 journal 顺序只应用未迁移项，
+  记录哈希到 `drizzle.__drizzle_migrations`，与 `drizzle-kit migrate` 兼容）。
+- 生产环境**不会在启动时自动应用迁移**，必须显式执行 `npx tsx scripts/migrate-runtime.ts`（`deploy/update.sh` 已内置该步骤）。
+- 新增索引/约束请**追加新的迁移文件**（如 `0009_xxx.sql`）并在 `meta/_journal.json` 追加对应条目，不要修改历史迁移文件内容。
 
 ## 运行时说明
 

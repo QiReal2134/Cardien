@@ -53,7 +53,7 @@ export type PostVisibility = (typeof POST_VISIBILITIES)[number];
 export const POST_STATUSES = ['published', 'pending', 'rejected', 'folded'] as const;
 export type PostStatus = (typeof POST_STATUSES)[number];
 
-export const ADMIN_POST_ACTIONS = ['approve', 'reject', 'archive', 'delete'] as const;
+export const ADMIN_POST_ACTIONS = ['approve', 'reject', 'archive', 'delete', 'hide'] as const;
 export type AdminPostAction = (typeof ADMIN_POST_ACTIONS)[number];
 
 export const PIN_TARGET_TYPES = ['post', 'timeline', 'vote'] as const;
@@ -105,6 +105,35 @@ export const RESERVED_NICKNAMES: readonly string[] = [
 ] as const;
 
 export const RESERVED_NICKNAME_SET: ReadonlySet<string> = new Set<string>(RESERVED_NICKNAMES);
+
+/* ---------- 昵称与 @handle（username） ---------- */
+
+/**
+ * @handle 改名冷却：两次改名之间至少间隔这么多天。
+ * 昵称（name）不受限，可随时修改。
+ */
+export const USERNAME_CHANGE_COOLDOWN_DAYS = 30;
+
+/** @handle 允许的字符：字母 / 数字 / 下划线 / 中文（1–32 位，不含空白） */
+export const USERNAME_PATTERN = /^[\p{L}\p{N}_]{1,32}$/u;
+
+/* ---------- 自定义称号库（管理员创建 → 批量授予） ---------- */
+
+export const MAX_CUSTOM_TITLES_PER_USER = 6;
+export const CUSTOM_TITLE_NAME_MAX_LENGTH = 12;
+export const CUSTOM_TITLE_COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
+
+/** 称号预设色板（与 TDesign 色板对齐，兼顾亮/暗模式对比度） */
+export const CUSTOM_TITLE_COLOR_PRESETS: readonly string[] = [
+  '#0052D9',
+  '#366EF4',
+  '#008858',
+  '#BE5A00',
+  '#D54941',
+  '#946600',
+  '#8E56DD',
+  '#0594FA',
+] as const;
 
 /* ---------- 举报与社区自动熔断 ---------- */
 
@@ -364,6 +393,8 @@ export const ERROR_CODES = {
   WEAK_PASSWORD: 'WEAK_PASSWORD',
   SAME_PASSWORD: 'SAME_PASSWORD',
   RESERVED_NAME: 'RESERVED_NAME',
+  USERNAME_CHANGE_COOLDOWN: 'USERNAME_CHANGE_COOLDOWN',
+  TITLE_LIMIT_EXCEEDED: 'TITLE_LIMIT_EXCEEDED',
 
   // 初始化与系统安全
   NOT_INITIALIZED: 'NOT_INITIALIZED',
@@ -403,6 +434,10 @@ export const ERROR_CODES = {
   MEDIA_NOT_READY: 'MEDIA_NOT_READY',
   STORAGE_UNAVAILABLE: 'STORAGE_UNAVAILABLE',
 
+  // 自动更新
+  UPDATE_UNAVAILABLE: 'UPDATE_UNAVAILABLE',
+  UPDATE_IN_PROGRESS: 'UPDATE_IN_PROGRESS',
+
   // 服务端内部错误
   INTERNAL_ERROR: 'INTERNAL_ERROR',
 } as const;
@@ -427,6 +462,8 @@ export const ERROR_CODE_MESSAGES: Readonly<Record<ErrorCode, string>> = {
   WEAK_PASSWORD: '密码长度需为 8–128 位',
   SAME_PASSWORD: '新密码不能与当前密码相同',
   RESERVED_NAME: '该昵称为系统保留名称，请更换其他昵称',
+  USERNAME_CHANGE_COOLDOWN: '@ 名称每 30 天只能修改一次',
+  TITLE_LIMIT_EXCEEDED: '该用户持有的称号数量已达上限',
 
   NOT_INITIALIZED: '站点尚未完成初始化',
   ALREADY_INITIALIZED: '站点已完成初始化',
@@ -462,6 +499,9 @@ export const ERROR_CODE_MESSAGES: Readonly<Record<ErrorCode, string>> = {
   QUOTA_EXCEEDED: '上传配额已达上限，请稍后再试',
   MEDIA_NOT_READY: '图片尚未完成上传或安全校验',
   STORAGE_UNAVAILABLE: '图片存储服务暂未配置或不可用',
+
+  UPDATE_UNAVAILABLE: '自动更新尚未部署，请先在服务器安装 cardien-update 单元',
+  UPDATE_IN_PROGRESS: '已有更新任务正在执行',
 
   INTERNAL_ERROR: '服务暂时开小差，请稍后再试',
 };

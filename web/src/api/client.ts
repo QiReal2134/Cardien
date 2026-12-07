@@ -14,6 +14,7 @@ import {
   type SiteConfig,
 } from '@shared/constants';
 import type { AdminCapKey, UserRole } from '@shared/permissions';
+import type { CustomTitleBadge } from '@shared/levels';
 
 export interface ApiEnvelope<T> {
   success: boolean;
@@ -55,6 +56,9 @@ export interface SessionUser {
   level: number;
   nameColor?: string | null;
   specialTitle?: string | null;
+  /** 管理员授予的自定义称号（名称 + 颜色） */
+  customTitles?: CustomTitleBadge[];
+  usernameChangedAt?: string | null;
   isBanned?: boolean;
   checkedInToday?: boolean;
   lastCheckinDate?: string | null;
@@ -125,6 +129,7 @@ export interface PostItem {
   authorLevel?: number | null;
   authorNameColor?: string | null;
   authorSpecialTitle?: string | null;
+  authorCustomTitles?: CustomTitleBadge[];
   isAnonymous?: boolean;
   visibility?: PostVisibility;
   status?: PostStatus;
@@ -157,8 +162,15 @@ export interface CommentItem {
   authorLevel?: number | null;
   authorNameColor?: string | null;
   authorSpecialTitle?: string | null;
+  authorCustomTitles?: CustomTitleBadge[];
   isAnonymous?: boolean;
   status?: PostStatus;
+  /** 回复目标评论 ID（根评论为 null） */
+  replyToId?: string | null;
+  /** 被回复者显示名（服务端脱敏后给出） */
+  replyToName?: string | null;
+  /** 仅根评论携带：其下的回复列表 */
+  replies?: CommentItem[];
   createdAt: string;
 }
 
@@ -190,6 +202,7 @@ export interface ChatMessageItem {
   authorLevel?: number | null;
   authorNameColor?: string | null;
   authorSpecialTitle?: string | null;
+  authorCustomTitles?: CustomTitleBadge[];
   replyToId?: string | null;
   replyPreview?: {
     id: string;
@@ -293,6 +306,28 @@ export interface UpdateCheckResult {
   assetUrl: string | null;
 }
 
+export type UpdateState = 'idle' | 'queued' | 'running' | 'success' | 'failed';
+
+export interface UpdateStatusPayload {
+  state: UpdateState;
+  step: string | null;
+  message: string | null;
+  requestId: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  updatedAt: string | null;
+  fromVersion: string | null;
+  toVersion: string | null;
+  logTail: string | null;
+  stale: boolean;
+}
+
+export interface UpdateStatusResponse {
+  /** 状态目录可写＝自动更新单元已部署 */
+  configured: boolean;
+  status: UpdateStatusPayload;
+}
+
 export interface ReviewQueueItem {
   id: string;
   targetType?: 'post' | 'comment';
@@ -324,6 +359,12 @@ export interface ForbiddenWordItem {
   createdAt?: string;
 }
 
+export interface AdminUserInviter {
+  id: string;
+  name: string;
+  username?: string | null;
+}
+
 export interface AdminUserItem {
   id: string;
   name: string;
@@ -334,12 +375,26 @@ export interface AdminUserItem {
   exp: number;
   level: number;
   specialTitle?: string | null;
+  customTitles?: CustomTitleBadge[];
   isBanned: boolean;
   isMuted?: boolean;
   hasAdminAccess?: boolean;
   canEdit?: boolean;
   canBan?: boolean;
   canMute?: boolean;
+  /** 注册时填写的邀请码归属者（邀请人） */
+  invitedBy?: string | null;
+  inviter?: AdminUserInviter | null;
+  /** 注册时实际使用的邀请码 */
+  inviteCode?: string | null;
+  createdAt?: string;
+}
+
+export interface CustomTitleItem {
+  id: string;
+  name: string;
+  color: string;
+  holderCount?: number;
   createdAt?: string;
 }
 
@@ -667,7 +722,7 @@ export const api = {
     ),
   register: (payload: {
     name: string;
-    username: string;
+    username?: string;
     phone: string;
     smsCode: string;
     password: string;
@@ -677,7 +732,7 @@ export const api = {
     apiRequest<{ user: SessionUser; permissions?: string }>('/api/auth/register', {
       method: 'POST',
       body: {
-        username: payload.username,
+        ...(payload.username ? { username: payload.username } : {}),
         nickname: payload.name,
         name: payload.name,
         phone: payload.phone,
@@ -687,6 +742,11 @@ export const api = {
         remember: payload.remember ?? true,
       },
       silentAuth: true,
+    }),
+  updateProfile: (payload: { nickname?: string; username?: string }) =>
+    apiRequest<{ updated: boolean; user: SessionUser }>('/api/auth/profile', {
+      method: 'POST',
+      body: payload,
     }),
   listInvites: () =>
     apiRequest<{
@@ -750,7 +810,7 @@ export const api = {
       { query: params }
     ),
   getPost: (id: string) =>
-    apiRequest<{ post: PostItem; canPin?: boolean; hasVoted?: boolean; votedIndex?: number | null }>('/api/post', { query: { id } }),
+    apiRequest<{ post: PostItem; canPin?: boolean; hasVoted?: boolean; votedIndex?: number | null; isOwner?: boolean }>('/api/post', { query: { id } }),
   createPost: (payload: {
     blockId?: string;
     block?: string;
@@ -776,10 +836,24 @@ export const api = {
       '/api/post/comments',
       { query: { postId, id: postId, ...params } }
     ),
-  createComment: (payload: { postId: string; content: string; isAnonymous?: boolean }) =>
+  createComment: (payload: { postId: string; content: string; isAnonymous?: boolean; replyToId?: string | null }) =>
     apiRequest<{ comment: CommentItem; status?: PostStatus; message?: string }>('/api/post/comments', {
       method: 'POST',
       body: payload,
+    }),
+  updatePostVisibility: (payload: { postId: string; visibility: PostVisibility; allowedUserIds?: string[] }) =>
+    apiRequest<{ id: string; visibility: PostVisibility; allowedUserIds?: string[] }>('/api/post', {
+      method: 'PATCH',
+      body: {
+        id: payload.postId,
+        visibility: payload.visibility,
+        ...(payload.allowedUserIds ? { allowedUserIds: payload.allowedUserIds } : {}),
+      },
+    }),
+  deletePost: (postId: string) =>
+    apiRequest<{ deleted: boolean; id: string }>('/api/post', {
+      method: 'DELETE',
+      body: { id: postId },
     }),
   toggleLike: (postId: string) =>
     apiRequest<{ liked: boolean; likeCount: number }>('/api/like', {
@@ -887,6 +961,18 @@ export const api = {
   // Admin
   adminOverview: () => apiRequest<AdminOverviewData>('/api/admin/overview'),
   adminCheckUpdate: () => apiRequest<UpdateCheckResult>('/api/admin/update-check', { fresh: true }),
+  adminUpdateStatus: () =>
+    apiRequest<UpdateStatusResponse>('/api/admin/update-status', { fresh: true }),
+  adminApplyUpdate: (payload: { targetTag?: string } = {}) =>
+    apiRequest<{
+      triggered: boolean;
+      request: {
+        id: string;
+        requestedAt: string;
+        requestedBy: string;
+        targetTag: string | null;
+      };
+    }>('/api/admin/update-apply', { method: 'POST', body: payload }),
   adminIpLogs: (params: { limit?: number; blockedOnly?: boolean } = {}) =>
     apiRequest<{ items: IpAccessLogItem[]; logs?: IpAccessLogItem[] }>('/api/admin/ip-logs', { query: params }),
   adminReviewQueue: (params: { status?: PostStatus | 'all'; cursor?: string; limit?: number } = {}) =>
@@ -896,7 +982,7 @@ export const api = {
     ),
   adminPostStatus: (payload: {
     postId: string;
-    action: 'approve' | 'reject' | 'archive' | 'delete';
+    action: 'approve' | 'reject' | 'archive' | 'delete' | 'hide';
     reason?: string;
     banAuthor?: boolean;
   }) =>
@@ -949,12 +1035,37 @@ export const api = {
     level?: number;
     exp?: number;
     specialTitle?: string | null;
+    name?: string;
     permissions?: string;
     role?: UserRole;
   }) =>
     apiRequest<{ user: AdminUserItem }>('/api/admin/users', {
       method: 'PATCH',
       body: { id: payload.userId, ...payload },
+    }),
+  adminListTitles: () =>
+    apiRequest<{ items: CustomTitleItem[] }>('/api/admin/titles'),
+  adminCreateTitle: (payload: { name: string; color: string }) =>
+    apiRequest<CustomTitleItem>('/api/admin/titles', { method: 'POST', body: payload }),
+  adminUpdateTitle: (payload: { id: string; name?: string; color?: string }) =>
+    apiRequest<{ id: string; name: string; color: string; updated: boolean }>('/api/admin/titles', {
+      method: 'PATCH',
+      body: payload,
+    }),
+  adminDeleteTitle: (id: string) =>
+    apiRequest<{ id: string; deleted: boolean }>('/api/admin/titles', {
+      method: 'DELETE',
+      body: { id },
+    }),
+  adminGrantTitle: (payload: { titleId: string; userIds: string[] }) =>
+    apiRequest<{ granted: number; skipped: string[]; titleId: string }>('/api/admin/titles/grant', {
+      method: 'POST',
+      body: payload,
+    }),
+  adminRevokeTitle: (payload: { titleId: string; userIds: string[] }) =>
+    apiRequest<{ revoked: number; titleId: string }>('/api/admin/titles/revoke', {
+      method: 'POST',
+      body: payload,
     }),
   adminUpdateConfig: (payload: Partial<SiteConfig>) =>
     apiRequest<{ config: SiteConfig }>('/api/admin/config', { method: 'PUT', body: payload }),

@@ -8,6 +8,7 @@ import { useSiteStore } from '@web/stores/site';
 import { extractPlainExcerpt, highlightSearchHtml } from '@web/utils/text';
 import { formatRelativeTime, resolveAdaptiveNameColor } from '@web/utils/format';
 import AvatarBadge from './AvatarBadge.vue';
+import CustomTitleBadges from './CustomTitleBadges.vue';
 import IconSvg from './IconSvg.vue';
 
 const props = defineProps<{
@@ -247,6 +248,7 @@ function optionPct(votes: number): number {
             <span v-if="titles?.specialTitle" class="ds-badge ds-badge--accent">
               {{ titles.specialTitle }}
             </span>
+            <CustomTitleBadges v-if="!post.isAnonymous" :titles="post.authorCustomTitles" />
           </div>
           <div class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
             {{ formatRelativeTime(post.createdAt) }}

@@ -7,7 +7,7 @@
    ========================================================================== */
 
 import { and, desc, eq, inArray, isNull, ne, or, sql, type SQL } from 'drizzle-orm';
-import { BLOCK_PERM, canManageAllBlocks } from '@shared/permissions';
+import { BLOCK_PERM, canManageAllBlocks, isSiteOwner } from '@shared/permissions';
 import type { DbExecutor } from '../client.js';
 import type { KvStore } from '../../services/cache-kv.js';
 import {
@@ -21,6 +21,7 @@ import {
   users,
 } from '../schema.js';
 import { getCachedSiteConfigRow } from './config.js';
+import { loadCustomTitlesForUsers } from './custom-titles.js';
 import {
   canUserSeePost,
   chunkIds,
@@ -128,6 +129,7 @@ export async function listRecommendations(
 
   const blockFilter = String(opts.blockSlug ?? '').trim();
   const isBlockFiltered = Boolean(blockFilter && blockFilter !== 'all');
+  const revealAnonymousAuthor = Boolean(user && isSiteOwner(user.role));
 
   const cursor = parseRecommendCursor(opts.cursor, isBlockFiltered);
   const currentMs = Date.now();
@@ -237,7 +239,10 @@ export async function listRecommendations(
 
   if (!isBlockFiltered && includePinned) {
     if (cursor.score === null) {
-      pinned = await listActivePinned(db, user, myBlockSet, { excerptLimit: 600 });
+      pinned = await listActivePinned(db, user, myBlockSet, {
+        excerptLimit: 600,
+        revealAnonymousAuthor,
+      });
       for (const p of pinned) {
         excludeRefs.add(`${p.targetType}:${p.targetId}`);
       }
@@ -299,6 +304,10 @@ export async function listRecommendations(
 
   /* 4. Score & sort candidates */
   const visCtx = await preloadVisibilityContext(db, postRows, user, myBlockSet);
+  const customTitleMap = await loadCustomTitlesForUsers(
+    db,
+    postRows.map((r) => r.authorId),
+  );
   const scored: SerializedPostItem[] = [];
 
   for (const row of postRows) {
@@ -335,7 +344,7 @@ export async function listRecommendations(
         liked: likedSet.has(row.id),
         bookmarked: bookmarkedSet.has(row.id),
       },
-      { excerptLimit: 600 },
+      { excerptLimit: 600, customTitleMap, revealAnonymousAuthor },
     );
     item.score = score;
     scored.push(item);

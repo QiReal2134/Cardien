@@ -118,6 +118,13 @@ export function hasBlockPerm(memberPerm: PermInput, flag: bigint): boolean {
 }
 
 /**
+ * 站长（super_admin）身份判定：仅依据角色，不看权限位（防止权限位残留导致越权）
+ */
+export function isSiteOwner(role?: UserRole | string | null): boolean {
+  return role === 'super_admin';
+}
+
+/**
  * 板块全量管理（新建/编辑/删除板块、访问全部私密板块）仅限站长（super_admin）
  * 即使权限位被误授予普通管理员也必须拒绝
  */

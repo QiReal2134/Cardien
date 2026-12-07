@@ -141,14 +141,21 @@ Linux `unzip` 会把 `dist\index.html` 当成**含反斜杠的单个文件名**�
 
 **已发布的 `v2.0.0` 资产 `cardien-web-dist-v2.0.0.zip` 就是这个问题**（实测 0 个正斜杠条目）。发布新版本请一律用 `tar -czf`，或至少确保 zip 条目为正斜杠。
 
-### 2. `npm run db:migrate` 依赖 devDependency
+### 2. 生产迁移已改用运行时脚本（无需 drizzle-kit）✅ 已解决
 
-`db:migrate` 走 `drizzle-kit migrate`，而 `drizzle-kit` 在 `devDependencies`。执行 `npm ci --omit=dev` 后该命令**不可用**。
+**历史问题**：`db:migrate` 走 `drizzle-kit migrate`，而 `drizzle-kit` 在 `devDependencies`。执行 `npm ci --omit=dev` 后该命令**不可用**，更新会在迁移步骤失败，留下「代码已换新、依赖已换新、前端已换新，但 DB 未迁移、API 未重启」的半更新状态。
 
-两个可选解法（需人工决策，不要擅自改）：
+**现方案**：`deploy/update.sh` 改为执行 `npx --no-install tsx scripts/migrate-runtime.ts`。该脚本用 drizzle-orm 运行时自带的 `migrate()`（`drizzle-orm` / `postgres` / `tsx` 均在 `dependencies`）：
 
-- 把 `drizzle-kit` 移到 `dependencies`
-- 改用 `server/db/client.ts` 的 `readAllMigrationSql()` + `postgres` 直接执行全部幂等迁移（`applyInitialSchemaToPg`），该路径不依赖 drizzle-kit
+- 严格按 `drizzle/meta/_journal.json` 顺序执行；
+- 以 `drizzle.__drizzle_migrations`（`id` / `hash` / `created_at`）记录已应用项，与 `drizzle-kit migrate` 写入格式**完全一致**，可无缝接管既有生产库，不会重放历史迁移。
+
+> ⚠️ **不要**改用 `applyInitialSchemaToPg()` 做增量更新：它会**全量重放**全部迁移 SQL，
+> 而 `0007_custom_titles_and_handle.sql` 的存量 @handle 回填循环**不可重入**——
+> 重跑会把用户已改过的 @handle 覆盖回昵称衍生值。`applyInitialSchemaToPg()` 仅用于全新库初始化
+> 与 `scripts/migrate-from-v1.ts`。
+
+`npm run db:migrate` 仍保留给本地开发使用。
 
 ### 3. `--omit=dev` 的安全性已验证
 

@@ -11,7 +11,7 @@ import {
   ERROR_CODES,
   type ChatRoomId,
 } from '../../shared/constants';
-import { resolveUserTitles } from '../../shared/levels';
+import { resolveUserTitles, type CustomTitleBadge } from '../../shared/levels';
 import { PERM, computeNameColor, hasPerm } from '../../shared/permissions';
 import {
   deleteChatMessageSchema,
@@ -19,6 +19,7 @@ import {
   sendChatMessageSchema,
 } from '../../shared/schemas/chat';
 import { getCachedSiteConfigRow } from '../db/queries/config';
+import { loadCustomTitlesForUsers } from '../db/queries/custom-titles';
 import { chatMessages, moderationLogs, users } from '../db/schema';
 import { checkRouteRateLimit } from '../middleware/rate-limit';
 import { sanitizeTextInput } from '../middleware/security';
@@ -66,7 +67,8 @@ interface ReplyPreviewInfo {
 function serializeChatMessage(
   row: ChatRowWithAuthor,
   replyMap: Map<string, ReplyPreviewInfo>,
-  includeUsername = false
+  includeUsername = false,
+  customTitles: readonly CustomTitleBadge[] = []
 ) {
   const titleInfo = resolveUserTitles({
     level: row.authorLevel ?? 1,
@@ -94,7 +96,8 @@ function serializeChatMessage(
 
   return {
     id: row.id,
-    roomId: DEFAULT_CHAT_ROOM_ID as ChatRoomId,
+    /* 用行数据而非常量：当前只有单房间，但写死会让将来加房间时静默串房间 */
+    roomId: (row.roomId || DEFAULT_CHAT_ROOM_ID) as ChatRoomId,
     authorId: row.authorId,
     authorName: row.authorName || '同学',
     authorNameColor: color,
@@ -104,6 +107,7 @@ function serializeChatMessage(
     authorLevelTitle: titleInfo.levelTitle,
     authorSpecialTitle: titleInfo.specialTitle,
     authorTitles: titleInfo.titles,
+    authorCustomTitles: [...customTitles],
     content: row.content,
     replyToId: row.replyToId,
     replyPreview,
@@ -358,8 +362,18 @@ export function createChatRoutes(deps: AppDeps) {
           hasPerm(user.permissions, PERM.MANAGE_USER)
       );
 
+      const customTitleMap = await loadCustomTitlesForUsers(
+        db,
+        ordered.map((r) => r.authorId),
+      );
+
       const messages = ordered.map((r) =>
-        serializeChatMessage(r, replyMap, canManageUsers || Boolean(user && r.authorId === user.id))
+        serializeChatMessage(
+          r,
+          replyMap,
+          canManageUsers || Boolean(user && r.authorId === user.id),
+          customTitleMap.get(r.authorId) ?? [],
+        )
       );
 
       const deletedIds = deletedRows.map((r) => r.id);
@@ -508,11 +522,22 @@ export function createChatRoutes(deps: AppDeps) {
       if (!created) return fail(c, ERROR_CODES.INTERNAL_ERROR, '消息发送后读取失败', 500);
 
       const replyMap = await loadReplyPreviewMap(replyToId ? [replyToId] : []);
-      const serialized = serializeChatMessage(created, replyMap, true);
+      const createdTitles = await loadCustomTitlesForUsers(db, [created.authorId]);
+      const serialized = serializeChatMessage(
+        created,
+        replyMap,
+        true,
+        createdTitles.get(created.authorId) ?? [],
+      );
 
       /* 广播至 Supabase Realtime（未配置时自动静默跳过） */
       await broadcastChatEvent(deps, room, 'new_message', {
-        message: serializeChatMessage(created, replyMap, false),
+        message: serializeChatMessage(
+          created,
+          replyMap,
+          false,
+          createdTitles.get(created.authorId) ?? [],
+        ),
       });
 
       /* 第 2 层异步机审复核：高危内容自动撤回并广播 recall 事件 */

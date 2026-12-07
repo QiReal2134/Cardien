@@ -8,6 +8,7 @@ import { useSiteStore } from '@web/stores/site';
 import { confirmAction } from '@web/composables/useConfirm';
 import { formatShanghaiTime, resolveAdaptiveNameColor } from '@web/utils/format';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
+import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
 import IconSvg from '@web/components/IconSvg.vue';
 
 const ReportModal = defineAsyncComponent(() => import('@web/components/ReportModal.vue'));
@@ -484,6 +485,7 @@ onUnmounted(() => {
                 >
                   {{ msg.authorName || '同学' }}
                 </span>
+                <CustomTitleBadges :titles="msg.authorCustomTitles" size="sm" />
                 <span class="text-[0.6875rem] text-[var(--ds-color-text-3)] tabular-nums">
                   {{ formatShanghaiTime(msg.createdAt) }}
                 </span>

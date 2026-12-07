@@ -135,7 +135,7 @@ export const useAuthStore = defineStore('auth', () => {
 
   async function register(payload: {
     name: string;
-    username: string;
+    username?: string;
     phone: string;
     smsCode: string;
     password: string;
@@ -145,7 +145,7 @@ export const useAuthStore = defineStore('auth', () => {
     try {
       const res = await api.register({
         name: payload.name.trim(),
-        username: payload.username.trim().toLowerCase(),
+        ...(payload.username ? { username: payload.username.trim().toLowerCase() } : {}),
         phone: payload.phone.trim(),
         smsCode: payload.smsCode.trim(),
         password: payload.password,
@@ -157,6 +157,16 @@ export const useAuthStore = defineStore('auth', () => {
     } finally {
       loading.value = false;
     }
+  }
+
+  /** 自助修改昵称 / @handle（@handle 每 30 天一次，由服务端判定） */
+  async function updateProfile(payload: {
+    nickname?: string;
+    username?: string;
+  }): Promise<SessionUser> {
+    const res = await api.updateProfile(payload);
+    applySessionUser(res.user);
+    return res.user;
   }
 
   /**
@@ -234,6 +244,7 @@ export const useAuthStore = defineStore('auth', () => {
     login,
     sendPhoneCode,
     register,
+    updateProfile,
     explicitLogout,
     updateLocalExpLevel,
   };

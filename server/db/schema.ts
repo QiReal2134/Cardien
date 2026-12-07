@@ -86,6 +86,8 @@ export const users = pgTable(
     totalCheckins: integer('total_checkins').notNull().default(0),
     inviteUsedCount: integer('invite_used_count').notNull().default(0),
     invitedBy: varchar('invited_by', { length: 64 }),
+    /** @handle（username）最近一次改名时间：用于 30 天冷却 */
+    usernameChangedAt: timestamp('username_changed_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -213,6 +215,8 @@ export const posts = pgTable(
       .references(() => users.id, { onDelete: 'cascade' }),
     blockId: varchar('block_id', { length: 64 }).references(() => blocks.id, { onDelete: 'set null' }),
     parentId: varchar('parent_id', { length: 64 }),
+    /* 评论回复目标（仅评论有值）：指向被回复的评论 ID，根帖评论为 NULL */
+    replyToId: varchar('reply_to_id', { length: 64 }),
     title: varchar('title', { length: 255 }).notNull().default(''),
     content: text('content').notNull(),
     mediaIds: jsonb('media_ids').$type<string[]>().notNull().default([]),
@@ -237,10 +241,17 @@ export const posts = pgTable(
       foreignColumns: [t.id],
       name: 'fk_posts_parent',
     }).onDelete('cascade'),
+    foreignKey({
+      columns: [t.replyToId],
+      foreignColumns: [t.id],
+      name: 'fk_posts_reply_to',
+    }).onDelete('cascade'),
     index('idx_posts_feed').on(t.parentId, t.isDeleted, t.isArchived, t.status, t.createdAt),
     index('idx_posts_block_feed').on(t.blockId, t.parentId, t.isDeleted, t.isArchived, t.status, t.isPinned, t.createdAt),
     index('idx_posts_pinned').on(t.isPinned, t.createdAt),
     index('idx_posts_parent_live').on(t.parentId, t.isDeleted, t.createdAt),
+    index('idx_posts_parent_reply').on(t.parentId, t.replyToId, t.isDeleted, t.createdAt),
+    index('idx_posts_reply_to').on(t.replyToId),
     index('idx_posts_author').on(t.authorId, t.createdAt),
     index('idx_posts_status_created').on(t.status, t.parentId, t.isDeleted, t.createdAt),
     index('idx_posts_media_ids_gin').using('gin', t.mediaIds),
@@ -664,7 +675,6 @@ export const notifications = pgTable(
 /* --------------------------------------------------------------------------
    24. invite_codes — User-issued Invite Codes with Per-Level/Role Quotas
    -------------------------------------------------------------------------- */
-
 export const inviteCodes = pgTable(
   'invite_codes',
   {
@@ -685,6 +695,45 @@ export const inviteCodes = pgTable(
     check('chk_invite_codes_max_uses_pos', sql`${t.maxUses} >= 1`),
     check('chk_invite_codes_used_nonneg', sql`${t.usedCount} >= 0`),
     check('chk_invite_codes_used_lte_max', sql`${t.usedCount} <= ${t.maxUses}`),
+  ],
+);
+
+/* --------------------------------------------------------------------------
+   25. custom_titles — 管理员自建称号库（名称 + 颜色）
+   -------------------------------------------------------------------------- */
+
+export const customTitles = pgTable(
+  'custom_titles',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    name: varchar('name', { length: 32 }).notNull().unique(),
+    color: varchar('color', { length: 16 }).notNull().default('#0052D9'),
+    createdBy: varchar('created_by', { length: 64 }).references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index('idx_custom_titles_created_at').on(t.createdAt)],
+);
+
+/* --------------------------------------------------------------------------
+   26. user_custom_titles — 称号授予关系（可批量授予 / 收回）
+   -------------------------------------------------------------------------- */
+
+export const userCustomTitles = pgTable(
+  'user_custom_titles',
+  {
+    userId: varchar('user_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    titleId: varchar('title_id', { length: 64 })
+      .notNull()
+      .references(() => customTitles.id, { onDelete: 'cascade' }),
+    grantedBy: varchar('granted_by', { length: 64 }).references(() => users.id, { onDelete: 'set null' }),
+    grantedAt: timestamp('granted_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.userId, t.titleId] }),
+    index('idx_user_custom_titles_title').on(t.titleId),
   ],
 );
 
@@ -719,6 +768,8 @@ export const schema = {
   directMessages,
   notifications,
   inviteCodes,
+  customTitles,
+  userCustomTitles,
 };
 
 export type Schema = typeof schema;
@@ -752,3 +803,6 @@ export type ModerationLogRow = InferSelectModel<typeof moderationLogs>;
 export type NewModerationLogRow = InferInsertModel<typeof moderationLogs>;
 export type InviteCodeRow = InferSelectModel<typeof inviteCodes>;
 export type NewInviteCodeRow = InferInsertModel<typeof inviteCodes>;
+export type CustomTitleRow = InferSelectModel<typeof customTitles>;
+export type NewCustomTitleRow = InferInsertModel<typeof customTitles>;
+export type UserCustomTitleRow = InferSelectModel<typeof userCustomTitles>;

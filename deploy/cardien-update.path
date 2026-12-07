@@ -1,0 +1,23 @@
+# =============================================================================
+# Cardien · 后台一键更新触发器
+#
+# 部署位置：/etc/systemd/system/cardien-update.path
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now cardien-update.path
+#
+# 原理：管理后台点「立即更新」→ API 原子替换 /var/lib/cardien/update/request.json
+#       → 本 path 单元检测到 inode 变化 → 拉起 cardien-update.service 执行更新。
+#
+# 若自定义了 UPDATE_STATE_DIR 环境变量，必须同步修改下面的 PathChanged。
+# =============================================================================
+
+[Unit]
+Description=Cardien 一键更新触发器（监测 request.json）
+
+[Path]
+PathChanged=/var/lib/cardien/update/request.json
+Unit=cardien-update.service
+AccuracySec=1s
+
+[Install]
+WantedBy=multi-user.target

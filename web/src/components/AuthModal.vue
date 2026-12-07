@@ -12,7 +12,6 @@ const site = useSiteStore();
 const account = ref('');
 const password = ref('');
 const nickname = ref('');
-const username = ref('');
 const inviteCode = ref('');
 const phone = ref('');
 const smsCode = ref('');
@@ -50,7 +49,6 @@ watch(
 
 function clearSensitiveFields(clearAccount: boolean) {
   nickname.value = '';
-  username.value = '';
   phone.value = '';
   smsCode.value = '';
   inviteCode.value = '';
@@ -141,10 +139,6 @@ async function submit() {
         errorMsg.value = '请填写昵称与至少 8 位密码';
         return;
       }
-      if (!/^[a-zA-Z0-9_]{3,32}$/.test(username.value.trim())) {
-        errorMsg.value = '用户名需为 3–32 位字母、数字或下划线';
-        return;
-      }
       if (!inviteCode.value.trim()) {
         errorMsg.value = '请输入有效的用户邀请码';
         return;
@@ -159,7 +153,6 @@ async function submit() {
       }
       await auth.register({
         name: nickname.value,
-        username: username.value.trim().toLowerCase(),
         phone: phone.value.trim(),
         smsCode: smsCode.value.trim(),
         password: password.value,
@@ -276,24 +269,8 @@ async function submit() {
           </Transition>
 
           <Transition name="ds-expand">
-            <div v-if="auth.authModalTab === 'register'" class="flex flex-col gap-1.5">
-              <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-username">用户名</label>
-              <input
-                id="auth-username"
-                v-model="username"
-                type="text"
-                maxlength="32"
-                autocomplete="username"
-                class="ds-input"
-                placeholder="3–32 位字母、数字或下划线"
-                required
-              />
-            </div>
-          </Transition>
-
-          <Transition name="ds-expand">
             <div v-if="auth.authModalTab === 'login'" class="flex flex-col gap-1.5">
-              <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-account">手机号 / 用户名</label>
+              <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-account">手机号 / @ 名称</label>
               <input
                 id="auth-account"
                 ref="accountInputEl"
@@ -302,7 +279,7 @@ async function submit() {
                 maxlength="64"
                 autocomplete="username"
                 class="ds-input"
-                placeholder="请输入手机号或用户名"
+                placeholder="请输入手机号或 @ 名称"
                 required
               />
             </div>

@@ -7,6 +7,7 @@ import { and, desc, eq, gt } from 'drizzle-orm';
 import {
   SESSION_COOKIE_NAME,
   SESSION_REMEMBER_MAX_AGE_SEC,
+  USERNAME_PATTERN,
 } from '../../shared/constants';
 import {
   computeLevelInfo,
@@ -14,11 +15,13 @@ import {
   getShanghaiDateKey,
   getShanghaiYesterdayKey,
   resolveUserTitles,
+  type CustomTitleBadge,
   type LevelInfo,
   type SpecialTitle,
 } from '../../shared/levels';
 import type { UserRole } from '../../shared/permissions';
 import type { DbClient } from '../db/client';
+import { loadCustomTitlesForUser } from '../db/queries/custom-titles';
 import { sessions, userCheckins, users } from '../db/schema';
 import { sha256Hex } from '../services/password';
 
@@ -37,6 +40,8 @@ export interface AuthUser {
   specialTitle: SpecialTitle | null;
   levelTitle: string;
   titles: string[];
+  /** 管理员授予的自定义称号（名称 + 颜色） */
+  customTitles: CustomTitleBadge[];
   checkedInToday: boolean;
   lastCheckinDate: string | null;
   lastCheckinAt: string | null;
@@ -48,6 +53,8 @@ export interface AuthUser {
   permissions: string;
   permissionsBigInt: bigint;
   isBanned: boolean;
+  /** @handle 最近一次改名时间（用于 30 天冷却提示） */
+  usernameChangedAt: string | null;
   createdAt: string;
 }
 
@@ -130,14 +137,15 @@ export interface NormalizedAccount {
 }
 
 const PHONE_RE = /^1[3-9]\d{9}$/;
-const USERNAME_RE = /^[a-z0-9_]{3,32}$/;
+const USERNAME_RE = USERNAME_PATTERN;
 
 export function isPhoneAccount(raw: string): boolean {
   return PHONE_RE.test(String(raw || '').trim());
 }
 
 export function isValidUsername(raw: string): boolean {
-  return USERNAME_RE.test(String(raw || '').trim().toLowerCase());
+  const clean = String(raw || '').trim().toLowerCase();
+  return USERNAME_RE.test(clean) && !PHONE_RE.test(clean);
 }
 
 /**
@@ -152,7 +160,6 @@ export function normalizeAccount(account: string): NormalizedAccount {
   }
   return { username: clean, phone: '', isPhone: false, valid: USERNAME_RE.test(clean) };
 }
-
 export interface AuthUserSourceRow {
   id: string;
   username: string;
@@ -169,6 +176,10 @@ export interface AuthUserSourceRow {
   checkinStreak: number;
   totalCheckins: number;
   createdAt?: Date | string;
+  /** 可选：调用方已预加载的自定义称号 */
+  customTitles?: CustomTitleBadge[] | null;
+  /** 可选：@handle 最近一次改名时间 */
+  usernameChangedAt?: Date | string | null;
 }
 
 export interface LatestCheckinRow {
@@ -236,6 +247,7 @@ export function serializeAuthUser(
     specialTitle: titleInfo.specialTitle,
     levelTitle: titleInfo.levelTitle,
     titles: titleInfo.titles,
+    customTitles: row.customTitles ?? [],
     checkedInToday,
     lastCheckinDate: row.lastCheckinDate || null,
     lastCheckinAt,
@@ -247,6 +259,11 @@ export function serializeAuthUser(
     permissions: permBig.toString(),
     permissionsBigInt: permBig,
     isBanned: Boolean(row.isBanned),
+    usernameChangedAt: row.usernameChangedAt
+      ? row.usernameChangedAt instanceof Date
+        ? row.usernameChangedAt.toISOString()
+        : String(row.usernameChangedAt)
+      : null,
     createdAt: createdAtIso,
   };
 }
@@ -308,6 +325,7 @@ export async function resolveSession(
       lastCheckinDate: users.lastCheckinDate,
       checkinStreak: users.checkinStreak,
       totalCheckins: users.totalCheckins,
+      usernameChangedAt: users.usernameChangedAt,
       createdAt: users.createdAt,
     })
     .from(sessions)
@@ -341,6 +359,8 @@ export async function resolveSession(
   }
 
   const user = serializeAuthUser(row, latestCheckin, nowMs);
+  const customTitles = await loadCustomTitlesForUser(db, row.id);
+  user.customTitles = customTitles;
   const expiresAtIso =
     row.expiresAt instanceof Date ? row.expiresAt.toISOString() : String(row.expiresAt);
 

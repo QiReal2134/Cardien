@@ -303,7 +303,7 @@ export function createSystemRoutes(deps: AppDeps) {
             db,
             user ? { id: user.id, permissions: user.permissions, role: user.role } : null,
             user && !canManageAll ? memberBlockIds : null,
-            { excerptLimit: 600 }
+            { excerptLimit: 600, revealAnonymousAuthor: Boolean(user && isSiteOwner(user.role)) }
           ),
           user
             ? db
