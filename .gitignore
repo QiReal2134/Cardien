@@ -24,6 +24,7 @@ Thumbs.db
 # 发布产物（随 GitHub Release 上传，不入库）
 cardien-web-dist-*.tar.gz
 cardien-web-dist-*.zip
+*.sha256
 
 # 本地调试截图 / 临时产物
 .tmp-*/

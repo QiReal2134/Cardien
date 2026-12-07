@@ -1,4 +1,4 @@
-# Cardien v2.6（三初校园墙）
+# Cardien v2.8（三初校园墙）
 
 > 单机部署的校园墙：**Nginx（TLS / 静态资源 / 反代）+ Node.js 22 常驻进程（Hono / Zod / Drizzle ORM）+ 自建 PostgreSQL + Cloudflare R2**，前端为 Vite 6 / Vue 3。架构说明见 [docs/architecture-v2.md](docs/architecture-v2.md)。
 
@@ -211,7 +211,7 @@ sudo bash /var/www/cardien/deploy/install-update-units.sh
 | `npm run db:generate` | 根据 `server/db/schema.ts` 生成 Drizzle 迁移 |
 | `npm run db:migrate` | 本地开发用：按 `drizzle/meta/_journal.json` 顺序执行 `drizzle/*.sql`（需 devDependency 的 drizzle-kit） |
 | `npm run db:migrate-runtime` | 生产用：同效果但不依赖 drizzle-kit，`--omit=dev` 后可用（支持 `--env-file`） |
-| `npm run db:migrate-v1` | 从 v1.x 迁移历史数据至 v2.6 PostgreSQL |
+| `npm run db:migrate-v1` | 从 v1.x 迁移历史数据至 v2.8 PostgreSQL |
 
 ## 数据库迁移说明
 

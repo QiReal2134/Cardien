@@ -1,9 +1,9 @@
 {
   "name": "cardien-v2",
-  "version": "2.6.0",
+  "version": "2.8.0",
   "private": true,
   "type": "module",
-  "description": "三初校园墙（Cardien）v2.6 — 单机部署（Nginx + Node/Hono + 自建 PostgreSQL）+ Vue 3 + Drizzle ORM",
+  "description": "三初校园墙（Cardien）v2.8 — 单机部署（Nginx + Node/Hono + 自建 PostgreSQL）+ Vue 3 + Drizzle ORM",
   "engines": {
     "node": ">=22.9.0"
   },
