@@ -64,20 +64,40 @@ export function escapeHtml(str: string): string {
 }
 
 export function highlightSearchHtml(text: string, query: string): string {
-  const safeText = escapeHtml(text);
-  const terms = String(query || '')
-    .trim()
-    .split(/\s+/)
-    .filter((t) => t.length > 0)
-    .slice(0, 5);
-  if (terms.length === 0) return safeText;
-  const pattern = terms
-    .map((t) => escapeHtml(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-    .join('|');
+  const raw = String(text || '');
+  const terms = Array.from(
+    new Set(
+      String(query || '')
+        .trim()
+        .split(/\s+/)
+        .filter((t) => t.length > 0)
+    )
+  )
+    .slice(0, 5)
+    .sort((a, b) => b.length - a.length);
+  if (terms.length === 0) return escapeHtml(raw);
+  const pattern = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
   try {
-    const re = new RegExp(`(${pattern})`, 'gi');
-    return safeText.replace(re, '<mark class="search-hl">$1</mark>');
+    const re = new RegExp(pattern, 'gi');
+    let out = '';
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(raw)) !== null) {
+      if (match[0].length === 0) {
+        re.lastIndex += 1;
+        continue;
+      }
+      if (match.index > lastIndex) {
+        out += escapeHtml(raw.slice(lastIndex, match.index));
+      }
+      out += `<mark class="search-hl">${escapeHtml(match[0])}</mark>`;
+      lastIndex = match.index + match[0].length;
+    }
+    if (lastIndex < raw.length) {
+      out += escapeHtml(raw.slice(lastIndex));
+    }
+    return out;
   } catch {
-    return safeText;
+    return escapeHtml(raw);
   }
 }

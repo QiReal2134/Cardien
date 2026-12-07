@@ -466,6 +466,14 @@ export async function recountParentComments(
   parentId: string | null
 ): Promise<void> {
   if (!parentId) return;
+  /* 先锁定父帖行，防止与并发评论插入（comment_count + 1）产生计数覆盖漂移 */
+  await db
+    .select({ id: posts.id })
+    .from(posts)
+    .where(eq(posts.id, parentId))
+    .for('update')
+    .limit(1);
+
   const rows = await db
     .select({ cnt: sql<number>`COUNT(*)::int` })
     .from(posts)

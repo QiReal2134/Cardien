@@ -44,13 +44,40 @@ export function matchesIfNoneMatch(headerValue: string | undefined | null, etag:
   });
 }
 
-const NO_STORE_CACHE_PREFIXES = ['/api/auth/', '/api/admin/', '/api/upload/private/'];
+const NO_STORE_CACHE_PREFIXES = [
+  '/api/auth/',
+  '/api/admin/',
+  '/api/upload/private/',
+  '/api/messages/',
+  '/api/permissions/',
+];
+const NO_STORE_CACHE_EXACT: ReadonlySet<string> = new Set([
+  '/api/bootstrap',
+  '/api/setup/status',
+  '/api/post',
+]);
 
 function allowsConditionalRevalidation(path: string): boolean {
+  if (NO_STORE_CACHE_EXACT.has(path)) return false;
   for (const prefix of NO_STORE_CACHE_PREFIXES) {
     if (path.startsWith(prefix)) return false;
   }
   return true;
+}
+
+function appendVaryHeader(headers: Headers, token: string): void {
+  const existing = headers.get('vary');
+  if (!existing) {
+    headers.set('Vary', token);
+    return;
+  }
+  const parts = existing
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (!parts.includes(token.toLowerCase())) {
+    headers.set('Vary', `${existing}, ${token}`);
+  }
 }
 
 export function createEtagMiddleware(): MiddlewareHandler {
@@ -68,22 +95,39 @@ export function createEtagMiddleware(): MiddlewareHandler {
       return;
     }
 
+    /* 敏感路径直接强制 no-store 并跳过 ETag / 304 协商，避免浏览器磁盘缓存私密响应 */
+    if (!allowsConditionalRevalidation(c.req.path)) {
+      if (!existingCacheControl) {
+        try {
+          res.headers.set('Cache-Control', 'no-store');
+        } catch {
+          const cloned = new Headers(res.headers);
+          cloned.set('Cache-Control', 'no-store');
+          c.res = new Response(res.body, {
+            status: res.status,
+            statusText: res.statusText,
+            headers: cloned,
+          });
+        }
+      }
+      return;
+    }
+
     const bodyBuf = await res.arrayBuffer();
     const bodyBytes = new Uint8Array(bodyBuf);
     const headers = new Headers(res.headers);
     const etag = headers.get('etag') || computeWeakEtag(bodyBytes);
     headers.set('ETag', etag);
 
-    /* 允许浏览器保存只读接口的 ETag 并在下次请求携带 If-None-Match -> 304（敏感路径保留 no-store） */
-    if (!headers.has('cache-control') && allowsConditionalRevalidation(c.req.path)) {
+    /* 允许浏览器保存非敏感只读接口的 ETag 并在下次请求携带 If-None-Match -> 304 */
+    if (!headers.has('cache-control')) {
       headers.set('Cache-Control', 'private, no-cache');
     }
 
-    const vary = headers.get('vary');
-    if (!vary) {
-      headers.set('Vary', 'Accept-Encoding');
-    } else if (!vary.toLowerCase().includes('accept-encoding')) {
-      headers.set('Vary', `${vary}, Accept-Encoding`);
+    appendVaryHeader(headers, 'Accept-Encoding');
+    const effectiveCacheControl = headers.get('cache-control') || '';
+    if (!/\bpublic\b/i.test(effectiveCacheControl)) {
+      appendVaryHeader(headers, 'Cookie');
     }
 
     const ifNoneMatch = c.req.header('if-none-match');

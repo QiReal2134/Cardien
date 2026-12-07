@@ -38,15 +38,18 @@ function enrichFlatPostFields(
 
   return {
     ...item,
+    viewCount: Number(item.viewCount ?? 0),
     media,
     blockId: item.block?.id ?? null,
     blockSlug: item.block?.slug ?? null,
     blockName: item.block?.name ?? null,
     authorId: item.author.id,
     authorName: item.author.name,
+    authorRole: item.authorRole ?? null,
     authorLevel: item.author.level,
     authorNameColor: item.author.nameColor,
     authorSpecialTitle: item.author.specialTitle,
+    authorCustomTitles: item.author.customTitles,
     isAnonymous: item.author.isAnonymous,
     /** 仅站长下发：匿名帖真实作者昵称 */
     authorRealName: item.author.realName ?? null,
@@ -145,22 +148,26 @@ export function createRecommendRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.NOT_FOUND, '置顶目标不存在或不可置顶', 404);
       }
 
-      const existing = await db
-        .select({ id: pinnedItems.id })
-        .from(pinnedItems)
-        .where(
-          and(
-            eq(pinnedItems.targetType, targetType),
-            eq(pinnedItems.targetId, targetId),
-            or(isNull(pinnedItems.expiresAt), gt(pinnedItems.expiresAt, now))
+      const pinOutcome = await db.transaction(async (tx) => {
+        const existing = await tx
+          .select({ id: pinnedItems.id, expiresAt: pinnedItems.expiresAt })
+          .from(pinnedItems)
+          .where(
+            and(
+              eq(pinnedItems.targetType, targetType),
+              eq(pinnedItems.targetId, targetId)
+            )
           )
-        )
-        .limit(1);
-      if (existing.length > 0) {
-        return fail(c, ERROR_CODES.ALREADY_PINNED, '该内容已处于置顶状态', 409);
-      }
+          .for('update')
+          .limit(1);
 
-      await db.transaction(async (tx) => {
+        if (
+          existing.length > 0 &&
+          (!existing[0]!.expiresAt || existing[0]!.expiresAt.getTime() > now.getTime())
+        ) {
+          return 'already_pinned' as const;
+        }
+
         await tx
           .insert(pinnedItems)
           .values({
@@ -189,7 +196,12 @@ export function createRecommendRoutes(deps: AppDeps) {
           { message: `置顶 ${targetType}:${targetId}` },
           now
         );
+        return 'pinned' as const;
       });
+
+      if (pinOutcome === 'already_pinned') {
+        return fail(c, ERROR_CODES.ALREADY_PINNED, '该内容已处于置顶状态', 409);
+      }
 
       return ok(c, {
         pinned: true,

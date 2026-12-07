@@ -3,7 +3,7 @@
   "version": "2.6.0",
   "private": true,
   "type": "module",
-  "description": "三初校园墙（Cardien）v2.0 — 单机部署（Nginx + Node/Hono + 自建 PostgreSQL）+ Vue 3 + Drizzle ORM",
+  "description": "三初校园墙（Cardien）v2.6 — 单机部署（Nginx + Node/Hono + 自建 PostgreSQL）+ Vue 3 + Drizzle ORM",
   "engines": {
     "node": ">=22.9.0"
   },
@@ -24,33 +24,30 @@
     "@aws-sdk/client-s3": "^3.758.0",
     "@aws-sdk/s3-request-presigner": "^3.758.0",
     "@hono/node-server": "^1.13.8",
-    "@hono/zod-validator": "^0.4.3",
-    "@supabase/supabase-js": "^2.49.1",
-    "dompurify": "^3.2.4",
     "drizzle-orm": "^0.41.0",
     "hono": "^4.7.0",
-    "marked": "^15.0.7",
-    "pinia": "^3.0.1",
     "postgres": "^3.4.5",
-    "tdesign-icons-vue-next": "^0.3.3",
-    "tdesign-vue-next": "^1.12.0",
     "tsx": "^4.19.3",
-    "vue": "^3.5.13",
-    "vue-router": "^4.5.0",
     "zod": "^3.24.2"
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.2.17",
+    "@supabase/supabase-js": "^2.49.1",
     "@tailwindcss/vite": "^4.0.14",
     "@types/dompurify": "^3.0.5",
     "@types/node": "^22.13.10",
     "@vitejs/plugin-vue": "^5.2.1",
+    "dompurify": "^3.2.4",
     "drizzle-kit": "^0.30.5",
+    "marked": "^15.0.7",
+    "pinia": "^3.0.1",
     "tailwindcss": "^4.0.14",
+    "tdesign-vue-next": "^1.12.0",
     "typescript": "^5.8.2",
-    "unplugin-auto-import": "^19.1.2",
     "unplugin-vue-components": "^28.4.0",
     "vite": "^6.2.0",
-    "vitest": "^3.0.9"
+    "vitest": "^3.0.9",
+    "vue": "^3.5.13",
+    "vue-router": "^4.5.0"
   }
 }

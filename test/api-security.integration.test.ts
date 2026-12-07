@@ -441,7 +441,15 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
       expect(victimLogin.status).toBe(200);
       charlieCookie = extractSessionCookie(victimLogin.res);
 
-      // Even from the SAME locked IP, entering the CORRECT password clears lock & succeeds
+      // AUD-022: Immediate burst retry during lockout is rate-limited (1/min), then after 61s
+      // (while lockout is still active) entering the CORRECT password clears lock & succeeds
+      const burstBlocked = await h.json('/api/auth/login', {
+        ip: attackerIp,
+        body: { account: '20260103', password: 'UserPass1234!' },
+      });
+      expect(burstBlocked.status).toBe(429);
+
+      h.advanceMs(61_000);
       const clearOnCorrect = await h.json('/api/auth/login', {
         ip: attackerIp,
         body: { account: '20260103', password: 'UserPass1234!' },

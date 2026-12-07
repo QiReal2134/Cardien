@@ -29,8 +29,27 @@ const note = ref('');
 const errorMsg = ref('');
 
 const isUnlimited = computed(() => quota.value === null);
-const canCreate = computed(() => isUnlimited.value || (remaining.value ?? 0) > 0);
-const maxAllowedInput = computed(() => (isUnlimited.value ? 100000 : Math.max(1, remaining.value ?? 1)));
+const activeAllocated = computed(() => {
+  const now = Date.now();
+  return codes.value.reduce((sum, item) => {
+    if (item.isRevoked) return sum;
+    if (item.expiresAt && new Date(item.expiresAt).getTime() <= now) return sum;
+    return sum + Math.max(0, Number(item.maxUses) - Number(item.usedCount));
+  }, 0);
+});
+const allocatable = computed(() =>
+  isUnlimited.value || remaining.value === null
+    ? null
+    : Math.max(0, remaining.value - activeAllocated.value)
+);
+const canCreate = computed(() => isUnlimited.value || (allocatable.value ?? 0) > 0);
+const maxAllowedInput = computed(() => (isUnlimited.value ? 100000 : Math.max(1, allocatable.value ?? 1)));
+
+function syncMaxUsesInput() {
+  if (!isUnlimited.value && allocatable.value !== null && maxUses.value > allocatable.value) {
+    maxUses.value = Math.max(1, allocatable.value);
+  }
+}
 
 async function loadInvites() {
   loading.value = true;
@@ -41,9 +60,7 @@ async function loadInvites() {
     usedCount.value = res.usedCount;
     remaining.value = res.remaining;
     codes.value = res.codes;
-    if (!isUnlimited.value && remaining.value !== null && maxUses.value > remaining.value) {
-      maxUses.value = Math.max(1, remaining.value);
-    }
+    syncMaxUsesInput();
   } catch (err) {
     errorMsg.value = err instanceof ApiError ? err.message : '加载邀请码失败';
   } finally {
@@ -59,8 +76,11 @@ async function handleCreate() {
     errorMsg.value = '有效人数至少为 1';
     return;
   }
-  if (!isUnlimited.value && remaining.value !== null && count > remaining.value) {
-    errorMsg.value = `当前剩余可用名额为 ${remaining.value} 人`;
+  if (!isUnlimited.value && allocatable.value !== null && count > allocatable.value) {
+    errorMsg.value =
+      allocatable.value > 0
+        ? `当前可分配名额为 ${allocatable.value} 人`
+        : '当前无可分配名额';
     return;
   }
   creating.value = true;
@@ -73,6 +93,7 @@ async function handleCreate() {
     quota.value = res.quota;
     usedCount.value = res.usedCount;
     remaining.value = res.remaining;
+    syncMaxUsesInput();
     note.value = '';
     site.notify(`已生成邀请码：${res.invite.code}`, 'success');
   } catch (err) {
@@ -97,6 +118,7 @@ async function handleRevoke(item: InviteItem) {
   try {
     await api.revokeInvite(item.id);
     item.isRevoked = true;
+    syncMaxUsesInput();
     site.notify('邀请码已作废', 'info');
   } catch (err) {
     site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
@@ -140,7 +162,7 @@ onMounted(() => {
             已邀请 {{ usedCount }} 人
           </template>
           <template v-else>
-            已邀请 {{ usedCount }} / {{ quota }} 人
+            已邀请 {{ usedCount }} / {{ quota }} 人<template v-if="activeAllocated > 0"> · 可分配 {{ allocatable }}</template>
           </template>
         </p>
       </div>

@@ -1,4 +1,4 @@
-# Cardien v2.0（三初校园墙）
+# Cardien v2.6（三初校园墙）
 
 > 单机部署的校园墙：**Nginx（TLS / 静态资源 / 反代）+ Node.js 22 常驻进程（Hono / Zod / Drizzle ORM）+ 自建 PostgreSQL + Cloudflare R2**，前端为 Vite 6 / Vue 3。架构说明见 [docs/architecture-v2.md](docs/architecture-v2.md)。
 
@@ -17,16 +17,21 @@
 │   ├── env.ts            # 环境变量 Zod 启动期校验
 │   ├── prod-server.ts    # 生产常驻入口（systemd 守护，只监听回环）
 │   ├── local-dev.ts      # 本地开发入口（可回退 PGlite）
-│   ├── db/               # client.ts / schema.ts（26 张表）/ queries/
+│   ├── db/               # client.ts / schema.ts（28 张表）/ queries/
 │   ├── middleware/       # security / rate-limit / csrf / auth / login-wall / etag
 │   ├── routes/           # 12 组业务路由模块
-│   └── services/         # password / storage-r2 / cache-kv / sms / notify / moderation
+│   └── services/         # password / storage-r2 / cache-kv / sms / notify / moderation / update-*
 ├── deploy/               # 单机部署产物
-│   ├── nginx.conf        # TLS、静态资源、安全响应头、/api 反代
-│   ├── cardien-api.service  # systemd 服务单元（含安全加固）
-│   └── update.sh         # 一键更新脚本
+│   ├── nginx.conf                    # TLS、静态资源、/api 反代
+│   ├── nginx-security-headers.conf   # 安全响应头片段（由各静态/HTML location include）
+│   ├── cardien-api.service           # systemd API 服务单元（含安全加固）
+│   ├── cardien-update.service        # systemd 一键更新执行单元（root 独占 runner）
+│   ├── cardien-update.path           # systemd 一键更新路径触发器
+│   ├── install-update-units.sh       # 一键更新单元与 root runner 安装脚本
+│   ├── update-runner.sh              # 一键更新执行器（降权执行 update.sh + root 重启）
+│   └── update.sh                     # 一键更新脚本（校验 .sha256 + 原子替换 + 失败回滚）
 ├── drizzle/              # 版本化 PostgreSQL DDL 迁移 SQL + meta/_journal.json
-├── scripts/              # v1.x -> v2.0 数据迁移脚本
+├── scripts/              # migrate-runtime.ts（生产运行时迁移）与 migrate-from-v1.ts
 ├── web/                  # Vite 6 + Vue 3 前端（前台轻量分包，/admin 懒加载 TDesign）
 ├── docs/                 # 架构文档
 └── test/                 # Vitest 单元、安全回归与 PGlite 全栈集成测试
@@ -76,12 +81,20 @@ sudo git clone https://github.com/QiReal2134/Cardien.git /var/www/cardien
 cd /var/www/cardien
 sudo npm ci --omit=dev      # 仅运行时依赖，不需要 vite / tsc / vitest
 
-# 前端产物不在服务器编译：从 Release 下载预编译包并解压
+# 前端产物不在服务器编译：按最新 Release tag 下载预编译包并校验 SHA-256
+TAG="$(curl -fsSL https://api.github.com/repos/QiReal2134/Cardien/releases/latest \
+  | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(d.tag_name)')"
+VER="${TAG#v}"
+ASSET="cardien-web-dist-v${VER}.tar.gz"
 sudo mkdir -p /tmp/dist-new
-sudo curl -fsSL -o /tmp/dist-new/dist.tar.gz \
-  https://github.com/QiReal2134/Cardien/releases/latest/download/cardien-web-dist-v2.0.0.tar.gz
-sudo tar -xzf /tmp/dist-new/dist.tar.gz -C /tmp/dist-new
+sudo curl -fsSL -o "/tmp/dist-new/${ASSET}" \
+  "https://github.com/QiReal2134/Cardien/releases/download/${TAG}/${ASSET}"
+sudo curl -fsSL -o "/tmp/dist-new/${ASSET}.sha256" \
+  "https://github.com/QiReal2134/Cardien/releases/download/${TAG}/${ASSET}.sha256"
+(cd /tmp/dist-new && sha256sum -c "${ASSET}.sha256")
+sudo tar --no-same-owner --no-same-permissions -xzf "/tmp/dist-new/${ASSET}" -C /tmp/dist-new
 sudo rm -rf web/dist && sudo mv /tmp/dist-new/dist web/dist
+sudo rm -rf /tmp/dist-new
 
 sudo chown -R cardien:cardien /var/www/cardien
 ```
@@ -93,8 +106,8 @@ sudo chown -R cardien:cardien /var/www/cardien
 
 ```bash
 sudo cp .env.example /etc/cardien/api.env
-sudo chmod 600 /etc/cardien/api.env
-sudo chown cardien:cardien /etc/cardien/api.env
+sudo chown root:cardien /etc/cardien/api.env
+sudo chmod 640 /etc/cardien/api.env
 sudo nano /etc/cardien/api.env
 ```
 
@@ -112,8 +125,8 @@ sudo nano /etc/cardien/api.env
 
 ```bash
 cd /var/www/cardien
-set -a && . /etc/cardien/api.env && set +a
-npm run db:migrate
+# 使用运行时迁移脚本（不依赖 devDependency 的 drizzle-kit，且安全解析 api.env，无需 shell source）
+sudo -u cardien npm run db:migrate-runtime -- --env-file /etc/cardien/api.env
 ```
 
 ### 5. 启动 API 服务
@@ -129,7 +142,8 @@ journalctl -u cardien-api -f      # 查看日志
 ### 6. 配置 Nginx 与证书
 
 ```bash
-# 将 deploy/nginx.conf 中的 your-domain.example 与证书路径替换为实际值
+# 安装安全响应头片段，并将 deploy/nginx.conf 中的 your-domain.example 与证书路径替换为实际值
+sudo install -m 0644 deploy/nginx-security-headers.conf /etc/nginx/snippets/cardien-security-headers.conf
 sudo cp deploy/nginx.conf /etc/nginx/sites-available/cardien.conf
 sudo ln -s /etc/nginx/sites-available/cardien.conf /etc/nginx/sites-enabled/
 sudo certbot --nginx -d your-domain.example
@@ -148,13 +162,13 @@ sudo nginx -t && sudo systemctl reload nginx
 sudo -u cardien /var/www/cardien/deploy/update.sh
 ```
 
-脚本依次执行：拉取 `origin/main` → `npm ci --omit=dev` → 从 GitHub Release 下载**预编译**前端产物并原子替换 `web/dist` → 应用数据库迁移（`scripts/migrate-runtime.ts`）→ 重启 `cardien-api`。
+脚本依次执行：拉取 `origin/main` → `npm ci --omit=dev` → 从 GitHub Release 下载**预编译**前端产物并校验 `.sha256` 与归档条目 → 原子替换 `web/dist` → 应用数据库迁移（`scripts/migrate-runtime.ts --env-file /etc/cardien/api.env`）→ 清理旧产物并重启 `cardien-api`（任意步骤失败自动回滚代码与前端产物）。
 
-**服务器不编译前端**：产物由发布方在本地/CI 编译后随 Release 上传（`cardien-web-dist-v<版本>.tar.gz`，顶层目录 `dist/`）。
-全量 `node_modules` 实测 548 MB，而产物仅 1.6 MB；且 `cardien-api.service` 的 `MemoryMax=1G` 撑不住 Vite 编译峰值。
+**服务器不编译前端**：产物由发布方在本地/CI 编译后随 Release 上传（`cardien-web-dist-v<版本>.tar.gz` 及配套 `.sha256`，顶层目录 `dist/`）。
+前端构建依赖（`vue` / `tdesign-vue-next` / `vite` / `tsc` / `vitest`）均位于 `devDependencies`，`--omit=dev` 后服务器仅保留最小后端运行时依赖；且 `cardien-api.service` 的 `MemoryMax=1G` 撑不住 Vite 编译峰值。
 
-> 迁移使用 `scripts/migrate-runtime.ts`（drizzle-orm 运行时 `migrate()`），**不依赖** devDependency 的 `drizzle-kit`，
-> 因此 `--omit=dev` 下可用；它按 `_journal.json` 顺序只应用未迁移项，不会全量重放。
+> 迁移使用 `scripts/migrate-runtime.ts`（`npm run db:migrate-runtime`，drizzle-orm 运行时 `migrate()`），**不依赖** devDependency 的 `drizzle-kit`，
+> 因此 `--omit=dev` 下可用；它会先为存量库自动校准 `drizzle.__drizzle_migrations` 基线，再按 `_journal.json` 顺序仅应用未迁移项。
 > 详见 [`RELEASE.md`](./RELEASE.md)「已知的坑」。
 
 **数据安全**：迁移全部幂等，只新增结构与索引，不删除既有数据；站点自定义内容（板块、聊天室名、举报理由、违禁词、轮播图）存于数据库 `site_config`，图片存于 R2，环境变量文件不在仓库内——更新过程均不触碰。
@@ -178,11 +192,11 @@ API 进程运行在 `NoNewPrivileges=true` + `ProtectSystem=strict` 下，**不�
 sudo bash /var/www/cardien/deploy/install-update-units.sh
 ```
 
-脚本会创建状态目录、安装 `cardien-update.service` / `cardien-update.path`、给 `cardien-api.service` 追加 `StateDirectory=cardien`（否则 `ProtectSystem=strict` 下 API 写不了状态目录）、`daemon-reload` 并启用 path 单元。
+脚本会创建状态目录、将 `update-runner.sh` 安装至 root 独占的 `/usr/local/libexec/cardien-update-runner.sh`（`0750`）、模板化安装 `cardien-update.service` / `cardien-update.path`、给 `cardien-api.service` 追加 `StateDirectory=cardien`（备份放 `/var/backups/cardien`）、`daemon-reload` 并启用 path 单元。
 
-未安装时后台会显示「自动更新未部署」，此时「立即更新」按钮禁用，仍可手动执行 `deploy/update.sh`。
+未安装时后台会显示「自动更新未部署」，此时「立即更新」按钮禁用，仍可手动执行 `deploy/update.sh`。若仓库更新了 `deploy/update-runner.sh`，需人工审阅后重新执行 `install-update-units.sh` 同步至 `/usr/local/libexec/`。
 
-自定义状态目录：设置 `UPDATE_STATE_DIR` 后，必须同步修改 `deploy/cardien-update.path` 的 `PathChanged` 与 `cardien-update.service` 的 `Environment=UPDATE_STATE_DIR=…`。
+自定义状态目录：传入 `UPDATE_STATE_DIR=/your/path sudo -E bash /var/www/cardien/deploy/install-update-units.sh`，安装脚本会自动模板化更新单元中的 `PathChanged` 与 `Environment=UPDATE_STATE_DIR=…`。
 
 ## 常用脚本
 
@@ -196,8 +210,8 @@ sudo bash /var/www/cardien/deploy/install-update-units.sh
 | `npm test` | 运行全部 Vitest 单元与 PGlite 集成测试（仅本地） |
 | `npm run db:generate` | 根据 `server/db/schema.ts` 生成 Drizzle 迁移 |
 | `npm run db:migrate` | 本地开发用：按 `drizzle/meta/_journal.json` 顺序执行 `drizzle/*.sql`（需 devDependency 的 drizzle-kit） |
-| `npm run db:migrate-runtime` | 生产用：同效果但不依赖 drizzle-kit，`--omit=dev` 后可用 |
-| `npm run db:migrate-v1` | 从 v1.x 迁移历史数据至 v2.0 PostgreSQL |
+| `npm run db:migrate-runtime` | 生产用：同效果但不依赖 drizzle-kit，`--omit=dev` 后可用（支持 `--env-file`） |
+| `npm run db:migrate-v1` | 从 v1.x 迁移历史数据至 v2.6 PostgreSQL |
 
 ## 数据库迁移说明
 
@@ -207,7 +221,7 @@ sudo bash /var/www/cardien/deploy/install-update-units.sh
 - 本地开发与测试使用 `server/db/client.ts` 的 `applyInitialSchemaToPglite()` / `applyInitialSchemaToPg()`，在单事务内执行全部迁移；
   生产增量更新使用 `scripts/migrate-runtime.ts`（drizzle-orm 运行时 `migrate()`，按 journal 顺序只应用未迁移项，
   记录哈希到 `drizzle.__drizzle_migrations`，与 `drizzle-kit migrate` 兼容）。
-- 生产环境**不会在启动时自动应用迁移**，必须显式执行 `npx tsx scripts/migrate-runtime.ts`（`deploy/update.sh` 已内置该步骤）。
+- 生产环境**不会在启动时自动应用迁移**，必须显式执行 `npm run db:migrate-runtime -- --env-file /etc/cardien/api.env`（`deploy/update.sh` 已内置该步骤）。
 - 新增索引/约束请**追加新的迁移文件**（如 `0009_xxx.sql`）并在 `meta/_journal.json` 追加对应条目，不要修改历史迁移文件内容。
 
 ## 运行时说明

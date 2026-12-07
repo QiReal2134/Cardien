@@ -31,9 +31,9 @@ export interface ComposeDraftData {
   visibility: PostVisibility;
   allowedUserIdsText: string;
   pollEnabled: boolean;
-  pollQuestion: string;
+  pollQuestion?: string;
   pollOptions: string[];
-  pollExpiresHours: number;
+  pollExpiresHours?: number;
   updatedAt: number;
   expiresAt: number;
 }

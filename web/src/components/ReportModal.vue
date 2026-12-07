@@ -72,7 +72,7 @@ async function submit() {
 
 <template>
   <Teleport to="body">
-    <Transition name="ds-modal">
+    <Transition name="ds-modal" appear>
       <div
         v-if="open"
         class="ds-modal-backdrop"

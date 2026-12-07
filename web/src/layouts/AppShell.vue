@@ -30,6 +30,19 @@ const searchText = ref(String(route.query.q || ''));
 const unreadMessages = computed(() => site.unreadMessages);
 const unreadNotifications = computed(() => site.unreadNotifications);
 const feedbackOpen = ref(false);
+const feedbackMounted = ref(false);
+const authModalMounted = ref(auth.authModalOpen);
+
+watch(
+  () => auth.authModalOpen,
+  (open) => {
+    if (open) authModalMounted.value = true;
+  }
+);
+
+watch(feedbackOpen, (open) => {
+  if (open) feedbackMounted.value = true;
+});
 
 function openFeedback() {
   if (!auth.isLoggedIn) {
@@ -261,7 +274,9 @@ function clearSearch() {
   searchText.value = '';
   searchOpen.value = false;
   if ((route.path === '/' || route.path === '/articles') && route.query.q) {
-    router.push({ path: route.path, query: {} });
+    const nextQuery = { ...route.query };
+    delete nextQuery.q;
+    router.push({ path: route.path, query: nextQuery });
   }
 }
 
@@ -481,6 +496,7 @@ onUnmounted(() => {
               ref="searchInput"
               v-model="searchText"
               type="search"
+              aria-label="搜索文章"
               placeholder="搜索文章…"
               class="flex-1 min-w-0 bg-transparent border-0 outline-none text-[0.8125rem] max-sm:text-[16px] text-[var(--ds-color-text)]"
               @keydown.esc="onSearchEsc"
@@ -888,8 +904,8 @@ onUnmounted(() => {
       </button>
     </Transition>
 
-    <AuthModal v-if="auth.authModalOpen" />
-    <FeedbackModal v-if="feedbackOpen" :open="feedbackOpen" @close="feedbackOpen = false" />
+    <AuthModal v-if="authModalMounted" />
+    <FeedbackModal v-if="feedbackMounted" :open="feedbackOpen" @close="feedbackOpen = false" />
     <DmPopupHost />
     <ToastHost />
   </div>

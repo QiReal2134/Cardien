@@ -668,7 +668,6 @@ export class AcAutomaton {
         const nlMatches = this.collapsedTrie.search(noNl);
         for (let i = 0; i < nlMatches.length; i += 1) {
           const m = nlMatches[i];
-          if (m.pattern.action !== 'block' && m.pattern.action !== 'review') continue;
           const nStart = noNlToNorm[m.start];
           const nEnd = noNlToNorm[m.end - 1] + 1;
           recordMatch(m.pattern, nStart, nEnd);
@@ -830,12 +829,12 @@ const CN_ID_CARD_CANDIDATE_RE =
   /(?<![0-9])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9x](?![0-9])/gi;
 
 const CN_ID_CARD_SEPARATED_RE =
-  /(?<![0-9])[1-9](?:[\s.\-/·•_~|]{0,3}\d){16}[\s.\-/·•_~|]{0,3}[0-9x](?![0-9a-z])/gi;
+  /(?<![0-9])[1-9](?:[^0-9a-z\r\n]{0,3}\d){16}[^0-9a-z\r\n]{0,3}[0-9x](?![0-9a-z])/gi;
 
 const CN_MOBILE_RE = /(?<![0-9])1[3-9]\d(?:[- ]?\d{4}){2}(?![0-9])/g;
 
 const CN_MOBILE_SEPARATED_RE =
-  /(?<![0-9])1[3-9](?:[\s.\-/·•_~|]{0,3}\d){9}(?![0-9])/g;
+  /(?<![0-9])1[3-9](?:[^0-9a-z\r\n]{0,3}\d){9}(?![0-9])/g;
 
 const SPAM_DIVERSION_PATTERNS: ReadonlyArray<RegExp> = [
   // Contact-add intent with WeChat/QQ/vx variants (bounded quantifiers prevent ReDoS)

@@ -160,7 +160,7 @@ router.beforeEach(async (to) => {
   const requiredCap = to.meta.adminCap;
   if (requiredCap) {
     if (!auth.isLoggedIn) {
-      auth.openAuthModal('login', '请先登录具备管理权限的账号');
+      auth.openAuthModal('login', '请先登录管理员账号');
       return true;
     }
     if (!auth.canAdmin(requiredCap)) {

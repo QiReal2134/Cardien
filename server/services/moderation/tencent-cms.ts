@@ -366,7 +366,9 @@ export async function moderateTextWithTencent(
   const resp = call.data;
   let decision = mapSuggestion(resp.Suggestion);
   const keywordSet = new Set<string>(Array.isArray(resp.Keywords) ? resp.Keywords : []);
-  const tagSet = new Set<ModerationRiskTag>(mapTencentLabelToRiskTags(resp.Label));
+  const tagSet = new Set<ModerationRiskTag>(
+    decision !== 'pass' ? mapTencentLabelToRiskTags(resp.Label) : [],
+  );
 
   if (Array.isArray(resp.DetailResults)) {
     for (const detail of resp.DetailResults) {
@@ -470,9 +472,10 @@ export async function moderateImageWithTencent(
     };
   }
 
-  const base64Content =
-    input.fileContentBase64 ??
-    (input.fileBytes ? Buffer.from(input.fileBytes).toString('base64') : undefined);
+  const base64Content = input.fileUrl
+    ? undefined
+    : (input.fileContentBase64 ??
+      (input.fileBytes ? Buffer.from(input.fileBytes).toString('base64') : undefined));
 
   if (!input.fileUrl && !base64Content) {
     return {
@@ -486,8 +489,8 @@ export async function moderateImageWithTencent(
     };
   }
 
-  /* 3.75~5 MiB 图片 Base64 后会超过腾讯 IMS 5 MB 上限；提前按降级策略返回，避免必然失败的无意义请求 */
-  if (base64Content && base64Content.length > MAX_IMS_BASE64_CHARS) {
+  /* 3.75~5 MiB 图片 Base64 后会超过腾讯 IMS 5 MB 上限；仅当走 FileContent 时校验 */
+  if (!input.fileUrl && base64Content && base64Content.length > MAX_IMS_BASE64_CHARS) {
     return {
       skipped: false,
       failed: true,
@@ -535,7 +538,9 @@ export async function moderateImageWithTencent(
 
   const resp = call.data;
   let decision = mapSuggestion(resp.Suggestion);
-  const tagSet = new Set<ModerationRiskTag>(mapTencentLabelToRiskTags(resp.Label));
+  const tagSet = new Set<ModerationRiskTag>(
+    decision !== 'pass' ? mapTencentLabelToRiskTags(resp.Label) : [],
+  );
   const ocrTextSet = new Set<string>();
   const ocrHits: TencentImsOcrHit[] = [];
 

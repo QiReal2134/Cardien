@@ -13,12 +13,12 @@
 | `web/dist`（构建产物） | **1.6 MB / 48 文件** |
 | 编译所需工具 | `vite`、`tsc`、`vitest`、`drizzle-kit` —— **全部是 devDependencies** |
 
-服务端运行时真正需要的只有 `tsx`、`@hono/node-server`、`hono`、`drizzle-orm`、`postgres`、`zod`、`@aws-sdk/*`、`@supabase/supabase-js`——这些都在 `dependencies` 里。**编译产物比依赖小 340 倍**，把 548 MB 依赖和编译开销搬到服务器纯属浪费。
+服务端运行时真正需要的只有 `tsx`、`@hono/node-server`、`hono`、`drizzle-orm`、`postgres`、`zod`、`@aws-sdk/*`——这些都在 `dependencies` 里（前端框架与 UI 依赖已全部归入 `devDependencies`）。**编译产物比依赖小 340 倍**，把 548 MB 依赖和编译开销搬到服务器纯属浪费。
 
 服务器侧还有两道硬约束（见 `deploy/cardien-api.service`）：
 
 - `MemoryMax=1G` —— Vite 编译峰值内存远超此值，服务进程内触发会 OOM
-- `ProtectSystem=strict` + `ReadWritePaths` 仅放开 `web/dist` 与 `.pglite-data` —— 服务进程内**无法**写 `node_modules`，也**无法**写 `web/dist` 的父目录
+- `ProtectSystem=strict` 且不放开 `web/dist` 与代码目录写权限（仅放开 `StateDirectory=cardien`）—— 服务进程内**无法**写 `node_modules`，也**无法**篡改前端产物 `web/dist`
 
 结论：**"后台一键更新"不可能在服务进程内完成编译**。更新动作必须由外部脚本（`deploy/update.sh`）以 `sudo -u cardien` 身份执行，且只做解压 + 重启。
 
@@ -38,8 +38,11 @@ npx vitest run
 # 3. 编译前端（产物输出到 web/dist）
 npm run build
 
-# 4. 打包产物 —— 必须用 tar，禁止用 zip（原因见「坑」）
+# 4. 打包产物并生成 SHA-256 校验文件 —— 必须用 tar，禁止用 zip（原因见「坑」）
 tar -czf cardien-web-dist-v<版本号>.tar.gz -C web dist
+sha256sum cardien-web-dist-v<版本号>.tar.gz > cardien-web-dist-v<版本号>.tar.gz.sha256
+# （Windows PowerShell 可用：
+#  (Get-FileHash cardien-web-dist-v<版本号>.tar.gz -Algorithm SHA256).Hash.ToLower() + "  cardien-web-dist-v<版本号>.tar.gz" | Set-Content -Encoding ascii cardien-web-dist-v<版本号>.tar.gz.sha256）
 ```
 
 ### 打包后必须自检
@@ -74,10 +77,11 @@ gh release create v<版本号> \
   --title "Cardien v<版本号>" \
   --notes-file /tmp/release-notes.md \
   --target main \
-  cardien-web-dist-v<版本号>.tar.gz
+  cardien-web-dist-v<版本号>.tar.gz \
+  cardien-web-dist-v<版本号>.tar.gz.sha256
 ```
 
-版本号取自 `package.json` 的 `version` 字段（当前 `2.0.0`，对应 tag `v2.0.0`）。
+版本号取自 `package.json` 的 `version` 字段（当前 `2.6.0`，对应 tag `v2.6.0`）。
 
 ---
 
@@ -92,15 +96,15 @@ git fetch --prune origin main && git reset --hard origin/main
 # 2. 装运行时依赖（跳过 devDependencies，省掉 vite/tsc/vitest）
 npm ci --omit=dev --no-audit --no-fund
 
-# 3. 原子替换前端产物
+# 3. 校验 SHA-256 并原子替换前端产物
+sha256sum -c cardien-web-dist-v<版本号>.tar.gz.sha256
 mkdir -p /tmp/dist-new
-tar -xzf cardien-web-dist-v<版本号>.tar.gz -C /tmp/dist-new
+tar --no-same-owner --no-same-permissions -xzf cardien-web-dist-v<版本号>.tar.gz -C /tmp/dist-new
 rm -rf /var/www/cardien/web/dist
 mv /tmp/dist-new/dist /var/www/cardien/web/dist
 
-# 4. 应用迁移 + 重启
-set -a && . /etc/cardien/api.env && set +a
-npm run db:migrate
+# 4. 应用运行时迁移 + 重启（绝不 shell source api.env）
+npx --no-install tsx scripts/migrate-runtime.ts --env-file /etc/cardien/api.env
 sudo systemctl restart cardien-api
 ```
 
@@ -145,9 +149,10 @@ Linux `unzip` 会把 `dist\index.html` 当成**含反斜杠的单个文件名**�
 
 **历史问题**：`db:migrate` 走 `drizzle-kit migrate`，而 `drizzle-kit` 在 `devDependencies`。执行 `npm ci --omit=dev` 后该命令**不可用**，更新会在迁移步骤失败，留下「代码已换新、依赖已换新、前端已换新，但 DB 未迁移、API 未重启」的半更新状态。
 
-**现方案**：`deploy/update.sh` 改为执行 `npx --no-install tsx scripts/migrate-runtime.ts`。该脚本用 drizzle-orm 运行时自带的 `migrate()`（`drizzle-orm` / `postgres` / `tsx` 均在 `dependencies`）：
+**现方案**：`deploy/update.sh` 改为执行 `npx --no-install tsx scripts/migrate-runtime.ts --env-file /etc/cardien/api.env`（安全键值解析，不经过 shell `source`）。该脚本用 drizzle-orm 运行时自带的 `migrate()`（`drizzle-orm` / `postgres` / `tsx` 均在 `dependencies`）：
 
 - 严格按 `drizzle/meta/_journal.json` 顺序执行；
+- 执行前自动探测并校准存量库的 `drizzle.__drizzle_migrations` 基线，避免未建表存量库重放 `0001`/`0007`；
 - 以 `drizzle.__drizzle_migrations`（`id` / `hash` / `created_at`）记录已应用项，与 `drizzle-kit migrate` 写入格式**完全一致**，可无缝接管既有生产库，不会重放历史迁移。
 
 > ⚠️ **不要**改用 `applyInitialSchemaToPg()` 做增量更新：它会**全量重放**全部迁移 SQL，
@@ -174,8 +179,8 @@ Nginx 的 `root` 直接指向 `web/dist`，`/assets/` 配了 `Cache-Control: imm
 - [ ] `npx tsc --noEmit` → 0 error
 - [ ] `npx vitest run` → 全绿
 - [ ] `npm run build` → 成功
-- [ ] `tar -czf ... -C web dist` → 已打包
-- [ ] `tar -tzf` 自检 → 正斜杠、含 `dist/index.html`、体积 1~3 MB
+- [ ] `tar -czf ... -C web dist` 与 `.sha256` → 已打包并生成校验文件
+- [ ] `tar -tzf` 自检 → 正斜杠、含 `dist/index.html`、无符号链接/路径穿越、体积 1~3 MB
 - [ ] `git push origin main` → 成功
-- [ ] `gh release create` → 资产已上传
+- [ ] `gh release create` → `.tar.gz` 与 `.tar.gz.sha256` 均已上传
 - [ ] 确认服务器端流程**不含** `npm run build` 与全量 `npm ci`

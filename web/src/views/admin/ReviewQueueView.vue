@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue';
+import { RouterLink } from 'vue-router';
 import type { PostStatus } from '@shared/constants';
 import { api, ApiError, type ReviewQueueItem } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
@@ -8,15 +9,21 @@ import { confirmAction, confirmState } from '@web/composables/useConfirm';
 import { escapeHtml } from '@web/utils/markdown';
 import { formatShanghaiFull } from '@web/utils/format';
 
+const ImageLightbox = defineAsyncComponent(() => import('@web/components/ImageLightbox.vue'));
+
 const auth = useAuthStore();
 const site = useSiteStore();
+
+type ReviewQueueRow = ReviewQueueItem & {
+  authorNickname?: string | null;
+};
 
 type AdminPostStatusResponse = Awaited<ReturnType<typeof api.adminPostStatus>> & {
   bannedAuthor?: boolean;
 };
 
 const statusFilter = ref<PostStatus>('pending');
-const items = ref<ReviewQueueItem[]>([]);
+const items = ref<ReviewQueueRow[]>([]);
 const nextCursor = ref<string | null>(null);
 const hasMore = ref(false);
 const selectedIdx = ref(0);
@@ -24,10 +31,39 @@ const loading = ref(false);
 const loadingMore = ref(false);
 const acting = ref(false);
 const rejectReason = ref('');
+const lightboxSrc = ref<string | null>(null);
+const lightboxIndex = ref(0);
 let loadSeq = 0;
 
 const canBanUsers = computed(() => auth.canAdmin('manageUsers'));
-const currentItem = computed<ReviewQueueItem | null>(() => items.value[selectedIdx.value] ?? null);
+const currentItem = computed<ReviewQueueRow | null>(() => items.value[selectedIdx.value] ?? null);
+const currentMediaUrls = computed(() =>
+  (currentItem.value?.media || []).map((m) => m.url).filter((u): u is string => Boolean(u))
+);
+
+function isCommentItem(item: ReviewQueueRow): boolean {
+  return item.targetType === 'comment' || Boolean(item.parentId);
+}
+
+function realAuthorName(item: ReviewQueueRow): string | null {
+  if (item.authorNickname) return item.authorNickname;
+  if (!item.isAnonymous && item.authorName) return item.authorName;
+  return null;
+}
+
+function itemSummaryTitle(item: ReviewQueueRow): string {
+  if (isCommentItem(item)) {
+    const snippet = (item.content || '').trim().replace(/\s+/g, ' ');
+    return snippet.length > 36 ? `${snippet.slice(0, 36)}…` : snippet || '无正文评论';
+  }
+  return item.title || '无标题帖子';
+}
+
+function openLightbox(url: string) {
+  const idx = currentMediaUrls.value.indexOf(url);
+  lightboxIndex.value = idx >= 0 ? idx : 0;
+  lightboxSrc.value = url;
+}
 const emptyText = computed(() => {
   if (statusFilter.value === 'folded') return '暂无已折叠内容';
   if (statusFilter.value === 'rejected') return '暂无已驳回内容';
@@ -126,12 +162,16 @@ async function handleAction(action: 'approve' | 'reject' | 'delete', banAuthor =
   if (banAuthor && !canBanUsers.value) return;
 
   if (action === 'delete') {
+    const isCmt = isCommentItem(item);
+    const targetNoun = isCmt ? '评论' : '帖子';
+    const targetName = isCmt ? '' : `《${item.title || '无标题'}》`;
+    const authorLabel = realAuthorName(item) || item.authorName || '匿名/未知';
     const ok = await confirmAction({
-      title: banAuthor ? '删帖并封禁作者' : '删除帖子',
+      title: banAuthor ? `删除${targetNoun}并封禁作者` : `删除${targetNoun}`,
       message: banAuthor
-        ? `确定永久删除帖子《${item.title || '无标题'}》并封禁作者「${item.authorName || '匿名/未知'}」吗？`
-        : `确定永久删除帖子《${item.title || '无标题'}》吗？`,
-      confirmText: banAuthor ? '删帖并封禁' : '删帖',
+        ? `确定永久删除${targetNoun}${targetName}并封禁作者「${authorLabel}」吗？`
+        : `确定永久删除${targetNoun}${targetName}吗？`,
+      confirmText: banAuthor ? '删除并封禁' : '删除',
       danger: true,
     });
     if (!ok) return;
@@ -147,12 +187,12 @@ async function handleAction(action: 'approve' | 'reject' | 'delete', banAuthor =
     })) as AdminPostStatusResponse;
     const label =
       action === 'approve'
-        ? '已通过并补发作者经验'
+        ? '已通过'
         : action === 'reject'
           ? '已驳回隐藏'
           : res.bannedAuthor
-            ? '已删帖并封禁作者'
-            : '已删帖';
+            ? '已删除并封禁作者'
+            : '已删除';
     site.notify(label, 'success', 2000);
     rejectReason.value = '';
     const idx = items.value.findIndex((x) => x.id === item.id);
@@ -170,9 +210,18 @@ async function handleAction(action: 'approve' | 'reject' | 'delete', banAuthor =
 }
 
 function onKeydown(e: KeyboardEvent) {
-  if (confirmState.open || auth.authModalOpen) return;
-  const tag = (document.activeElement as HTMLElement | null)?.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.ctrlKey || e.metaKey || e.altKey) {
+  if (confirmState.open || auth.authModalOpen || lightboxSrc.value) return;
+  const activeEl = document.activeElement as HTMLElement | null;
+  const tag = activeEl?.tagName;
+  if (
+    tag === 'INPUT' ||
+    tag === 'TEXTAREA' ||
+    tag === 'SELECT' ||
+    activeEl?.isContentEditable ||
+    e.ctrlKey ||
+    e.metaKey ||
+    e.altKey
+  ) {
     return;
   }
   const key = e.key.toLowerCase();
@@ -188,10 +237,12 @@ function onKeydown(e: KeyboardEvent) {
     void handleAction('delete', true);
   } else if (key === 'j' || key === 'arrowdown') {
     if (items.value.length) {
+      e.preventDefault();
       selectedIdx.value = Math.min(items.value.length - 1, selectedIdx.value + 1);
     }
   } else if (key === 'k' || key === 'arrowup') {
     if (items.value.length) {
+      e.preventDefault();
       selectedIdx.value = Math.max(0, selectedIdx.value - 1);
     }
   }
@@ -251,6 +302,7 @@ onUnmounted(() => {
               v-for="(item, idx) in items"
               :key="item.id"
               type="button"
+              :aria-current="idx === selectedIdx ? 'true' : undefined"
               class="w-full text-left p-3 rounded-[var(--ds-radius-md)] border-0 cursor-pointer transition-colors flex flex-col gap-1"
               :style="
                 idx === selectedIdx
@@ -260,13 +312,18 @@ onUnmounted(() => {
               @click="selectedIdx = idx"
             >
               <div class="flex items-center justify-between gap-2">
-                <span class="text-[0.8125rem] font-semibold truncate">{{ item.title || '无标题帖子' }}</span>
-                <t-tag v-if="item.reportCount" size="small" theme="danger" variant="light">
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <t-tag v-if="isCommentItem(item)" size="small" theme="primary" variant="light" class="shrink-0">
+                    评论
+                  </t-tag>
+                  <span class="text-[0.8125rem] font-semibold truncate">{{ itemSummaryTitle(item) }}</span>
+                </div>
+                <t-tag v-if="item.reportCount" size="small" theme="danger" variant="light" class="shrink-0">
                   {{ item.reportCount }} 举报
                 </t-tag>
               </div>
               <div class="text-[0.75rem] text-[var(--ds-color-text-3)] truncate">
-                {{ item.authorName || '未知' }} · {{ formatShanghaiFull(item.createdAt) }}
+                {{ realAuthorName(item) || item.authorName || '未知' }} · {{ formatShanghaiFull(item.createdAt) }}
               </div>
             </button>
           </TransitionGroup>
@@ -283,9 +340,33 @@ onUnmounted(() => {
             <div class="flex flex-col gap-4">
               <div class="flex items-start justify-between gap-3 flex-wrap">
                 <div>
-                  <h2 class="text-[1.125rem] font-semibold">{{ currentItem.title || '无标题帖子' }}</h2>
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <t-tag v-if="isCommentItem(currentItem)" size="small" theme="primary" variant="light">
+                      评论
+                    </t-tag>
+                    <h2 class="text-[1.125rem] font-semibold">
+                      {{ isCommentItem(currentItem) ? '评论内容' : (currentItem.title || '无标题帖子') }}
+                    </h2>
+                    <RouterLink
+                      v-if="currentItem.parentId"
+                      :to="`/post/${currentItem.parentId}`"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="text-[0.75rem] text-[var(--ds-color-brand-text)] no-underline hover:underline"
+                    >
+                      原帖 #{{ currentItem.parentId }}
+                    </RouterLink>
+                  </div>
                   <div class="text-[0.75rem] text-[var(--ds-color-text-3)] mt-1 flex items-center gap-2 flex-wrap">
-                    <span>实名作者：<strong>{{ currentItem.authorName || '未知' }}</strong> ({{ currentItem.authorUsername || currentItem.authorId || '—' }})</span>
+                    <span v-if="realAuthorName(currentItem)">
+                      实名作者：<strong>{{ realAuthorName(currentItem) }}</strong>
+                      <template v-if="currentItem.authorUsername || currentItem.authorId">
+                        ({{ currentItem.authorUsername || currentItem.authorId }})
+                      </template>
+                    </span>
+                    <span v-else>
+                      作者：<strong>{{ currentItem.authorName || '匿名同学' }}</strong>
+                    </span>
                     <t-tag v-if="currentItem.isAnonymous" size="small" theme="warning" variant="light">前端匿名</t-tag>
                     <span v-if="currentItem.blockName">板块：{{ currentItem.blockName }}</span>
                     <span>{{ formatShanghaiFull(currentItem.createdAt) }}</span>
@@ -330,13 +411,20 @@ onUnmounted(() => {
               <!-- Attached Images -->
               <div v-if="currentItem.media?.some((m) => Boolean(m.url))" class="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                 <template v-for="m in currentItem.media" :key="m.id">
-                  <img
+                  <button
                     v-if="m.url"
-                    :src="m.url"
-                    referrerpolicy="no-referrer"
-                    alt="待审图片"
-                    class="w-full h-36 object-cover rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)]"
-                  />
+                    type="button"
+                    class="p-0 border border-[var(--ds-color-border)] bg-transparent rounded-[var(--ds-radius-md)] overflow-hidden cursor-zoom-in block w-full h-36"
+                    aria-label="查看大图"
+                    @click="openLightbox(m.url)"
+                  >
+                    <img
+                      :src="m.url"
+                      referrerpolicy="no-referrer"
+                      alt="待审图片"
+                      class="w-full h-full object-cover block"
+                    />
+                  </button>
                 </template>
               </div>
 
@@ -344,6 +432,7 @@ onUnmounted(() => {
               <div class="pt-3 border-t border-[var(--ds-color-border)] flex flex-col gap-3">
                 <t-input
                   v-model="rejectReason"
+                  aria-label="审核备注"
                   placeholder="备注"
                   :maxlength="120"
                 />
@@ -355,21 +444,20 @@ onUnmounted(() => {
                     驳回 (R)
                   </t-button>
                   <t-button
-                    v-if="canBanUsers"
-                    theme="danger"
-                    :loading="acting"
-                    @click="handleAction('delete', true)"
-                  >
-                    删帖封禁 (D)
-                  </t-button>
-                  <t-button
-                    v-else
                     theme="danger"
                     variant="outline"
                     :loading="acting"
                     @click="handleAction('delete', false)"
                   >
-                    删帖
+                    {{ isCommentItem(currentItem) ? '删除' : '删帖' }}
+                  </t-button>
+                  <t-button
+                    v-if="canBanUsers"
+                    theme="danger"
+                    :loading="acting"
+                    @click="handleAction('delete', true)"
+                  >
+                    {{ isCommentItem(currentItem) ? '删除封禁 (D)' : '删帖封禁 (D)' }}
                   </t-button>
                 </div>
               </div>
@@ -378,5 +466,13 @@ onUnmounted(() => {
         </Transition>
       </div>
     </Transition>
+
+    <ImageLightbox
+      :src="lightboxSrc"
+      :images="currentMediaUrls"
+      :initial-index="lightboxIndex"
+      alt="待审图片"
+      @close="lightboxSrc = null"
+    />
   </div>
 </template>

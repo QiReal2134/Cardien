@@ -23,7 +23,6 @@
   "include": [
     "shared/**/*.ts",
     "server/**/*.ts",
-    "node-functions/**/*.ts",
     "scripts/**/*.ts",
     "test/**/*.ts",
     "web/src/**/*.ts",

@@ -55,7 +55,7 @@ DECLARE
   candidate TEXT;
   n         INT;
 BEGIN
-  FOR rec IN SELECT id, name FROM users ORDER BY created_at, id LOOP
+  FOR rec IN SELECT id, name FROM users WHERE username_changed_at IS NULL ORDER BY created_at, id LOOP
     base := lower(regexp_replace(COALESCE(rec.name, ''), '\s+', '', 'g'));
     base := regexp_replace(base, '[^a-z0-9_一-龥]', '', 'g');
 

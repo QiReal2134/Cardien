@@ -158,7 +158,7 @@ async function submit() {
         password: password.value,
         inviteCode: inviteCode.value,
       });
-      site.notify('注册成功，已自动登录', 'success');
+      site.notify('注册成功', 'success');
     }
     clearSensitiveFields(!auth.sessionExpired);
     await site.loadBootstrap();
@@ -174,7 +174,7 @@ async function submit() {
 
 <template>
   <Teleport to="body">
-    <Transition name="ds-modal">
+    <Transition name="ds-modal" appear>
       <div
         v-if="auth.authModalOpen"
         class="ds-modal-backdrop"
@@ -216,6 +216,8 @@ async function submit() {
           aria-label="登录或注册"
           class="relative grid grid-cols-2 gap-1 p-1 rounded-[var(--ds-radius-md)] mb-4"
           style="background: var(--ds-color-surface-sink)"
+          @keydown.left.prevent="auth.authModalTab = 'login'; errorMsg = ''"
+          @keydown.right.prevent="auth.authModalTab = 'register'; errorMsg = ''"
         >
           <div
             aria-hidden="true"
@@ -279,7 +281,7 @@ async function submit() {
                 maxlength="64"
                 autocomplete="username"
                 class="ds-input"
-                placeholder="请输入手机号或 @ 名称"
+                placeholder="手机号或 @ 名称"
                 required
               />
             </div>
@@ -296,7 +298,7 @@ async function submit() {
                 maxlength="11"
                 autocomplete="tel"
                 class="ds-input"
-                placeholder="请输入手机号"
+                placeholder="手机号"
                 required
               />
             </div>
@@ -314,7 +316,7 @@ async function submit() {
                   maxlength="6"
                   autocomplete="one-time-code"
                   class="ds-input min-w-0 flex-1"
-                  placeholder="请输入 6 位验证码"
+                  placeholder="6 位验证码"
                   required
                 />
                 <button
@@ -339,7 +341,7 @@ async function submit() {
                 maxlength="128"
                 :autocomplete="auth.authModalTab === 'login' ? 'current-password' : 'new-password'"
                 class="ds-input !pr-10"
-                :placeholder="auth.authModalTab === 'login' ? '请输入登录密码' : '请设置 8–128 位密码'"
+                :placeholder="auth.authModalTab === 'login' ? '登录密码' : '8–128 位密码'"
                 required
               />
               <button

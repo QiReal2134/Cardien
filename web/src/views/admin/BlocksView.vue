@@ -86,7 +86,7 @@ async function submitCreate() {
     site.notify('板块已创建', 'success');
     createOpen.value = false;
     await loadBlocks();
-    await site.refreshBlocks();
+    await site.refreshBlocks(true);
   } catch (err) {
     site.notify(err instanceof ApiError ? err.message : '创建板块失败', 'error');
   } finally {
@@ -125,7 +125,7 @@ async function submitEdit() {
     site.notify('板块已更新', 'success');
     editOpen.value = false;
     await loadBlocks();
-    await site.refreshBlocks();
+    await site.refreshBlocks(true);
   } catch (err) {
     site.notify(err instanceof ApiError ? err.message : '更新板块失败', 'error');
   } finally {
@@ -150,7 +150,7 @@ async function removeBlock(row: BlockItem) {
     await api.adminDeleteBlock(row.id);
     site.notify('板块已删除', 'success');
     await loadBlocks();
-    await site.refreshBlocks();
+    await site.refreshBlocks(true);
   } catch (err) {
     site.notify(err instanceof ApiError ? err.message : '删除板块失败', 'error');
   } finally {

@@ -4,9 +4,13 @@
 # 部署位置：/etc/systemd/system/cardien-update.service
 # 由 cardien-update.path 触发，勿手动 enable（用 path 单元驱动）
 #
-# 注意：本单元【不】加 ProtectSystem / NoNewPrivileges 等加固——
-#       它要以 cardien 身份改代码目录、装依赖，并 root 重启 cardien-api。
-#       提权边界靠「API 只写触发文件」保证，而不是靠本单元的沙箱。
+# 安全边界：
+#   - 本单元执行的 runner 脚本由 install-update-units.sh 安装至 root 独占的
+#     /usr/local/libexec/cardien-update-runner.sh（root:root 0750），绝不直接执行
+#     cardien 可写的 /var/www/cardien/deploy/update-runner.sh；
+#   - 互斥锁与临时文件放在 root 独占的 /run/cardien-update（RuntimeDirectoryMode=0700）；
+#   - 读写 /var/lib/cardien/update 内的状态与日志文件前，runner 一律先降权为 cardien，
+#     杜绝 root 跟随符号链接篡改系统文件。
 # =============================================================================
 
 [Unit]
@@ -20,12 +24,16 @@ User=root
 Group=root
 WorkingDirectory=/var/www/cardien
 
+RuntimeDirectory=cardien-update
+RuntimeDirectoryMode=0700
+
 Environment=APP_DIR=/var/www/cardien
 Environment=UPDATE_STATE_DIR=/var/lib/cardien/update
+Environment=RUNTIME_DIR=/run/cardien-update
 Environment=SERVICE=cardien-api
 Environment=RUN_AS=cardien
 
-ExecStart=/var/www/cardien/deploy/update-runner.sh
+ExecStart=/usr/local/libexec/cardien-update-runner.sh
 
 # 装依赖 + 下载产物 + 迁移可能较慢，留足超时
 TimeoutStartSec=900

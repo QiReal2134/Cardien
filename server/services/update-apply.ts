@@ -10,12 +10,28 @@
      以 root 拉起 `cardien-update.service` → `deploy/update-runner.sh` 执行。
    ========================================================================== */
 
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
+import { access, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 export const DEFAULT_UPDATE_STATE_DIR = '/var/lib/cardien/update';
 export const UPDATE_REQUEST_FILE = 'request.json';
 export const UPDATE_STATUS_FILE = 'status.json';
+
+/** 严格语义化版本格式（禁止 `..` 与超长标签） */
+export const UPDATE_TARGET_TAG_MAX_LEN = 64;
+export const UPDATE_TARGET_TAG_RE =
+  /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$/;
+
+export function isValidUpdateTargetTag(raw: string): boolean {
+  return (
+    raw.length > 0 &&
+    raw.length <= UPDATE_TARGET_TAG_MAX_LEN &&
+    !raw.includes('..') &&
+    UPDATE_TARGET_TAG_RE.test(raw)
+  );
+}
 
 /** queued/running 状态超过该时长视为「更新服务未接管」，允许重新触发 */
 export const UPDATE_STALE_MS = 15 * 60_000;
@@ -127,18 +143,23 @@ export async function readUpdateStatus(dir: string, nowMs = Date.now()): Promise
   };
 }
 
-/** 目录可写探测（写一个探针文件再删），用于判断自动更新是否已部署 */
+/** 目录存在且可写探测（仅只读 stat + access，不在 GET 上创建目录或写探针文件） */
 export async function isUpdateDirWritable(dir: string): Promise<boolean> {
-  const probe = join(dir, `.probe-${process.pid}-${Date.now()}`);
   try {
-    await mkdir(dir, { recursive: true });
-    await writeFile(probe, 'ok', 'utf8');
+    const info = await stat(dir);
+    if (!info.isDirectory()) return false;
+    await access(dir, fsConstants.W_OK);
     return true;
   } catch {
     return false;
-  } finally {
-    await unlink(probe).catch(() => undefined);
   }
+}
+
+async function atomicWriteJson(targetPath: string, payload: unknown): Promise<void> {
+  const suffix = `${process.pid}.${randomBytes(6).toString('hex')}`;
+  const tmp = `${targetPath}.tmp.${suffix}`;
+  await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  await rename(tmp, targetPath);
 }
 
 export interface RequestUpdateOptions {
@@ -174,22 +195,45 @@ export async function requestUpdate(opts: RequestUpdateOptions): Promise<Request
     };
   }
 
+  const trimmedTag = opts.targetTag?.trim() || null;
+  if (trimmedTag && !isValidUpdateTargetTag(trimmedTag)) {
+    return {
+      ok: false,
+      reason: 'write_failed',
+      message: '目标版本号格式非法',
+    };
+  }
+
   const id = opts.randomId
     ? opts.randomId()
-    : `upd_${nowMs.toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    : `upd_${nowMs.toString(36)}_${randomBytes(6).toString('hex')}`;
+  const requestedAt = new Date(nowMs).toISOString();
   const request: UpdateRequestPayload = {
     id,
-    requestedAt: new Date(nowMs).toISOString(),
+    requestedAt,
     requestedBy: opts.requestedBy,
-    targetTag: opts.targetTag?.trim() || null,
+    targetTag: trimmedTag,
   };
 
   try {
-    const target = join(dir, UPDATE_REQUEST_FILE);
-    const tmp = `${target}.tmp`;
-    await writeFile(tmp, `${JSON.stringify(request, null, 2)}\n`, 'utf8');
-    /* 原子替换：systemd PathChanged 监测的是 inode 变化，rename 才能稳定触发 */
-    await rename(tmp, target);
+    /* 先原子写入 queued 状态，消除 systemd 异步接管前并发触发竞态 */
+    const statusTarget = join(dir, UPDATE_STATUS_FILE);
+    await atomicWriteJson(statusTarget, {
+      state: 'queued',
+      step: 'queued',
+      message: '已提交更新请求，等待更新服务接管',
+      requestId: id,
+      startedAt: null,
+      finishedAt: null,
+      updatedAt: requestedAt,
+      fromVersion: current.fromVersion,
+      toVersion: trimmedTag,
+      logTail: null,
+    });
+
+    /* 原子替换 request.json：systemd PathChanged 监测 inode 变化，rename 稳定触发 */
+    const requestTarget = join(dir, UPDATE_REQUEST_FILE);
+    await atomicWriteJson(requestTarget, request);
   } catch {
     return {
       ok: false,

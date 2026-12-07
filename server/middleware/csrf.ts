@@ -32,7 +32,10 @@ export function checkCsrfOrigin(request: Request, env: AppEnv): boolean {
   }
 
   const trustedSet = resolveTrustedOrigins(env);
-  const isAllowedOrigin = (val: string): boolean => val === reqOrigin || trustedSet.has(val);
+  /* 生产环境下反代上游可能为 http://（Host 透传），不得因 reqOrigin 为 http:// 而放行明文 Origin */
+  const allowReqOrigin = env.NODE_ENV !== 'production' || reqOrigin.startsWith('https://');
+  const isAllowedOrigin = (val: string): boolean =>
+    (allowReqOrigin && val === reqOrigin) || trustedSet.has(val);
 
   const secFetchSite = (request.headers.get('sec-fetch-site') || '').trim().toLowerCase();
   const origin = (request.headers.get('origin') || '').trim();

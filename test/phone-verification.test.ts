@@ -240,13 +240,28 @@ describe('registration phone verification', () => {
   });
 
   it('only exposes devCode outside production when no webhook is configured', async () => {
+    /* devCode 回显改为显式开关：默认关闭，需 SMS_DEV_ECHO=true 才回传 */
     const devSender = createSmsSender(parseEnv({ NODE_ENV: 'development' }));
     const devResult = await devSender.send({ phone: '13800138003', code: '123456' });
-    expect(devResult.devCode).toBe('123456');
+    expect(devResult.devCode).toBeUndefined();
 
+    const echoSender = createSmsSender(
+      parseEnv({ NODE_ENV: 'development', SMS_DEV_ECHO: 'true' }),
+    );
+    const echoResult = await echoSender.send({ phone: '13800138003', code: '123456' });
+    expect(echoResult.devCode).toBe('123456');
+
+    /* 生产环境即使误配 SMS_DEV_ECHO 也必须拒绝（无 webhook 直接抛错，绝不回显验证码） */
     const prodSender = createSmsSender(parseEnv({ NODE_ENV: 'production' }));
     await expect(prodSender.send({ phone: '13800138003', code: '123456' })).rejects.toBeInstanceOf(
       SmsDeliveryError,
     );
+
+    const prodEchoSender = createSmsSender(
+      parseEnv({ NODE_ENV: 'production', SMS_DEV_ECHO: 'true' }),
+    );
+    await expect(
+      prodEchoSender.send({ phone: '13800138003', code: '123456' }),
+    ).rejects.toBeInstanceOf(SmsDeliveryError);
   });
 });

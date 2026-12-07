@@ -86,6 +86,16 @@ function parseCounterEnvelope(raw: string | null, nowMs: number): { count: numbe
   return null;
 }
 
+/** Security-sensitive prefixes protected from eviction by high-volume IP/view keys in MemoryKvStore. */
+const PROTECTED_EVICTION_PREFIXES = ['sms:', 'lockout:', 'feedback:', 'mod:dup:', 'wh:cd:'];
+
+function isProtectedEvictionKey(key: string): boolean {
+  for (const prefix of PROTECTED_EVICTION_PREFIXES) {
+    if (key.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
 /**
  * Bounded O(1) LRU in-memory `KvStore` implementation for local dev and hermetic tests.
  */
@@ -128,9 +138,19 @@ export class MemoryKvStore implements KvStore {
       this.pruneExpired();
     }
     while (this.store.size >= this.maxEntries) {
-      const oldestKey = this.store.keys().next().value;
-      if (oldestKey === undefined) break;
-      this.store.delete(oldestKey);
+      let evictKey: string | undefined;
+      /* Prefer evicting non-security keys (e.g. rl:ip:*, view:*) so floods cannot evict sms:cooldown:* / lockout:* */
+      for (const k of this.store.keys()) {
+        if (!isProtectedEvictionKey(k)) {
+          evictKey = k;
+          break;
+        }
+      }
+      if (evictKey === undefined) {
+        evictKey = this.store.keys().next().value;
+      }
+      if (evictKey === undefined) break;
+      this.store.delete(evictKey);
     }
   }
 
@@ -205,7 +225,16 @@ export class MemoryKvStore implements KvStore {
  * Includes a bounded L1 micro-cache for read-heavy cache keys (excluding rate-limit/lockout/sms keys)
  * to minimize KV network round-trips under high concurrency.
  */
-const NO_L1_CACHE_PREFIXES = ['rl:', 'lockout:', 'sms:', 'ipflood:', 'ippending:'];
+const NO_L1_CACHE_PREFIXES = [
+  'rl:',
+  'lockout:',
+  'sms:',
+  'ipflood:',
+  'ippending:',
+  'mod:dup:',
+  'view:',
+  'wh:cd:',
+];
 
 function isL1CacheableKey(key: string): boolean {
   for (const prefix of NO_L1_CACHE_PREFIXES) {
@@ -293,7 +322,10 @@ export class ExternalKvStore implements KvStore {
         const safeTtlSec = normalizeTtlSeconds(ttlSeconds);
         const safeDelta = Number.isFinite(delta) ? delta : 1;
         const nowMs = this.now();
-        const raw = await this.get(key);
+        /* Always bypass and invalidate L1 on counter mutations to prevent stale null/counter reads */
+        this.l1.delete(key);
+        const rawVal = await this.binding.get(key);
+        const raw = typeof rawVal === 'string' ? rawVal : null;
         const parsed = parseCounterEnvelope(raw, nowMs);
 
         const nextCount = parsed ? parsed.count + safeDelta : safeDelta;
@@ -309,6 +341,7 @@ export class ExternalKvStore implements KvStore {
         await this.binding.put(key, JSON.stringify(envelope), {
           expirationTtl: remainingSec,
         });
+        this.l1.delete(key);
         return nextCount;
       });
     this.pendingIncr.set(key, next);

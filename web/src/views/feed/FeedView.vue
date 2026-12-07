@@ -7,7 +7,7 @@ import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
 import { computeLevelInfo, resolveUserTitles } from '@shared/levels';
 import { extractPlainExcerpt, highlightSearchHtml } from '@web/utils/text';
-import { formatRelativeTime, resolveAdaptiveNameColor } from '@web/utils/format';
+import { formatRelativeTime, resolveAdaptiveNameColor, displayAuthorName } from '@web/utils/format';
 import PosterCarousel from '@web/components/PosterCarousel.vue';
 import CheckinHeroWidget from '@web/components/CheckinHeroWidget.vue';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
@@ -41,6 +41,7 @@ const perfLabel = computed(() => {
 
 const items = ref<PostItem[]>([]);
 const nextCursor = ref<string | null>(null);
+const nextOffset = ref<number | null>(null);
 const hasMore = ref(false);
 const loading = ref(false);
 const loadingMore = ref(false);
@@ -50,8 +51,29 @@ const boardsError = ref('');
 
 const reportTargetId = ref('');
 const reportOpen = ref(false);
+const reportMounted = ref(false);
 const lightboxSrc = ref<string | null>(null);
+const lightboxMounted = ref(false);
 const meTab = ref<'mine' | 'saved' | 'liked'>('mine');
+const ME_TABS = ['mine', 'saved', 'liked'] as const;
+
+function onMeTabKeydown(e: KeyboardEvent) {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  e.preventDefault();
+  const idx = ME_TABS.indexOf(meTab.value);
+  const nextIdx = (idx + (e.key === 'ArrowRight' ? 1 : -1) + ME_TABS.length) % ME_TABS.length;
+  const nextTab = ME_TABS[nextIdx]!;
+  if (nextTab !== meTab.value) {
+    meTab.value = nextTab;
+    void loadFeed(true);
+  }
+}
+
+function openLightbox(url: string | null | undefined) {
+  if (!url) return;
+  lightboxMounted.value = true;
+  lightboxSrc.value = url;
+}
 
 // Password change form inside /me
 const pwdFormOpen = ref(false);
@@ -309,6 +331,7 @@ async function loadFeed(reset = true) {
     items.value = [];
     hasMore.value = false;
     nextCursor.value = null;
+    nextOffset.value = null;
     errorMsg.value = '';
     loading.value = false;
     loadingMore.value = false;
@@ -323,6 +346,7 @@ async function loadFeed(reset = true) {
     loadingMore.value = false;
     errorMsg.value = '';
     nextCursor.value = null;
+    nextOffset.value = null;
   } else {
     loadingMore.value = true;
   }
@@ -338,28 +362,36 @@ async function loadFeed(reset = true) {
       items.value = res.items || res.posts || [];
       hasMore.value = false;
       nextCursor.value = null;
+      nextOffset.value = null;
     } else if (props.mode === 'saved') {
       const res = await api.listPosts({
         saved: 1,
         limit: 30,
-        offset: reset ? 0 : items.value.length,
+        offset: reset ? 0 : (nextOffset.value ?? items.value.length),
       });
       if (seq !== loadSeq) return;
       const fetched = res.items || res.posts || [];
-      items.value = reset ? fetched : appendUniquePosts(items.value, fetched);
-      hasMore.value = Boolean(res.hasMore && fetched.length > 0);
+      const nextItems = reset ? fetched : appendUniquePosts(items.value, fetched);
+      const added = reset ? nextItems.length : nextItems.length - items.value.length;
+      items.value = nextItems;
+      nextOffset.value = res.nextOffset ?? null;
+      hasMore.value = Boolean(res.hasMore && res.nextOffset !== null && fetched.length > 0 && added > 0);
     } else if (props.mode === 'me') {
+      const offset = reset ? 0 : (nextOffset.value ?? items.value.length);
       const query =
         meTab.value === 'saved'
-          ? { saved: 1, limit: 30, offset: reset ? 0 : items.value.length }
+          ? { saved: 1, limit: 30, offset }
           : meTab.value === 'liked'
-            ? { liked: 1, limit: 30, offset: reset ? 0 : items.value.length }
-            : { mine: 1, limit: 30, offset: reset ? 0 : items.value.length };
+            ? { liked: 1, limit: 30, offset }
+            : { mine: 1, limit: 30, offset };
       const res = await api.listPosts(query);
       if (seq !== loadSeq) return;
       const fetched = res.items || res.posts || [];
-      items.value = reset ? fetched : appendUniquePosts(items.value, fetched);
-      hasMore.value = Boolean(res.hasMore && fetched.length > 0);
+      const nextItems = reset ? fetched : appendUniquePosts(items.value, fetched);
+      const added = reset ? nextItems.length : nextItems.length - items.value.length;
+      items.value = nextItems;
+      nextOffset.value = res.nextOffset ?? null;
+      hasMore.value = Boolean(res.hasMore && res.nextOffset !== null && fetched.length > 0 && added > 0);
     } else {
       const res = await api.getRecommend({
         block: activeBlock.value || undefined,
@@ -390,6 +422,7 @@ function openReport(postId: string) {
     return;
   }
   reportTargetId.value = postId;
+  reportMounted.value = true;
   reportOpen.value = true;
 }
 
@@ -745,6 +778,7 @@ onUnmounted(() => {
           role="tablist"
           aria-label="我的内容分类"
           class="relative flex items-center gap-5 -mb-px"
+          @keydown="onMeTabKeydown"
         >
           <button
             v-for="tab in ([
@@ -898,7 +932,7 @@ onUnmounted(() => {
                   class="font-medium truncate max-w-[9em] sm:max-w-none text-[var(--ds-color-text-2)]"
                   :style="!post.isAnonymous && post.authorNameColor ? { color: resolveAdaptiveNameColor(post.authorNameColor, post.authorRole, post.authorLevel) } : undefined"
                 >
-                  {{ post.isAnonymous ? '匿名同学' : post.authorName || '校园同学' }}
+                  {{ displayAuthorName(post) }}
                 </span>
                 <span v-if="!post.isAnonymous && post.authorLevel" class="hidden sm:inline text-[0.75rem] opacity-75 tabular-nums">
                   Lv{{ post.authorLevel }}
@@ -989,14 +1023,16 @@ onUnmounted(() => {
           <button
             v-if="post.media?.[0]?.url"
             type="button"
+            aria-label="预览图片"
             class="block w-[84px] h-[58px] sm:w-[120px] sm:h-[80px] shrink-0 rounded-[var(--ds-radius-md)] overflow-hidden border border-[var(--ds-color-border)] p-0 bg-[var(--ds-color-surface-soft)] cursor-zoom-in"
-            @click="lightboxSrc = post.media[0].url!"
+            @click="openLightbox(post.media[0].url)"
           >
             <img
               :src="post.media[0].url"
               alt=""
               loading="lazy"
               decoding="async"
+              referrerpolicy="no-referrer"
               class="w-full h-full object-cover block transition-transform duration-300 ease-out group-hover/row:scale-[1.03]"
             />
           </button>
@@ -1039,13 +1075,13 @@ onUnmounted(() => {
     </Transition>
 
     <ReportModal
-      v-if="reportOpen"
+      v-if="reportMounted"
       :open="reportOpen"
       target-type="post"
       :target-id="reportTargetId"
       @close="reportOpen = false"
       @submitted="loadFeed(true)"
     />
-    <ImageLightbox v-if="lightboxSrc" :src="lightboxSrc" @close="lightboxSrc = null" />
+    <ImageLightbox v-if="lightboxMounted" :src="lightboxSrc" @close="lightboxSrc = null" />
   </div>
 </template>

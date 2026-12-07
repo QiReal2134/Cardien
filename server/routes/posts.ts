@@ -4,7 +4,7 @@
    ========================================================================== */
 
 import { Hono } from 'hono';
-import { and, asc, desc, eq, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql, type SQL } from 'drizzle-orm';
 import {
   ERROR_CODES,
   isValidPostId,
@@ -79,7 +79,7 @@ import { canAdminCap, canManageAllBlocks } from '../../shared/permissions';
 import { sanitizeTextInput } from '../middleware/security';
 import { evaluateForbiddenWords } from '../services/moderation';
 import { randomId, randomNumericId } from '../services/password';
-import type { StorageService } from '../services/storage-r2';
+import type { AllowedImageMime, StorageService } from '../services/storage-r2';
 import {
   fail,
   hasExecutionCtx,
@@ -111,6 +111,10 @@ interface NormalizedPollData {
   question: string;
   options: NormalizedPollOption[];
   totalVotes: number;
+  voteId?: string;
+  title?: string;
+  expiresAt?: string | null;
+  multiple?: boolean;
 }
 
 function normalizePollObject(raw: unknown): NormalizedPollData | null {
@@ -133,6 +137,10 @@ function normalizePollObject(raw: unknown): NormalizedPollData | null {
     question: String(obj.question ?? obj.title ?? ''),
     options,
     totalVotes,
+    ...(typeof obj.voteId === 'string' ? { voteId: obj.voteId } : {}),
+    ...(typeof obj.title === 'string' ? { title: obj.title } : {}),
+    ...(obj.expiresAt !== undefined ? { expiresAt: obj.expiresAt as string | null } : {}),
+    ...(typeof obj.multiple === 'boolean' ? { multiple: obj.multiple } : {}),
   };
 }
 
@@ -397,14 +405,14 @@ type VisibilityTargetsResult =
   | { ok: false; response: Response };
 
 /**
- * 解析「指定可见范围」的用户标识（ID / 用户名 / 手机号 / 昵称）。
+ * 解析「指定可见范围」的用户标识（ID / 用户名 / 昵称；仅站长允许按手机号）。
  * 昵称重名返回 409 + 候选列表；无有效目标返回 400。发帖与发布后改可见性共用。
  */
 async function resolveSelectedVisibilityTargets(
   c: AppContext,
   db: DbClient,
   requestedTargets: readonly string[],
-  selfId: string
+  caller: AuthUser
 ): Promise<VisibilityTargetsResult> {
   const targets = [...new Set(requestedTargets.map((v) => String(v || '').trim()).filter(Boolean))];
   if (targets.length === 0) {
@@ -414,7 +422,10 @@ async function resolveSelectedVisibilityTargets(
     };
   }
 
-  const resolved = await resolveUserIdentifiers(db, targets);
+  const canManageUsers = canAdminCap(caller.permissions, 'manageUsers', caller.role);
+  const resolved = await resolveUserIdentifiers(db, targets, {
+    allowPhone: caller.role === 'super_admin',
+  });
   const ambiguous: string[] = [];
   const unresolved: string[] = [];
   const ids: string[] = [];
@@ -442,7 +453,7 @@ async function resolveSelectedVisibilityTargets(
       candidates: (resolved.get(key) ?? []).map((item) => ({
         id: item.id,
         name: item.name,
-        username: item.username,
+        ...(canManageUsers ? { username: item.username } : {}),
       })),
     }));
     return {
@@ -450,14 +461,14 @@ async function resolveSelectedVisibilityTargets(
       response: fail(
         c,
         ERROR_CODES.VALIDATION_ERROR,
-        `以下昵称对应多位用户，请改用用户名或手机号：${ambiguous.slice(0, 5).join('、')}`,
+        `以下昵称对应多位用户，请改用用户名：${ambiguous.slice(0, 5).join('、')}`,
         409,
         { ambiguous: detail }
       ),
     };
   }
 
-  const allowedUserIds = ids.filter((id) => id !== selfId);
+  const allowedUserIds = ids.filter((id) => id !== caller.id);
   if (allowedUserIds.length === 0) {
     return {
       ok: false,
@@ -471,6 +482,7 @@ interface CommentQueryRow {
   id: string;
   parentId: string | null;
   replyToId: string | null;
+  rootCommentId: string | null;
   authorId: string;
   content: string;
   isAnonymous: boolean;
@@ -489,6 +501,7 @@ const COMMENT_SELECT_FIELDS = {
   id: posts.id,
   parentId: posts.parentId,
   replyToId: posts.replyToId,
+  rootCommentId: posts.rootCommentId,
   authorId: posts.authorId,
   content: posts.content,
   isAnonymous: posts.isAnonymous,
@@ -863,8 +876,8 @@ export function createPostRoutes(deps: AppDeps) {
           if (requirePrivateMedia && m.visibility !== 'private') {
             return fail(c, ERROR_CODES.VALIDATION_ERROR, '私密帖子或私密板块仅支持附加私密图片', 400);
           }
-          if (m.uploaderId !== user.id && !(m.status === 'approved' && m.visibility === 'public')) {
-            return fail(c, ERROR_CODES.FORBIDDEN, '无权引用该图片资源', 403);
+          if (m.uploaderId !== user.id) {
+            return fail(c, ERROR_CODES.FORBIDDEN, '无权引用他人上传的图片资源', 403);
           }
           if (m.status === 'review') {
             hasReviewMedia = true;
@@ -902,6 +915,7 @@ export function createPostRoutes(deps: AppDeps) {
         targetType: 'post',
         title: rawTitle,
         content: rawContent,
+        extraText: rawPollLabels.length > 0 ? rawPollLabels.join('\n') : undefined,
         userId: user.id,
         isAnonymous: isAnon,
         userPostCount,
@@ -1040,7 +1054,7 @@ export function createPostRoutes(deps: AppDeps) {
           c,
           db,
           body.allowedUserIds ?? [],
-          user.id
+          user
         );
         if (!targets.ok) return targets.response;
         allowedUserIds = targets.ids;
@@ -1280,14 +1294,20 @@ export function createPostRoutes(deps: AppDeps) {
         .select({
           id: posts.id,
           authorId: posts.authorId,
+          blockId: posts.blockId,
           title: posts.title,
           visibility: posts.visibility,
+          status: posts.status,
           isAnonymous: posts.isAnonymous,
           isDeleted: posts.isDeleted,
           isArchived: posts.isArchived,
           mediaIds: posts.mediaIds,
+          blockIsPrivate: blocks.isPrivate,
+          authorIsBanned: users.isBanned,
         })
         .from(posts)
+        .leftJoin(users, eq(users.id, posts.authorId))
+        .leftJoin(blocks, eq(blocks.id, posts.blockId))
         .where(and(eq(posts.id, id), isNull(posts.parentId)))
         .limit(1);
 
@@ -1296,6 +1316,13 @@ export function createPostRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在或已删除', 404);
       }
       if (row.authorId !== user.id) {
+        /* 仅当请求者本来就能看到该帖时返回 403，否则统一 404 防止私密帖 ID 枚举 */
+        const canSee =
+          (!row.authorIsBanned || hasPerm(user.permissions, PERM.MODERATE_POST)) &&
+          (await canUserSeePost(db, row, toAuthCtx(user)));
+        if (!canSee) {
+          return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在或已删除', 404);
+        }
         return fail(c, ERROR_CODES.FORBIDDEN, '只能修改自己发布的帖子', 403);
       }
 
@@ -1305,19 +1332,20 @@ export function createPostRoutes(deps: AppDeps) {
           c,
           db,
           parsed.data.allowedUserIds ?? [],
-          user.id
+          user
         );
         if (!targets.ok) return targets.response;
         allowedUserIds = targets.ids;
       }
 
-      /* 改为非公开时，附带的公开图片必须移出公开 CDN 目录，否则旧公开链接仍可访问 */
+      /* 改为非公开时，仅迁移「本人上传且无其他活跃公开帖引用」的公开图片，防止跨用户劫持公开图 */
       const mediaIds = Array.isArray(row.mediaIds) ? row.mediaIds.filter(Boolean) : [];
       const mediaToMove: Array<{ id: string; r2Key: string; mimeType: string }> = [];
       if (nextVisibility !== 'public' && mediaIds.length > 0) {
         const assets = await db
           .select({
             id: mediaAssets.id,
+            uploaderId: mediaAssets.uploaderId,
             r2Key: mediaAssets.r2Key,
             visibility: mediaAssets.visibility,
             status: mediaAssets.status,
@@ -1327,8 +1355,29 @@ export function createPostRoutes(deps: AppDeps) {
           .where(inArray(mediaAssets.id, mediaIds));
 
         for (const a of assets) {
-          if (a.visibility === 'public' && a.status !== 'blocked' && a.r2Key.startsWith('approved/public/')) {
-            mediaToMove.push({ id: a.id, r2Key: a.r2Key, mimeType: a.mimeType });
+          if (
+            a.uploaderId === user.id &&
+            a.visibility === 'public' &&
+            a.status !== 'blocked' &&
+            a.r2Key.startsWith('approved/public/')
+          ) {
+            const otherPublicRefs = await db
+              .select({ id: posts.id })
+              .from(posts)
+              .where(
+                and(
+                  ne(posts.id, id),
+                  isNull(posts.parentId),
+                  eq(posts.isDeleted, false),
+                  eq(posts.isArchived, false),
+                  eq(posts.visibility, 'public'),
+                  sql`${posts.mediaIds} @> CAST(${JSON.stringify([a.id])} AS JSONB)`
+                )
+              )
+              .limit(1);
+            if (otherPublicRefs.length === 0) {
+              mediaToMove.push({ id: a.id, r2Key: a.r2Key, mimeType: a.mimeType });
+            }
           }
         }
 
@@ -1342,10 +1391,25 @@ export function createPostRoutes(deps: AppDeps) {
         }
       }
 
-      const movedMedia: Array<{ id: string; r2Key: string }> = [];
+      const movedMedia: Array<{ id: string; r2Key: string; safeMime?: AllowedImageMime }> = [];
+      const rollbackMovedMedia = async () => {
+        for (let i = movedMedia.length - 1; i >= 0; i -= 1) {
+          const mv = movedMedia[i]!;
+          try {
+            await storage.moveApprovedObject!(mv.r2Key, 'public', mv.safeMime);
+          } catch (rbErr) {
+            console.error('[post] moveApprovedObject rollback failed', {
+              mediaId: mv.id,
+              r2Key: mv.r2Key,
+              error: rbErr instanceof Error ? rbErr.message : String(rbErr),
+            });
+          }
+        }
+      };
+
       for (const m of mediaToMove) {
         try {
-          const safeMime =
+          const safeMime: AllowedImageMime | undefined =
             m.mimeType === 'image/webp' ||
             m.mimeType === 'image/jpeg' ||
             m.mimeType === 'image/png' ||
@@ -1353,8 +1417,9 @@ export function createPostRoutes(deps: AppDeps) {
               ? m.mimeType
               : undefined;
           const moved = await storage.moveApprovedObject!(m.r2Key, 'private', safeMime);
-          movedMedia.push({ id: m.id, r2Key: moved.key });
+          movedMedia.push({ id: m.id, r2Key: moved.key, safeMime });
         } catch (err) {
+          await rollbackMovedMedia();
           console.warn('[post] moveApprovedObject failed', {
             mediaId: m.id,
             error: err instanceof Error ? err.message : String(err),
@@ -1409,7 +1474,7 @@ export function createPostRoutes(deps: AppDeps) {
           await tx
             .update(mediaAssets)
             .set({ r2Key: mv.r2Key, visibility: 'private', updatedAt: now })
-            .where(eq(mediaAssets.id, mv.id));
+            .where(and(eq(mediaAssets.id, mv.id), eq(mediaAssets.uploaderId, user.id)));
         }
 
         await writeAudit(
@@ -1427,7 +1492,8 @@ export function createPostRoutes(deps: AppDeps) {
           now
         );
         return true;
-      }).catch((err) => {
+      }).catch(async (err) => {
+        await rollbackMovedMedia();
         if (err instanceof Error && err.message === 'SELECTED_VISIBILITY_TARGETS_CHANGED') {
           return 'targets_changed' as const;
         }
@@ -1438,10 +1504,15 @@ export function createPostRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.VALIDATION_ERROR, '指定可见范围包含无效或已变更的用户，请重新选择', 400);
       }
       if (!updated) {
+        await rollbackMovedMedia();
         return fail(c, ERROR_CODES.CONFLICT, '帖子状态已变更，请刷新后重试', 409);
       }
 
-      return ok(c, { id, visibility: nextVisibility, allowedUserIds });
+      if (row.visibility !== nextVisibility) {
+        await invalidateBlocksCache(kv);
+      }
+
+      return ok(c, { id, visibility: nextVisibility, allowedCount: allowedUserIds.length });
     })
 
     /* 作者删除自己的帖子（软删除，连同评论与置顶记录一并下架） */
@@ -1464,17 +1535,32 @@ export function createPostRoutes(deps: AppDeps) {
         .select({
           id: posts.id,
           authorId: posts.authorId,
+          blockId: posts.blockId,
           title: posts.title,
+          visibility: posts.visibility,
+          status: posts.status,
           isAnonymous: posts.isAnonymous,
           isDeleted: posts.isDeleted,
+          isArchived: posts.isArchived,
+          blockIsPrivate: blocks.isPrivate,
+          authorIsBanned: users.isBanned,
         })
         .from(posts)
+        .leftJoin(users, eq(users.id, posts.authorId))
+        .leftJoin(blocks, eq(blocks.id, posts.blockId))
         .where(and(eq(posts.id, id), isNull(posts.parentId)))
         .limit(1);
 
       const row = rows[0];
       if (!row) return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在或已删除', 404);
       if (row.authorId !== user.id) {
+        const canSee =
+          !row.isDeleted &&
+          (!row.authorIsBanned || hasPerm(user.permissions, PERM.MODERATE_POST)) &&
+          (await canUserSeePost(db, row, toAuthCtx(user)));
+        if (!canSee) {
+          return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在或已删除', 404);
+        }
         return fail(c, ERROR_CODES.FORBIDDEN, '只能删除自己发布的帖子', 403);
       }
       if (row.isDeleted) return ok(c, { deleted: true, id, alreadyDeleted: true });
@@ -1597,17 +1683,26 @@ export function createPostRoutes(deps: AppDeps) {
       const total = Number(countRows[0]?.c ?? 0);
       const nextOffset = hasMore && offset + sliced.length <= 2000 ? offset + sliced.length : null;
 
-      const replyRows: CommentQueryRow[] = sliced.length
+      /* 按当前页根评论 ID 集合精准拉取回复（通过 root_comment_id 归属，避免中间回复删除/折叠后子树消失与全帖 1000 上限） */
+      const pageRootIds = sliced.map((r) => r.id);
+      const replyRows: CommentQueryRow[] = pageRootIds.length
         ? await db
             .select(COMMENT_SELECT_FIELDS)
             .from(posts)
             .innerJoin(users, eq(users.id, posts.authorId))
-            .where(and(commentCond, isNotNull(posts.replyToId)))
-            .orderBy(asc(posts.createdAt))
-            .limit(1000)
+            .where(
+              and(
+                commentCond,
+                isNotNull(posts.replyToId),
+                or(
+                  inArray(posts.rootCommentId, pageRootIds),
+                  and(isNull(posts.rootCommentId), inArray(posts.replyToId, pageRootIds))
+                )
+              )
+            )
+            .orderBy(asc(posts.createdAt), asc(posts.id))
         : [];
 
-      /* 回复可能指向另一条回复：沿 replyToId 向上归并到根评论 */
       const rowById = new Map<string, CommentQueryRow>();
       for (const r of sliced) rowById.set(r.id, r);
       for (const r of replyRows) rowById.set(r.id, r);
@@ -1617,15 +1712,19 @@ export function createPostRoutes(deps: AppDeps) {
         [...sliced, ...replyRows].map((r) => r.authorId),
       );
 
+      const rootIdSet = new Set(pageRootIds);
       const rootIdOf = (r: CommentQueryRow): string => {
+        if (r.rootCommentId && rootIdSet.has(r.rootCommentId)) {
+          return r.rootCommentId;
+        }
         let cur = r;
         const seen = new Set<string>([r.id]);
         for (let depth = 0; depth < 20; depth += 1) {
           if (!cur.replyToId) return cur.id;
-          const parent = rowById.get(cur.replyToId);
-          if (!parent || seen.has(parent.id)) return cur.id;
-          seen.add(parent.id);
-          cur = parent;
+          const parentRow = rowById.get(cur.replyToId);
+          if (!parentRow || seen.has(parentRow.id)) return cur.id;
+          seen.add(parentRow.id);
+          cur = parentRow;
         }
         return cur.id;
       };
@@ -1634,7 +1733,7 @@ export function createPostRoutes(deps: AppDeps) {
       const revealAnonymousAuthor = Boolean(user && isSiteOwner(user.role));
       for (const r of replyRows) {
         const rootId = rootIdOf(r);
-        if (!rowById.has(rootId) || rootId === r.id) continue;
+        if (!rootIdSet.has(rootId) || rootId === r.id) continue;
         const target = rowById.get(r.replyToId ?? '');
         const replyToName = target
           ? target.isAnonymous
@@ -1691,12 +1790,20 @@ export function createPostRoutes(deps: AppDeps) {
 
       /* 回复目标必须是同一帖子下未删除、已发布的评论 */
       const replyToId = parsed.data.replyToId ?? null;
-      let replyTarget: { id: string; authorId: string; isAnonymous: boolean; authorName: string | null } | null = null;
+      let replyTarget: {
+        id: string;
+        rootCommentId: string | null;
+        authorId: string;
+        isAnonymous: boolean;
+        authorName: string | null;
+      } | null = null;
       if (replyToId) {
         const targetRows = await db
           .select({
             id: posts.id,
             parentId: posts.parentId,
+            replyToId: posts.replyToId,
+            rootCommentId: posts.rootCommentId,
             authorId: posts.authorId,
             isAnonymous: posts.isAnonymous,
             isDeleted: posts.isDeleted,
@@ -1723,6 +1830,7 @@ export function createPostRoutes(deps: AppDeps) {
         }
         replyTarget = {
           id: target.id,
+          rootCommentId: target.rootCommentId ?? (target.replyToId ? null : target.id),
           authorId: target.authorId,
           isAnonymous: target.isAnonymous,
           authorName: target.authorName,
@@ -1845,6 +1953,7 @@ export function createPostRoutes(deps: AppDeps) {
           blockId: parent.blockId,
           parentId: postId,
           replyToId: replyTarget?.id ?? null,
+          rootCommentId: replyTarget ? (replyTarget.rootCommentId ?? replyTarget.id) : null,
           title: '',
           content: finalContent,
           mediaIds: [],
@@ -1916,8 +2025,8 @@ export function createPostRoutes(deps: AppDeps) {
       }
       const expResult = txResult.expResult;
 
-      /* 回复提醒：通知被回复者（匿名回复不暴露回复者身份） */
-      if (replyTarget && replyTarget.authorId !== user.id) {
+      /* 回复提醒：仅在评论已发布时通知被回复者，防止待审核评论未经审核直接送达收件箱 */
+      if (commentStatus === 'published' && replyTarget && replyTarget.authorId !== user.id) {
         await db
           .insert(notifications)
           .values({

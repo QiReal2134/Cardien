@@ -10,6 +10,7 @@
  * Strict timeout & full error isolation guarantee webhook failures never disrupt API requests.
  */
 
+import { lookup } from 'node:dns/promises';
 import type { KvStore } from './cache-kv.js';
 
 export type WebhookPlatform = 'wecom' | 'feishu' | 'dingtalk' | 'generic';
@@ -93,26 +94,34 @@ function isPrivateOrLoopbackHost(rawHostname: string): boolean {
     return false;
   }
 
-  if (host === '::1' || host === '::' || host === '0:0:0:0:0:0:0:1') return true;
-  if (host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')) return true;
-  if (host.startsWith('::ffff:')) {
-    const mapped = host.slice('::ffff:'.length);
-    if (mapped.includes('.')) {
-      return isPrivateOrLoopbackHost(mapped);
-    }
-    const hexParts = mapped.split(':');
-    if (hexParts.length === 2) {
-      const hi = Number.parseInt(hexParts[0] || '0', 16);
-      const lo = Number.parseInt(hexParts[1] || '0', 16);
-      if (Number.isFinite(hi) && Number.isFinite(lo)) {
-        const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-        return isPrivateOrLoopbackHost(ipv4);
+  if (host.includes(':')) {
+    if (host === '::1' || host === '::' || host === '0:0:0:0:0:0:0:1') return true;
+    /* Link-local fe80::/10 (fe80..febf) and Unique Local fc00::/7 (fc00..fdff) */
+    if (/^fe[89ab][0-9a-f]:/i.test(host) || /^f[cd][0-9a-f]{2}:/i.test(host)) return true;
+    if (host.startsWith('::ffff:')) {
+      const mapped = host.slice('::ffff:'.length);
+      if (mapped.includes('.')) {
+        return isPrivateOrLoopbackHost(mapped);
       }
+      const hexParts = mapped.split(':');
+      if (hexParts.length === 2) {
+        const hi = Number.parseInt(hexParts[0] || '0', 16);
+        const lo = Number.parseInt(hexParts[1] || '0', 16);
+        if (Number.isFinite(hi) && Number.isFinite(lo)) {
+          const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+          return isPrivateOrLoopbackHost(ipv4);
+        }
+      }
+      return true;
     }
-    return true;
   }
 
   return false;
+}
+
+function isIpLiteral(rawHostname: string): boolean {
+  const host = rawHostname.trim().replace(/^\[|\]$/g, '');
+  return /^(\d{1,3}\.){3}\d{1,3}$/.test(host) || host.includes(':');
 }
 
 function escapeMarkdownText(raw: string): string {
@@ -296,6 +305,21 @@ export async function sendAdminWebhook(
     const isProd = typeof process !== 'undefined' && process.env?.NODE_ENV === 'production';
     if (isProd && isPrivateOrLoopbackHost(parsedUrl.hostname)) {
       return { ok: false, skipped: true, error: 'Private or loopback webhook host is blocked in production' };
+    }
+    /* DNS-resolved IP SSRF guard in production (skip when custom fetchFn is injected for unit tests) */
+    if (isProd && !options.fetchFn && !isIpLiteral(parsedUrl.hostname)) {
+      try {
+        const resolved = await lookup(parsedUrl.hostname, { all: true });
+        if (resolved.some((entry) => isPrivateOrLoopbackHost(entry.address))) {
+          return {
+            ok: false,
+            skipped: true,
+            error: 'Webhook hostname resolved to a private or loopback IP in production',
+          };
+        }
+      } catch {
+        return { ok: false, skipped: true, error: 'Webhook hostname DNS resolution failed' };
+      }
     }
   } catch {
     return { ok: false, skipped: true, error: 'Invalid webhook URL' };

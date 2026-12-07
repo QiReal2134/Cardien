@@ -59,7 +59,7 @@ beforeAll(async () => {
   // Setup requires the token header; use a direct request for deterministic initialization.
   if (init.status !== 200) {
     const response = await app.request(`${ORIGIN}/api/setup/initialize`, {
-      method: 'POST', headers: { Origin: ORIGIN, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json', 'x-setup-token': TOKEN },
+      method: 'POST', headers: { Origin: ORIGIN, 'Sec-Fetch-Site': 'same-origin', 'EO-Connecting-IP': '198.51.100.80', 'Content-Type': 'application/json', 'x-setup-token': TOKEN },
       body: JSON.stringify({ adminUsername: 'admin', adminPassword: 'AdminPassword123!' }),
     });
     expect(response.status).toBe(200);
@@ -271,7 +271,7 @@ describe('review regression fixes', () => {
       waitUntil: (task) => pending.push(task),
     });
     const response = await appWithBackground.request(`${ORIGIN}/api/chat/messages`, {
-      method: 'POST', headers: { Cookie: authorCookie, Origin: ORIGIN, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' },
+      method: 'POST', headers: { Cookie: authorCookie, Origin: ORIGIN, 'Sec-Fetch-Site': 'same-origin', 'EO-Connecting-IP': '198.51.100.81', 'Content-Type': 'application/json' },
       body: JSON.stringify({ content: 'ordinary chat message' }),
     });
     expect(response.status).toBe(200);

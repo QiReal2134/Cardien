@@ -145,9 +145,10 @@ function removeCredit(idx: number) {
 
 const creditUploading = ref<Set<number>>(new Set());
 
-async function uploadCreditAvatar(idx: number, file: File) {
-  if (creditUploading.value.has(idx)) return;
-  creditUploading.value.add(idx);
+async function uploadCreditAvatar(credit: CreditEntry, file: File) {
+  const uid = getCreditKey(credit);
+  if (creditUploading.value.has(uid)) return;
+  creditUploading.value.add(uid);
   try {
     const compressed = await compressImageForUpload(file, {
       targetMaxBytes: 120 * 1024,
@@ -160,6 +161,7 @@ async function uploadCreditAvatar(idx: number, file: File) {
       visibility: 'public',
       filename: `${compressed.sha256.slice(0, 12)}.${compressed.extension}`,
     });
+    const findTarget = () => form.value.credits.find((c) => getCreditKey(c) === uid);
     if (!presign.deduplicated) {
       if (!presign.uploadUrl) throw new Error('服务端未返回上传地址');
       await uploadFileToPresignedUrl(
@@ -175,7 +177,8 @@ async function uploadCreditAvatar(idx: number, file: File) {
         return;
       }
       if (done.url) {
-        form.value.credits[idx].avatarUrl = done.url;
+        const target = findTarget();
+        if (target) target.avatarUrl = done.url;
         site.notify('头像已上传', 'success');
         return;
       }
@@ -183,7 +186,8 @@ async function uploadCreditAvatar(idx: number, file: File) {
       return;
     }
     if (presign.url) {
-      form.value.credits[idx].avatarUrl = presign.url;
+      const target = findTarget();
+      if (target) target.avatarUrl = presign.url;
       site.notify('头像已上传', 'success');
     } else {
       site.notify('图片已存在但尚未公开，请稍后重试', 'warning');
@@ -191,16 +195,16 @@ async function uploadCreditAvatar(idx: number, file: File) {
   } catch (err) {
     site.notify(err instanceof Error ? err.message : '头像上传失败', 'error');
   } finally {
-    creditUploading.value.delete(idx);
+    creditUploading.value.delete(uid);
   }
 }
 
-function onCreditAvatarChange(idx: number, e: Event) {
+function onCreditAvatarChange(credit: CreditEntry, e: Event) {
   const input = e.target as HTMLInputElement;
   const file = input.files?.[0];
   input.value = '';
   if (!file) return;
-  void uploadCreditAvatar(idx, file);
+  void uploadCreditAvatar(credit, file);
 }
 
 const loadError = ref('');
@@ -330,7 +334,7 @@ onMounted(loadConfig);
         </div>
         <div class="flex items-center justify-between px-3 py-2 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)]">
           <span class="text-[0.8125rem] font-semibold">允许匿名</span>
-          <t-switch v-model="form.allowAnonymous" />
+          <t-switch v-model="form.allowAnonymous" aria-label="允许匿名" />
         </div>
       </div>
     </t-card>
@@ -341,7 +345,7 @@ onMounted(loadConfig);
           <t-tag size="small" variant="light" class="tabular-nums">
             {{ form.posterSlides.length }}/{{ MAX_POSTER_SLIDES }}
           </t-tag>
-          <t-switch v-model="form.posterEnabled" />
+          <t-switch v-model="form.posterEnabled" aria-label="启用首页海报" />
         </div>
       </template>
 
@@ -392,7 +396,7 @@ onMounted(loadConfig);
           <t-tag size="small" variant="light" class="tabular-nums">
             {{ form.credits.length }}/{{ MAX_CREDIT_ENTRIES }}
           </t-tag>
-          <t-switch v-model="form.creditsEnabled" />
+          <t-switch v-model="form.creditsEnabled" aria-label="启用鸣谢" />
         </div>
       </template>
 
@@ -428,13 +432,13 @@ onMounted(loadConfig);
                   class="flex-1"
                 />
                 <label class="ds-btn ds-btn--sm cursor-pointer shrink-0">
-                  {{ creditUploading.has(idx) ? '上传中…' : '上传' }}
+                  {{ creditUploading.has(getCreditKey(credit)) ? '上传中…' : '上传' }}
                   <input
                     type="file"
                     accept="image/jpeg,image/png,image/webp,image/gif"
                     class="hidden"
-                    :disabled="creditUploading.has(idx)"
-                    @change="onCreditAvatarChange(idx, $event)"
+                    :disabled="creditUploading.has(getCreditKey(credit))"
+                    @change="onCreditAvatarChange(credit, $event)"
                   />
                 </label>
               </div>
@@ -500,20 +504,24 @@ onMounted(loadConfig);
     </t-card>
 
     <t-card title="登录墙" :bordered="true" :loading="loading">
-      <t-radio-group v-model="form.loginWall" variant="default-filled">
-        <t-radio-button v-for="opt in LOGIN_WALL_OPTIONS" :key="opt.value" :value="opt.value">
-          {{ opt.label }}
-        </t-radio-button>
-      </t-radio-group>
+      <div class="max-w-full overflow-x-auto no-scrollbar">
+        <t-radio-group v-model="form.loginWall" variant="default-filled">
+          <t-radio-button v-for="opt in LOGIN_WALL_OPTIONS" :key="opt.value" :value="opt.value">
+            {{ opt.label }}
+          </t-radio-button>
+        </t-radio-group>
+      </div>
     </t-card>
 
     <t-card title="内容审核" :bordered="true" :loading="loading">
       <div class="flex flex-col gap-4">
-        <t-radio-group v-model="form.moderationMode" variant="default-filled">
-          <t-radio-button v-for="opt in MODERATION_OPTIONS" :key="opt.value" :value="opt.value">
-            {{ opt.label }}
-          </t-radio-button>
-        </t-radio-group>
+        <div class="max-w-full overflow-x-auto no-scrollbar">
+          <t-radio-group v-model="form.moderationMode" variant="default-filled">
+            <t-radio-button v-for="opt in MODERATION_OPTIONS" :key="opt.value" :value="opt.value">
+              {{ opt.label }}
+            </t-radio-button>
+          </t-radio-group>
+        </div>
 
         <div class="max-w-[260px]">
           <div class="text-[0.8125rem] font-semibold mb-1.5">夜间时段 (HH:MM-HH:MM)</div>

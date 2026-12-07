@@ -2,49 +2,52 @@
 # =============================================================================
 # Cardien · 后台「一键更新」执行器（由 systemd cardien-update.service 以 root 拉起）
 #
-# 触发链路：
-#   管理后台 POST /api/admin/update-apply
-#     → API 原子替换 /var/lib/cardien/update/request.json
-#     → cardien-update.path（PathChanged）命中
-#     → cardien-update.service（本脚本，root）
-#     → 以 cardien 身份执行 deploy/update.sh（git / npm ci / tar / 迁移）
-#     → root 重启 cardien-api
-#     → 全程把进度写回 status.json 供后台轮询
-#
-# 为什么不由 API 进程直接跑更新：
-#   cardien-api.service 是 NoNewPrivileges=true + ProtectSystem=strict，
-#   既不能写代码目录与 node_modules，也不能重启自身。触发文件 + path 单元是
-#   唯一既能让后台点按钮、又不给 API 提权的做法。
-#
-# 状态文件一律用 node 写：日志尾部含引号/换行/反斜杠，手工转义极易写出非法 JSON。
+# 安全设计：
+#   - 本脚本由 install-update-units.sh 安装至 root 独占的
+#     /usr/local/libexec/cardien-update-runner.sh（root:root 0750），
+#     绝不直接执行 cardien 可写的仓库内副本；
+#   - 互斥锁位于 root 独占的 /run/cardien-update（RuntimeDirectoryMode=0700）；
+#   - 任何对 $STATE_DIR（cardien 可写）内文件的读/写/截断/重命名，一律先降权为
+#     $RUN_AS 并拒绝符号链接（O_NOFOLLOW），root 永不在 $STATE_DIR 内执行
+#     > / >> / chmod / rm -rf，彻底阻断符号链接提权。
 # =============================================================================
 
 set -Eeuo pipefail
 
 APP_DIR="${APP_DIR:-/var/www/cardien}"
 STATE_DIR="${UPDATE_STATE_DIR:-/var/lib/cardien/update}"
+RUNTIME_DIR="${RUNTIME_DIR:-/run/cardien-update}"
 SERVICE="${SERVICE:-cardien-api}"
 RUN_AS="${RUN_AS:-cardien}"
 
 REQUEST_FILE="$STATE_DIR/request.json"
 STATUS_FILE="$STATE_DIR/status.json"
 LOG_FILE="$STATE_DIR/update.log"
-LOCK_DIR="$STATE_DIR/update.lock"
+LOCK_DIR="$RUNTIME_DIR/update.lock"
 
-mkdir -p "$STATE_DIR"
+# ---- 0. 降权执行工具（必须在触碰 STATE_DIR 之前定义）------------------------
+run_as_cardien() {
+  if command -v runuser >/dev/null 2>&1; then
+    runuser -u "$RUN_AS" -- "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo -u "$RUN_AS" -- "$@"
+  else
+    echo "[runner][FATAL] 缺少 runuser 与 sudo，无法切换到 $RUN_AS 身份" >&2
+    return 127
+  fi
+}
 
-# ---- 0. 互斥锁：任何时刻只允许一个更新进程 ----------------------------------
-# 为什么必须加锁：API 侧 `requestUpdate` 靠 status.json 的 updatedAt 判断 stale（15 分钟），
-# 长阶段（npm ci / 下载产物）期间 update.sh 不写状态，API 会误判为「更新服务未接管」
-# 并允许再次触发 → 两个 root 进程并发执行 git reset --hard + npm ci + 原子替换 web/dist。
-# systemd 的 path 单元也可能在一次变更中拉起多次，因此这里用 mkdir 原子锁兜底。
-# mkdir 是原子的，且不依赖 flock（部分精简发行版缺失）。
+# 确保 root 独占运行目录（systemd RuntimeDirectoryMode=0700 已创建；手动调试时兜底）
+if [ ! -d "$RUNTIME_DIR" ]; then
+  install -d -o root -g root -m 0700 "$RUNTIME_DIR"
+fi
+
+# ---- 1. root 独占互斥锁：任何时刻只允许一个更新进程 -------------------------
 acquire_lock() {
   if mkdir "$LOCK_DIR" 2>/dev/null; then
     printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
     return 0
   fi
-  # 锁已存在：检查持有者是否还活着，僵死锁才接管
   local holder=""
   holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
   if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
@@ -65,51 +68,76 @@ release_lock() {
 
 if ! acquire_lock; then
   echo "[runner][FATAL] 已有更新进程正在执行（锁目录 $LOCK_DIR 存在），本次触发被忽略" >&2
-  # 不覆盖现有 status.json：正在执行的任务仍在写状态
   exit 0
 fi
 trap release_lock EXIT
 
-# 原子写状态：先写临时文件再 rename，后台不会读到半截 JSON；保留已有字段
+# 状态目录检查（不以 root 在 STATE_DIR 内创建或 chmod 任意文件）
+if [ ! -d "$STATE_DIR" ] || [ -L "$STATE_DIR" ]; then
+  echo "[runner][FATAL] 状态目录不存在或为非法符号链接：$STATE_DIR" >&2
+  exit 1
+fi
+
+# ---- 2. 降权安全读写状态 / 请求 / 日志文件（全部以 cardien + O_NOFOLLOW 执行）----
 write_status() {
   local state="$1" step="$2" message="$3"
-  S_FILE="$STATUS_FILE" S_STATE="$state" S_STEP="$step" S_MSG="$message" \
-  S_REQ="$REQ_ID" S_FROM="$FROM_VERSION" S_TO="${TO_VERSION:-}" \
-  S_STARTED="${STARTED_AT:-}" S_FINISHED="${FINISHED_AT:-}" S_LOG="$LOG_FILE" \
-  node -e '
-    const fs = require("fs");
-    const p = process.env.S_FILE;
-    let cur = {};
-    try { cur = JSON.parse(fs.readFileSync(p, "utf8")); } catch { cur = {}; }
-    let logTail = null;
-    if (process.env.S_LOG) {
-      try { logTail = fs.readFileSync(process.env.S_LOG, "utf8").slice(-3500); } catch { logTail = null; }
-    }
-    const next = {
-      ...cur,
-      state: process.env.S_STATE,
-      step: process.env.S_STEP,
-      message: process.env.S_MSG,
-      requestId: process.env.S_REQ || cur.requestId || null,
-      fromVersion: process.env.S_FROM || cur.fromVersion || null,
-      toVersion: process.env.S_TO || cur.toVersion || null,
-      startedAt: process.env.S_STARTED || cur.startedAt || null,
-      finishedAt: process.env.S_FINISHED || cur.finishedAt || null,
-      updatedAt: new Date().toISOString(),
-      ...(logTail === null ? {} : { logTail }),
-    };
-    const tmp = `${p}.tmp.${process.pid}`;
-    fs.writeFileSync(tmp, `${JSON.stringify(next)}\n`);
-    fs.renameSync(tmp, p);
-  '
-  chmod 0644 "$STATUS_FILE" 2>/dev/null || true
+  run_as_cardien env \
+    S_FILE="$STATUS_FILE" S_STATE="$state" S_STEP="$step" S_MSG="$message" \
+    S_REQ="${REQ_ID:-}" S_FROM="${FROM_VERSION:-}" S_TO="${TO_VERSION:-}" \
+    S_STARTED="${STARTED_AT:-}" S_FINISHED="${FINISHED_AT:-}" S_LOG="$LOG_FILE" \
+    node -e '
+      const fs = require("fs");
+      const p = process.env.S_FILE;
+      const readRegular = (filePath) => {
+        try {
+          const st = fs.lstatSync(filePath);
+          if (!st.isFile()) return null;
+          return fs.readFileSync(filePath, "utf8");
+        } catch {
+          return null;
+        }
+      };
+      let cur = {};
+      const curRaw = readRegular(p);
+      if (curRaw !== null) {
+        try { cur = JSON.parse(curRaw) || {}; } catch { cur = {}; }
+      }
+      let logTail = null;
+      if (process.env.S_LOG) {
+        const logRaw = readRegular(process.env.S_LOG);
+        if (logRaw !== null) logTail = logRaw.slice(-3500);
+      }
+      const next = {
+        ...cur,
+        state: process.env.S_STATE,
+        step: process.env.S_STEP,
+        message: process.env.S_MSG,
+        requestId: process.env.S_REQ || cur.requestId || null,
+        fromVersion: process.env.S_FROM || cur.fromVersion || null,
+        toVersion: process.env.S_TO || cur.toVersion || null,
+        startedAt: process.env.S_STARTED || cur.startedAt || null,
+        finishedAt: process.env.S_FINISHED || cur.finishedAt || null,
+        updatedAt: new Date().toISOString(),
+        ...(logTail === null ? {} : { logTail }),
+      };
+      const tmp = `${p}.tmp.${process.pid}.${Date.now()}`;
+      const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0);
+      const fd = fs.openSync(tmp, flags, 0o644);
+      try {
+        fs.writeFileSync(fd, `${JSON.stringify(next)}\n`, "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmp, p);
+    '
 }
 
-# 从 request.json 取字段（用 node 解析，不引入 jq 依赖）
 read_request_field() {
-  REQ_FILE="$REQUEST_FILE" REQ_KEY="$1" node -e '
+  run_as_cardien env REQ_FILE="$REQUEST_FILE" REQ_KEY="$1" node -e '
     const fs = require("fs");
     try {
+      const st = fs.lstatSync(process.env.REQ_FILE);
+      if (!st.isFile()) process.exit(0);
       const data = JSON.parse(fs.readFileSync(process.env.REQ_FILE, "utf8"));
       const val = data ? data[process.env.REQ_KEY] : null;
       if (typeof val === "string") process.stdout.write(val);
@@ -118,13 +146,26 @@ read_request_field() {
 }
 
 read_version() {
-  PKG_FILE="$APP_DIR/package.json" node -e '
+  run_as_cardien env PKG_FILE="$APP_DIR/package.json" node -e '
     const fs = require("fs");
     try {
+      const st = fs.lstatSync(process.env.PKG_FILE);
+      if (!st.isFile()) process.exit(0);
       const pkg = JSON.parse(fs.readFileSync(process.env.PKG_FILE, "utf8"));
       if (typeof pkg.version === "string") process.stdout.write(pkg.version);
     } catch { /* 读不到就留空 */ }
   ' 2>/dev/null || true
+}
+
+reset_log_file() {
+  run_as_cardien env LOG_PATH="$LOG_FILE" node -e '
+    const fs = require("fs");
+    const p = process.env.LOG_PATH;
+    try { fs.unlinkSync(p); } catch (e) { if (!e || e.code !== "ENOENT") throw e; }
+    const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0);
+    const fd = fs.openSync(p, flags, 0o644);
+    fs.closeSync(fd);
+  '
 }
 
 REQ_ID="$(read_request_field id)"
@@ -132,24 +173,20 @@ TARGET_TAG="$(read_request_field targetTag)"
 FROM_VERSION="$(read_version)"
 STARTED_AT="$(node -e 'process.stdout.write(new Date().toISOString())')"
 
+# 严格校验 targetTag（纵深防御，不依赖 API 层单点校验）
+if [ -n "$TARGET_TAG" ]; then
+  if [ "${#TARGET_TAG}" -gt 64 ] || ! printf '%s' "$TARGET_TAG" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' || printf '%s' "$TARGET_TAG" | grep -Fq '..'; then
+    FINISHED_AT="$(node -e 'process.stdout.write(new Date().toISOString())')"
+    write_status "failed" "validate" "目标版本号格式非法，已拒绝执行"
+    echo "[runner][FATAL] 非法 targetTag: $TARGET_TAG" >&2
+    exit 1
+  fi
+fi
+
+reset_log_file
 write_status "running" "start" "已接管更新任务"
 
-: > "$LOG_FILE"
-chmod 0644 "$LOG_FILE" 2>/dev/null || true
-
-# ---- 1. 以 cardien 身份执行更新（避免产生 root 属主文件）--------------------
-# runuser（util-linux）与 sudo 二选一，兼容不同发行版
-run_as_cardien() {
-  if command -v runuser >/dev/null 2>&1; then
-    runuser -u "$RUN_AS" -- "$@"
-  elif command -v sudo >/dev/null 2>&1; then
-    sudo -u "$RUN_AS" -- "$@"
-  else
-    echo "[runner][FATAL] 缺少 runuser 与 sudo，无法切换到 $RUN_AS 身份" >&2
-    return 127
-  fi
-}
-
+# ---- 3. 以 cardien 身份执行更新并由 cardien 自身打开日志文件 ----------------
 set +e
 run_as_cardien env \
   APP_DIR="$APP_DIR" \
@@ -157,7 +194,15 @@ run_as_cardien env \
   RELEASE_TAG="$TARGET_TAG" \
   UPDATE_STATUS_FILE="$STATUS_FILE" \
   SKIP_RESTART=1 \
-  "$APP_DIR/deploy/update.sh" >> "$LOG_FILE" 2>&1
+  FORCE_UPDATE=1 \
+  bash -c '
+    set -Eeuo pipefail
+    log_path="$1"
+    script_path="$2"
+    [ ! -L "$log_path" ] || { echo "[runner][FATAL] 日志路径不得为符号链接" >&2; exit 1; }
+    exec >> "$log_path" 2>&1
+    exec "$script_path"
+  ' _ "$LOG_FILE" "$APP_DIR/deploy/update.sh"
 UPDATE_EXIT=$?
 set -e
 
@@ -169,7 +214,7 @@ if [ "$UPDATE_EXIT" -ne 0 ]; then
   exit "$UPDATE_EXIT"
 fi
 
-# ---- 2. 重启 API（需要 root）------------------------------------------------
+# ---- 4. 重启 API（需要 root）------------------------------------------------
 write_status "running" "restart" "重启 API 服务"
 
 set +e

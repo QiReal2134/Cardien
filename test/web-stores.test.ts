@@ -261,16 +261,43 @@ describe('frontend URL sanitizer & image upload gate', () => {
 describe('deploy/nginx.conf security headers & SPA fallback', () => {
   it('下发严格 CSP / HSTS / X-Frame-Options / nosniff，并对 /assets 启用 immutable 缓存', () => {
     const conf = readFileSync(resolve(process.cwd(), 'deploy/nginx.conf'), 'utf8');
+    const snippet = readFileSync(
+      resolve(process.cwd(), 'deploy/nginx-security-headers.conf'),
+      'utf8',
+    );
 
-    /* 全局安全响应头 */
-    expect(conf).toContain('Strict-Transport-Security "max-age=31536000; includeSubDomains"');
-    expect(conf).toContain('X-Content-Type-Options "nosniff"');
-    expect(conf).toContain('X-Frame-Options "DENY"');
-    expect(conf).toContain('Referrer-Policy "strict-origin-when-cross-origin"');
-    expect(conf).toContain('Permissions-Policy "camera=(), microphone=(), geolocation=()"');
+    /* 安全响应头已抽至 snippet（Nginx 子 location 出现 add_header 会丢弃 server 级头），
+       断言每个静态与 HTML location 块均显式 include 该片段，防止安全头被静默丢弃。 */
+    expect(snippet).toContain('Strict-Transport-Security "max-age=31536000; includeSubDomains" always');
+    expect(snippet).toContain('X-Content-Type-Options "nosniff" always');
+    expect(snippet).toContain('X-Frame-Options "DENY" always');
+    expect(snippet).toContain('Referrer-Policy "strict-origin-when-cross-origin" always');
+    expect(snippet).toContain('Permissions-Policy "camera=(), microphone=(), geolocation=()" always');
+
+    const extractBlock = (pattern: RegExp): string => {
+      const m = conf.match(pattern);
+      expect(m, `missing nginx location matching ${pattern}`).toBeTruthy();
+      return m![0];
+    };
+    const assetsBlock = extractBlock(/location\s+\/assets\/\s*\{[\s\S]*?\n\s*\}/);
+    const indexBlock = extractBlock(/location\s+=\s+\/index\.html\s*\{[\s\S]*?\n\s*\}/);
+    const rootStaticBlock = extractBlock(
+      /location\s+~\s+\^\/\(logo\\\.svg\|poster-default\\\.png\|theme-init\\\.js\)\$\s*\{[\s\S]*?\n\s*\}/,
+    );
+    const spaBlock = extractBlock(/location\s+\/\s*\{[^}]*try_files[^}]*\}/);
+    const apiBlock = extractBlock(/location\s+\/api\/\s*\{[\s\S]*?\n\s*\}/);
+
+    const INCLUDE_SNIPPET = 'include /etc/nginx/snippets/cardien-security-headers.conf;';
+    for (const blk of [assetsBlock, indexBlock, rootStaticBlock, spaBlock]) {
+      expect(blk).toContain(INCLUDE_SNIPPET);
+    }
+
+    /* /api/ 不得 include 安全头片段或重复 add_header：后端 Hono 已下发更严格的 API 头 */
+    expect(apiBlock).not.toContain('cardien-security-headers.conf');
+    expect(apiBlock).not.toContain('add_header');
 
     /* CSP：禁止内联/eval 脚本、禁止对象与内嵌框架，且不得残留占位 CDN 域名 */
-    const cspMatch = conf.match(/Content-Security-Policy\s+"([^"]+)"/);
+    const cspMatch = snippet.match(/Content-Security-Policy\s+"([^"]+)"\s+always/);
     expect(cspMatch).toBeTruthy();
     const csp = cspMatch![1];
     expect(csp).toContain("script-src 'self'");
@@ -281,18 +308,25 @@ describe('deploy/nginx.conf security headers & SPA fallback', () => {
     expect(csp).not.toContain('yourdomain');
 
     /* 静态资源长期不可变缓存；入口 HTML 必须协商缓存，避免发版后命中陈旧页面 */
-    expect(conf).toMatch(/location\s+\/assets\/\s*\{[^}]*immutable/s);
-    expect(conf).toMatch(/location\s+=\s+\/index\.html\s*\{[^}]*must-revalidate/s);
+    expect(assetsBlock).toContain('immutable');
+    expect(indexBlock).toContain('must-revalidate');
 
     /* SPA 回退与 API 反代 */
-    expect(conf).toContain('try_files $uri $uri/ /index.html');
-    expect(conf).toMatch(/location\s+\/api\/\s*\{[^}]*proxy_pass\s+http:\/\/127\.0\.0\.1:8788/s);
+    expect(spaBlock).toContain('try_files $uri $uri/ /index.html');
+    expect(apiBlock).toMatch(/proxy_pass\s+http:\/\/127\.0\.0\.1:8788/);
 
-    /* 关键安全项：客户端真实 IP 必须由 Nginx 强制覆写，防止伪造 EO-Connecting-IP */
-    expect(conf).toContain('proxy_set_header EO-Connecting-IP $remote_addr');
+    /* 关键安全项：强制覆写 EO-Connecting-IP、X-Forwarded-For、X-Real-IP，收紧请求体上限 */
+    expect(apiBlock).toContain('proxy_set_header EO-Connecting-IP $remote_addr');
+    expect(apiBlock).toContain('proxy_set_header X-Forwarded-For $remote_addr');
+    expect(apiBlock).toContain('proxy_set_header X-Real-IP $remote_addr');
+    expect(conf).toContain('client_max_body_size 512k');
 
-    /* TLS 基线 */
-    expect(conf).toContain('ssl_protocols       TLSv1.2 TLSv1.3');
-    expect(conf).toContain('return 301 https://$host$request_uri');
+    /* TLS 基线与 OCSP resolver */
+    expect(conf).toMatch(/ssl_protocols\s+TLSv1\.2 TLSv1\.3/);
+    expect(conf).toContain('ssl_trusted_certificate');
+    expect(conf).toContain('resolver');
+    /* HTTP 跳转必须用 $server_name 而非 $host，防止伪造 Host 头触发开放重定向 */
+    expect(conf).toContain('return 301 https://$server_name$request_uri');
+    expect(conf).not.toContain('return 301 https://$host$request_uri');
   });
 });

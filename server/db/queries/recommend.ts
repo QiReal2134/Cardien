@@ -205,6 +205,7 @@ export async function listRecommendations(
       reviewReason: posts.reviewReason,
       likeCount: posts.likeCount,
       commentCount: posts.commentCount,
+      viewCount: posts.viewCount,
       reportCount: posts.reportCount,
       isDeleted: posts.isDeleted,
       isArchived: posts.isArchived,

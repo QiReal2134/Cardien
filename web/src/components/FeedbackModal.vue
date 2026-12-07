@@ -78,7 +78,7 @@ async function submit() {
       pageUrl: includePageUrl.value ? route.fullPath.slice(0, FEEDBACK_LIMITS.PAGE_URL_MAX) : undefined,
       contact: contact.value.trim() || undefined,
     });
-    site.notify(res.message || '反馈已发送，感谢你的反馈！', 'success');
+    site.notify(res.message || '反馈已发送', 'success');
     emit('submitted', res.issueId);
     emit('close');
   } catch (err) {
@@ -91,7 +91,7 @@ async function submit() {
 
 <template>
   <Teleport to="body">
-    <Transition name="ds-modal">
+    <Transition name="ds-modal" appear>
       <div
         v-if="open"
         class="ds-modal-backdrop"

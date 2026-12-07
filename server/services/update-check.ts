@@ -72,7 +72,20 @@ export async function readCurrentVersion(): Promise<string> {
 
 export function normalizeRepo(raw?: string | null): string {
   const trimmed = (raw || '').trim();
-  return REPO_PATTERN.test(trimmed) ? trimmed : DEFAULT_UPDATE_REPO;
+  if (!REPO_PATTERN.test(trimmed)) return DEFAULT_UPDATE_REPO;
+  const [owner, repo] = trimmed.split('/');
+  if (
+    !owner ||
+    !repo ||
+    owner === '.' ||
+    owner === '..' ||
+    repo === '.' ||
+    repo === '..' ||
+    trimmed.includes('..')
+  ) {
+    return DEFAULT_UPDATE_REPO;
+  }
+  return trimmed;
 }
 
 export interface UpdateCheckResult {
@@ -107,6 +120,29 @@ function truncateNotes(raw: unknown): string | null {
   return text.length > NOTES_MAX_LENGTH ? `${text.slice(0, NOTES_MAX_LENGTH)}…` : text;
 }
 
+function isAllowedGitHubReleaseUrl(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'https:' && u.hostname === 'github.com';
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedAssetDownloadUrl(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  try {
+    const u = new URL(raw);
+    return (
+      u.protocol === 'https:' &&
+      (u.hostname === 'github.com' || u.hostname === 'objects.githubusercontent.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
 function pickAssetUrl(assets: unknown, version: string): string | null {
   if (!Array.isArray(assets) || !version) return null;
   const expected = ASSET_TEMPLATE.replace('%s', version);
@@ -114,7 +150,7 @@ function pickAssetUrl(assets: unknown, version: string): string | null {
     if (!asset || typeof asset !== 'object') continue;
     const name = (asset as { name?: unknown }).name;
     const url = (asset as { browser_download_url?: unknown }).browser_download_url;
-    if (name === expected && typeof url === 'string' && url.startsWith('https://')) {
+    if (name === expected && isAllowedAssetDownloadUrl(url)) {
       return url;
     }
   }
@@ -193,7 +229,7 @@ export async function checkForUpdate(opts: CheckForUpdateOptions = {}): Promise<
       reachable: true,
       latestVersion,
       hasUpdate: isNewerVersion(latestVersion, currentVersion),
-      releaseUrl: typeof payload.html_url === 'string' ? payload.html_url : null,
+      releaseUrl: isAllowedGitHubReleaseUrl(payload.html_url) ? payload.html_url : null,
       releaseName: typeof payload.name === 'string' && payload.name.trim() ? payload.name : tag,
       publishedAt: typeof payload.published_at === 'string' ? payload.published_at : null,
       notes: truncateNotes(payload.body),

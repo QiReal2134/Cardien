@@ -18,12 +18,14 @@ import { sanitizeTextInput } from '../middleware/security';
 import { randomId, sha256Hex } from '../services/password';
 import {
   fail,
+  loadEnabledForbiddenWords,
   ok,
   parseJsonBody,
   writeAudit,
   type AppDeps,
   type AppHonoEnv,
 } from './context';
+import { evaluateForbiddenWords } from '../services/moderation';
 
 export function createFeedbackRoutes(deps: AppDeps) {
   const { db, kv } = deps;
@@ -87,6 +89,24 @@ export function createFeedbackRoutes(deps: AppDeps) {
     if (content.length < FEEDBACK_LIMITS.CONTENT_MIN) {
       return fail(c, ERROR_CODES.VALIDATION_ERROR, `问题描述至少 ${FEEDBACK_LIMITS.CONTENT_MIN} 个有效字符`, 400);
     }
+
+    /* 2.5 Layer 1 本地违禁词检查（防止滥用反馈渠道向开发团队群发违禁/辱骂私信） */
+    const forbiddenRules = await loadEnabledForbiddenWords(db, kv);
+    const feedbackMod = evaluateForbiddenWords(
+      forbiddenRules,
+      { title, content: [content, contact].filter(Boolean).join('\n') },
+      { collapseNewlines: true },
+    );
+    if (feedbackMod.decision === 'block' || feedbackMod.decision === 'review') {
+      return fail(c, ERROR_CODES.CONTENT_BLOCKED, '反馈内容疑似包含不当信息，请修改后重试', 400);
+    }
+    const safeTitle = feedbackMod.sanitizedTitle.trim() || title;
+    const safeContent =
+      evaluateForbiddenWords(forbiddenRules, { content }, { collapseNewlines: true }).sanitizedContent.trim() ||
+      content;
+    const safeContact = contact
+      ? evaluateForbiddenWords(forbiddenRules, { content: contact }, { collapseNewlines: true }).sanitizedContent.trim()
+      : '';
 
     /* 3. 重复内容去重（同一用户短时间内不可重复提交相同 issue） */
     const dupDigest = sha256Hex(`${user.id}:${category}:${title}:${content}`);
@@ -159,6 +179,7 @@ export function createFeedbackRoutes(deps: AppDeps) {
     const devRecipients = candidateDevs
       .filter(
         (u) =>
+          u.id !== user.id &&
           resolveUserTitles({
             level: u.level,
             role: u.role,
@@ -176,11 +197,11 @@ export function createFeedbackRoutes(deps: AppDeps) {
     const dmLines = [
       `【问题反馈 #${issueId}】`,
       `类型：${categoryLabel}`,
-      `标题：${title}`,
+      `标题：${safeTitle}`,
     ];
     if (pageUrl) dmLines.push(`页面：${pageUrl}`);
-    if (contact) dmLines.push(`联系：${contact}`);
-    dmLines.push(`详情：\n${content}`);
+    if (safeContact) dmLines.push(`联系：${safeContact}`);
+    dmLines.push(`详情：\n${safeContent}`);
     const dmContent = dmLines.join('\n').slice(0, 2000);
 
     await db.transaction(async (tx) => {
@@ -202,8 +223,8 @@ export function createFeedbackRoutes(deps: AppDeps) {
             userId: devUser.id,
             actorId: user.id,
             type: 'feedback',
-            title: `[Issue反馈] ${user.name}：${title.slice(0, 60)}`,
-            body: `${categoryLabel} · ${content.slice(0, 100)}`,
+            title: `[Issue反馈] ${user.name}：${safeTitle.slice(0, 60)}`,
+            body: `${categoryLabel} · ${safeContent.slice(0, 100)}`,
             link: `/messages?peer=${encodeURIComponent(user.id)}`,
             isRead: false,
             createdAt: now,
@@ -219,7 +240,7 @@ export function createFeedbackRoutes(deps: AppDeps) {
         issueId,
         {
           category,
-          title,
+          title: safeTitle,
           pageUrl: pageUrl || null,
           recipientCount: devRecipients.length,
         },

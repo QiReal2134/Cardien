@@ -17,33 +17,8 @@ const site = useSiteStore();
         :key="t.id"
         :role="t.type === 'error' ? 'alert' : 'status'"
         :aria-live="t.type === 'error' ? 'assertive' : 'polite'"
-        class="ds-glass pointer-events-auto flex items-center gap-2.5 px-3.5 py-2.5 rounded-[var(--ds-radius-lg)] text-[0.8125rem]"
-        :style="{
-          background:
-            t.type === 'error'
-              ? 'color-mix(in srgb, var(--ds-color-danger-soft) 84%, transparent)'
-              : t.type === 'success'
-                ? 'color-mix(in srgb, var(--ds-color-success-soft) 84%, transparent)'
-                : t.type === 'warning'
-                  ? 'color-mix(in srgb, var(--ds-color-warning-soft) 84%, transparent)'
-                  : undefined,
-          borderColor:
-            t.type === 'error'
-              ? 'var(--ds-color-danger)'
-              : t.type === 'success'
-                ? 'var(--ds-color-success)'
-                : t.type === 'warning'
-                  ? 'var(--ds-color-warning)'
-                  : undefined,
-          color:
-            t.type === 'error'
-              ? 'var(--ds-color-danger)'
-              : t.type === 'success'
-                ? 'var(--ds-color-success)'
-                : t.type === 'warning'
-                  ? 'var(--ds-color-warning)'
-                  : 'var(--ds-color-text)',
-        }"
+        class="ds-glass ds-toast-item pointer-events-auto flex items-center gap-2.5 px-3.5 py-2.5 rounded-[var(--ds-radius-lg)] text-[0.8125rem]"
+        :class="`ds-toast-item--${t.type}`"
       >
         <IconSvg
           :name="t.type === 'success' ? 'check' : t.type === 'error' || t.type === 'warning' ? 'alert' : 'shield'"
@@ -62,3 +37,27 @@ const site = useSiteStore();
     </TransitionGroup>
   </Teleport>
 </template>
+
+<style scoped>
+.ds-toast-item--info {
+  color: var(--ds-color-text);
+}
+.ds-toast-item--error {
+  background: var(--ds-color-danger-soft);
+  background: color-mix(in srgb, var(--ds-color-danger-soft) 84%, transparent);
+  border-color: var(--ds-color-danger);
+  color: var(--ds-color-danger);
+}
+.ds-toast-item--success {
+  background: var(--ds-color-success-soft);
+  background: color-mix(in srgb, var(--ds-color-success-soft) 84%, transparent);
+  border-color: var(--ds-color-success);
+  color: var(--ds-color-success);
+}
+.ds-toast-item--warning {
+  background: var(--ds-color-warning-soft);
+  background: color-mix(in srgb, var(--ds-color-warning-soft) 84%, transparent);
+  border-color: var(--ds-color-warning);
+  color: var(--ds-color-warning);
+}
+</style>

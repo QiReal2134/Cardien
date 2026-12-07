@@ -48,6 +48,7 @@ export const useDmStore = defineStore('dm', () => {
   let delayMs = POLL_MIN_MS;
   let baselineDone = false;
   let inFlight = false;
+  let runGen = 0;
   let suppress: ((peerId: string) => boolean) | null = null;
   const seen = new Set<string>();
   const dismissTimers = new Map<string, number>();
@@ -106,8 +107,10 @@ export const useDmStore = defineStore('dm', () => {
     scheduleDismiss(item.id);
   }
 
-  async function syncDmNotifications(): Promise<void> {
+  async function syncDmNotifications(gen: number): Promise<void> {
+    const auth = useAuthStore();
     const res = await api.listNotifications();
+    if (gen !== runGen || !running.value || !auth.isLoggedIn) return;
     const items = (res.items || []).filter((n) => n.type === 'dm' && !n.isRead);
     const fresh: DmPopupItem[] = [];
 
@@ -139,28 +142,36 @@ export const useDmStore = defineStore('dm', () => {
     if (!auth.isLoggedIn) return;
     if (typeof document !== 'undefined' && document.hidden) return;
 
+    const gen = runGen;
     inFlight = true;
     try {
       const counts = await api.getUnreadCounts();
+      if (gen !== runGen || !running.value || !auth.isLoggedIn) return;
       const site = useSiteStore();
+      const prevMessages = site.unreadMessages;
       const prevNotifications = site.unreadNotifications;
       const nextMessages = Number(counts.unreadMessages || 0);
       const nextNotifications = Number(counts.unreadNotifications || 0);
-      const changed = nextMessages !== site.unreadMessages || nextNotifications !== prevNotifications;
+      const changed = nextMessages !== prevMessages || nextNotifications !== prevNotifications;
 
       site.unreadMessages = nextMessages;
       site.unreadNotifications = nextNotifications;
 
-      if (!baselineDone || nextNotifications > prevNotifications) {
-        await syncDmNotifications();
+      if (!baselineDone || nextNotifications > prevNotifications || nextMessages > prevMessages || changed) {
+        await syncDmNotifications(gen);
+        if (gen !== runGen || !running.value || !auth.isLoggedIn) return;
       }
 
       delayMs = changed ? POLL_MIN_MS : Math.min(POLL_MAX_MS, Math.round(delayMs * 1.4));
     } catch {
-      delayMs = POLL_MAX_MS;
+      if (gen === runGen) {
+        delayMs = POLL_MAX_MS;
+      }
     } finally {
       inFlight = false;
-      schedule();
+      if (gen === runGen && running.value && auth.isLoggedIn) {
+        schedule();
+      }
     }
   }
 
@@ -182,6 +193,7 @@ export const useDmStore = defineStore('dm', () => {
   function start(): void {
     const auth = useAuthStore();
     if (running.value || !auth.isLoggedIn) return;
+    runGen += 1;
     running.value = true;
     delayMs = POLL_MIN_MS;
     baselineDone = false;
@@ -190,6 +202,7 @@ export const useDmStore = defineStore('dm', () => {
   }
 
   function stop(): void {
+    runGen += 1;
     running.value = false;
     stopTimer();
     baselineDone = false;

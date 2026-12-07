@@ -69,6 +69,7 @@ beforeAll(async () => {
     headers: {
       Origin: ORIGIN,
       'Sec-Fetch-Site': 'same-origin',
+      'EO-Connecting-IP': '203.0.113.10',
       'Content-Type': 'application/json',
       'x-setup-token': TOKEN,
     },

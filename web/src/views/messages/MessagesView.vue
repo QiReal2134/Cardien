@@ -11,8 +11,8 @@ import IconSvg from '@web/components/IconSvg.vue';
 interface ConvItem {
   peerId: string;
   peerName: string;
-  peerUsername: string;
-  peerRole: string;
+  peerUsername?: string | null;
+  peerRole?: string | null;
   peerLevel: number;
   peerNameColor: string | null;
   lastMessage: string;
@@ -36,7 +36,7 @@ const site = useSiteStore();
 
 const conversations = ref<ConvItem[]>([]);
 const activePeerId = ref<string>(typeof route.query.peer === 'string' ? route.query.peer : '');
-const activePeer = ref<{ id: string; name: string; username: string; role: string; level: number; nameColor: string | null } | null>(null);
+const activePeer = ref<{ id: string; name: string; username?: string | null; role?: string | null; level: number; nameColor: string | null } | null>(null);
 const messages = ref<DmItem[]>([]);
 const loadingList = ref(false);
 const loadingThread = ref(false);
@@ -55,25 +55,31 @@ const DM_POLL_MIN_MS = 8000;
 const DM_POLL_MAX_MS = 30000;
 let pollTimer: number | null = null;
 let pollDelayMs = DM_POLL_MIN_MS;
+let convReqSeq = 0;
 let threadReqSeq = 0;
 let isUnmounted = false;
 
 async function loadConversations() {
   if (!auth.isLoggedIn) return;
+  const seq = ++convReqSeq;
   loadingList.value = true;
   listError.value = '';
   try {
     const res = await api.listConversations();
+    if (isUnmounted || seq !== convReqSeq || !auth.isLoggedIn) return;
     conversations.value = res.items || [];
     if (!activePeerId.value && conversations.value.length > 0 && window.innerWidth >= 768) {
-      activePeerId.value = conversations.value[0]!.peerId;
+      selectPeer(conversations.value[0]!.peerId);
     }
   } catch (err) {
+    if (isUnmounted || seq !== convReqSeq) return;
     const msg = err instanceof ApiError ? err.message : '加载私信列表失败';
     listError.value = msg;
     site.notify(msg, 'error');
   } finally {
-    loadingList.value = false;
+    if (!isUnmounted && seq === convReqSeq) {
+      loadingList.value = false;
+    }
   }
 }
 
@@ -90,6 +96,7 @@ async function loadThread(peerId: string) {
     messages.value = res.items || [];
     const target = conversations.value.find((c) => c.peerId === peerId);
     if (target) target.unreadCount = 0;
+    void site.refreshUnread(true);
     await nextTick();
     if (!isUnmounted && seq === threadReqSeq && threadEl.value) {
       threadEl.value.scrollTop = threadEl.value.scrollHeight;
@@ -125,22 +132,30 @@ function backToList() {
 
 async function sendThreadMessage() {
   const text = threadDraft.value.trim();
-  if (!text || sending.value || !activePeerId.value) return;
+  const targetPeerId = activePeerId.value;
+  if (!text || sending.value || !targetPeerId) return;
 
   sending.value = true;
   try {
-    const res = await api.sendDirectMessage({ toUserId: activePeerId.value, content: text });
+    const res = await api.sendDirectMessage({ toUserId: targetPeerId, content: text });
+    if (isUnmounted || !auth.isLoggedIn) return;
     threadDraft.value = '';
-    if (res.message) {
-      messages.value.push(res.message);
+    if (res.message && activePeerId.value === targetPeerId) {
+      if (!messages.value.some((m) => m.id === res.message.id)) {
+        messages.value.push(res.message);
+      }
       await nextTick();
-      if (threadEl.value) threadEl.value.scrollTop = threadEl.value.scrollHeight;
+      if (!isUnmounted && activePeerId.value === targetPeerId && threadEl.value) {
+        threadEl.value.scrollTop = threadEl.value.scrollHeight;
+      }
     }
     void loadConversations();
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '发送失败', 'error');
+    if (!isUnmounted) {
+      site.notify(err instanceof ApiError ? err.message : '发送失败', 'error');
+    }
   } finally {
-    sending.value = false;
+    if (!isUnmounted) sending.value = false;
   }
 }
 
@@ -241,6 +256,7 @@ async function pollActiveThread() {
           target.lastMessage = newest.content;
           target.lastAt = newest.createdAt;
         }
+        void site.refreshUnread(true);
         pollDelayMs = DM_POLL_MIN_MS;
       } else {
         pollDelayMs = Math.min(DM_POLL_MAX_MS, Math.round(pollDelayMs * 1.5));
@@ -301,12 +317,20 @@ watch(activePeerId, (id) => {
   }
 });
 
+watch([newPeerAccount, newModalOpen], () => {
+  peerCandidates.value = [];
+});
+
 watch(
   () => auth.isLoggedIn,
   (loggedIn) => {
     if (loggedIn) {
+      if (!activePeerId.value && typeof route.query.peer === 'string' && route.query.peer.trim()) {
+        activePeerId.value = route.query.peer.trim();
+      }
       bootstrapMessagesView();
     } else {
+      convReqSeq += 1;
       threadReqSeq += 1;
       stopThreadPoll();
       conversations.value = [];
@@ -316,6 +340,7 @@ watch(
       threadDraft.value = '';
       newPeerAccount.value = '';
       newMessageDraft.value = '';
+      peerCandidates.value = [];
       newModalOpen.value = false;
       listError.value = '';
       threadError.value = '';
@@ -332,6 +357,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   isUnmounted = true;
+  convReqSeq += 1;
   threadReqSeq += 1;
   document.removeEventListener('visibilitychange', onVisibilityChange);
   stopThreadPoll();
@@ -367,7 +393,7 @@ onUnmounted(() => {
             <input v-model="newPeerAccount" type="text" class="ds-input !h-10 sm:!h-8 text-[0.8125rem]" placeholder="对方手机号或昵称" aria-label="对方手机号或昵称" required />
             <input v-model="newMessageDraft" type="text" class="ds-input !h-10 sm:!h-8 text-[0.8125rem]" placeholder="输入消息…" aria-label="新私信内容" maxlength="2000" required />
             <div v-if="peerCandidates.length" class="flex flex-col gap-1.5">
-              <span class="text-[0.75rem] text-[var(--ds-color-text-3)]">该昵称对应多位用户，请选择：</span>
+              <span class="text-[0.75rem] text-[var(--ds-color-text-3)]">选择收件人</span>
               <button
                 v-for="candidate in peerCandidates"
                 :key="candidate.id"

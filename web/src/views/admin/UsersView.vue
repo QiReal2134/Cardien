@@ -1,6 +1,14 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
-import { PERM, parsePerm, type PermKey, type UserRole } from '@shared/permissions';
+import {
+  ADMIN_CAPABILITY_PERMS,
+  ADMIN_PERMISSIONS,
+  ALL_PERMISSIONS,
+  PERM,
+  parsePerm,
+  type PermKey,
+  type UserRole,
+} from '@shared/permissions';
 import { SPECIAL_TITLE_VALUES } from '@shared/levels';
 import { MAX_CUSTOM_TITLES_PER_USER } from '@shared/constants';
 import { api, ApiError, type AdminUserItem, type CustomTitleItem } from '@web/api/client';
@@ -14,9 +22,17 @@ const site = useSiteStore();
 const auth = useAuthStore();
 const canManageIdentity = computed(() => auth.user?.role === 'super_admin');
 
+const PAGE_SIZE = 50;
 const users = ref<AdminUserItem[]>([]);
 const loading = ref(false);
 const searchQ = ref('');
+const offset = ref(0);
+const total = ref(0);
+const hasMore = ref(false);
+const nextOffset = ref<number | null>(null);
+
+const currentPage = computed(() => Math.floor(offset.value / PAGE_SIZE) + 1);
+const totalPages = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)));
 
 // Edit user dialog
 const editOpen = ref(false);
@@ -27,6 +43,7 @@ const editSpecialTitle = ref<string>('');
 const editRole = ref<UserRole>('user');
 const editName = ref('');
 const selectedPerms = ref<PermKey[]>([]);
+const permsDirty = ref(false);
 const saving = ref(false);
 
 // Custom title library + grant state
@@ -54,24 +71,87 @@ const columns = computed(() => [
   { colKey: 'role', title: '角色与称号', width: 150 },
   { colKey: 'level', title: '等级 / EXP', width: 130 },
   { colKey: 'inviter', title: '邀请人', width: 170, ellipsis: true },
-  { colKey: 'isBanned', title: '封禁', width: 90 },
-  { colKey: 'ops', title: '操作', width: 100 },
+  { colKey: 'isMuted', title: '禁言', width: 84 },
+  { colKey: 'isBanned', title: '封禁', width: 84 },
+  { colKey: 'ops', title: '操作', width: 96 },
 ]);
 
 const loadError = ref('');
+
+type AdminUsersResponse = Awaited<ReturnType<typeof api.adminListUsers>> & {
+  hasMore?: boolean;
+  nextOffset?: number | null;
+};
 
 async function loadUsers() {
   loading.value = true;
   loadError.value = '';
   try {
-    const res = await api.adminListUsers({ q: searchQ.value.trim() || undefined, limit: 100 });
-    users.value = res.items || res.users || [];
+    const res = (await api.adminListUsers({
+      q: searchQ.value.trim() || undefined,
+      limit: PAGE_SIZE,
+      offset: offset.value,
+    } as Parameters<typeof api.adminListUsers>[0] & { offset?: number })) as AdminUsersResponse;
+    const list = res.items || res.users || [];
+    users.value = list;
+    total.value = typeof res.total === 'number' ? res.total : list.length;
+    hasMore.value =
+      typeof res.hasMore === 'boolean' ? res.hasMore : offset.value + list.length < total.value;
+    nextOffset.value =
+      res.nextOffset !== undefined
+        ? res.nextOffset
+        : hasMore.value
+          ? offset.value + PAGE_SIZE
+          : null;
   } catch (err) {
     const msg = err instanceof ApiError ? err.message : '加载用户列表失败';
     loadError.value = msg;
     site.notify(msg, 'error');
   } finally {
     loading.value = false;
+  }
+}
+
+function searchUsers() {
+  offset.value = 0;
+  void loadUsers();
+}
+
+function goPrevPage() {
+  if (offset.value <= 0 || loading.value) return;
+  offset.value = Math.max(0, offset.value - PAGE_SIZE);
+  void loadUsers();
+}
+
+function goNextPage() {
+  if (!hasMore.value || loading.value) return;
+  offset.value = nextOffset.value ?? offset.value + PAGE_SIZE;
+  void loadUsers();
+}
+
+async function toggleMute(row: AdminUserItem, nextMuted: boolean) {
+  const ok = await confirmAction({
+    title: nextMuted ? '禁言用户' : '解除禁言',
+    message: nextMuted
+      ? `确定禁言「${row.name}」吗？`
+      : `确定解除「${row.name}」的禁言状态吗？`,
+    confirmText: nextMuted ? '禁言' : '解除',
+    danger: nextMuted,
+  });
+  if (!ok) return;
+
+  const prev = Boolean(row.isMuted);
+  row.isMuted = nextMuted;
+  try {
+    const res = await api.adminUpdateUser({ userId: row.id, isMuted: nextMuted });
+    if (res.user) {
+      row.permissions = res.user.permissions;
+      row.isMuted = res.user.isMuted;
+    }
+    site.notify(nextMuted ? `已禁言 ${row.name}` : `已解除禁言 ${row.name}`, 'success');
+  } catch (err) {
+    row.isMuted = prev;
+    site.notify(err instanceof ApiError ? err.message : '更新禁言状态失败', 'error');
   }
 }
 
@@ -97,6 +177,29 @@ async function toggleBan(row: AdminUserItem, nextBanned: boolean) {
   }
 }
 
+function permsFromMask(mask: bigint): PermKey[] {
+  return PERM_LABELS.filter((p) => (mask & PERM[p.key]) === PERM[p.key]).map((p) => p.key);
+}
+
+function onEditRoleChange(val: unknown) {
+  const nextRole = val as UserRole;
+  const currentMask = parsePerm(editingUser.value?.permissions);
+  if (nextRole === 'user') {
+    const stripped = currentMask & ~(ADMIN_CAPABILITY_PERMS | PERM.PIN_POST);
+    selectedPerms.value = permsFromMask(stripped);
+    if (editSpecialTitle.value === 'Admin' || editSpecialTitle.value === 'dev') {
+      editSpecialTitle.value = '';
+    }
+    permsDirty.value = false;
+  } else if (nextRole === 'admin') {
+    selectedPerms.value = permsFromMask(currentMask | ADMIN_PERMISSIONS);
+    permsDirty.value = false;
+  } else if (nextRole === 'super_admin') {
+    selectedPerms.value = permsFromMask(ALL_PERMISSIONS);
+    permsDirty.value = false;
+  }
+}
+
 function openEdit(row: AdminUserItem) {
   editingUser.value = row;
   editLevel.value = row.level ?? 1;
@@ -106,7 +209,8 @@ function openEdit(row: AdminUserItem) {
   editName.value = row.name;
 
   const mask = parsePerm(row.permissions);
-  selectedPerms.value = PERM_LABELS.filter((p) => (mask & PERM[p.key]) === PERM[p.key]).map((p) => p.key);
+  selectedPerms.value = permsFromMask(mask);
+  permsDirty.value = false;
   editOpen.value = true;
 }
 
@@ -167,21 +271,28 @@ async function saveEdit() {
     for (const k of selectedPerms.value) {
       nextMask |= PERM[k];
     }
+    const target = editingUser.value;
     const nextName = editName.value.trim();
+    const roleChanged = editRole.value !== target.role;
+    const levelChanged = editLevel.value !== (target.level ?? 1);
+    const expChanged = editExp.value !== (target.exp ?? 0);
+    const shouldSendPerms =
+      canManageIdentity.value && (permsDirty.value || (roleChanged && editRole.value === 'super_admin'));
+
     const res = await api.adminUpdateUser({
-      userId: editingUser.value.id,
-      level: editLevel.value,
-      exp: editExp.value,
-      ...(nextName && nextName !== editingUser.value.name ? { name: nextName } : {}),
+      userId: target.id,
+      ...(levelChanged ? { level: editLevel.value } : {}),
+      ...(expChanged ? { exp: editExp.value } : {}),
+      ...(nextName && nextName !== target.name ? { name: nextName } : {}),
       ...(canManageIdentity.value
         ? {
             specialTitle: editSpecialTitle.value || null,
             role: editRole.value,
-            permissions: nextMask.toString(),
+            ...(shouldSendPerms ? { permissions: nextMask.toString() } : {}),
           }
         : {}),
     });
-    if (res.user) {
+    if (res.user && !roleChanged && !shouldSendPerms) {
       const idx = users.value.findIndex((u) => u.id === res.user.id);
       if (idx !== -1) users.value[idx] = { ...users.value[idx], ...res.user };
     } else {
@@ -213,9 +324,9 @@ onMounted(() => {
             size="small"
             class="!w-[132px] sm:!w-[200px]"
             clearable
-            @enter="loadUsers"
+            @enter="searchUsers"
           />
-          <t-button size="small" theme="primary" :loading="loading" @click="loadUsers">搜索</t-button>
+          <t-button size="small" theme="primary" :loading="loading" @click="searchUsers">搜索</t-button>
         </div>
       </template>
 
@@ -279,10 +390,19 @@ onMounted(() => {
             <span v-else-if="row.invitedBy" class="text-[0.8125rem] text-[var(--ds-color-text-3)]">邀请人已注销</span>
             <span v-else class="text-[0.8125rem] text-[var(--ds-color-text-3)]">—</span>
           </template>
+          <template #isMuted="{ row }">
+            <t-switch
+              :value="Boolean(row.isMuted)"
+              :disabled="row.canMute === false"
+              :aria-label="`${row.isMuted ? '解除禁言' : '禁言'} ${row.name}`"
+              @change="(val: unknown) => toggleMute(row, Boolean(val))"
+            />
+          </template>
           <template #isBanned="{ row }">
             <t-switch
               :value="row.isBanned"
               :disabled="row.canBan === false"
+              :aria-label="`${row.isBanned ? '解封' : '封禁'} ${row.name}`"
               @change="(val: unknown) => toggleBan(row, Boolean(val))"
             />
           </template>
@@ -298,6 +418,21 @@ onMounted(() => {
             </t-button>
           </template>
         </t-table>
+      </div>
+
+      <div
+        v-if="total > 0"
+        class="mt-3 pt-3 border-t border-[var(--ds-color-border)] flex items-center justify-between gap-2 flex-wrap text-[0.8125rem] text-[var(--ds-color-text-3)]"
+      >
+        <span class="tabular-nums">共 {{ total }} 人 · 第 {{ currentPage }} / {{ totalPages }} 页</span>
+        <div class="flex items-center gap-2">
+          <t-button size="small" variant="outline" :disabled="offset <= 0 || loading" @click="goPrevPage">
+            上一页
+          </t-button>
+          <t-button size="small" variant="outline" :disabled="!hasMore || loading" @click="goNextPage">
+            下一页
+          </t-button>
+        </div>
       </div>
     </t-card>
 
@@ -331,7 +466,7 @@ onMounted(() => {
           </div>
         </div>
 
-        <div class="grid grid-cols-2 gap-3">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">等级（1–6）</div>
             <t-input-number v-model="editLevel" :min="1" :max="6" style="width: 100%" />
@@ -342,10 +477,10 @@ onMounted(() => {
           </div>
         </div>
 
-        <div class="grid grid-cols-2 gap-3">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">角色</div>
-            <t-select v-model="editRole" :disabled="!canManageIdentity">
+            <t-select v-model="editRole" :disabled="!canManageIdentity" @change="onEditRoleChange">
               <t-option value="user" label="普通用户" />
               <t-option value="admin" label="管理员" />
               <t-option value="super_admin" label="超级管理员" />
@@ -361,7 +496,7 @@ onMounted(() => {
 
         <div>
           <div class="text-[0.75rem] mb-2 text-[var(--ds-color-text-3)]">权限</div>
-          <div class="grid grid-cols-2 gap-2">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <label
               v-for="p in PERM_LABELS"
               :key="p.key"
@@ -373,6 +508,7 @@ onMounted(() => {
                 :value="p.key"
                 :disabled="!canManageIdentity"
                 class="accent-[var(--ds-color-brand)] disabled:opacity-50"
+                @change="permsDirty = true"
               />
               <span>{{ p.label }}</span>
             </label>
@@ -409,7 +545,7 @@ onMounted(() => {
           <p v-else class="text-[0.75rem] text-[var(--ds-color-text-3)] mb-2">暂未持有自定义称号</p>
 
           <div class="flex items-center gap-2">
-            <t-select v-model="selectedTitleId" placeholder="选择要授予的称号" class="flex-1" clearable>
+            <t-select v-model="selectedTitleId" placeholder="选择称号" class="flex-1" clearable>
               <t-option v-for="t in titleLibrary" :key="t.id" :value="t.id" :label="t.name" />
             </t-select>
             <t-button
@@ -423,7 +559,7 @@ onMounted(() => {
             </t-button>
           </div>
           <p v-if="!titleLibrary.length" class="mt-2 text-[0.75rem] text-[var(--ds-color-text-3)]">
-            称号库为空，请先到「称号库」页创建称号。
+            暂无可选称号
           </p>
         </div>
       </div>

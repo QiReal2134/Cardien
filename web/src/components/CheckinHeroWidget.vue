@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { api, ApiError, type CheckinStatusData } from '@web/api/client';
 import { getLuckTier, getShanghaiDateKey } from '@shared/levels';
 import { useAuthStore } from '@web/stores/auth';
@@ -17,8 +17,52 @@ const CN_MONTHS = ['一', '二', '三', '四', '五', '六', '七', '八', '九'
 const CN_WEEKDAYS = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
 const BIG_MONTHS = new Set([1, 3, 5, 7, 8, 10, 12]);
 
+const nowMs = ref(Date.now());
+let lastDateKey = getShanghaiDateKey(new Date(nowMs.value));
+let midnightTimer: number | null = null;
+
+function scheduleMidnightRollover() {
+  if (typeof window === 'undefined') return;
+  if (midnightTimer !== null) {
+    window.clearTimeout(midnightTimer);
+    midnightTimer = null;
+  }
+  const shanghaiNowMs = Date.now() + 8 * 3600_000;
+  const msInDay = 86_400_000;
+  const msUntilNextMidnight = msInDay - (shanghaiNowMs % msInDay) + 1500;
+  midnightTimer = window.setTimeout(() => {
+    refreshDateRollover();
+    scheduleMidnightRollover();
+  }, msUntilNextMidnight);
+}
+
+function refreshDateRollover() {
+  const cur = Date.now();
+  nowMs.value = cur;
+  const nextKey = getShanghaiDateKey(new Date(cur));
+  if (nextKey !== lastDateKey) {
+    lastDateKey = nextKey;
+    if (auth.isLoggedIn) {
+      auth.updateLocalExpLevel({
+        checkedInToday: false,
+        todayLuck: null,
+        todayLuckTier: '',
+        dailyQuote: null,
+      });
+      void loadStatus(true);
+    }
+  }
+}
+
+function onVisibilityChange() {
+  if (!document.hidden) {
+    refreshDateRollover();
+    scheduleMidnightRollover();
+  }
+}
+
 const shanghaiDate = computed(() => {
-  const now = new Date(Date.now() + 8 * 3600_000);
+  const now = new Date(nowMs.value + 8 * 3600_000);
   const monthNum = now.getUTCMonth() + 1;
   const dayNum = now.getUTCDate();
   const weekdayNum = now.getUTCDay();
@@ -144,6 +188,16 @@ watch(
 
 onMounted(() => {
   void loadStatus();
+  scheduleMidnightRollover();
+  document.addEventListener('visibilitychange', onVisibilityChange);
+});
+
+onUnmounted(() => {
+  if (midnightTimer !== null) {
+    window.clearTimeout(midnightTimer);
+    midnightTimer = null;
+  }
+  document.removeEventListener('visibilitychange', onVisibilityChange);
 });
 </script>
 

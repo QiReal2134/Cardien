@@ -131,6 +131,8 @@ export interface PostItem {
   authorSpecialTitle?: string | null;
   authorCustomTitles?: CustomTitleBadge[];
   isAnonymous?: boolean;
+  /** 仅站长（super_admin）下发：匿名帖真实作者昵称 */
+  authorRealName?: string | null;
   visibility?: PostVisibility;
   status?: PostStatus;
   isPinned?: boolean;
@@ -164,6 +166,8 @@ export interface CommentItem {
   authorSpecialTitle?: string | null;
   authorCustomTitles?: CustomTitleBadge[];
   isAnonymous?: boolean;
+  /** 仅站长（super_admin）下发：匿名评论真实作者昵称 */
+  authorRealName?: string | null;
   status?: PostStatus;
   /** 回复目标评论 ID（根评论为 null） */
   replyToId?: string | null;
@@ -338,6 +342,7 @@ export interface ReviewQueueItem {
   blockSlug?: string | null;
   authorId?: string | null;
   authorName?: string | null;
+  authorNickname?: string | null;
   authorUsername?: string | null;
   isAnonymous?: boolean;
   status: PostStatus;
@@ -458,8 +463,26 @@ interface EtagCacheEntry {
 const MAX_ETAG_CACHE_ENTRIES = 64;
 const etagCache = new Map<string, EtagCacheEntry>();
 const inFlightGets = new Map<string, Promise<unknown>>();
+let cacheEpoch = 0;
+
+function cloneCacheData<T>(value: T): T {
+  if (value === null || typeof value !== 'object') return value;
+  if (typeof structuredClone === 'function') {
+    try {
+      return structuredClone(value);
+    } catch {
+      // Fall back to JSON clone for non-cloneable reactive proxies
+    }
+  }
+  try {
+    return JSON.parse(JSON.stringify(value)) as T;
+  } catch {
+    return value;
+  }
+}
 
 export function clearApiCache(): void {
+  cacheEpoch += 1;
   etagCache.clear();
 }
 
@@ -491,6 +514,7 @@ async function performApiRequest<T>(
     serializedBody = '{}';
   }
 
+  const reqEpoch = cacheEpoch;
   const cachedEntry = method === 'GET' && !opts.fresh ? etagCache.get(url) : undefined;
   if (cachedEntry) {
     headers['If-None-Match'] = cachedEntry.etag;
@@ -515,11 +539,11 @@ async function performApiRequest<T>(
     });
   }
 
-  /* 304 Not Modified -> 0 字节响应体，直接复用本地缓存数据 */
+  /* 304 Not Modified -> 0 字节响应体，直接复用本地缓存数据（深拷贝隔离调用方变更） */
   if (response.status === 304 && cachedEntry) {
     const nextEtag = response.headers.get('ETag');
-    if (nextEtag) setEtagCache(url, nextEtag, cachedEntry.data);
-    return cachedEntry.data as T;
+    if (nextEtag && reqEpoch === cacheEpoch) setEtagCache(url, nextEtag, cachedEntry.data);
+    return cloneCacheData(cachedEntry.data as T);
   }
 
   const retryHeader = response.headers.get('Retry-After');
@@ -586,9 +610,9 @@ async function performApiRequest<T>(
     const result = env.data as T;
     if (method === 'GET') {
       const etag = response.headers.get('ETag');
-      if (etag) setEtagCache(url, etag, result);
+      if (etag && reqEpoch === cacheEpoch) setEtagCache(url, etag, cloneCacheData(result));
     } else {
-      etagCache.clear();
+      clearApiCache();
     }
     return result;
   }
@@ -607,9 +631,9 @@ async function performApiRequest<T>(
 
   if (method === 'GET') {
     const etag = response.headers.get('ETag');
-    if (etag) setEtagCache(url, etag, json);
+    if (etag && reqEpoch === cacheEpoch) setEtagCache(url, etag, cloneCacheData(json));
   } else {
-    etagCache.clear();
+    clearApiCache();
   }
   return json as T;
 }
@@ -622,11 +646,11 @@ export async function apiRequest<T>(path: string, opts: RequestOptions = {}): Pr
     etagCache.delete(url);
   }
 
-  /* 同 URL 并发 GET 请求去重合并（避免路由切换或组件挂载时重复拉取） */
+  /* 同 URL 并发 GET 请求去重合并（避免路由切换或组件挂载时重复拉取；按调用方克隆防共享变更） */
   if (method === 'GET' && !opts.signal && !opts.fresh) {
     const existing = inFlightGets.get(url);
     if (existing) {
-      return existing as Promise<T>;
+      return existing.then((data) => cloneCacheData(data as T));
     }
     const promise = performApiRequest<T>(method, url, opts).finally(() => {
       if (inFlightGets.get(url) === promise) {
@@ -634,7 +658,7 @@ export async function apiRequest<T>(path: string, opts: RequestOptions = {}): Pr
       }
     });
     inFlightGets.set(url, promise);
-    return promise;
+    return promise.then((data) => cloneCacheData(data));
   }
 
   return performApiRequest<T>(method, url, opts);
@@ -804,8 +828,8 @@ export const api = {
       '/api/recommend',
       { query: params }
     ),
-  listPosts: (params: { block?: string; saved?: number; mine?: number; liked?: number; cursor?: string; offset?: number; limit?: number } = {}) =>
-    apiRequest<{ items: PostItem[]; posts?: PostItem[]; nextCursor?: string | null; nextOffset?: number | null; hasMore?: boolean }>(
+  listPosts: (params: { block?: string; saved?: number; mine?: number; liked?: number; offset?: number; limit?: number } = {}) =>
+    apiRequest<{ items: PostItem[]; posts?: PostItem[]; nextOffset?: number | null; hasMore?: boolean }>(
       '/api/post',
       { query: params }
     ),
@@ -832,11 +856,11 @@ export const api = {
   togglePinPost: (payload: { postId: string }) =>
     apiRequest<{ pinned: boolean }>('/api/post/pin', { method: 'POST', body: { id: payload.postId } }),
   getComments: (postId: string, params: { limit?: number; offset?: number } = {}) =>
-    apiRequest<{ items: CommentItem[]; comments?: CommentItem[]; hasMore?: boolean }>(
+    apiRequest<{ items: CommentItem[]; comments?: CommentItem[]; total?: number; hasMore?: boolean; nextOffset?: number | null }>(
       '/api/post/comments',
       { query: { postId, id: postId, ...params } }
     ),
-  createComment: (payload: { postId: string; content: string; isAnonymous?: boolean; replyToId?: string | null }) =>
+  createComment: (payload: { postId: string; content: string; isAnonymous?: boolean; replyToId?: string }) =>
     apiRequest<{ comment: CommentItem; status?: PostStatus; message?: string }>('/api/post/comments', {
       method: 'POST',
       body: payload,
@@ -1024,8 +1048,8 @@ export const api = {
       sanitizedText?: string;
       privacyHits?: string[];
     }>('/api/admin/forbidden-words/test', { method: 'POST', body: payload }),
-  adminListUsers: (params: { q?: string; limit?: number } = {}) =>
-    apiRequest<{ items: AdminUserItem[]; users?: AdminUserItem[]; total?: number }>('/api/admin/users', {
+  adminListUsers: (params: { q?: string; limit?: number; offset?: number } = {}) =>
+    apiRequest<{ items: AdminUserItem[]; users?: AdminUserItem[]; total?: number; hasMore?: boolean; nextOffset?: number | null }>('/api/admin/users', {
       query: params,
     }),
   adminUpdateUser: (payload: {
@@ -1100,8 +1124,8 @@ export const api = {
       items: Array<{
         peerId: string;
         peerName: string;
-        peerUsername: string;
-        peerRole: UserRole;
+        peerUsername?: string | null;
+        peerRole?: UserRole | null;
         peerLevel: number;
         peerNameColor: string | null;
         lastMessage: string;
@@ -1114,8 +1138,8 @@ export const api = {
       peer: {
         id: string;
         name: string;
-        username: string;
-        role: UserRole;
+        username?: string | null;
+        role?: UserRole | null;
         level: number;
         nameColor: string | null;
       };

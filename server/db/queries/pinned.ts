@@ -53,6 +53,7 @@ export interface FeedPostQueryRow extends PostVisibilityRow {
   reviewReason: string | null;
   likeCount: number;
   commentCount: number;
+  viewCount?: number | null;
   reportCount: number;
   createdAt: Date;
   updatedAt: Date;
@@ -96,6 +97,7 @@ export interface SerializedPostItem {
   poll: PostPollJson | null;
   block: { id: string; name: string; slug: string } | null;
   author: SerializedAuthor;
+  authorRole: string | null;
   visibility: PostVisibility | string;
   isPinned: boolean;
   isArchived: boolean;
@@ -103,6 +105,7 @@ export interface SerializedPostItem {
   reviewReason: string | null;
   likeCount: number;
   commentCount: number;
+  viewCount: number;
   reportCount: number;
   liked: boolean;
   bookmarked: boolean;
@@ -380,6 +383,7 @@ export function serializePostItem(
       ? { id: row.blockId, name: row.blockName || '未分类', slug: row.blockSlug || '' }
       : null,
     author: formatPostAuthor(row, opts.customTitleMap?.get(row.authorId) ?? [], opts.revealAnonymousAuthor === true),
+    authorRole: row.isAnonymous && !opts.revealAnonymousAuthor ? null : (row.authorRole ?? null),
     visibility: row.visibility,
     isPinned: Boolean(row.isPinned),
     isArchived: Boolean(row.isArchived),
@@ -387,6 +391,7 @@ export function serializePostItem(
     reviewReason: opts.includeReviewReason && row.status !== 'published' ? (row.reviewReason ?? null) : null,
     likeCount: Number(row.likeCount ?? 0),
     commentCount: Number(row.commentCount ?? 0),
+    viewCount: Number(row.viewCount ?? 0),
     reportCount: Number(row.reportCount ?? 0),
     liked: Boolean(userState.liked),
     bookmarked: Boolean(userState.bookmarked),
@@ -463,6 +468,7 @@ export async function listActivePinned(
       reviewReason: posts.reviewReason,
       likeCount: posts.likeCount,
       commentCount: posts.commentCount,
+      viewCount: posts.viewCount,
       reportCount: posts.reportCount,
       isDeleted: posts.isDeleted,
       isArchived: posts.isArchived,

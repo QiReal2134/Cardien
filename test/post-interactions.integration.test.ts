@@ -252,6 +252,7 @@ describe('帖子互动增强：评论回复 / 可见性修改 / 删除 / 管理�
       const r1 = await createComment(charlieCookie, '203.0.113.23', postId, '回复根评论', {
         replyToId: root.id,
       });
+      h.advanceMs(1000);
       const r2 = await createComment(aliceCookie, '203.0.113.21', postId, '回复楼中楼', {
         replyToId: r1.id,
       });

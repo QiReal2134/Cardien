@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -21,9 +21,17 @@ import { ADMIN_PERMISSIONS, ALL_PERMISSIONS } from '@shared/permissions';
 const ORIGIN = 'https://wall.school.test';
 const TOKEN = 'd'.repeat(48);
 
+const createdTempDirs: string[] = [];
+
 async function makeStateDir() {
-  return mkdtemp(join(tmpdir(), 'cardien-update-'));
+  const dir = await mkdtemp(join(tmpdir(), 'cardien-update-'));
+  createdTempDirs.push(dir);
+  return dir;
 }
+
+afterAll(async () => {
+  await Promise.all(createdTempDirs.map((dir) => rm(dir, { recursive: true, force: true }).catch(() => {})));
+});
 
 describe('update-apply · 状态目录与触发', () => {
   it('resolveUpdateStateDir 空值回退默认目录', () => {
@@ -183,6 +191,7 @@ describe('一键更新路由 · 鉴权与触发', () => {
       headers: {
         Origin: ORIGIN,
         'Sec-Fetch-Site': 'same-origin',
+        'EO-Connecting-IP': '203.0.113.99',
         'Content-Type': 'application/json',
         'x-setup-token': TOKEN,
       },

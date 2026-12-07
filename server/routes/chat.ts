@@ -32,6 +32,8 @@ import {
   parseJsonBody,
   parseQuery,
   readSafeJsonBody,
+  resolveAdminUrl,
+  scheduleBackground,
   writeAuditSafe,
   type AppDeps,
   type AppHonoEnv,
@@ -340,6 +342,7 @@ export function createChatRoutes(deps: AppDeps) {
             id: chatMessages.id,
             authorId: chatMessages.authorId,
             createdAt: chatMessages.createdAt,
+            recalledAt: chatMessages.recalledAt,
             authorName: users.name,
           })
           .from(chatMessages)
@@ -348,11 +351,11 @@ export function createChatRoutes(deps: AppDeps) {
             and(
               eq(chatMessages.roomId, room),
               eq(chatMessages.isDeleted, true),
-              gte(chatMessages.createdAt, recallSince),
+              sql`COALESCE(${chatMessages.recalledAt}, ${chatMessages.createdAt}) >= ${recallSince}`,
               or(isNull(users.isBanned), eq(users.isBanned, false))
             )
           )
-          .orderBy(desc(chatMessages.createdAt))
+          .orderBy(desc(sql`COALESCE(${chatMessages.recalledAt}, ${chatMessages.createdAt})`))
           .limit(50),
       ]);
 
@@ -540,7 +543,7 @@ export function createChatRoutes(deps: AppDeps) {
         ),
       });
 
-      /* 第 2 层异步机审复核：高危内容自动撤回并广播 recall 事件 */
+      /* 第 2 层异步机审复核：高危内容自动撤回、广播 recall 事件并按需触发管理员告警（绝不阻塞 HTTP 响应） */
       const reviewTask = (async () => {
         try {
           const asyncMod = await moderation.moderateChatAsync({
@@ -548,30 +551,48 @@ export function createChatRoutes(deps: AppDeps) {
             userId: user.id,
           });
           if (asyncMod.shouldRecall) {
+            const recalledAt = new Date();
             await db
               .update(chatMessages)
-              .set({ isDeleted: true, moderationStatus: 'recalled' })
+              .set({ isDeleted: true, moderationStatus: 'recalled', recalledAt })
               .where(and(eq(chatMessages.id, id), eq(chatMessages.isDeleted, false)));
+            const stage =
+              asyncMod.llmResult && !asyncMod.llmResult.skipped
+                ? 'llm'
+                : asyncMod.aliyunTextResult && !asyncMod.aliyunTextResult.skipped
+                  ? 'aliyun_text'
+                  : 'tms';
             await db.insert(moderationLogs).values({
               id: randomId('mod'),
               targetType: 'chat_message',
               targetId: id,
-              stage: asyncMod.llmResult && !asyncMod.llmResult.skipped ? 'llm' : 'tms',
+              stage,
               decision: 'block',
               riskTags: asyncMod.riskTags,
               rawSnapshot: finalContent.slice(0, 500),
-              detail: { tms: asyncMod.tmsResult, llm: asyncMod.llmResult },
+              detail: {
+                tms: asyncMod.tmsResult,
+                aliyun: asyncMod.aliyunTextResult,
+                llm: asyncMod.llmResult,
+              },
               operatorId: null,
-              createdAt: new Date(),
+              createdAt: recalledAt,
             });
             await broadcastChatEvent(deps, room, 'recall_message', { id, roomId: room });
+          }
+          if (asyncMod.shouldAlertAdmin && typeof moderation.notifyChatHighRisk === 'function') {
+            await moderation.notifyChatHighRisk({
+              result: asyncMod,
+              messageId: id,
+              roomId: room,
+              adminUrl: resolveAdminUrl(deps.env, '/admin/review'),
+            });
           }
         } catch (err) {
           console.error('[Chat moderation error]', { messageId: id, error: String(err) });
         }
       })();
-      if (deps.waitUntil) deps.waitUntil(reviewTask);
-      else await reviewTask;
+      scheduleBackground(c, deps, reviewTask);
 
       return ok(c, { message: serialized });
     })
@@ -620,9 +641,10 @@ export function createChatRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.FORBIDDEN, '仅可撤回自己的消息或由管理员删除', 403);
       }
 
+      const recallNow = new Date(nowMs);
       const updated = await db
         .update(chatMessages)
-        .set({ isDeleted: true, moderationStatus: 'recalled' })
+        .set({ isDeleted: true, moderationStatus: 'recalled', recalledAt: recallNow })
         .where(and(eq(chatMessages.id, id), eq(chatMessages.isDeleted, false)))
         .returning({ id: chatMessages.id });
 
@@ -630,6 +652,7 @@ export function createChatRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.NOT_FOUND, '消息不存在或已撤回', 404);
       }
 
+      const targetRoomId = existing.roomId || DEFAULT_CHAT_ROOM_ID;
       if (!isOwner && isMod) {
         await writeAuditSafe(
           db,
@@ -637,14 +660,14 @@ export function createChatRoutes(deps: AppDeps) {
           'chat_delete',
           'chat_message',
           id,
-          { message: '撤回/删除公共聊天室消息', roomId: DEFAULT_CHAT_ROOM_ID },
-          new Date(nowMs)
+          { message: '撤回/删除公共聊天室消息', roomId: targetRoomId },
+          recallNow
         );
       }
 
-      await broadcastChatEvent(deps, DEFAULT_CHAT_ROOM_ID, 'recall_message', {
+      await broadcastChatEvent(deps, targetRoomId, 'recall_message', {
         id,
-        roomId: DEFAULT_CHAT_ROOM_ID,
+        roomId: targetRoomId,
       });
 
       return ok(c, { deleted: true, recalled: true, id });

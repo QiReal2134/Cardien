@@ -3,7 +3,7 @@
    ========================================================================== */
 
 import type { MiddlewareHandler } from 'hono';
-import { eq, lt, sql } from 'drizzle-orm';
+import { and, eq, isNull, lt, or, sql } from 'drizzle-orm';
 import { ERROR_CODES } from '../../shared/constants';
 import type { AppEnv } from '../env';
 import type { DbClient } from '../db/client';
@@ -166,10 +166,10 @@ export async function getAuthLockoutState(
     retryAfterSec: 0,
   };
   if (!account.trim()) return empty;
-  /* 无法解析真实来源 IP 时不参与账号锁定：避免把全站账号折叠到同一个 'unknown' 键造成跨 IP 互相锁号 */
-  if (!clientIp || clientIp === 'unknown') return empty;
+  /* 缺失真实 IP 时回退到账号维度锁定键（`unknown`），防止异常/直连场景下暴力破解锁死完全失效 */
+  const effectiveIp = !clientIp || clientIp === 'unknown' ? 'unknown' : clientIp;
 
-  const lockKey = buildAuthLockKey(action, account, clientIp);
+  const lockKey = buildAuthLockKey(action, account, effectiveIp);
   const kvKey = `lockout:${lockKey}`;
 
   // PostgreSQL 是锁定状态的唯一事实源，避免并发请求用旧 KV 快照覆盖新锁定状态。
@@ -248,13 +248,13 @@ export async function recordAuthFailure(
   clientIp: string,
   nowMs: number = Date.now()
 ): Promise<AuthLockoutState> {
-  const lockKey = buildAuthLockKey(action, account, clientIp);
+  const effectiveIp = !clientIp || clientIp === 'unknown' ? 'unknown' : clientIp;
+  const lockKey = buildAuthLockKey(action, account, effectiveIp);
   const kvKey = `lockout:${lockKey}`;
   const nowDate = new Date(nowMs);
   const freshResetDate = new Date(nowMs + LOCKOUT_WINDOW_MS);
 
-  /* 无法解析真实来源 IP 时不记录失败：避免全站账号共享同一个 'unknown' 锁定键互相锁号 */
-  if (!clientIp || clientIp === 'unknown') {
+  if (!account.trim()) {
     return {
       locked: false,
       failures: 0,
@@ -320,6 +320,18 @@ export async function recordAuthFailure(
           })
           .where(eq(authLockout.lockKey, lockKey));
       }
+    }
+    /* 1% 概率回收已过期的 auth_lockout 记录，防止凭据填充导致表无限增长 */
+    if (Math.random() < 0.01) {
+      await db
+        .delete(authLockout)
+        .where(
+          and(
+            lt(authLockout.resetAt, nowDate),
+            or(isNull(authLockout.lockUntil), lt(authLockout.lockUntil, nowDate))
+          )
+        )
+        .catch(() => {});
     }
     dbSucceeded = true;
   } catch {

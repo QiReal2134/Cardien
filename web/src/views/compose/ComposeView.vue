@@ -6,6 +6,7 @@ import {
   MAX_POLL_OPTIONS,
   MIN_POLL_OPTIONS,
   RECOMMENDED_COMPRESSED_IMAGE_BYTES,
+  type MediaVisibility,
   type PostVisibility,
 } from '@shared/constants';
 import { api, ApiError, uploadFileToPresignedUrl } from '@web/api/client';
@@ -22,6 +23,7 @@ interface UploadedImageEntry {
   localId: string;
   mediaId?: string;
   previewUrl: string;
+  visibility: MediaVisibility;
   status: 'compressing' | 'uploading' | 'checking' | 'approved' | 'review' | 'error';
   progress: number;
   sizeText: string;
@@ -41,11 +43,9 @@ const visibility = ref<PostVisibility>('public');
 const allowedUserIdsText = ref('');
 
 const pollEnabled = ref(false);
-const pollQuestion = ref('');
 const pollOptions = ref<string[]>(['', '']);
 let nextPollKey = 2;
 const pollOptionKeys = ref<number[]>([0, 1]);
-const pollExpiresHours = ref(72);
 
 const editorMode = ref<'write' | 'preview' | 'split'>('write');
 const textareaEl = ref<HTMLTextAreaElement | null>(null);
@@ -66,6 +66,14 @@ const postableBlocks = computed(() =>
   site.blocks.filter((b) => b.canPost !== false)
 );
 
+const selectedBlock = computed(
+  () => site.blocks.find((b) => b.id === blockId.value || b.slug === blockId.value) ?? null
+);
+
+const requiredMediaVisibility = computed<MediaVisibility>(() =>
+  visibility.value === 'public' && !selectedBlock.value?.isPrivate ? 'public' : 'private'
+);
+
 const renderedPreview = computed(() => renderSafeMarkdown(content.value));
 
 const readyMediaIds = computed(() =>
@@ -82,6 +90,12 @@ const hasFailedImage = computed(() =>
   images.value.some((i) => i.status === 'error')
 );
 
+const hasVisibilityMismatchImage = computed(() =>
+  images.value.some(
+    (i) => (i.status === 'approved' || i.status === 'review') && i.visibility !== requiredMediaVisibility.value
+  )
+);
+
 function loadDraftForCurrentUser() {
   const uid = auth.currentUid;
   if (!uid) return;
@@ -95,16 +109,23 @@ function loadDraftForCurrentUser() {
   visibility.value = saved.visibility;
   allowedUserIdsText.value = saved.allowedUserIdsText;
   pollEnabled.value = saved.pollEnabled;
-  pollQuestion.value = saved.pollQuestion;
   pollOptions.value = saved.pollOptions.length >= 2 ? [...saved.pollOptions] : ['', ''];
   pollOptionKeys.value = pollOptions.value.map(() => ++nextPollKey);
-  pollExpiresHours.value = saved.pollExpiresHours || 72;
   draftSavedAt.value = saved.updatedAt;
 }
 
 function cancelDraftSave() {
   if (draftTimer !== null) window.clearTimeout(draftTimer);
   draftTimer = null;
+}
+
+function hasDraftContent(): boolean {
+  return Boolean(
+    title.value.trim() ||
+      content.value.trim() ||
+      allowedUserIdsText.value.trim() ||
+      (pollEnabled.value && pollOptions.value.some((o) => o.trim().length > 0))
+  );
 }
 
 function saveDraftNow(targetUid?: string | null) {
@@ -116,6 +137,11 @@ function saveDraftNow(targetUid?: string | null) {
       ? targetUid
       : (auth.currentUid ?? (auth.sessionExpired ? auth.lastKnownUid : null));
   if (!ownerUid) return;
+  if (!hasDraftContent()) {
+    prefs.clearComposeDraft(ownerUid);
+    draftSavedAt.value = null;
+    return;
+  }
   const saved = prefs.saveComposeDraft(ownerUid, {
     blockId: blockId.value,
     title: title.value,
@@ -124,14 +150,16 @@ function saveDraftNow(targetUid?: string | null) {
     visibility: visibility.value,
     allowedUserIdsText: allowedUserIdsText.value,
     pollEnabled: pollEnabled.value,
-    pollQuestion: pollQuestion.value,
     pollOptions: [...pollOptions.value],
-    pollExpiresHours: pollExpiresHours.value,
   });
   if (saved) draftSavedAt.value = saved.updatedAt;
 }
 
 function scheduleDraftSave() {
+  if (pendingSubmittedWithCare.value && hasDraftContent()) {
+    submittedSuccess = false;
+    pendingSubmittedWithCare.value = false;
+  }
   if (submittedSuccess) return;
   cancelDraftSave();
   draftTimer = window.setTimeout(() => saveDraftNow(), 500);
@@ -152,10 +180,8 @@ function resetComposeFields() {
   visibility.value = 'public';
   allowedUserIdsText.value = '';
   pollEnabled.value = false;
-  pollQuestion.value = '';
   pollOptions.value = ['', ''];
   pollOptionKeys.value = [++nextPollKey, ++nextPollKey];
-  pollExpiresHours.value = 72;
   draftSavedAt.value = null;
 }
 
@@ -167,15 +193,21 @@ async function discardDraft() {
     danger: true,
   });
   if (!ok) return;
+  cancelDraftSave();
   const ownerUid = auth.currentUid ?? auth.lastKnownUid;
   prefs.clearComposeDraft(ownerUid);
+  for (const img of images.value) {
+    if (img.previewUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(img.previewUrl);
+    }
+  }
+  images.value = [];
   title.value = '';
   content.value = '';
   isAnonymous.value = false;
   visibility.value = 'public';
   allowedUserIdsText.value = '';
   pollEnabled.value = false;
-  pollQuestion.value = '';
   pollOptions.value = ['', ''];
   pollOptionKeys.value = [++nextPollKey, ++nextPollKey];
   draftSavedAt.value = null;
@@ -243,9 +275,11 @@ async function handleFilesSelected(evt: Event) {
 
   for (const file of files.slice(0, remaining)) {
     if (isUnmounted) return;
+    const mediaVisibility = requiredMediaVisibility.value;
     const entry = reactive<UploadedImageEntry>({
       localId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
       previewUrl: '',
+      visibility: mediaVisibility,
       status: 'compressing',
       progress: 5,
       sizeText: formatBytes(file.size),
@@ -272,12 +306,13 @@ async function handleFilesSelected(evt: Event) {
       entry.status = 'uploading';
       entry.progress = 40;
 
-      const mediaVisibility = visibility.value === 'public' ? 'public' : 'private';
+      const currentMediaVisibility = requiredMediaVisibility.value;
+      entry.visibility = currentMediaVisibility;
       const presign = await api.presignUpload({
         sha256: compressed.sha256,
         sizeBytes: compressed.sizeBytes,
         mimeType: compressed.mimeType,
-        visibility: mediaVisibility,
+        visibility: currentMediaVisibility,
         filename: `${compressed.sha256.slice(0, 12)}.${compressed.extension}`,
       });
       if (isUnmounted || !images.value.some((i) => i.localId === entry.localId)) {
@@ -376,6 +411,10 @@ async function submitPost() {
     submitError.value = '有图片上传失败';
     return;
   }
+  if (hasVisibilityMismatchImage.value) {
+    submitError.value = '部分图片与当前帖子或板块的可见范围不匹配，请移除后重新上传';
+    return;
+  }
   if (!blockId.value) {
     submitError.value = '暂无可用板块';
     return;
@@ -409,10 +448,10 @@ async function submitPost() {
 
   submitting.value = true;
   try {
-    const selectedBlock = site.blocks.find((b) => b.id === blockId.value || b.slug === blockId.value);
+    const blk = selectedBlock.value;
     const res = await api.createPost({
-      blockId: selectedBlock?.id || blockId.value || undefined,
-      block: selectedBlock?.slug || undefined,
+      blockId: blk?.id || blockId.value || undefined,
+      block: blk?.slug || undefined,
       title: trimmedTitle,
       content: trimmedContent,
       isAnonymous: isAnonymous.value,
@@ -425,6 +464,9 @@ async function submitPost() {
     submittedSuccess = true;
     cancelDraftSave();
     prefs.clearComposeDraft(auth.currentUid);
+    if (res.expAwarded && auth.user) {
+      auth.updateLocalExpLevel({ exp: (auth.user.exp ?? 0) + res.expAwarded });
+    }
 
     if (res.careNotice) {
       careNotice.value = res.careNotice;
@@ -458,7 +500,7 @@ async function submitPost() {
 }
 
 watch(
-  [blockId, title, content, isAnonymous, visibility, allowedUserIdsText, pollEnabled, pollQuestion, pollOptions],
+  [blockId, title, content, isAnonymous, visibility, allowedUserIdsText, pollEnabled, pollOptions],
   () => scheduleDraftSave(),
   { deep: true }
 );
@@ -657,12 +699,12 @@ onUnmounted(() => {
       <div class="flex flex-col gap-2">
         <div class="flex items-center justify-between gap-2 flex-wrap">
           <div class="flex items-center gap-1 overflow-x-auto no-scrollbar sm:flex-wrap max-w-full">
-            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="insertMarkdown('**', '**', '加粗文本')"><strong>B</strong></button>
-            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="insertMarkdown('*', '*', '斜体文本')"><em>I</em></button>
-            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="insertMarkdown('\n## ', '', '小标题')">H2</button>
-            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="insertMarkdown('\n> ', '', '引用内容')">引用</button>
-            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="insertMarkdown('`', '`', '代码')">代码</button>
-            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="insertMarkdown('\n- ', '', '列表项')">列表</button>
+            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" aria-label="加粗" title="加粗" @click="insertMarkdown('**', '**', '加粗文本')"><strong>B</strong></button>
+            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" aria-label="斜体" title="斜体" @click="insertMarkdown('*', '*', '斜体文本')"><em>I</em></button>
+            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" aria-label="二级标题" title="二级标题" @click="insertMarkdown('\n## ', '', '小标题')">H2</button>
+            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" aria-label="引用" title="引用" @click="insertMarkdown('\n> ', '', '引用内容')">引用</button>
+            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" aria-label="行内代码" title="行内代码" @click="insertMarkdown('`', '`', '代码')">代码</button>
+            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" aria-label="无序列表" title="无序列表" @click="insertMarkdown('\n- ', '', '列表项')">列表</button>
           </div>
 
           <div class="flex items-center gap-2.5">
@@ -750,15 +792,16 @@ onUnmounted(() => {
             <img v-if="img.previewUrl" :src="img.previewUrl" alt="待上传图片" class="w-full h-full object-cover" />
             <Transition name="ds-fade">
               <div
-                v-if="img.status !== 'approved'"
+                v-if="img.status !== 'approved' || img.visibility !== requiredMediaVisibility"
                 class="absolute inset-0 bg-black/55 text-white p-1.5 flex flex-col items-center justify-center gap-1 text-[0.6875rem]"
               >
                 <Transition name="ds-fade" mode="out-in">
                   <span v-if="img.status === 'compressing'" key="compressing">压缩中 {{ img.progress }}%</span>
                   <span v-else-if="img.status === 'uploading'" key="uploading">直传中 {{ img.progress }}%</span>
                   <span v-else-if="img.status === 'checking'" key="checking">安全机审中…</span>
-                  <span v-else-if="img.status === 'review'" key="review" class="text-amber-300 font-semibold">待人工审</span>
                   <span v-else-if="img.status === 'error'" key="error" class="text-red-300 leading-tight">{{ img.errorText }}</span>
+                  <span v-else-if="img.visibility !== requiredMediaVisibility" key="mismatch" class="text-amber-300 font-semibold leading-tight">可见性不匹配，请移除重传</span>
+                  <span v-else-if="img.status === 'review'" key="review" class="text-amber-300 font-semibold">待人工审</span>
                 </Transition>
               </div>
             </Transition>

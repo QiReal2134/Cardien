@@ -4,7 +4,7 @@
 
 import { randomBytes, randomInt } from 'node:crypto';
 import { Hono } from 'hono';
-import { and, desc, eq, gt, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, isNull, lt, lte, or, sql } from 'drizzle-orm';
 import {
   ERROR_CODES,
   MAX_SESSIONS_PER_USER,
@@ -14,7 +14,12 @@ import {
   USERNAME_CHANGE_COOLDOWN_DAYS,
 } from '../../shared/constants';
 import { getUserInviteQuota } from '../../shared/levels';
-import { DEFAULT_USER_PERMISSIONS, computeNameColor } from '../../shared/permissions';
+import {
+  DEFAULT_USER_PERMISSIONS,
+  PERM,
+  computeNameColor,
+  hasPerm,
+} from '../../shared/permissions';
 import {
   changePasswordSchema,
   createInviteCodeSchema,
@@ -46,8 +51,8 @@ import { isLoopbackIp, sanitizeTextInput } from '../middleware/security';
 import {
   deriveHandleBase,
   isUsableHandle,
+  validateHandleWithRules,
   validateNicknameWithRules,
-  type NicknameCheck,
 } from '../services/profile';
 import { SmsDeliveryError } from '../services/sms';
 import {
@@ -84,8 +89,6 @@ function generateInviteCodeString(): string {
   return out;
 }
 
-const NICKNAME_MAX_LENGTH = 24;
-
 /** 为基串找一个未被占用的 @handle（冲突时追加 _序号） */
 async function allocateHandle(
   db: AppDeps['db'],
@@ -108,15 +111,6 @@ async function allocateHandle(
     }
   }
   return null;
-}
-
-async function validateNickname(
-  db: AppDeps['db'],
-  kv: AppDeps['kv'],
-  raw: unknown,
-): Promise<NicknameCheck> {
-  const rules = await loadEnabledForbiddenWords(db, kv);
-  return validateNicknameWithRules(raw, rules);
 }
 
 class InviteConsumeError extends Error {
@@ -144,25 +138,49 @@ function phoneCodeHash(phone: string, code: string): string {
   return sha256Hex(`${phone}:${code}`);
 }
 
-async function consumePhoneVerificationCode(
-  tx: DbTransaction,
+/**
+ * 原子自增短信验证码校验次数并比对摘要（消除并发请求绕过 PHONE_VERIFICATION_MAX_ATTEMPTS 竞态）。
+ * 必须在注册主事务之外独立执行，确保即便后续事务回滚，错误尝试次数也已持久化。
+ */
+async function verifyAndClaimPhoneCodeAttempt(
+  db: AppDeps['db'],
   phone: string,
   code: string,
   nowMs: number,
-): Promise<void> {
-  const [row] = await tx
-    .select()
-    .from(phoneVerificationCodes)
-    .where(eq(phoneVerificationCodes.phone, phone))
-    .limit(1);
+): Promise<string> {
+  const nowDate = new Date(nowMs);
+  const claimed = await db
+    .update(phoneVerificationCodes)
+    .set({
+      attempts: sql`${phoneVerificationCodes.attempts} + 1`,
+      updatedAt: nowDate,
+    })
+    .where(
+      and(
+        eq(phoneVerificationCodes.phone, phone),
+        isNull(phoneVerificationCodes.consumedAt),
+        gt(phoneVerificationCodes.expiresAt, nowDate),
+        lt(phoneVerificationCodes.attempts, PHONE_VERIFICATION_MAX_ATTEMPTS),
+      ),
+    )
+    .returning({
+      codeHash: phoneVerificationCodes.codeHash,
+      attempts: phoneVerificationCodes.attempts,
+    });
 
-  if (!row || row.consumedAt) {
-    throw new PhoneVerificationError(ERROR_CODES.INVALID_PHONE_CODE, '请先获取短信验证码');
-  }
-  if (row.expiresAt.getTime() <= nowMs) {
-    throw new PhoneVerificationError(ERROR_CODES.PHONE_CODE_EXPIRED, '短信验证码已过期，请重新获取');
-  }
-  if (row.attempts >= PHONE_VERIFICATION_MAX_ATTEMPTS) {
+  const row = claimed[0];
+  if (!row) {
+    const [existing] = await db
+      .select()
+      .from(phoneVerificationCodes)
+      .where(eq(phoneVerificationCodes.phone, phone))
+      .limit(1);
+    if (!existing || existing.consumedAt) {
+      throw new PhoneVerificationError(ERROR_CODES.INVALID_PHONE_CODE, '请先获取短信验证码');
+    }
+    if (existing.expiresAt.getTime() <= nowMs) {
+      throw new PhoneVerificationError(ERROR_CODES.PHONE_CODE_EXPIRED, '短信验证码已过期，请重新获取');
+    }
     throw new PhoneVerificationError(
       ERROR_CODES.INVALID_PHONE_CODE,
       '验证码错误次数过多，请重新获取',
@@ -172,23 +190,35 @@ async function consumePhoneVerificationCode(
 
   const expectedHash = phoneCodeHash(phone, code);
   if (!safeTokenEqual(row.codeHash, expectedHash)) {
-    /* 不在即将回滚的事务内更新 attempts，交由事务外顶层 db 原子自增持久化 */
-    throw new PhoneVerificationError(
-      ERROR_CODES.INVALID_PHONE_CODE,
-      '短信验证码不正确',
-      400,
-      true,
-    );
+    if (Number(row.attempts) >= PHONE_VERIFICATION_MAX_ATTEMPTS) {
+      throw new PhoneVerificationError(
+        ERROR_CODES.INVALID_PHONE_CODE,
+        '验证码错误次数过多，请重新获取',
+        429,
+      );
+    }
+    throw new PhoneVerificationError(ERROR_CODES.INVALID_PHONE_CODE, '短信验证码不正确', 400);
   }
 
+  return expectedHash;
+}
+
+async function consumePhoneVerificationCode(
+  tx: DbTransaction,
+  phone: string,
+  expectedHash: string,
+  nowMs: number,
+): Promise<void> {
+  const nowDate = new Date(nowMs);
   const consumed = await tx
     .update(phoneVerificationCodes)
-    .set({ consumedAt: new Date(nowMs), updatedAt: new Date(nowMs) })
+    .set({ consumedAt: nowDate, updatedAt: nowDate })
     .where(
       and(
         eq(phoneVerificationCodes.phone, phone),
         eq(phoneVerificationCodes.codeHash, expectedHash),
         isNull(phoneVerificationCodes.consumedAt),
+        gt(phoneVerificationCodes.expiresAt, nowDate),
       ),
     )
     .returning({ phone: phoneVerificationCodes.phone });
@@ -251,7 +281,7 @@ export function createAuthRoutes(deps: AppDeps) {
           kv,
           'auth_login_locked',
           buildAuthLockKey('login', lockAccount, clientIp),
-          5,
+          1,
           60_000,
           nowMs,
         );
@@ -410,15 +440,7 @@ export function createAuthRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.NOT_INITIALIZED, '站点尚未完成初始化，暂不开放注册', 403);
       }
 
-      const existing = await db
-        .select({ id: users.id })
-        .from(users)
-        .where(eq(users.phone, phone))
-        .limit(1);
-      if (existing.length > 0) {
-        return fail(c, ERROR_CODES.PHONE_ALREADY_REGISTERED, '该手机号已注册，请直接登录', 409);
-      }
-
+      /* 先执行按手机号冷却与小时限流，避免未认证探测绕过单号限流批量枚举已注册手机号 */
       const phoneKey = sha256Hex(phone);
       const cooldownKey = `sms:cooldown:${phoneKey}`;
       const cooldownSec = env.SMS_RESEND_COOLDOWN_SEC;
@@ -440,6 +462,15 @@ export function createAuthRoutes(deps: AppDeps) {
         await kv.delete(cooldownKey).catch(() => {});
         c.header('Retry-After', String(phoneLimit.retryAfterSec));
         return fail(c, ERROR_CODES.RATE_LIMITED, '该手机号获取验证码过于频繁，请稍后再试', 429);
+      }
+
+      const existing = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.phone, phone))
+        .limit(1);
+      if (existing.length > 0) {
+        return fail(c, ERROR_CODES.PHONE_ALREADY_REGISTERED, '该手机号已注册，请直接登录', 409);
       }
 
       const code = randomInt(0, 1_000_000).toString().padStart(6, '0');
@@ -519,19 +550,82 @@ export function createAuthRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.RATE_LIMITED, '该手机号注册尝试过于频繁，请稍后再试', 429);
       }
 
-      const nameCheck = await validateNickname(db, kv, body.nickname || body.name || '');
+      const rules = await loadEnabledForbiddenWords(db, kv);
+      const nameCheck = validateNicknameWithRules(body.nickname || body.name || '', rules);
       if (!nameCheck.ok) {
         return fail(c, nameCheck.code, nameCheck.message, 400);
       }
       const name = nameCheck.name;
+
+      let explicitUsername: string | undefined;
+      if (body.username !== undefined) {
+        const handleCheck = validateHandleWithRules(body.username, rules);
+        if (!handleCheck.ok) {
+          return fail(c, handleCheck.code, handleCheck.message, 400);
+        }
+        explicitUsername = handleCheck.username;
+      }
 
       const inviteCodeInput = (body.inviteCode || '').trim().toUpperCase();
       if (!inviteCodeInput) {
         return fail(c, ERROR_CODES.INVALID_INVITE_CODE, '请输入有效邀请码', 403);
       }
 
+      /* 先校验邀请码有效性与短信验证码（防未授权手机号/用户名枚举与 scrypt 算力 DoS），再查重与哈希口令 */
+      const [preInvite] = await db
+        .select()
+        .from(inviteCodes)
+        .where(eq(inviteCodes.code, inviteCodeInput))
+        .limit(1);
+      if (
+        !preInvite ||
+        preInvite.isRevoked ||
+        (preInvite.expiresAt && preInvite.expiresAt.getTime() <= nowMs) ||
+        preInvite.usedCount >= preInvite.maxUses
+      ) {
+        return fail(c, ERROR_CODES.INVALID_INVITE_CODE, '邀请码无效、已过期或已达使用上限', 403);
+      }
+      const [preInviter] = await db
+        .select({
+          id: users.id,
+          level: users.level,
+          role: users.role,
+          specialTitle: users.specialTitle,
+          isBanned: users.isBanned,
+          inviteUsedCount: users.inviteUsedCount,
+        })
+        .from(users)
+        .where(eq(users.id, preInvite.creatorId))
+        .limit(1);
+      if (!preInviter || preInviter.isBanned) {
+        return fail(c, ERROR_CODES.INVALID_INVITE_CODE, '该邀请码已失效', 403);
+      }
+      const preQuota = getUserInviteQuota({
+        level: preInviter.level,
+        role: preInviter.role,
+        specialTitle: preInviter.specialTitle,
+      });
+      if (preQuota !== null && preInviter.inviteUsedCount >= preQuota) {
+        return fail(c, ERROR_CODES.INVITE_QUOTA_EXCEEDED, '邀请人可用邀请次数已用尽', 403);
+      }
+
+      let verifiedPhoneCodeHash: string;
+      try {
+        verifiedPhoneCodeHash = await verifyAndClaimPhoneCodeAttempt(
+          db,
+          body.phone,
+          body.smsCode,
+          nowMs,
+        );
+      } catch (err) {
+        if (err instanceof PhoneVerificationError) {
+          return fail(c, err.code, err.message, err.status);
+        }
+        throw err;
+      }
+
       /* 未显式指定 @handle 时，由昵称派生（冲突自动加序号） */
-      const username = body.username ?? (await allocateHandle(db, name));
+      const username = explicitUsername ?? (await allocateHandle(db, name));
       if (!username) {
         return fail(
           c,
@@ -653,7 +747,7 @@ export function createAuthRoutes(deps: AppDeps) {
             );
           }
 
-          await consumePhoneVerificationCode(tx, body.phone, body.smsCode, nowMs);
+          await consumePhoneVerificationCode(tx, body.phone, verifiedPhoneCodeHash, nowMs);
 
           await tx.insert(users).values({
             id: uid,
@@ -704,26 +798,6 @@ export function createAuthRoutes(deps: AppDeps) {
           return fail(c, err.code, err.message, err.status);
         }
         if (err instanceof PhoneVerificationError) {
-          if (err.recordAttempt) {
-            const [updated] = await db
-              .update(phoneVerificationCodes)
-              .set({
-                attempts: sql`${phoneVerificationCodes.attempts} + 1`,
-                updatedAt: new Date(nowMs),
-              })
-              .where(
-                and(
-                  eq(phoneVerificationCodes.phone, body.phone),
-                  isNull(phoneVerificationCodes.consumedAt),
-                  gt(phoneVerificationCodes.expiresAt, new Date(nowMs)),
-                ),
-              )
-              .returning({ attempts: phoneVerificationCodes.attempts });
-            const nextAttempts = Number(updated?.attempts ?? 0);
-            if (nextAttempts >= PHONE_VERIFICATION_MAX_ATTEMPTS) {
-              return fail(c, ERROR_CODES.INVALID_PHONE_CODE, '验证码错误次数过多，请重新获取', 429);
-            }
-          }
           return fail(c, err.code, err.message, err.status);
         }
         if (isPgUniqueViolation(err)) {
@@ -762,8 +836,10 @@ export function createAuthRoutes(deps: AppDeps) {
       const user = c.get('user');
       if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
       if (user.isBanned) return fail(c, ERROR_CODES.USER_BANNED, '账号已被封禁', 403);
+      if (!hasPerm(user.permissions, PERM.ENTER_SITE)) {
+        return fail(c, ERROR_CODES.FORBIDDEN, '当前账号无权修改资料', 403);
+      }
 
-      const clientIp = c.get('clientIp') || 'unknown';
       const nowMs = deps.now ? deps.now() : Date.now();
 
       const rl = await checkRouteRateLimit(kv, 'auth_profile', user.id, 20, 60_000, nowMs);
@@ -776,77 +852,122 @@ export function createAuthRoutes(deps: AppDeps) {
       if (!parsed.ok) return parsed.response;
       const body = parsed.data;
 
-      const patch: Partial<typeof users.$inferInsert> = { updatedAt: new Date(nowMs) };
-      const changes: string[] = [];
-
-      /* 1. 昵称：随时可改 */
+      const rules = await loadEnabledForbiddenWords(db, kv);
+      let validatedNickname: string | undefined;
       const rawNickname = body.nickname ?? body.name;
       if (rawNickname !== undefined) {
-        const nameCheck = await validateNickname(db, kv, rawNickname);
+        const nameCheck = validateNicknameWithRules(rawNickname, rules);
         if (!nameCheck.ok) return fail(c, nameCheck.code, nameCheck.message, 400);
-        if (nameCheck.name !== user.name) {
-          patch.name = nameCheck.name;
-          changes.push(`昵称「${user.name}」→「${nameCheck.name}」`);
-        }
+        validatedNickname = nameCheck.name;
       }
 
-      /* 2. @handle：30 天一次 */
-      if (body.username !== undefined && body.username !== user.username) {
-        const lastChangedMs = user.usernameChangedAt ? Date.parse(user.usernameChangedAt) : NaN;
-        if (Number.isFinite(lastChangedMs)) {
-          const cooldownMs = USERNAME_CHANGE_COOLDOWN_DAYS * 86400_000;
-          const elapsed = nowMs - lastChangedMs;
-          if (elapsed < cooldownMs) {
-            const remainDays = Math.max(1, Math.ceil((cooldownMs - elapsed) / 86400_000));
-            return fail(
-              c,
-              ERROR_CODES.USERNAME_CHANGE_COOLDOWN,
-              `@ 名称每 ${USERNAME_CHANGE_COOLDOWN_DAYS} 天只能修改一次，还需等待 ${remainDays} 天`,
-              429,
-            );
-          }
-        }
+      let validatedHandle: string | undefined;
+      if (body.username !== undefined) {
+        const handleCheck = validateHandleWithRules(body.username, rules);
+        if (!handleCheck.ok) return fail(c, handleCheck.code, handleCheck.message, 400);
+        validatedHandle = handleCheck.username;
+      }
 
-        const dup = await db
-          .select({ id: users.id })
-          .from(users)
-          .where(eq(users.username, body.username))
-          .limit(1);
-        if (dup.length > 0 && dup[0]!.id !== user.id) {
+      type ProfileOutcome =
+        | { kind: 'noop' }
+        | { kind: 'cooldown'; remainDays: number }
+        | { kind: 'exists' }
+        | { kind: 'missing' }
+        | { kind: 'updated'; row: typeof users.$inferSelect };
+
+      let outcome: ProfileOutcome;
+      try {
+        outcome = await db.transaction(async (tx) => {
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`user-profile:${user.id}`}))`);
+          const [fresh] = await tx.select().from(users).where(eq(users.id, user.id)).limit(1);
+          if (!fresh) return { kind: 'missing' };
+
+          const patch: Partial<typeof users.$inferInsert> = { updatedAt: new Date(nowMs) };
+          const changes: string[] = [];
+
+          if (validatedNickname !== undefined && validatedNickname !== fresh.name) {
+            patch.name = validatedNickname;
+            changes.push(`昵称「${fresh.name}」→「${validatedNickname}」`);
+          }
+
+          if (validatedHandle !== undefined && validatedHandle !== fresh.username) {
+            const lastChangedMs = fresh.usernameChangedAt
+              ? fresh.usernameChangedAt instanceof Date
+                ? fresh.usernameChangedAt.getTime()
+                : Date.parse(String(fresh.usernameChangedAt))
+              : NaN;
+            if (Number.isFinite(lastChangedMs)) {
+              const cooldownMs = USERNAME_CHANGE_COOLDOWN_DAYS * 86400_000;
+              const elapsed = nowMs - lastChangedMs;
+              if (elapsed < cooldownMs) {
+                const remainDays = Math.max(1, Math.ceil((cooldownMs - elapsed) / 86400_000));
+                return { kind: 'cooldown', remainDays };
+              }
+            }
+
+            const dup = await tx
+              .select({ id: users.id })
+              .from(users)
+              .where(eq(users.username, validatedHandle))
+              .limit(1);
+            if (dup.length > 0 && dup[0]!.id !== user.id) {
+              return { kind: 'exists' };
+            }
+
+            patch.username = validatedHandle;
+            patch.usernameChangedAt = new Date(nowMs);
+            changes.push(`@ 名称「@${fresh.username}」→「@${validatedHandle}」`);
+          }
+
+          if (changes.length === 0) return { kind: 'noop' };
+
+          const [updated] = await tx
+            .update(users)
+            .set(patch)
+            .where(eq(users.id, user.id))
+            .returning();
+
+          if (!updated) return { kind: 'missing' };
+
+          await writeAudit(
+            tx,
+            { id: user.id, name: updated.name },
+            'update_profile',
+            'user',
+            user.id,
+            { message: `用户自助修改资料：${changes.join('；')}` },
+            new Date(nowMs),
+          );
+
+          return { kind: 'updated', row: updated };
+        });
+      } catch (err) {
+        if (isPgUniqueViolation(err)) {
           return fail(c, ERROR_CODES.ACCOUNT_EXISTS, '该 @ 名称已被占用，请更换', 409);
         }
-
-        patch.username = body.username;
-        patch.usernameChangedAt = new Date(nowMs);
-        changes.push(`@ 名称「@${user.username}」→「@${body.username}」`);
+        throw err;
       }
 
-      if (changes.length === 0) {
+      if (outcome.kind === 'cooldown') {
+        return fail(
+          c,
+          ERROR_CODES.USERNAME_CHANGE_COOLDOWN,
+          `@ 名称每 ${USERNAME_CHANGE_COOLDOWN_DAYS} 天只能修改一次，还需等待 ${outcome.remainDays} 天`,
+          429,
+        );
+      }
+      if (outcome.kind === 'exists') {
+        return fail(c, ERROR_CODES.ACCOUNT_EXISTS, '该 @ 名称已被占用，请更换', 409);
+      }
+      if (outcome.kind === 'missing') {
+        return fail(c, ERROR_CODES.INTERNAL_ERROR, '保存失败，请稍后重试', 500);
+      }
+      if (outcome.kind === 'noop') {
         return ok(c, { updated: false, user: toPublicAuthUser(user) });
       }
 
-      const [updated] = await db
-        .update(users)
-        .set(patch)
-        .where(eq(users.id, user.id))
-        .returning();
-
-      if (!updated) {
-        return fail(c, ERROR_CODES.INTERNAL_ERROR, '保存失败，请稍后重试', 500);
-      }
-
-      await writeAudit(
-        db,
-        { id: user.id, name: updated.name },
-        'update_profile',
-        'user',
-        user.id,
-        { message: `用户自助修改资料：${changes.join('；')}` },
-        new Date(nowMs),
-      );
-
       const nextUser = serializeAuthUser(
-        { ...updated, customTitles: user.customTitles },
+        { ...outcome.row, customTitles: user.customTitles },
         null,
         nowMs,
       );
@@ -862,9 +983,13 @@ export function createAuthRoutes(deps: AppDeps) {
       const isSecure = c.get('isSecure') ?? false;
       const nowMs = deps.now ? deps.now() : Date.now();
 
-      const rl = await checkRouteRateLimit(kv, 'auth_password', clientIp, 20, 60_000, nowMs);
-      if (!rl.allowed) {
-        c.header('Retry-After', String(rl.retryAfterSec));
+      const [rlIp, rlUser] = await Promise.all([
+        checkRouteRateLimit(kv, 'auth_password', clientIp, 20, 60_000, nowMs),
+        checkRouteRateLimit(kv, 'auth_password_user', user.id, 10, 60_000, nowMs),
+      ]);
+      if (!rlIp.allowed || !rlUser.allowed) {
+        const retry = Math.max(rlIp.retryAfterSec, rlUser.retryAfterSec, 1);
+        c.header('Retry-After', String(retry));
         return fail(c, ERROR_CODES.RATE_LIMITED, '修改密码请求过于频繁，请稍后再试', 429);
       }
 
@@ -874,6 +999,10 @@ export function createAuthRoutes(deps: AppDeps) {
       const newPassword = parsed.data.newPassword;
 
       const lockState = await getAuthLockoutState(db, kv, 'password', user.id, clientIp, nowMs);
+      if (lockState.locked) {
+        c.header('Retry-After', String(Math.max(1, lockState.retryAfterSec)));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '修改密码失败次数过多，请稍后再试', 429);
+      }
 
       const rows = await db
         .select({ id: users.id, passwordHash: users.passwordHash })
@@ -884,8 +1013,8 @@ export function createAuthRoutes(deps: AppDeps) {
 
       if (!row || !(await verifyPassword(oldPassword, row.passwordHash))) {
         const nextLock = await recordAuthFailure(db, kv, 'password', user.id, clientIp, nowMs);
-        if (lockState.locked) {
-          c.header('Retry-After', String(Math.max(1, nextLock.retryAfterSec || lockState.retryAfterSec)));
+        if (nextLock.locked) {
+          c.header('Retry-After', String(Math.max(1, nextLock.retryAfterSec)));
           return fail(c, ERROR_CODES.RATE_LIMITED, '修改密码失败次数过多，请稍后再试', 429);
         }
         return fail(c, ERROR_CODES.INVALID_PASSWORD, '当前密码不正确', 401);
@@ -954,6 +1083,9 @@ export function createAuthRoutes(deps: AppDeps) {
       if (!user) {
         return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
       }
+      if (!hasPerm(user.permissions, PERM.ENTER_SITE)) {
+        return fail(c, ERROR_CODES.FORBIDDEN, '当前账号无权查看邀请码', 403);
+      }
       const [row] = await db
         .select({
           level: users.level,
@@ -1009,6 +1141,9 @@ export function createAuthRoutes(deps: AppDeps) {
       if (user.isBanned) {
         return fail(c, ERROR_CODES.USER_BANNED, '账号已被封禁，无法生成邀请码', 403);
       }
+      if (!hasPerm(user.permissions, PERM.ENTER_SITE)) {
+        return fail(c, ERROR_CODES.FORBIDDEN, '当前账号无权生成邀请码', 403);
+      }
 
       const nowMs = deps.now ? deps.now() : Date.now();
       const rl = await checkRouteRateLimit(kv, 'auth_create_invite', user.id, 30, 60_000, nowMs);
@@ -1021,80 +1156,7 @@ export function createAuthRoutes(deps: AppDeps) {
       if (!parsed.ok) return parsed.response;
       const body = parsed.data;
 
-      const [row] = await db
-        .select({
-          id: users.id,
-          level: users.level,
-          role: users.role,
-          specialTitle: users.specialTitle,
-          inviteUsedCount: users.inviteUsedCount,
-        })
-        .from(users)
-        .where(eq(users.id, user.id))
-        .limit(1);
-      if (!row) {
-        return fail(c, ERROR_CODES.UNAUTHORIZED, '用户不存在', 401);
-      }
-
-      const quota = getUserInviteQuota({
-        level: row.level,
-        role: row.role,
-        specialTitle: row.specialTitle,
-      });
-
       const now = new Date(nowMs);
-      const activeCodes = await db
-        .select({
-          id: inviteCodes.id,
-          maxUses: inviteCodes.maxUses,
-          usedCount: inviteCodes.usedCount,
-        })
-        .from(inviteCodes)
-        .where(
-          and(
-            eq(inviteCodes.creatorId, user.id),
-            eq(inviteCodes.isRevoked, false),
-            sql`${inviteCodes.usedCount} < ${inviteCodes.maxUses}`,
-            or(isNull(inviteCodes.expiresAt), gt(inviteCodes.expiresAt, now)),
-          ),
-        );
-
-      if (activeCodes.length >= 20) {
-        return fail(
-          c,
-          ERROR_CODES.INVITE_QUOTA_EXCEEDED,
-          '有效邀请码数量已达上限（20 个），请先作废未使用的邀请码',
-          400,
-        );
-      }
-
-      if (quota !== null) {
-        const remaining = Math.max(0, quota - row.inviteUsedCount);
-        if (remaining <= 0) {
-          return fail(
-            c,
-            ERROR_CODES.INVITE_QUOTA_EXCEEDED,
-            '你的邀请次数已用完，升级等级可获得更多邀请名额',
-            403,
-          );
-        }
-        const activeAllocated = activeCodes.reduce(
-          (sum, item) => sum + Math.max(0, Number(item.maxUses) - Number(item.usedCount)),
-          0,
-        );
-        const allocatable = Math.max(0, remaining - activeAllocated);
-        if (body.maxUses > allocatable) {
-          return fail(
-            c,
-            ERROR_CODES.INVITE_QUOTA_EXCEEDED,
-            activeAllocated > 0
-              ? `当前可分配邀请名额为 ${allocatable}（已有 ${activeAllocated} 个名额在有效邀请码中），请减少人数或先作废旧码`
-              : `当前剩余可用邀请次数为 ${remaining}，无法生成 ${body.maxUses} 人的邀请码`,
-            400,
-          );
-        }
-      }
-
       const expiresAt = body.expiresInDays
         ? new Date(nowMs + body.expiresInDays * 86400_000)
         : null;
@@ -1103,12 +1165,75 @@ export function createAuthRoutes(deps: AppDeps) {
         : '';
       const note = sanitizedNote || null;
 
-      let created: typeof inviteCodes.$inferSelect | null = null;
-      for (let attempt = 0; attempt < 5; attempt += 1) {
-        const code = generateInviteCodeString();
-        const id = randomId('inv');
-        try {
-          const [inserted] = await db
+      type InviteCreateOutcome =
+        | { kind: 'missing' }
+        | { kind: 'too_many_active' }
+        | { kind: 'exhausted' }
+        | { kind: 'over_allocatable'; allocatable: number; activeAllocated: number; remaining: number }
+        | { kind: 'conflict' }
+        | {
+            kind: 'created';
+            invite: typeof inviteCodes.$inferSelect;
+            quota: number | null;
+            usedCount: number;
+          };
+
+      const outcome: InviteCreateOutcome = await db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`user-invites:${user.id}`}))`);
+        const [row] = await tx
+          .select({
+            id: users.id,
+            level: users.level,
+            role: users.role,
+            specialTitle: users.specialTitle,
+            inviteUsedCount: users.inviteUsedCount,
+          })
+          .from(users)
+          .where(eq(users.id, user.id))
+          .limit(1);
+        if (!row) return { kind: 'missing' };
+
+        const quota = getUserInviteQuota({
+          level: row.level,
+          role: row.role,
+          specialTitle: row.specialTitle,
+        });
+
+        const activeCodes = await tx
+          .select({
+            id: inviteCodes.id,
+            maxUses: inviteCodes.maxUses,
+            usedCount: inviteCodes.usedCount,
+          })
+          .from(inviteCodes)
+          .where(
+            and(
+              eq(inviteCodes.creatorId, user.id),
+              eq(inviteCodes.isRevoked, false),
+              sql`${inviteCodes.usedCount} < ${inviteCodes.maxUses}`,
+              or(isNull(inviteCodes.expiresAt), gt(inviteCodes.expiresAt, now)),
+            ),
+          );
+
+        if (activeCodes.length >= 20) return { kind: 'too_many_active' };
+
+        if (quota !== null) {
+          const remaining = Math.max(0, quota - row.inviteUsedCount);
+          if (remaining <= 0) return { kind: 'exhausted' };
+          const activeAllocated = activeCodes.reduce(
+            (sum, item) => sum + Math.max(0, Number(item.maxUses) - Number(item.usedCount)),
+            0,
+          );
+          const allocatable = Math.max(0, remaining - activeAllocated);
+          if (body.maxUses > allocatable) {
+            return { kind: 'over_allocatable', allocatable, activeAllocated, remaining };
+          }
+        }
+
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          const code = generateInviteCodeString();
+          const id = randomId('inv');
+          const [inserted] = await tx
             .insert(inviteCodes)
             .values({
               id,
@@ -1121,18 +1246,55 @@ export function createAuthRoutes(deps: AppDeps) {
               expiresAt,
               createdAt: now,
             })
+            .onConflictDoNothing({ target: inviteCodes.code })
             .returning();
-          created = inserted ?? null;
-          break;
-        } catch (err) {
-          if (!isPgUniqueViolation(err)) throw err;
+          if (inserted) {
+            return {
+              kind: 'created',
+              invite: inserted,
+              quota,
+              usedCount: row.inviteUsedCount,
+            };
+          }
         }
-      }
 
-      if (!created) {
+        return { kind: 'conflict' };
+      });
+
+      if (outcome.kind === 'missing') {
+        return fail(c, ERROR_CODES.UNAUTHORIZED, '用户不存在', 401);
+      }
+      if (outcome.kind === 'too_many_active') {
+        return fail(
+          c,
+          ERROR_CODES.INVITE_QUOTA_EXCEEDED,
+          '有效邀请码数量已达上限（20 个），请先作废未使用的邀请码',
+          400,
+        );
+      }
+      if (outcome.kind === 'exhausted') {
+        return fail(
+          c,
+          ERROR_CODES.INVITE_QUOTA_EXCEEDED,
+          '你的邀请次数已用完，升级等级可获得更多邀请名额',
+          403,
+        );
+      }
+      if (outcome.kind === 'over_allocatable') {
+        return fail(
+          c,
+          ERROR_CODES.INVITE_QUOTA_EXCEEDED,
+          outcome.activeAllocated > 0
+            ? `当前可分配邀请名额为 ${outcome.allocatable}（已有 ${outcome.activeAllocated} 个名额在有效邀请码中），请减少人数或先作废旧码`
+            : `当前剩余可用邀请次数为 ${outcome.remaining}，无法生成 ${body.maxUses} 人的邀请码`,
+          400,
+        );
+      }
+      if (outcome.kind === 'conflict') {
         return fail(c, ERROR_CODES.CONFLICT, '生成邀请码失败，请重试', 500);
       }
 
+      const { invite: created, quota, usedCount } = outcome;
       return ok(c, {
         invite: {
           id: created.id,
@@ -1145,8 +1307,8 @@ export function createAuthRoutes(deps: AppDeps) {
           createdAt: created.createdAt.toISOString(),
         },
         quota,
-        usedCount: row.inviteUsedCount,
-        remaining: quota === null ? null : Math.max(0, quota - row.inviteUsedCount),
+        usedCount,
+        remaining: quota === null ? null : Math.max(0, quota - usedCount),
       });
     })
 
@@ -1154,6 +1316,9 @@ export function createAuthRoutes(deps: AppDeps) {
       const user = c.get('user');
       if (!user) {
         return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
+      }
+      if (!hasPerm(user.permissions, PERM.ENTER_SITE)) {
+        return fail(c, ERROR_CODES.FORBIDDEN, '当前账号无权操作邀请码', 403);
       }
       const inviteId = c.req.param('id')?.trim();
       if (!inviteId) {

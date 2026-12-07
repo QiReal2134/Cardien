@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
+import { USERNAME_PATTERN } from '@shared/constants';
 import { api, ApiError } from '@web/api/client';
 import { useSiteStore } from '@web/stores/site';
 
@@ -61,8 +62,13 @@ async function submit() {
     errorMsg.value = '站长密码至少 8 位';
     return;
   }
-  if (!/^[a-zA-Z0-9_]{3,32}$/.test(adminUsername.value.trim())) {
-    errorMsg.value = '站长用户名需为 3–32 位字母、数字或下划线';
+  const normalizedUsername = adminUsername.value.trim().toLowerCase();
+  if (!USERNAME_PATTERN.test(normalizedUsername)) {
+    errorMsg.value = '站长用户名需为 1–32 位字母、数字、下划线或中文';
+    return;
+  }
+  if (/^1[3-9]\d{9}$/.test(normalizedUsername)) {
+    errorMsg.value = '站长用户名不能使用手机号格式';
     return;
   }
   submitting.value = true;
@@ -70,7 +76,7 @@ async function submit() {
     await api.setupInitialize({
       setupToken: setupTokenRequired.value ? setupToken.value.trim() || undefined : undefined,
       siteName: siteName.value.trim() || '三初校园墙',
-      adminUsername: adminUsername.value.trim().toLowerCase(),
+      adminUsername: normalizedUsername,
       adminPassword: adminPassword.value,
       loginWall: loginWall.value,
     });
@@ -124,7 +130,7 @@ async function submit() {
                   v-model="setupToken"
                   type="password"
                   class="ds-input"
-                  placeholder="请输入初始化令牌"
+                  placeholder="初始化令牌"
                   required
                 />
               </div>

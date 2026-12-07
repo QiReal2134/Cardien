@@ -6,7 +6,7 @@ import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { resolveUserTitles } from '@shared/levels';
 import { extractPlainExcerpt, highlightSearchHtml } from '@web/utils/text';
-import { formatRelativeTime, resolveAdaptiveNameColor } from '@web/utils/format';
+import { formatRelativeTime, resolveAdaptiveNameColor, displayAuthorName } from '@web/utils/format';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
 import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
 import IconSvg from '@web/components/IconSvg.vue';
@@ -21,6 +21,7 @@ const site = useSiteStore();
 
 const items = ref<PostItem[]>([]);
 const nextCursor = ref<string | null>(null);
+const nextOffset = ref<number | null>(null);
 const hasMore = ref(false);
 const loading = ref(false);
 const loadingMore = ref(false);
@@ -29,7 +30,15 @@ const sortBy = ref<'latest' | 'hot'>('latest');
 
 const reportTargetId = ref('');
 const reportOpen = ref(false);
+const reportMounted = ref(false);
 const lightboxSrc = ref<string | null>(null);
+const lightboxMounted = ref(false);
+
+function openLightbox(url: string | null | undefined) {
+  if (!url) return;
+  lightboxMounted.value = true;
+  lightboxSrc.value = url;
+}
 
 const activeBlock = computed(() =>
   typeof route.query.block === 'string' ? route.query.block.trim() : ''
@@ -43,7 +52,7 @@ const activeBlockInfo = computed(() =>
 );
 
 const displayItems = computed(() => {
-  if (sortBy.value !== 'hot') return items.value;
+  if (!searchQuery.value || sortBy.value !== 'hot') return items.value;
   return [...items.value].sort((a, b) => {
     const scoreA = (a.likeCount ?? 0) * 2 + (a.commentCount ?? 0);
     const scoreB = (b.likeCount ?? 0) * 2 + (b.commentCount ?? 0);
@@ -212,6 +221,7 @@ function openReport(postId: string) {
     return;
   }
   reportTargetId.value = postId;
+  reportMounted.value = true;
   reportOpen.value = true;
 }
 
@@ -231,6 +241,7 @@ async function loadArticles(reset = true) {
     loadingMore.value = false;
     errorMsg.value = '';
     nextCursor.value = null;
+    nextOffset.value = null;
   } else {
     loadingMore.value = true;
   }
@@ -246,6 +257,20 @@ async function loadArticles(reset = true) {
       items.value = res.items || res.posts || [];
       hasMore.value = false;
       nextCursor.value = null;
+      nextOffset.value = null;
+    } else if (sortBy.value === 'latest') {
+      const res = await api.listPosts({
+        block: activeBlock.value || undefined,
+        offset: reset ? 0 : (nextOffset.value ?? items.value.length),
+        limit: site.config.perPage || 20,
+      });
+      if (seq !== loadSeq) return;
+      const fetched = res.items || res.posts || [];
+      const nextItems = reset ? fetched : appendUniquePosts(items.value, fetched);
+      const added = reset ? nextItems.length : nextItems.length - items.value.length;
+      items.value = nextItems;
+      nextOffset.value = res.nextOffset ?? null;
+      hasMore.value = Boolean(res.hasMore && res.nextOffset !== null && fetched.length > 0 && added > 0);
     } else {
       const res = await api.getRecommend({
         block: activeBlock.value || undefined,
@@ -255,9 +280,11 @@ async function loadArticles(reset = true) {
       });
       if (seq !== loadSeq) return;
       const fetched = res.items || [];
-      items.value = reset ? fetched : appendUniquePosts(items.value, fetched);
+      const nextItems = reset ? fetched : appendUniquePosts(items.value, fetched);
+      const added = reset ? nextItems.length : nextItems.length - items.value.length;
+      items.value = nextItems;
       nextCursor.value = res.nextCursor ?? null;
-      hasMore.value = Boolean(res.hasMore && res.nextCursor);
+      hasMore.value = Boolean(res.hasMore && res.nextCursor && added > 0);
     }
   } catch (err) {
     if (seq !== loadSeq) return;
@@ -271,8 +298,11 @@ async function loadArticles(reset = true) {
 }
 
 watch(
-  () => [activeBlock.value, searchQuery.value, auth.isLoggedIn],
-  () => {
+  () => [activeBlock.value, searchQuery.value, sortBy.value, auth.isLoggedIn] as const,
+  (next, prev) => {
+    if (prev && next[1] && next[0] === prev[0] && next[1] === prev[1] && next[3] === prev[3]) {
+      return;
+    }
     void loadArticles(true);
   },
   { immediate: true }
@@ -528,7 +558,7 @@ onUnmounted(() => {
                   class="font-medium truncate max-w-[9em] sm:max-w-none text-[var(--ds-color-text-2)]"
                   :style="!post.isAnonymous && post.authorNameColor ? { color: resolveAdaptiveNameColor(post.authorNameColor, post.authorRole, post.authorLevel) } : undefined"
                 >
-                  {{ post.isAnonymous ? '匿名同学' : post.authorName || '校园同学' }}
+                  {{ displayAuthorName(post) }}
                 </span>
                 <span v-if="!post.isAnonymous && post.authorLevel" class="hidden sm:inline text-[0.75rem] opacity-75 tabular-nums">
                   Lv{{ post.authorLevel }}
@@ -610,14 +640,16 @@ onUnmounted(() => {
           <button
             v-if="post.media?.[0]?.url"
             type="button"
+            aria-label="预览图片"
             class="block w-[84px] h-[58px] sm:w-[120px] sm:h-[80px] shrink-0 rounded-[var(--ds-radius-md)] overflow-hidden border border-[var(--ds-color-border)] p-0 bg-[var(--ds-color-surface-soft)] cursor-zoom-in"
-            @click="lightboxSrc = post.media[0].url!"
+            @click="openLightbox(post.media[0].url)"
           >
             <img
               :src="post.media[0].url"
               alt=""
               loading="lazy"
               decoding="async"
+              referrerpolicy="no-referrer"
               class="w-full h-full object-cover block transition-transform duration-300 ease-out group-hover/row:scale-[1.03]"
             />
           </button>
@@ -650,13 +682,13 @@ onUnmounted(() => {
     </section>
 
     <ReportModal
-      v-if="reportOpen"
+      v-if="reportMounted"
       :open="reportOpen"
       target-type="post"
       :target-id="reportTargetId"
       @close="reportOpen = false"
       @submitted="loadArticles(true)"
     />
-    <ImageLightbox v-if="lightboxSrc" :src="lightboxSrc" @close="lightboxSrc = null" />
+    <ImageLightbox v-if="lightboxMounted" :src="lightboxSrc" @close="lightboxSrc = null" />
   </div>
 </template>

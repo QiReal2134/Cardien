@@ -45,6 +45,8 @@ const updateApplying = ref(false);
 const updateRestarting = ref(false);
 const showUpdateLog = ref(false);
 let updatePollTimer: ReturnType<typeof setInterval> | null = null;
+let consecutivePollErrors = 0;
+const MAX_POLL_ERRORS = 30;
 
 const updateInProgress = computed(() => {
   const state = updateStatus.value?.state;
@@ -82,15 +84,33 @@ async function checkUpdate() {
   }
 }
 
-async function loadUpdateStatus() {
-  if (!canCheckUpdate.value) return;
+async function loadUpdateStatus(fromPolling = false) {
+  if (!canCheckUpdate.value) return null;
   try {
     const res = await api.adminUpdateStatus();
+    consecutivePollErrors = 0;
     updateConfigured.value = res.configured;
     updateStatus.value = res.status;
     updateRestarting.value = false;
     return res.status.state;
-  } catch {
+  } catch (err) {
+    if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+      stopUpdatePolling();
+      updateRestarting.value = false;
+      updateError.value = err.message;
+      return 'failed' as const;
+    }
+    if (!fromPolling) {
+      updateRestarting.value = false;
+      return null;
+    }
+    consecutivePollErrors += 1;
+    if (consecutivePollErrors >= MAX_POLL_ERRORS) {
+      stopUpdatePolling();
+      updateRestarting.value = false;
+      updateError.value = '更新状态轮询超时，请稍后刷新查看';
+      return 'failed' as const;
+    }
     /* API 正在重启时请求必然失败：视为「重启中」，继续轮询等待恢复 */
     updateRestarting.value = true;
     return null;
@@ -106,9 +126,10 @@ function stopUpdatePolling() {
 
 function startUpdatePolling() {
   stopUpdatePolling();
+  consecutivePollErrors = 0;
   updatePollTimer = setInterval(() => {
     void (async () => {
-      const state = await loadUpdateStatus();
+      const state = await loadUpdateStatus(true);
       if (state === 'success' || state === 'failed') {
         stopUpdatePolling();
         if (state === 'success') {
@@ -165,7 +186,7 @@ const trendMax = computed(() => {
 const ipColumns = [
   { colKey: 'ip', title: '来源 IP', width: 150 },
   { colKey: 'method', title: '方法', width: 80 },
-  { colKey: 'path', title: '请求路径', ellipsis: true },
+  { colKey: 'path', title: '请求路径', minWidth: 180, ellipsis: true },
   { colKey: 'status', title: '请求 / 拦截', width: 130 },
   { colKey: 'createdAt', title: '时间', width: 165 },
 ];

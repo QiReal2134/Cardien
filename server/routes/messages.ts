@@ -16,16 +16,21 @@ import {
   createDirectMessageSchema,
   markNotificationsReadSchema,
 } from '../../shared/schemas/chat';
-import { directMessages, notifications, users } from '../db/schema';
+import { directMessages, moderationLogs, notifications, users } from '../db/schema';
+import { extractRows } from '../db/client';
 import { findUsersByIdentifier } from '../db/queries/user-lookup';
 import { randomId } from '../services/password';
 import { checkRouteRateLimit } from '../middleware/rate-limit';
 import { sanitizeTextInput } from '../middleware/security';
 import {
   fail as apiErr,
+  hasExecutionCtx,
   loadEnabledForbiddenWords,
   ok as apiOk,
   parseJsonBody,
+  resolveAdminUrl,
+  scheduleBackground,
+  writeAuditSafe,
   type AppDeps,
   type AppHonoEnv,
 } from './context';
@@ -42,7 +47,14 @@ export function createMessageRoutes(deps: AppDeps) {
         deps.db
           .select({ count: sql<number>`count(*)::int` })
           .from(directMessages)
-          .where(and(eq(directMessages.recipientId, user.id), eq(directMessages.isRead, false))),
+          .innerJoin(users, eq(users.id, directMessages.senderId))
+          .where(
+            and(
+              eq(directMessages.recipientId, user.id),
+              eq(directMessages.isRead, false),
+              eq(users.isBanned, false)
+            )
+          ),
         deps.db
           .select({ count: sql<number>`count(*)::int` })
           .from(notifications)
@@ -61,49 +73,46 @@ export function createMessageRoutes(deps: AppDeps) {
         return apiErr(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
       }
 
-      const rows = await deps.db
-        .select({
-          id: directMessages.id,
-          senderId: directMessages.senderId,
-          recipientId: directMessages.recipientId,
-          content: directMessages.content,
-          isRead: directMessages.isRead,
-          createdAt: directMessages.createdAt,
-        })
-        .from(directMessages)
-        .where(or(eq(directMessages.senderId, user.id), eq(directMessages.recipientId, user.id)))
-        .orderBy(desc(directMessages.createdAt))
-        .limit(300);
+      /* SQL DISTINCT ON 按会话对端取最新一条消息，再单独聚合未读数，避免 300 行截断丢失旧会话与未读统计 */
+      const [latestRes, unreadRows] = await Promise.all([
+        deps.db.execute(sql`
+          SELECT peer_id, content, created_at
+          FROM (
+            SELECT DISTINCT ON (peer_id)
+              CASE WHEN dm.sender_id = ${user.id} THEN dm.recipient_id ELSE dm.sender_id END AS peer_id,
+              dm.content,
+              dm.created_at,
+              dm.id
+            FROM direct_messages dm
+            WHERE dm.sender_id = ${user.id} OR dm.recipient_id = ${user.id}
+            ORDER BY peer_id, dm.created_at DESC, dm.id DESC
+          ) conv
+          ORDER BY created_at DESC
+          LIMIT 200
+        `),
+        deps.db
+          .select({
+            senderId: directMessages.senderId,
+            unreadCount: sql<number>`count(*)::int`,
+          })
+          .from(directMessages)
+          .where(and(eq(directMessages.recipientId, user.id), eq(directMessages.isRead, false)))
+          .groupBy(directMessages.senderId),
+      ]);
 
-      const peerMap = new Map<
-        string,
-        {
-          peerId: string;
-          lastMessage: string;
-          lastAt: Date;
-          unreadCount: number;
-        }
-      >();
-
-      for (const r of rows) {
-        const peerId = r.senderId === user.id ? r.recipientId : r.senderId;
-        const existing = peerMap.get(peerId);
-        const isUnread = r.recipientId === user.id && !r.isRead;
-        if (!existing) {
-          peerMap.set(peerId, {
-            peerId,
-            lastMessage: r.content,
-            lastAt: r.createdAt,
-            unreadCount: isUnread ? 1 : 0,
-          });
-        } else if (isUnread) {
-          existing.unreadCount += 1;
-        }
+      const latestRows = extractRows<{
+        peer_id: string;
+        content: string;
+        created_at: Date | string;
+      }>(latestRes);
+      const unreadBySender = new Map<string, number>();
+      for (const r of unreadRows) {
+        unreadBySender.set(r.senderId, Number(r.unreadCount ?? 0));
       }
 
       const canManageUsers = canAdminCap(user.permissions, 'manageUsers', user.role);
       const canSeeRole = hasPerm(user.permissions, PERM.ACCESS_ADMIN);
-      const peerIds = [...peerMap.keys()];
+      const peerIds = latestRows.map((r) => r.peer_id).filter(Boolean);
       const peerUsers = peerIds.length
         ? await deps.db
             .select({
@@ -119,21 +128,24 @@ export function createMessageRoutes(deps: AppDeps) {
         : [];
       const userById = new Map(peerUsers.map((u) => [u.id, u]));
 
-      const items = [...peerMap.values()]
-        .filter((conv) => userById.has(conv.peerId))
-        .sort((a, b) => b.lastAt.getTime() - a.lastAt.getTime())
+      const items = latestRows
+        .filter((conv) => userById.has(conv.peer_id))
         .map((conv) => {
-          const peer = userById.get(conv.peerId)!;
+          const peer = userById.get(conv.peer_id)!;
+          const lastAtIso =
+            conv.created_at instanceof Date
+              ? conv.created_at.toISOString()
+              : new Date(String(conv.created_at)).toISOString();
           return {
-            peerId: conv.peerId,
+            peerId: conv.peer_id,
             peerName: peer.name || '校园同学',
             ...(canManageUsers ? { peerUsername: peer.username || '' } : {}),
-            ...(canSeeRole || conv.peerId === user.id ? { peerRole: peer.role || 'user' } : {}),
+            ...(canSeeRole || conv.peer_id === user.id ? { peerRole: peer.role || 'user' } : {}),
             peerLevel: peer.level || 1,
             peerNameColor: peer.nameColor || null,
-            lastMessage: conv.lastMessage,
-            lastAt: conv.lastAt.toISOString(),
-            unreadCount: conv.unreadCount,
+            lastMessage: conv.content,
+            lastAt: lastAtIso,
+            unreadCount: unreadBySender.get(conv.peer_id) ?? 0,
           };
         });
 
@@ -221,45 +233,58 @@ export function createMessageRoutes(deps: AppDeps) {
           .orderBy(asc(directMessages.createdAt), asc(directMessages.id))
           .limit(100);
 
-        if (orderedRows.some((m) => m.senderId === peerId && !m.isRead)) {
+        const unreadFetchedIds = orderedRows
+          .filter((m) => m.senderId === peerId && !m.isRead)
+          .map((m) => m.id);
+        if (unreadFetchedIds.length > 0) {
           await deps.db
             .update(directMessages)
             .set({ isRead: true })
             .where(
               and(
-                eq(directMessages.senderId, peerId),
+                inArray(directMessages.id, unreadFetchedIds),
                 eq(directMessages.recipientId, user.id),
                 eq(directMessages.isRead, false)
               )
             );
+          for (const m of orderedRows) {
+            if (unreadFetchedIds.includes(m.id)) m.isRead = true;
+          }
         }
       } else {
-        const [, rows] = await Promise.all([
-          deps.db
+        /* 先确定性读取最近 100 条，再仅把本次拉取到的未读消息标为已读，避免并发竞态与误标未读历史 */
+        const rows = await deps.db
+          .select({
+            id: directMessages.id,
+            senderId: directMessages.senderId,
+            recipientId: directMessages.recipientId,
+            content: directMessages.content,
+            isRead: directMessages.isRead,
+            createdAt: directMessages.createdAt,
+          })
+          .from(directMessages)
+          .where(pairCond)
+          .orderBy(desc(directMessages.createdAt), desc(directMessages.id))
+          .limit(100);
+        orderedRows = rows.reverse();
+        const unreadFetchedIds = orderedRows
+          .filter((m) => m.senderId === peerId && !m.isRead)
+          .map((m) => m.id);
+        if (unreadFetchedIds.length > 0) {
+          await deps.db
             .update(directMessages)
             .set({ isRead: true })
             .where(
               and(
-                eq(directMessages.senderId, peerId),
+                inArray(directMessages.id, unreadFetchedIds),
                 eq(directMessages.recipientId, user.id),
                 eq(directMessages.isRead, false)
               )
-            ),
-          deps.db
-            .select({
-              id: directMessages.id,
-              senderId: directMessages.senderId,
-              recipientId: directMessages.recipientId,
-              content: directMessages.content,
-              isRead: directMessages.isRead,
-              createdAt: directMessages.createdAt,
-            })
-            .from(directMessages)
-            .where(pairCond)
-            .orderBy(desc(directMessages.createdAt))
-            .limit(100),
-        ]);
-        orderedRows = rows.reverse();
+            );
+          for (const m of orderedRows) {
+            if (unreadFetchedIds.includes(m.id)) m.isRead = true;
+          }
+        }
       }
 
       return apiOk(c, {
@@ -303,14 +328,64 @@ export function createMessageRoutes(deps: AppDeps) {
       }
 
       const rules = await loadEnabledForbiddenWords(deps.db, deps.kv);
+      const now = new Date(nowMs);
       const mod = await deps.moderation.moderateContent({
         targetType: 'chat',
         content: rawContent,
         userId: user.id,
         forbiddenWords: rules,
+        now,
       });
       if (mod.decision === 'block' || mod.decision === 'review') {
-        return apiErr(c, ERROR_CODES.CONTENT_BLOCKED, mod.userMessage || '私信内容未通过审核', 400);
+        const lastStage =
+          mod.internalDetail.stages[mod.internalDetail.stages.length - 1]?.stage ?? 'local_ac';
+        await deps.db
+          .insert(moderationLogs)
+          .values({
+            id: randomId('mod'),
+            targetType: 'chat_message',
+            targetId: 'blocked_dm',
+            stage: lastStage,
+            decision: mod.decision,
+            riskTags: mod.internalDetail.riskTags,
+            rawSnapshot: rawContent.slice(0, 1000),
+            detail: mod.internalDetail as unknown as Record<string, unknown>,
+            operatorId: null,
+            createdAt: now,
+          })
+          .catch(() => {});
+        await writeAuditSafe(
+          deps.db,
+          { id: user.id, name: user.name },
+          'block_forbidden_dm',
+          'direct_message',
+          null,
+          {
+            message: '私信触发内容安全拦截',
+            reasonSummary: mod.internalDetail.reasonSummary,
+            riskTags: mod.internalDetail.riskTags,
+          },
+          now
+        );
+        if (mod.shouldAlertAdmin) {
+          const alertPromise = deps.moderation.notifyHighRisk({
+            result: mod,
+            targetType: 'direct_message',
+            adminUrl: resolveAdminUrl(deps.env, '/admin/review'),
+          });
+          if (hasExecutionCtx(c) || deps.waitUntil) {
+            scheduleBackground(c, deps, alertPromise);
+          } else {
+            await alertPromise.catch((err) => console.error('[webhook]', err));
+          }
+        }
+        return apiErr(
+          c,
+          ERROR_CODES.CONTENT_BLOCKED,
+          mod.userMessage || '私信内容未通过审核',
+          400,
+          mod.careNotice ? { careNotice: mod.careNotice } : undefined
+        );
       }
 
       const finalContent = mod.sanitizedContent.trim();
@@ -327,12 +402,15 @@ export function createMessageRoutes(deps: AppDeps) {
           .limit(1);
         recipient = u;
       } else if (toAccount) {
-        const candidates = await findUsersByIdentifier(deps.db, toAccount);
+        const canManageUsers = canAdminCap(user.permissions, 'manageUsers', user.role);
+        const candidates = await findUsersByIdentifier(deps.db, toAccount, {
+          allowPhone: user.role === 'super_admin',
+        });
         if (candidates.length === 0) {
           return apiErr(c, ERROR_CODES.NOT_FOUND, '未找到收件人', 404);
         }
         if (candidates.length > 1) {
-          /* 昵称重名：把候选全部列出，由用户自行选择 */
+          /* 昵称重名：把候选列出，仅管理员可看到 username，防止非管理员借重名枚举用户名 */
           return apiErr(
             c,
             ERROR_CODES.VALIDATION_ERROR,
@@ -342,7 +420,7 @@ export function createMessageRoutes(deps: AppDeps) {
               candidates: candidates.map((item) => ({
                 id: item.id,
                 name: item.name,
-                username: item.username,
+                ...(canManageUsers ? { username: item.username } : {}),
               })),
             }
           );
@@ -358,7 +436,6 @@ export function createMessageRoutes(deps: AppDeps) {
       }
 
       const id = randomId('dm');
-      const now = new Date(nowMs);
       await deps.db.transaction(async (tx) => {
         await tx.insert(directMessages).values({
           id,

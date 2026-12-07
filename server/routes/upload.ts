@@ -15,6 +15,7 @@ import {
 } from '../../shared/constants';
 import { PERM, canAdminCap, canManageAllBlocks, hasPerm } from '../../shared/permissions';
 import {
+  MIN_IMAGE_SIZE_BYTES,
   privateMediaParamSchema,
   uploadCompleteSchema,
   uploadPresignSchema,
@@ -364,7 +365,7 @@ export function createUploadRoutes(deps: AppDeps) {
       let magic = await storage.inspectObjectMagicBytes(asset.r2Key);
       if (!magic.valid && magic.failureKind === 'storage') {
         const headBytes = await storage.getObjectBytes(asset.r2Key, 16).catch(() => null);
-        if (headBytes && headBytes.byteLength >= 4) {
+        if (headBytes && headBytes.byteLength > 0) {
           magic = detectImageMagicBytes(headBytes);
         }
       }
@@ -437,6 +438,16 @@ export function createUploadRoutes(deps: AppDeps) {
         await storage.deleteObject(asset.r2Key).catch(() => {});
         await db.delete(mediaAssets).where(eq(mediaAssets.id, asset.id));
         return fail(c, ERROR_CODES.FILE_TOO_LARGE, '图片大小超出限制，请压缩后重试', 400);
+      }
+      if (rawBytes && rawBytes.byteLength < MIN_IMAGE_SIZE_BYTES) {
+        await storage.deleteObject(asset.r2Key).catch(() => {});
+        await db.delete(mediaAssets).where(eq(mediaAssets.id, asset.id));
+        return fail(
+          c,
+          ERROR_CODES.INVALID_MAGIC_BYTES,
+          '图片文件校验未通过，请重新选择真实图片文件（禁止 SVG 或非图片文件）',
+          400
+        );
       }
 
       let verifiedSha256 = asset.sha256;
@@ -555,6 +566,7 @@ export function createUploadRoutes(deps: AppDeps) {
             .set({
               sha256: verifiedSha256,
               mimeType: magic.detectedMime!,
+              sizeBytes: rawBytes.byteLength,
               status: 'review',
               modProvider,
               modDetail,
@@ -585,11 +597,12 @@ export function createUploadRoutes(deps: AppDeps) {
         });
       }
 
-      /* 3. 审核通过：由 quarantine/ 转正至 approved/{visibility}/（已持有原子 processing 锁），写库失败则补偿清理目标对象 */
+      /* 3. 审核通过：先复制到 approved/{visibility}/（暂不删隔离源），待 DB 提交后再删隔离对象，避免 DB 失败导致源对象丢失 */
       const promoted = await storage.promoteFromQuarantine(
         asset.r2Key,
         asset.visibility,
-        magic.detectedMime!
+        magic.detectedMime!,
+        { deferDelete: true }
       );
 
       try {
@@ -600,6 +613,7 @@ export function createUploadRoutes(deps: AppDeps) {
               r2Key: promoted.key,
               sha256: verifiedSha256,
               mimeType: magic.detectedMime!,
+              sizeBytes: rawBytes.byteLength,
               status: 'approved',
               modProvider,
               modDetail,
@@ -624,6 +638,8 @@ export function createUploadRoutes(deps: AppDeps) {
         await storage.deleteObject(promoted.key).catch(() => {});
         throw txErr;
       }
+
+      await storage.deleteObject(asset.r2Key).catch(() => {});
 
       return ok(c, {
         mediaId: asset.id,

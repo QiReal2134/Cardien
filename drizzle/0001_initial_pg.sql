@@ -430,7 +430,12 @@ BEGIN
     CREATE INDEX IF NOT EXISTS idx_posts_title_trgm ON posts USING GIN (title gin_trgm_ops);
     CREATE INDEX IF NOT EXISTS idx_posts_content_trgm ON posts USING GIN (content gin_trgm_ops);
     CREATE INDEX IF NOT EXISTS idx_users_name_trgm ON users USING GIN (name gin_trgm_ops);
-    CREATE INDEX IF NOT EXISTS idx_users_student_id_trgm ON users USING GIN (student_id gin_trgm_ops);
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'student_id'
+    ) THEN
+      CREATE INDEX IF NOT EXISTS idx_users_student_id_trgm ON users USING GIN (student_id gin_trgm_ops);
+    END IF;
   END IF;
 END
 $$;

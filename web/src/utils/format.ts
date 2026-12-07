@@ -86,3 +86,22 @@ export function resolveAdaptiveNameColor(
   const lv = Math.max(1, Math.min(6, Math.floor(Number(level) || 1)));
   return `var(--ds-name-lv${lv})`;
 }
+
+export interface AuthorNameSource {
+  isAnonymous?: boolean;
+  authorName?: string | null;
+  /** 仅站长下发：匿名内容真实作者昵称 */
+  authorRealName?: string | null;
+}
+
+/**
+ * 作者显示名：匿名内容默认只显示「匿名同学」；
+ * 站长（服务端下发 authorRealName）时在后面加括号显示真实昵称。
+ */
+export function displayAuthorName(item: AuthorNameSource): string {
+  if (item.isAnonymous) {
+    const real = String(item.authorRealName ?? '').trim();
+    return real ? `匿名同学（${real}）` : '匿名同学';
+  }
+  return item.authorName || '校园同学';
+}

@@ -42,6 +42,7 @@ const MIME_TO_EXT: Record<AllowedImageMime, string> = {
 
 const ALLOWED_EXTS = new Set(['webp', 'jpg', 'jpeg', 'png', 'gif']);
 
+export const MIN_UPLOAD_BYTES = 12;
 export const DEFAULT_MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MiB hard ceiling
 export const DEFAULT_UPLOAD_EXPIRES_SEC = 60;
 export const DEFAULT_READ_EXPIRES_SEC = 300;
@@ -105,6 +106,7 @@ export interface StorageService {
     quarantineKey: string,
     visibility: MediaVisibility,
     contentType?: AllowedImageMime,
+    options?: { deferDelete?: boolean },
   ): Promise<PromoteResult>;
   deleteObject(key: string): Promise<void>;
   createPresignedReadUrl(key: string, expiresInSec?: number): Promise<string>;
@@ -410,9 +412,13 @@ function validateUploadParams(
   const typedMime = mime as AllowedImageMime;
 
   const contentLength = Math.floor(Number(params.contentLength));
-  if (!Number.isFinite(contentLength) || contentLength <= 0 || contentLength > maxUploadBytes) {
+  if (
+    !Number.isFinite(contentLength) ||
+    contentLength < MIN_UPLOAD_BYTES ||
+    contentLength > maxUploadBytes
+  ) {
     throw new Error(
-      `Invalid contentLength ${params.contentLength}: must be between 1 and ${maxUploadBytes} bytes`,
+      `Invalid contentLength ${params.contentLength}: must be between ${MIN_UPLOAD_BYTES} and ${maxUploadBytes} bytes`,
     );
   }
 
@@ -549,7 +555,14 @@ export class R2StorageService implements StorageService {
         );
         const bytes = await bodyToUint8Array(res.Body, 16);
         if (bytes.byteLength >= 4) return detectImageMagicBytes(bytes);
-        /* 读到 0–3 字节：Range 行为异常或对象为空（预签名已强制 contentLength>=1），属于存储层问题 */
+        if (bytes.byteLength > 0) {
+          /* 非空但不足 4 字节：用兜底整对象限长读取确认真实长度，避免 1-3 字节伪造文件绕过 Magic Bytes 拦截 */
+          const fullHead = await this.getObjectBytes(key, 16);
+          if (fullHead && fullHead.byteLength > 0) {
+            return detectImageMagicBytes(fullHead);
+          }
+        }
+        /* 读到 0 字节或兜底读取失败：属于存储层问题 */
         lastError = `Object header read returned only ${bytes.byteLength} byte(s)`;
         break;
       } catch (err) {
@@ -564,7 +577,7 @@ export class R2StorageService implements StorageService {
 
     /* 兜底：部分 S3 兼容存储不支持 Range 或代理层吞掉 Range，退回限长整对象读取 */
     const fallback = await this.getObjectBytes(key, 16);
-    if (fallback && fallback.byteLength >= 4) return detectImageMagicBytes(fallback);
+    if (fallback && fallback.byteLength > 0) return detectImageMagicBytes(fallback);
 
     return {
       valid: false,
@@ -579,6 +592,7 @@ export class R2StorageService implements StorageService {
     quarantineKey: string,
     visibility: MediaVisibility,
     contentType?: AllowedImageMime,
+    options?: { deferDelete?: boolean },
   ): Promise<PromoteResult> {
     const destKey = buildApprovedKey(quarantineKey, visibility);
     const verifiedMime =
@@ -600,18 +614,20 @@ export class R2StorageService implements StorageService {
       }),
     );
 
-    try {
-      await this.client.send(
-        new DeleteObjectCommand({
-          Bucket: this.bucket,
-          Key: quarantineKey,
-        }),
-      );
-    } catch (err) {
-      console.warn(
-        `[storage-r2] Failed to delete quarantine object "${quarantineKey}" after promoting to "${destKey}":`,
-        err instanceof Error ? err.message : err,
-      );
+    if (!options?.deferDelete) {
+      try {
+        await this.client.send(
+          new DeleteObjectCommand({
+            Bucket: this.bucket,
+            Key: quarantineKey,
+          }),
+        );
+      } catch (err) {
+        console.warn(
+          `[storage-r2] Failed to delete quarantine object "${quarantineKey}" after promoting to "${destKey}":`,
+          err instanceof Error ? err.message : err,
+        );
+      }
     }
 
     return {
@@ -815,6 +831,7 @@ export class MemoryStorageService implements StorageService {
     quarantineKey: string,
     visibility: MediaVisibility,
     contentType?: AllowedImageMime,
+    options?: { deferDelete?: boolean },
   ): Promise<PromoteResult> {
     const destKey = buildApprovedKey(quarantineKey, visibility);
     const existing = this.objects.get(quarantineKey);
@@ -829,7 +846,9 @@ export class MemoryStorageService implements StorageService {
       bytes: new Uint8Array(existing.bytes),
       contentType: verifiedMime,
     });
-    this.objects.delete(quarantineKey);
+    if (!options?.deferDelete) {
+      this.objects.delete(quarantineKey);
+    }
 
     return {
       key: destKey,

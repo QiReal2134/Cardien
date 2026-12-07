@@ -37,7 +37,15 @@ export type MediaAssetStatus = 'quarantine' | 'approved' | 'review' | 'blocked';
 export type ReportTargetType = 'post' | 'comment' | 'chat_message';
 export type ReportStatus = 'open' | 'resolved' | 'dismissed';
 export type ModerationTargetType = 'post' | 'comment' | 'chat_message' | 'media' | 'user';
-export type ModerationStage = 'local_ac' | 'tms' | 'ims' | 'llm' | 'human' | 'report_fold';
+export type ModerationStage =
+  | 'local_ac'
+  | 'tms'
+  | 'ims'
+  | 'aliyun_text'
+  | 'aliyun_image'
+  | 'llm'
+  | 'human'
+  | 'report_fold';
 export type ModerationDecision = 'pass' | 'review' | 'block' | 'replace' | 'fold' | 'approve' | 'reject';
 
 export interface PostPollJson {
@@ -70,7 +78,7 @@ export const users = pgTable(
   {
     id: varchar('id', { length: 64 }).primaryKey(),
     username: varchar('username', { length: 32 }).notNull().unique(),
-    phone: varchar('phone', { length: 20 }).unique(),
+    phone: varchar('phone', { length: 20 }),
     name: varchar('name', { length: 128 }).notNull(),
     passwordHash: text('password_hash').notNull(),
     role: varchar('role', { length: 32 }).$type<UserRole>().notNull().default('user'),
@@ -92,6 +100,7 @@ export const users = pgTable(
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
+    uniqueIndex('uq_users_phone').on(t.phone).where(sql`${t.phone} IS NOT NULL`),
     index('idx_users_created_at').on(t.createdAt),
     check('chk_users_role_valid', sql`${t.role} IN ('user', 'admin', 'super_admin')`),
     check('chk_users_level_range', sql`${t.level} >= 1 AND ${t.level} <= 6`),
@@ -213,10 +222,12 @@ export const posts = pgTable(
     authorId: varchar('author_id', { length: 64 })
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' }),
-    blockId: varchar('block_id', { length: 64 }).references(() => blocks.id, { onDelete: 'set null' }),
+    blockId: varchar('block_id', { length: 64 }).references(() => blocks.id, { onDelete: 'restrict' }),
     parentId: varchar('parent_id', { length: 64 }),
     /* 评论回复目标（仅评论有值）：指向被回复的评论 ID，根帖评论为 NULL */
     replyToId: varchar('reply_to_id', { length: 64 }),
+    /* 评论回复所属顶层根评论 ID（仅楼中楼回复有值），避免中间回复删除后子树失联 */
+    rootCommentId: varchar('root_comment_id', { length: 64 }),
     title: varchar('title', { length: 255 }).notNull().default(''),
     content: text('content').notNull(),
     mediaIds: jsonb('media_ids').$type<string[]>().notNull().default([]),
@@ -246,15 +257,30 @@ export const posts = pgTable(
       foreignColumns: [t.id],
       name: 'fk_posts_reply_to',
     }).onDelete('cascade'),
+    foreignKey({
+      columns: [t.rootCommentId],
+      foreignColumns: [t.id],
+      name: 'fk_posts_root_comment',
+    }).onDelete('cascade'),
     index('idx_posts_feed').on(t.parentId, t.isDeleted, t.isArchived, t.status, t.createdAt),
     index('idx_posts_block_feed').on(t.blockId, t.parentId, t.isDeleted, t.isArchived, t.status, t.isPinned, t.createdAt),
     index('idx_posts_pinned').on(t.isPinned, t.createdAt),
     index('idx_posts_parent_live').on(t.parentId, t.isDeleted, t.createdAt),
     index('idx_posts_parent_reply').on(t.parentId, t.replyToId, t.isDeleted, t.createdAt),
+    index('idx_posts_parent_root_comment').on(t.parentId, t.rootCommentId, t.isDeleted, t.createdAt),
     index('idx_posts_reply_to').on(t.replyToId),
     index('idx_posts_author').on(t.authorId, t.createdAt),
     index('idx_posts_status_created').on(t.status, t.parentId, t.isDeleted, t.createdAt),
     index('idx_posts_media_ids_gin').using('gin', t.mediaIds),
+    index('idx_posts_live_root_created')
+      .on(t.createdAt)
+      .where(sql`${t.parentId} IS NULL AND ${t.isDeleted} = FALSE AND ${t.isArchived} = FALSE AND ${t.status} = 'published'`),
+    index('idx_posts_live_block_created')
+      .on(t.blockId, t.isPinned, t.createdAt)
+      .where(sql`${t.parentId} IS NULL AND ${t.isDeleted} = FALSE AND ${t.isArchived} = FALSE AND ${t.status} = 'published'`),
+    index('idx_posts_live_comments')
+      .on(t.parentId, t.createdAt)
+      .where(sql`${t.parentId} IS NOT NULL AND ${t.isDeleted} = FALSE AND ${t.status} = 'published'`),
     check('chk_posts_visibility', sql`${t.visibility} IN ('public', 'private', 'selected')`),
     check('chk_posts_status', sql`${t.status} IN ('published', 'pending', 'rejected', 'folded')`),
     check('chk_posts_counts_nonneg', sql`${t.likeCount} >= 0 AND ${t.commentCount} >= 0 AND ${t.reportCount} >= 0`),
@@ -432,12 +458,22 @@ export const chatMessages = pgTable(
       .notNull()
       .default('approved'),
     isDeleted: boolean('is_deleted').notNull().default(false),
+    recalledAt: timestamp('recalled_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
     index('idx_chat_messages_room_time').on(t.roomId, t.isDeleted, t.createdAt),
     index('idx_chat_messages_author').on(t.authorId),
     index('idx_chat_messages_active_time').on(t.isDeleted, t.createdAt, t.roomId, t.authorId),
+    index('idx_chat_messages_room_live_poll')
+      .on(t.roomId, t.createdAt, t.id)
+      .where(sql`${t.isDeleted} = FALSE AND ${t.moderationStatus} = 'approved'`),
+    index('idx_chat_messages_room_recalled')
+      .on(t.roomId, t.createdAt)
+      .where(sql`${t.isDeleted} = TRUE`),
+    index('idx_chat_messages_room_recalled_at')
+      .on(t.roomId, t.recalledAt)
+      .where(sql`${t.isDeleted} = TRUE`),
     check(
       'chk_chat_messages_mod_status',
       sql`${t.moderationStatus} IN ('approved', 'pending', 'recalled', 'blocked')`,
@@ -615,7 +651,7 @@ export const moderationLogs = pgTable(
     index('idx_moderation_logs_created_at').on(t.createdAt),
     check(
       'chk_moderation_logs_stage',
-      sql`${t.stage} IN ('local_ac', 'tms', 'ims', 'llm', 'human', 'report_fold')`,
+      sql`${t.stage} IN ('local_ac', 'tms', 'ims', 'aliyun_text', 'aliyun_image', 'llm', 'human', 'report_fold')`,
     ),
     check(
       'chk_moderation_logs_decision',
@@ -644,6 +680,7 @@ export const directMessages = pgTable(
   },
   (t) => [
     index('idx_dm_pair_created').on(t.senderId, t.recipientId, t.createdAt),
+    index('idx_dm_recipient_sender_created').on(t.recipientId, t.senderId, t.createdAt),
     index('idx_dm_recipient_unread').on(t.recipientId, t.isRead, t.createdAt),
   ],
 );
@@ -669,6 +706,7 @@ export const notifications = pgTable(
   },
   (t) => [
     index('idx_notifications_user_read').on(t.userId, t.isRead, t.createdAt),
+    index('idx_notifications_user_created').on(t.userId, t.createdAt),
   ],
 );
 

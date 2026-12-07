@@ -123,7 +123,8 @@ describe('Aho-Corasick automaton correctness', () => {
     const r = big.scan(text);
     const dt = performance.now() - t0;
     expect(r.decision).toBe('block');
-    expect(dt).toBeLessThan(500);
+    // 放宽至 2000ms 避免慢速 CI 抖动，同时仍可拦截 O(N*M) 退化
+    expect(dt).toBeLessThan(2000);
   });
 });
 

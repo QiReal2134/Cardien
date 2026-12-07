@@ -9,11 +9,13 @@ import {
   ALL_PERMISSIONS,
   BLOCK_PERM,
   PERM,
+  canAdminCap,
+  canManageAllBlocks,
   computeNameColor,
   getAdminCaps,
   hasBlockPerm,
-  canManageAllBlocks,
   hasPerm,
+  isSiteOwner,
 } from '../../shared/permissions';
 import { setupInitializeSchema } from '../../shared/schemas/auth';
 import { isPgUniqueViolation } from '../db/client';
@@ -234,10 +236,21 @@ export function createSystemRoutes(deps: AppDeps) {
     })
 
     .get('/config', async (c) => {
+      const user = c.get('user');
+      const canManageConfig = Boolean(
+        user && canAdminCap(user.permissions, 'manageConfig', user.role)
+      );
       const { config, updatedAt } = await getCachedSiteConfigRow(db, kv);
+      if (canManageConfig) {
+        c.header('Cache-Control', 'no-store');
+        return ok(c, { ...config, updatedAt });
+      }
+      /* 对非站点配置管理员隐藏内部审核档位与夜间托管时段，避免暴露审核窗口 */
+      const { moderationMode: _m, nightGuardWindow: _w, ...publicConfig } = config;
       c.header('Cache-Control', 'public, max-age=30, stale-while-revalidate=60');
       c.header('CDN-Cache-Control', 'public, max-age=30, stale-while-revalidate=120');
-      return ok(c, { ...config, updatedAt });
+      c.header('Vary', 'Cookie');
+      return ok(c, { ...publicConfig, updatedAt });
     })
 
     .get('/permissions/me', (c) => {
@@ -346,13 +359,23 @@ export function createSystemRoutes(deps: AppDeps) {
         unreadNotifications = Number(notifUnreadRows[0]?.count ?? 0);
       }
 
+      const canManageConfig = Boolean(
+        user && canAdminCap(user.permissions, 'manageConfig', user.role)
+      );
+      const safeConfig = canManageConfig
+        ? { ...config, updatedAt }
+        : (() => {
+            const { moderationMode: _m, nightGuardWindow: _w, ...publicConfig } = config;
+            return { ...publicConfig, updatedAt };
+          })();
+
       return c.json({
         initialized,
         setupRequired: !initialized,
         setupTokenConfigured: Boolean(env.SETUP_TOKEN),
         demoMode: env.AUTO_SEED && env.NODE_ENV !== 'production' && isLoopbackIp(clientIp),
         inviteRequired: true,
-        config: { ...config, updatedAt },
+        config: safeConfig,
         user: publicUser,
         session: session ? { id: session.id, expiresAt: session.expiresAt } : null,
         permissions: user ? user.permissions : '0',

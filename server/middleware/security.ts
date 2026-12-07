@@ -281,6 +281,28 @@ export function createSecurityMiddleware(
     c.set('clientIp' as never, clientIp as never);
     c.set('isSecure' as never, isSecure as never);
 
+    /* 生产环境缺失/非法可信代理 IP 头时 Fail-Closed（仅豁免本机回环 /api/health 探活） */
+    if (env.NODE_ENV === 'production' && clientIp === 'unknown') {
+      const normalizedSocket = socketIp ? normalizeValidIp(socketIp) : '';
+      const isLoopbackHealth =
+        c.req.path === '/api/health' && Boolean(normalizedSocket && isLoopbackIp(normalizedSocket));
+      if (!isLoopbackHealth) {
+        const resp = c.json(
+          {
+            success: false,
+            error: {
+              code: ERROR_CODES.INVALID_INPUT,
+              message: '缺少可信客户端 IP 请求头',
+            },
+          },
+          400
+        );
+        c.res = resp;
+        applySecurityHeaders(c, isSecure);
+        return c.res;
+      }
+    }
+
     if (WRITE_METHODS.has(c.req.method)) {
       const rawLen = c.req.header('content-length');
       if (rawLen !== undefined && rawLen.trim() !== '') {

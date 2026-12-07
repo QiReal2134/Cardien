@@ -122,7 +122,6 @@ export function useModalA11y(
     }
 
     if (
-      modalStack.length === 0 &&
       previousActive &&
       typeof previousActive.focus === 'function' &&
       document.contains(previousActive)

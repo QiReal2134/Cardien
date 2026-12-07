@@ -271,7 +271,11 @@ onMounted(loadWords);
             </t-select>
           </template>
           <template #isEnabled="{ row }">
-            <t-switch :value="row.isEnabled" @change="(val: unknown) => toggleEnabled(row, Boolean(val))" />
+            <t-switch
+              :value="row.isEnabled"
+              :aria-label="`${row.isEnabled ? '禁用' : '启用'}违禁词 ${row.word}`"
+              @change="(val: unknown) => toggleEnabled(row, Boolean(val))"
+            />
           </template>
           <template #ops="{ row }">
             <t-button size="small" variant="text" theme="danger" @click="removeWord(row)">删除</t-button>
@@ -284,12 +288,13 @@ onMounted(loadWords);
     <t-dialog
       v-model:visible="addDialogOpen"
       header="新增违禁词"
+      width="min(520px, 92vw)"
       confirm-btn="保存"
       :confirm-loading="adding"
       @confirm="submitBatchAdd"
     >
       <div class="flex flex-col gap-3">
-        <div class="grid grid-cols-2 gap-3">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">分类</div>
             <t-select v-model="newCategory">

@@ -40,7 +40,7 @@ async function loadStatus() {
 
 async function handleCheckin() {
   if (!auth.isLoggedIn) {
-    auth.openAuthModal('login', '登录后即可参与每日签到');
+    auth.openAuthModal('login', '请先登录');
     return;
   }
   if (submitting.value || status.value?.checkedInToday) return;
@@ -48,13 +48,18 @@ async function handleCheckin() {
   errorMsg.value = '';
   try {
     const res = await api.doCheckin();
+    const resolvedLuckTier = res.luckTier || getLuckTier(res.luckValue);
     auth.updateLocalExpLevel({
       exp: res.exp,
       level: res.level,
+      checkedInToday: true,
       checkinStreak: res.streak,
       totalCheckins: res.totalCheckins,
+      todayLuck: res.luckValue,
+      todayLuckTier: resolvedLuckTier,
+      dailyQuote: res.dailyQuote,
     });
-    site.notify(`签到成功 +${res.expAwarded} EXP ${res.luckTier || getLuckTier(res.luckValue)}`, 'success');
+    site.notify(`签到成功 +${res.expAwarded} EXP ${resolvedLuckTier}`, 'success');
     await loadStatus();
   } catch (err) {
     errorMsg.value = err instanceof ApiError ? err.message : '签到失败，请稍后重试';
@@ -87,7 +92,7 @@ watch(
 
 <template>
   <Teleport to="body">
-    <Transition name="ds-modal">
+    <Transition name="ds-modal" appear>
       <div
         v-if="open"
         class="ds-modal-backdrop"

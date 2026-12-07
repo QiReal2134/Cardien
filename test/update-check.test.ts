@@ -159,6 +159,7 @@ describe('GET /api/admin/update-check · 鉴权', () => {
       headers: {
         Origin: ORIGIN,
         'Sec-Fetch-Site': 'same-origin',
+        'EO-Connecting-IP': '203.0.113.88',
         'Content-Type': 'application/json',
         'x-setup-token': TOKEN,
       },

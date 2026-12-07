@@ -30,6 +30,7 @@ const sending = ref(false);
 const draftText = ref('');
 const replyTarget = ref<ChatMessageItem | null>(null);
 const reportMsgId = ref<string | null>(null);
+const reportMounted = ref(false);
 const streamEl = ref<HTMLElement | null>(null);
 const chatInputEl = ref<HTMLInputElement | null>(null);
 const showJumpBottom = ref(false);
@@ -44,6 +45,7 @@ function openReport(msgId: string) {
     auth.openAuthModal('login', '请先登录');
     return;
   }
+  reportMounted.value = true;
   reportMsgId.value = msgId;
 }
 
@@ -54,16 +56,39 @@ function onStreamScroll() {
 const transportMode = ref<'realtime' | 'polling'>('polling');
 let pollTimer: number | null = null;
 let pollDelayMs = POLL_MIN_MS;
+let pollInFlight = false;
+let loadSeq = 0;
+let transportGen = 0;
+let latestCursor: { createdAt: string; id: string } | null = null;
 let isUnmounted = false;
 type SupabaseClientType = ReturnType<typeof import('@supabase/supabase-js')['createClient']>;
 type SupabaseChannelType = ReturnType<SupabaseClientType['channel']>;
 let supabaseClient: SupabaseClientType | null = null;
 let supabaseChannel: SupabaseChannelType | null = null;
 
+const isReadOnlyGuest = computed(() => !auth.isLoggedIn && site.config.loginWall === 'soft');
+
 function canPollChat(): boolean {
   if (isUnmounted) return false;
-  if (!auth.isLoggedIn && site.config.loginWall === 'soft') return false;
+  if (isReadOnlyGuest.value) return false;
   return true;
+}
+
+function updateLatestCursor(list: ChatMessageItem[]) {
+  for (const m of list) {
+    if (!latestCursor) {
+      latestCursor = { createdAt: m.createdAt, id: m.id };
+      continue;
+    }
+    const curMs = Date.parse(latestCursor.createdAt);
+    const nextMs = Date.parse(m.createdAt);
+    if (
+      (Number.isFinite(nextMs) && Number.isFinite(curMs) && nextMs > curMs) ||
+      (nextMs === curMs && m.id > latestCursor.id)
+    ) {
+      latestCursor = { createdAt: m.createdAt, id: m.id };
+    }
+  }
 }
 
 const canModerate = computed(() => auth.can(PERM.MODERATE_POST));
@@ -83,6 +108,7 @@ function isNearBottom(): boolean {
 
 function mergeIncomingMessages(incoming: ChatMessageItem[], prepend = false) {
   if (!incoming.length) return;
+  updateLatestCursor(incoming);
   const shouldAutoScroll = !prepend && isNearBottom();
   const map = new Map<string, ChatMessageItem>();
 
@@ -91,11 +117,10 @@ function mergeIncomingMessages(incoming: ChatMessageItem[], prepend = false) {
     map.set(m.id, m);
   }
   const merged = Array.from(map.values());
+  /* Always keep the live tail intact so pollDelta() never rewinds and re-fetches trimmed messages */
   messages.value =
     merged.length > MAX_BUFFER_MESSAGES
-      ? prepend
-        ? merged.slice(0, MAX_BUFFER_MESSAGES)
-        : merged.slice(merged.length - MAX_BUFFER_MESSAGES)
+      ? merged.slice(merged.length - MAX_BUFFER_MESSAGES)
       : merged;
 
   if (shouldAutoScroll) scrollToBottom();
@@ -115,29 +140,37 @@ function applyRecalledIds(ids: string[]) {
 const loadError = ref('');
 
 async function loadInitialMessages() {
+  const seq = ++loadSeq;
   loading.value = true;
   loadError.value = '';
   messages.value = [];
+  latestCursor = null;
   replyTarget.value = null;
   try {
     const res = await api.getChatMessages({ room: PUBLIC_ROOM_ID, limit: 50 });
-    if (isUnmounted) return;
+    if (isUnmounted || seq !== loadSeq) return;
     const list = res.items || res.messages || [];
-    messages.value = list.slice(-MAX_BUFFER_MESSAGES);
+    const sliced = list.slice(-MAX_BUFFER_MESSAGES);
+    messages.value = sliced;
+    updateLatestCursor(sliced);
     hasMoreOlder.value = Boolean(res.hasMore && list.length > 0);
     scrollToBottom();
   } catch (err) {
-    if (isUnmounted) return;
+    if (isUnmounted || seq !== loadSeq) return;
     const msg = err instanceof ApiError ? err.message : '加载失败';
     loadError.value = msg;
     site.notify(msg, 'error');
   } finally {
-    if (!isUnmounted) loading.value = false;
+    if (!isUnmounted && seq === loadSeq) loading.value = false;
   }
 }
 
 async function loadOlderMessages() {
   if (loadingOlder.value || !hasMoreOlder.value || !messages.value.length) return;
+  if (isReadOnlyGuest.value) {
+    auth.openAuthModal('login', '请先登录');
+    return;
+  }
   const first = messages.value[0];
   if (!first) return;
   loadingOlder.value = true;
@@ -151,8 +184,10 @@ async function loadOlderMessages() {
     });
     if (isUnmounted) return;
     const list = res.items || res.messages || [];
+    const prevFirstId = messages.value[0]?.id;
     mergeIncomingMessages(list, true);
-    hasMoreOlder.value = Boolean(res.hasMore && list.length > 0);
+    const addedOlder = messages.value[0]?.id !== prevFirstId;
+    hasMoreOlder.value = Boolean(res.hasMore && list.length > 0 && addedOlder);
     nextTick(() => {
       if (!isUnmounted && streamEl.value) {
         streamEl.value.scrollTop = streamEl.value.scrollHeight - prevHeight;
@@ -160,13 +195,18 @@ async function loadOlderMessages() {
     });
   } catch (err) {
     if (isUnmounted) return;
-    site.notify(err instanceof ApiError ? err.message : '加载失败', 'error');
+    if (err instanceof ApiError && err.code === 'LOGIN_WALL_REQUIRED') {
+      auth.openAuthModal('login', '请先登录');
+    } else {
+      site.notify(err instanceof ApiError ? err.message : '加载失败', 'error');
+    }
   } finally {
     if (!isUnmounted) loadingOlder.value = false;
   }
 }
 
 async function pollDelta() {
+  if (pollInFlight) return;
   if (!canPollChat()) {
     stopPolling();
     return;
@@ -175,9 +215,10 @@ async function pollDelta() {
     stopPolling();
     return;
   }
-  const latest = messages.value[messages.value.length - 1];
+  const latest = latestCursor ?? messages.value[messages.value.length - 1];
   const oldest = messages.value[0];
   let hitUnauthorized = false;
+  pollInFlight = true;
   try {
     const res = await api.getChatMessages({
       room: PUBLIC_ROOM_ID,
@@ -205,6 +246,7 @@ async function pollDelta() {
     }
     pollDelayMs = POLL_MAX_MS;
   } finally {
+    pollInFlight = false;
     if (!hitUnauthorized && !isUnmounted) {
       schedulePoll();
     }
@@ -256,10 +298,16 @@ async function disconnectRealtime() {
 }
 
 async function startTransport() {
+  const gen = ++transportGen;
   stopPolling();
   await disconnectRealtime();
-  if (isUnmounted) return;
+  if (isUnmounted || gen !== transportGen) return;
   pollDelayMs = POLL_MIN_MS;
+
+  if (!canPollChat()) {
+    transportMode.value = 'polling';
+    return;
+  }
 
   const supaUrl = import.meta.env.VITE_SUPABASE_URL;
   const supaKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
@@ -272,7 +320,7 @@ async function startTransport() {
 
   try {
     const { createClient } = await import('@supabase/supabase-js');
-    if (isUnmounted) return;
+    if (isUnmounted || gen !== transportGen) return;
     const client = createClient(supaUrl, supaKey, {
       auth: { persistSession: false, autoRefreshToken: false },
     });
@@ -280,6 +328,16 @@ async function startTransport() {
     const channel = client.channel(`chat:${PUBLIC_ROOM_ID}`, {
       config: { broadcast: { self: false } },
     });
+
+    if (isUnmounted || gen !== transportGen) {
+      try {
+        await client.removeChannel(channel);
+        await client.realtime.disconnect();
+      } catch {
+        // ignore
+      }
+      return;
+    }
 
     supabaseClient = client;
     supabaseChannel = channel;
@@ -289,7 +347,7 @@ async function startTransport() {
         'broadcast',
         { event: 'new_message' },
         (payload: { payload?: { message?: ChatMessageItem } }) => {
-          if (isUnmounted) return;
+          if (isUnmounted || gen !== transportGen) return;
           const msg = payload?.payload?.message;
           if (msg?.id) {
             mergeIncomingMessages([msg], false);
@@ -300,14 +358,14 @@ async function startTransport() {
         'broadcast',
         { event: 'recall_message' },
         (payload: { payload?: { id?: string } }) => {
-          if (isUnmounted) return;
+          if (isUnmounted || gen !== transportGen) return;
           if (payload?.payload?.id) {
             applyRecalledIds([payload.payload.id]);
           }
         }
       )
       .subscribe((status: string) => {
-        if (isUnmounted) return;
+        if (isUnmounted || gen !== transportGen) return;
         if (status === 'SUBSCRIBED') {
           transportMode.value = 'realtime';
           stopPolling();
@@ -317,7 +375,7 @@ async function startTransport() {
         }
       });
   } catch {
-    if (isUnmounted) return;
+    if (isUnmounted || gen !== transportGen) return;
     transportMode.value = 'polling';
     schedulePoll();
   }
@@ -413,6 +471,8 @@ onMounted(() => {
 
 onUnmounted(() => {
   isUnmounted = true;
+  transportGen += 1;
+  loadSeq += 1;
   document.removeEventListener('visibilitychange', onVisibilityChange);
   stopPolling();
   void disconnectRealtime();
@@ -428,12 +488,18 @@ onUnmounted(() => {
           <span
             class="w-2 h-2 rounded-full shrink-0 transition-colors duration-300"
             :style="{
-              background: transportMode === 'realtime' ? 'var(--ds-color-success)' : 'var(--ds-color-brand)',
+              background: isReadOnlyGuest
+                ? 'var(--ds-color-muted)'
+                : transportMode === 'realtime'
+                  ? 'var(--ds-color-success)'
+                  : 'var(--ds-color-brand)',
             }"
             aria-hidden="true"
           />
           <Transition name="ds-fade" mode="out-in">
-            <span :key="transportMode">{{ transportMode === 'realtime' ? '实时连接' : '同步中' }}</span>
+            <span :key="isReadOnlyGuest ? 'readonly' : transportMode">
+              {{ isReadOnlyGuest ? '只读' : transportMode === 'realtime' ? '实时连接' : '同步中' }}
+            </span>
           </Transition>
         </span>
       </div>
@@ -605,7 +671,7 @@ onUnmounted(() => {
     </section>
 
     <ReportModal
-      v-if="reportMsgId"
+      v-if="reportMounted"
       :open="Boolean(reportMsgId)"
       target-type="chat_message"
       :target-id="reportMsgId || ''"

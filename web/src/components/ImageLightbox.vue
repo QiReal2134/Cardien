@@ -71,7 +71,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown));
 
 <template>
   <Teleport to="body">
-    <Transition name="ds-lightbox">
+    <Transition name="ds-lightbox" appear>
       <div
         v-if="isOpen && activeSrc"
         ref="dialogRef"

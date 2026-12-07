@@ -15,7 +15,18 @@ import { createApp } from './app';
 import { flushIpAccessLogs } from './middleware/rate-limit';
 
 async function startProdServer(): Promise<void> {
-  const env = parseEnv(process.env as RawEnvInput);
+  /* 生产入口强制锁定 NODE_ENV=production：未显式设置时默认 production，显式设为非 production 时 Fail-Fast */
+  const rawNodeEnv = (process.env.NODE_ENV ?? '').trim().toLowerCase();
+  if (rawNodeEnv && rawNodeEnv !== 'production') {
+    console.error(
+      `[prod][FATAL] 生产入口禁止以 NODE_ENV=${process.env.NODE_ENV} 启动，请设置 NODE_ENV=production 或改用 npm run dev:api。`
+    );
+    process.exit(1);
+  }
+  const env = parseEnv({
+    ...(process.env as RawEnvInput),
+    NODE_ENV: 'production',
+  });
 
   if (!env.DATABASE_URL) {
     console.error(
@@ -58,17 +69,30 @@ async function startProdServer(): Promise<void> {
     process.exit(1);
   }
 
-  const app = createApp({ db: dbHandle.db, env });
+  const socketIpMap = new WeakMap<Request, string>();
+  const app = createApp({
+    db: dbHandle.db,
+    env,
+    resolveSocketIp: (req) => socketIpMap.get(req),
+  });
 
   const server = serve(
     {
       hostname: env.HOST || '127.0.0.1',
       port: env.PORT,
-      fetch: (request) => app.fetch(request),
+      fetch: (request, serverBindings) => {
+        const incoming = (serverBindings as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)
+          ?.incoming;
+        const remoteIp = incoming?.socket?.remoteAddress;
+        if (remoteIp) {
+          socketIpMap.set(request, remoteIp);
+        }
+        return app.fetch(request);
+      },
     },
     (info) => {
       console.info(
-        `[prod] Cardien v2.0 API listening on http://${info.address}:${info.port} (${env.NODE_ENV}, pool=${env.DB_POOL_MAX})`
+        `[prod] Cardien API listening on http://${info.address}:${info.port} (${env.NODE_ENV}, pool=${env.DB_POOL_MAX})`
       );
     }
   );

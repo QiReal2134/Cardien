@@ -9,7 +9,7 @@ import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { confirmAction } from '@web/composables/useConfirm';
 import { renderSafeMarkdown } from '@web/utils/markdown';
-import { formatRelativeTime, formatShanghaiFull, isValidPostId, resolveAdaptiveNameColor } from '@web/utils/format';
+import { formatRelativeTime, formatShanghaiFull, isValidPostId, resolveAdaptiveNameColor, displayAuthorName } from '@web/utils/format';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
 import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
 import IconSvg from '@web/components/IconSvg.vue';
@@ -29,12 +29,15 @@ const errorMsg = ref('');
 
 const resolvedMediaUrls = ref<Record<string, string>>({});
 const lightboxSrc = ref<string | null>(null);
+const lightboxMounted = ref(false);
 const reportTarget = ref<{ type: 'post' | 'comment'; id: string } | null>(null);
+const reportMounted = ref(false);
 
 const commentInput = ref('');
 const commentAnon = ref(false);
 const commentSubmitting = ref(false);
 const commentsHasMore = ref(false);
+const commentsNextOffset = ref<number | null>(null);
 const loadingMoreComments = ref(false);
 const replyTarget = ref<{ id: string; name: string } | null>(null);
 const replyInput = ref('');
@@ -68,22 +71,40 @@ type CastVoteResponse = Awaited<ReturnType<typeof api.castVote>> & {
 
 async function loadMoreComments() {
   if (!post.value || loadingMoreComments.value || !commentsHasMore.value) return;
+  if (!auth.isLoggedIn && site.config.loginWall === 'soft') {
+    auth.openAuthModal('login', '请先登录');
+    return;
+  }
+  const seq = loadSeq;
   loadingMoreComments.value = true;
   try {
     const res = await api.getComments(post.value.id, {
       limit: 50,
-      offset: comments.value.length,
+      offset: commentsNextOffset.value ?? comments.value.length,
     });
+    if (seq !== loadSeq) return;
     const more = res.items || res.comments || [];
     const seen = new Set(comments.value.map((c) => c.id));
+    let added = 0;
     for (const c of more) {
-      if (!seen.has(c.id)) comments.value.push(c);
+      if (!seen.has(c.id)) {
+        comments.value.push(c);
+        added += 1;
+      }
     }
-    commentsHasMore.value = Boolean(res.hasMore && more.length > 0);
+    commentsNextOffset.value = res.nextOffset ?? null;
+    commentsHasMore.value = Boolean(res.hasMore && more.length > 0 && added > 0 && res.nextOffset !== null);
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '加载更多评论失败', 'error');
+    if (seq !== loadSeq) return;
+    if (err instanceof ApiError && err.code === 'LOGIN_WALL_REQUIRED') {
+      auth.openAuthModal('login', '请先登录');
+    } else {
+      site.notify(err instanceof ApiError ? err.message : '加载更多评论失败', 'error');
+    }
   } finally {
-    loadingMoreComments.value = false;
+    if (seq === loadSeq) {
+      loadingMoreComments.value = false;
+    }
   }
 }
 
@@ -92,15 +113,46 @@ function openReport(type: 'post' | 'comment', id: string) {
     auth.openAuthModal('login', '请先登录');
     return;
   }
+  reportMounted.value = true;
   reportTarget.value = { type, id };
 }
-// Reading progress (rAF-throttled, fixes P2 #39)
-const readProgress = ref(0);
+
+function openLightbox(url: string | null) {
+  if (!url) return;
+  lightboxMounted.value = true;
+  lightboxSrc.value = url;
+}
+
+// Reading progress (rAF-throttled direct DOM transform so scrolling never re-renders comments)
+const progressBarRef = ref<HTMLElement | null>(null);
 let rafPending = false;
 
 const postId = computed(() => String(route.params.id || '').trim());
 
 const sanitizedBody = computed(() => renderSafeMarkdown(post.value?.content || ''));
+
+const renderedCommentHtml = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = {};
+  for (const c of comments.value) {
+    map[c.id] = renderSafeMarkdown(c.content);
+    if (c.replies?.length) {
+      for (const r of c.replies) {
+        map[r.id] = renderSafeMarkdown(r.content);
+      }
+    }
+  }
+  return map;
+});
+
+const lightboxImages = computed<string[]>(() => {
+  if (!post.value?.media?.length) return [];
+  const urls: string[] = [];
+  for (const m of post.value.media) {
+    const u = resolvedMediaUrls.value[m.id] || m.url;
+    if (u) urls.push(u);
+  }
+  return urls;
+});
 
 const authorTitles = computed(() =>
   post.value && !post.value.isAnonymous
@@ -169,6 +221,7 @@ async function loadPostAndComments() {
       postRes.votedIndex ?? postRes.post?.votedIndex ?? postRes.post?.poll?.votedIndex ?? null;
     serverCanPin.value = Boolean(postRes.canPin ?? postRes.post?.canPin);
     comments.value = commentRes.items || commentRes.comments || [];
+    commentsNextOffset.value = commentRes.nextOffset ?? null;
     commentsHasMore.value = Boolean(commentRes.hasMore);
     if (post.value) {
       void resolvePrivateMedia(post.value, seq);
@@ -305,7 +358,7 @@ async function submitComment() {
 }
 
 function commentDisplayName(c: CommentItem): string {
-  return c.isAnonymous ? '匿名同学' : c.authorName || '校园同学';
+  return displayAuthorName(c);
 }
 
 function openReply(c: CommentItem) {
@@ -518,7 +571,10 @@ function onScroll() {
   requestAnimationFrame(() => {
     rafPending = false;
     const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
-    readProgress.value = Math.min(1, Math.max(0, window.scrollY / maxScroll));
+    const progress = Math.min(1, Math.max(0, window.scrollY / maxScroll));
+    if (progressBarRef.value) {
+      progressBarRef.value.style.transform = `scaleX(${progress})`;
+    }
   });
 }
 
@@ -528,6 +584,7 @@ watch(
     resolvedMediaUrls.value = {};
     comments.value = [];
     commentsHasMore.value = false;
+    commentsNextOffset.value = null;
     loadingMoreComments.value = false;
     commentInput.value = '';
     commentAnon.value = false;
@@ -539,7 +596,9 @@ watch(
     visPanelOpen.value = false;
     visAllowedText.value = '';
     visError.value = '';
-    readProgress.value = 0;
+    if (progressBarRef.value) {
+      progressBarRef.value.style.transform = 'scaleX(0)';
+    }
     reportTarget.value = null;
     lightboxSrc.value = null;
     hasVoted.value = false;
@@ -549,6 +608,14 @@ watch(
     void loadPostAndComments();
   },
   { immediate: true }
+);
+
+watch(
+  () => auth.isLoggedIn,
+  () => {
+    resolvedMediaUrls.value = {};
+    void loadPostAndComments();
+  }
 );
 
 onMounted(() => window.addEventListener('scroll', onScroll, { passive: true }));
@@ -562,9 +629,9 @@ onUnmounted(() => {
   <div class="max-w-[1120px] mx-auto">
     <!-- Reading Progress Bar -->
     <div
+      ref="progressBarRef"
       class="fixed top-14 left-0 md:left-[var(--ds-rail)] right-0 h-[2px] z-20 origin-left pointer-events-none"
-      style="background: var(--ds-color-brand)"
-      :style="{ transform: `scaleX(${readProgress})` }"
+      style="background: var(--ds-color-brand); transform: scaleX(0)"
     />
 
     <div class="mb-4 flex items-center justify-between gap-2">
@@ -686,7 +753,7 @@ onUnmounted(() => {
                     class="text-[0.9375rem] font-semibold"
                     :style="!post.isAnonymous && post.authorNameColor ? { color: resolveAdaptiveNameColor(post.authorNameColor, post.authorRole, post.authorLevel) } : undefined"
                   >
-                    {{ post.isAnonymous ? '匿名同学' : post.authorName || '校园同学' }}
+                    {{ displayAuthorName(post) }}
                   </span>
                   <span v-if="post.isAnonymous" class="ds-badge">匿名</span>
                   <span v-if="authorTitles?.specialTitle" class="ds-badge ds-badge--accent">
@@ -731,14 +798,22 @@ onUnmounted(() => {
               :key="img.id"
               class="rounded-[var(--ds-radius-md)] overflow-hidden border border-[var(--ds-color-border)] bg-[var(--ds-color-surface-soft)]"
             >
-              <img
+              <button
                 v-if="resolvedMediaUrls[img.id] || img.url"
-                :src="resolvedMediaUrls[img.id] || img.url || ''"
-                alt="帖子附图"
-                loading="lazy"
-                class="w-full max-h-[420px] object-cover cursor-zoom-in block"
-                @click="lightboxSrc = resolvedMediaUrls[img.id] || img.url || null"
-              />
+                type="button"
+                class="block w-full p-0 border-0 bg-transparent cursor-zoom-in"
+                aria-label="查看大图"
+                @click="openLightbox(resolvedMediaUrls[img.id] || img.url || null)"
+              >
+                <img
+                  :src="resolvedMediaUrls[img.id] || img.url || ''"
+                  alt="帖子附图"
+                  loading="lazy"
+                  decoding="async"
+                  referrerpolicy="no-referrer"
+                  class="w-full max-h-[420px] object-cover block"
+                />
+              </button>
               <div v-else class="p-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
                 {{ img.status === 'review' ? '审核中' : '无查看权限' }}
               </div>
@@ -818,6 +893,7 @@ onUnmounted(() => {
               v-model="visAllowedText"
               type="text"
               class="ds-input"
+              aria-label="指定可见用户"
               placeholder="手机号 / 昵称 / 用户 ID"
             />
             <p v-if="visError" class="text-[0.75rem] text-[var(--ds-color-danger)]">{{ visError }}</p>
@@ -970,7 +1046,7 @@ onUnmounted(() => {
                         </button>
                       </div>
                     </div>
-                    <div class="md-prose !text-[0.875rem]" v-html="renderSafeMarkdown(c.content)" />
+                    <div class="md-prose !text-[0.875rem]" v-html="renderedCommentHtml[c.id] || ''" />
                   </div>
                 </div>
 
@@ -1022,7 +1098,7 @@ onUnmounted(() => {
                           </button>
                         </div>
                       </div>
-                      <div class="md-prose !text-[0.8125rem]" v-html="renderSafeMarkdown(r.content)" />
+                      <div class="md-prose !text-[0.8125rem]" v-html="renderedCommentHtml[r.id] || ''" />
                     </div>
                   </div>
                 </div>
@@ -1042,15 +1118,24 @@ onUnmounted(() => {
                     :placeholder="`回复 @${replyTarget?.name || ''}…`"
                     @keydown="onReplyKeydown"
                   />
-                  <div class="flex items-center justify-end gap-2">
-                    <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="cancelReply">取消</button>
-                    <button
-                      type="submit"
-                      class="ds-btn ds-btn--primary ds-btn--sm"
-                      :disabled="replySubmitting || !replyInput.trim()"
+                  <div class="flex items-center justify-between gap-2 flex-wrap">
+                    <label
+                      v-if="site.config.allowAnonymous"
+                      class="inline-flex items-center gap-1.5 text-[0.75rem] text-[var(--ds-color-text-3)] cursor-pointer select-none"
                     >
-                      <IconSvg name="send" :size="14" /> {{ replySubmitting ? '发送中…' : '发送回复' }}
-                    </button>
+                      <input v-model="commentAnon" type="checkbox" class="accent-[var(--ds-color-brand)]" />
+                      匿名回复
+                    </label>
+                    <div class="flex items-center gap-2 ml-auto">
+                      <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="cancelReply">取消</button>
+                      <button
+                        type="submit"
+                        class="ds-btn ds-btn--primary ds-btn--sm"
+                        :disabled="replySubmitting || !replyInput.trim()"
+                      >
+                        <IconSvg name="send" :size="14" /> {{ replySubmitting ? '发送中…' : '发送回复' }}
+                      </button>
+                    </div>
                   </div>
                 </form>
               </div>
@@ -1109,12 +1194,17 @@ onUnmounted(() => {
     </Transition>
 
     <ReportModal
-      v-if="reportTarget"
+      v-if="reportMounted"
       :open="Boolean(reportTarget)"
       :target-type="reportTarget?.type || 'post'"
       :target-id="reportTarget?.id || ''"
       @close="reportTarget = null"
     />
-    <ImageLightbox v-if="lightboxSrc" :src="lightboxSrc" @close="lightboxSrc = null" />
+    <ImageLightbox
+      v-if="lightboxMounted"
+      :src="lightboxSrc"
+      :images="lightboxImages"
+      @close="lightboxSrc = null"
+    />
   </div>
 </template>

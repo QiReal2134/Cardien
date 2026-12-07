@@ -167,6 +167,7 @@ watch(
           :key="tab.to"
           :to="tab.to"
           :data-active="route.path.startsWith(tab.to) ? 'true' : undefined"
+          :aria-current="route.path.startsWith(tab.to) ? 'page' : undefined"
           class="relative z-10 w-full h-10 px-3 rounded-[var(--ds-radius-md)] flex items-center text-[0.875rem] no-underline transition-colors"
           :style="
             route.path.startsWith(tab.to)
@@ -238,6 +239,7 @@ watch(
             block
             :theme="route.path.startsWith(tab.to) ? 'primary' : 'default'"
             :variant="route.path.startsWith(tab.to) ? 'base' : 'outline'"
+            :aria-current="route.path.startsWith(tab.to) ? 'page' : undefined"
             @click="mobileMenuOpen = false; router.push(tab.to)"
           >
             {{ tab.label }}

@@ -17,10 +17,13 @@ import {
  */
 export const usernameSchema = z
   .string()
-  .trim()
-  .toLowerCase()
-  .regex(USERNAME_PATTERN, '@ 名称需为 1–32 位字母、数字、下划线或中文')
-  .refine((v) => !/^1[3-9]\d{9}$/.test(v), '@ 名称不能使用手机号格式');
+  .transform((v) => v.normalize('NFKC').trim().toLowerCase())
+  .pipe(
+    z
+      .string()
+      .regex(USERNAME_PATTERN, '@ 名称需为 1–32 位字母、数字、下划线或中文')
+      .refine((v) => !/^1[3-9]\d{9}$/.test(v), '@ 名称不能使用手机号格式')
+  );
 
 export const loginSchema = z.object({
   account: z.string().trim().min(1, '请输入手机号或用户名').max(64, '账号长度不能超过 64 位'),

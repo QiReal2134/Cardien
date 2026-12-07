@@ -173,11 +173,22 @@ describe('CSRF + JSON gate', () => {
 
 describe('security headers & body cap', () => {
   const app = new Hono();
-  app.use('*', createSecurityMiddleware(prod, { maxBodyBytes: 1024 }));
+  app.use('*', createSecurityMiddleware(prod, { maxBodyBytes: 1024, resolveSocketIp: () => '127.0.0.1' }));
   app.all('/x', (c) => c.json({ ip: (c.get as (k: string) => unknown)('clientIp') }));
+  app.get('/api/health', (c) => c.json({ ok: true }));
 
-  it('sets strict headers', async () => {
-    const r = await app.request('https://wall.test/x');
+  const prodHeaders = { 'EO-Connecting-IP': '203.0.113.10' };
+
+  it('sets strict headers and fails closed (400) in prod without EO-Connecting-IP except loopback /api/health', async () => {
+    const missingIp = await app.request('https://wall.test/x');
+    expect(missingIp.status).toBe(400);
+    expect(missingIp.headers.get('x-frame-options')).toBe('DENY');
+
+    const health = await app.request('https://wall.test/api/health');
+    expect(health.status).toBe(200);
+
+    const r = await app.request('https://wall.test/x', { headers: prodHeaders });
+    expect(r.status).toBe(200);
     expect(r.headers.get('x-frame-options')).toBe('DENY');
     expect(r.headers.get('x-content-type-options')).toBe('nosniff');
     expect(r.headers.get('strict-transport-security')).toContain('max-age=31536000');
@@ -187,7 +198,7 @@ describe('security headers & body cap', () => {
   it('413 when declared body too large', async () => {
     const r = await app.request('https://wall.test/x', {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'content-length': '999999' },
+      headers: { ...prodHeaders, 'content-type': 'application/json', 'content-length': '999999' },
       body: '{}',
     });
     expect(r.status).toBe(413);
@@ -196,7 +207,7 @@ describe('security headers & body cap', () => {
   it('413 when actual streamed body too large (lying content-length absent)', async () => {
     const r = await app.request('https://wall.test/x', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { ...prodHeaders, 'content-type': 'application/json' },
       body: JSON.stringify({ a: 'x'.repeat(5000) }),
     });
     expect(r.status).toBe(413);
@@ -205,7 +216,7 @@ describe('security headers & body cap', () => {
   it('small JSON body still reaches the handler', async () => {
     const r = await app.request('https://wall.test/x', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { ...prodHeaders, 'content-type': 'application/json' },
       body: '{"a":1}',
     });
     expect(r.status).toBe(200);
@@ -214,7 +225,7 @@ describe('security headers & body cap', () => {
   it('400 on malformed content-length', async () => {
     const r = await app.request('https://wall.test/x', {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'content-length': '12abc' },
+      headers: { ...prodHeaders, 'content-type': 'application/json', 'content-length': '12abc' },
       body: '{}',
     });
     expect([400, 413]).toContain(r.status);

@@ -87,6 +87,18 @@ export const envSchema = z.object({
   TENCENT_CMS_REGION: optionalTrimmedString(''),
   TENCENT_TMS_BIZ_TYPE: optionalTrimmedString(''),
   TENCENT_IMS_BIZ_TYPE: optionalTrimmedString(''),
+  /* 阿里云内容安全增强版（Green 2022-03-02）· 未配置时该 provider 自动跳过 */
+  GREEN_ACCESS_KEY_ID: optionalTrimmedString(''),
+  GREEN_ACCESS_KEY_SECRET: optionalTrimmedString(''),
+  GREEN_ENDPOINT: optionalTrimmedString(''),
+  GREEN_TEXT_SERVICE_COMMENT: optionalTrimmedString(''),
+  GREEN_TEXT_SERVICE_CHAT: optionalTrimmedString(''),
+  GREEN_IMAGE_SERVICE: optionalTrimmedString(''),
+  /** 文本日调用硬上限（0 = 禁用该 provider），防止资源包耗尽后转按量付费 */
+  GREEN_DAILY_TEXT_LIMIT: numberWithDefault(20_000, 0, 10_000_000),
+  /** 图片日调用硬上限（0 = 禁用该 provider） */
+  GREEN_DAILY_IMAGE_LIMIT: numberWithDefault(5_000, 0, 10_000_000),
+  GREEN_FAIL_POLICY: optionalTrimmedString('review'),
   LLM_MOD_API_URL: optionalTrimmedString(''),
   LLM_MOD_API_KEY: optionalTrimmedString(''),
   LLM_MOD_MODEL: optionalTrimmedString('qwen-turbo'),
@@ -174,6 +186,8 @@ export function validateStartupEnv(
   const urlChecks: Array<{ name: string; value: string; label: string }> = [
     { name: 'SITE_ORIGIN', value: env.SITE_ORIGIN, label: '完整 http/https Origin' },
     { name: 'IMG_CDN_ORIGIN', value: env.IMG_CDN_ORIGIN, label: '完整 http/https Origin' },
+    { name: 'R2_ENDPOINT', value: env.R2_ENDPOINT, label: '完整 http/https Endpoint URL' },
+    { name: 'SUPABASE_URL', value: env.SUPABASE_URL, label: '完整 http/https URL' },
     { name: 'SMS_WEBHOOK_URL', value: env.SMS_WEBHOOK_URL, label: '完整 http/https URL' },
     { name: 'LLM_MOD_API_URL', value: env.LLM_MOD_API_URL, label: '完整 http/https URL' },
     { name: 'ADMIN_WEBHOOK_URL', value: env.ADMIN_WEBHOOK_URL, label: '完整 http/https URL' },
@@ -207,6 +221,9 @@ export function validateStartupEnv(
     }
     if (env.ALLOW_LOCAL_SETUP) {
       warnings.push('生产环境已忽略 ALLOW_LOCAL_SETUP=true（仅开发模式可免令牌初始化）。');
+    }
+    if (env.SMS_DEV_ECHO) {
+      warnings.push('生产环境已忽略 SMS_DEV_ECHO=true（严禁在生产响应中回显短信验证码）。');
     }
   }
 

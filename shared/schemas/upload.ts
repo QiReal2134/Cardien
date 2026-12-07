@@ -19,13 +19,15 @@ export const allowedImageMimeSchema = z.enum(ALLOWED_IMAGE_MIME_TYPES, {
   errorMap: () => ({ message: '仅支持 WebP、JPEG、PNG、GIF 图片格式（禁止 SVG）' }),
 });
 
+export const MIN_IMAGE_SIZE_BYTES = 12;
+
 export const uploadPresignSchema = z.object({
   sha256: sha256HexSchema,
   mimeType: allowedImageMimeSchema,
   sizeBytes: z
     .number()
     .int('文件大小必须为整数字节')
-    .min(1, '文件内容不能为空')
+    .min(MIN_IMAGE_SIZE_BYTES, `图片文件过小（至少 ${MIN_IMAGE_SIZE_BYTES} 字节）`)
     .max(MAX_IMAGE_SIZE_BYTES, `单张图片不能超过 ${Math.floor(MAX_IMAGE_SIZE_BYTES / (1024 * 1024))} MB`),
   visibility: z.enum(MEDIA_VISIBILITIES).default('public'),
   filename: z.string().trim().max(160).optional(),

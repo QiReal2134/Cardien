@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Cardien · 一键更新单元安装脚本（只需执行一次，需 root）
+# Cardien · 一键更新单元安装脚本（需 root 执行）
 #
 #   sudo bash /var/www/cardien/deploy/install-update-units.sh
 #
-# 做四件事：
-#   1. 创建状态目录 /var/lib/cardien/update（cardien 可写，root 可写）
-#   2. 安装 cardien-update.service / cardien-update.path
-#   3. 给 cardien-api.service 补 StateDirectory=cardien（否则 API 写不了状态目录）
-#   4. daemon-reload + 启用 path 单元 + 重启 API
+# 做五件事：
+#   1. 创建状态目录 /var/lib/cardien/update（cardien 可写）
+#   2. 将 update-runner.sh 以 root:root 0750 安装到 /usr/local/libexec/cardien-update-runner.sh
+#   3. 按当前环境变量模板化安装 cardien-update.service / cardien-update.path
+#   4. 给 cardien-api.service 补 StateDirectory=cardien（备份存至 /var/backups/cardien）
+#   5. daemon-reload + 启用 path 单元 + 重启 API
 #
-# 执行后，管理后台「系统更新」卡片里的「立即更新」按钮即可用。
+# 注意：若仓库更新了 deploy/update-runner.sh，需由运维人工审阅后重新执行本脚本同步。
 # =============================================================================
 
 set -Eeuo pipefail
@@ -18,7 +19,10 @@ set -Eeuo pipefail
 APP_DIR="${APP_DIR:-/var/www/cardien}"
 STATE_DIR="${UPDATE_STATE_DIR:-/var/lib/cardien/update}"
 RUN_AS="${RUN_AS:-cardien}"
+SERVICE="${SERVICE:-cardien-api}"
+RUNNER_DEST="${RUNNER_DEST:-/usr/local/libexec/cardien-update-runner.sh}"
 SYSTEMD_DIR=/etc/systemd/system
+BACKUP_DIR=/var/backups/cardien
 
 log() { printf '[install-update] %s\n' "$*"; }
 fail() { printf '[install-update][FATAL] %s\n' "$*" >&2; exit 1; }
@@ -28,43 +32,85 @@ fail() { printf '[install-update][FATAL] %s\n' "$*" >&2; exit 1; }
 command -v systemctl >/dev/null || fail "未检测到 systemd，无法安装触发单元"
 id "$RUN_AS" >/dev/null 2>&1 || fail "运行账号不存在：$RUN_AS"
 
+# 拒绝含换行符的环境变量，防止破坏 systemd unit 文件结构
+for v in "$APP_DIR" "$STATE_DIR" "$RUN_AS" "$SERVICE" "$RUNNER_DEST"; do
+  case "$v" in
+    *$'\n'*|*$'\r'*) fail "配置路径/名称不能包含换行符" ;;
+  esac
+done
+
+escape_sed_repl() {
+  printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'
+}
+
 # ---- 1. 状态目录 ------------------------------------------------------------
 log "创建状态目录 $STATE_DIR"
 install -d -o "$RUN_AS" -g "$RUN_AS" -m 0755 "$STATE_DIR"
 
-# ---- 2. 安装单元 ------------------------------------------------------------
-for unit in cardien-update.service cardien-update.path; do
-  src="$APP_DIR/deploy/$unit"
-  [ -f "$src" ] || fail "缺少单元文件：$src"
-  install -m 0644 "$src" "$SYSTEMD_DIR/$unit"
-  log "已安装 $SYSTEMD_DIR/$unit"
-done
+# ---- 2. 安装 root 独占的更新执行器 ------------------------------------------
+RUNNER_SRC="$APP_DIR/deploy/update-runner.sh"
+[ -f "$RUNNER_SRC" ] || fail "缺少执行器脚本：$RUNNER_SRC"
+install -d -o root -g root -m 0755 "$(dirname "$RUNNER_DEST")"
+install -o root -g root -m 0750 "$RUNNER_SRC" "$RUNNER_DEST"
+log "已安装 root 独占执行器 $RUNNER_DEST（0750）"
 
-# ---- 3. API 单元补 StateDirectory（ProtectSystem=strict 下唯一放行 /var/lib/cardien）----
-API_UNIT="$SYSTEMD_DIR/cardien-api.service"
+# ---- 3. 模板化安装 systemd 单元 ---------------------------------------------
+ESC_APP="$(escape_sed_repl "$APP_DIR")"
+ESC_STATE="$(escape_sed_repl "$STATE_DIR")"
+ESC_USER="$(escape_sed_repl "$RUN_AS")"
+ESC_SVC="$(escape_sed_repl "$SERVICE")"
+ESC_RUNNER="$(escape_sed_repl "$RUNNER_DEST")"
+
+install_templated_unit() {
+  local unit="$1"
+  local src="$APP_DIR/deploy/$unit"
+  local dst="$SYSTEMD_DIR/$unit"
+  local tmp
+  [ -f "$src" ] || fail "缺少单元文件：$src"
+  tmp="$(mktemp)"
+  sed \
+    -e "s|^WorkingDirectory=.*|WorkingDirectory=$ESC_APP|" \
+    -e "s|^Environment=APP_DIR=.*|Environment=APP_DIR=$ESC_APP|" \
+    -e "s|^Environment=UPDATE_STATE_DIR=.*|Environment=UPDATE_STATE_DIR=$ESC_STATE|" \
+    -e "s|^Environment=SERVICE=.*|Environment=SERVICE=$ESC_SVC|" \
+    -e "s|^Environment=RUN_AS=.*|Environment=RUN_AS=$ESC_USER|" \
+    -e "s|^ExecStart=.*|ExecStart=$ESC_RUNNER|" \
+    -e "s|^PathChanged=.*|PathChanged=$ESC_STATE/request.json|" \
+    "$src" > "$tmp"
+  install -o root -g root -m 0644 "$tmp" "$dst"
+  rm -f "$tmp"
+  log "已安装 $dst"
+}
+
+install_templated_unit cardien-update.service
+install_templated_unit cardien-update.path
+
+# ---- 4. API 单元补 StateDirectory（备份放 /var/backups/cardien，不污染 /etc/systemd/system）----
+API_UNIT="$SYSTEMD_DIR/${SERVICE}.service"
 if [ -f "$API_UNIT" ]; then
   if grep -q '^StateDirectory=' "$API_UNIT"; then
-    log "cardien-api.service 已含 StateDirectory，跳过"
+    log "${SERVICE}.service 已含 StateDirectory，跳过"
   else
-    cp -a "$API_UNIT" "$API_UNIT.bak.$(date +%Y%m%d%H%M%S)"
+    install -d -o root -g root -m 0750 "$BACKUP_DIR"
+    cp -a "$API_UNIT" "$BACKUP_DIR/${SERVICE}.service.bak.$(date +%Y%m%d%H%M%S)"
     # 插到 [Service] 段之后的第一行配置位置
     sed -i '/^\[Service\]/a StateDirectory=cardien' "$API_UNIT"
-    log "已为 cardien-api.service 追加 StateDirectory=cardien（原文件已备份）"
+    log "已为 ${SERVICE}.service 追加 StateDirectory=cardien（备份位于 $BACKUP_DIR）"
   fi
 else
   log "未找到 $API_UNIT，请确认 API 单元已部署；本次仅安装更新触发单元"
 fi
 
-# ---- 4. 生效 ----------------------------------------------------------------
+# ---- 5. 生效 ----------------------------------------------------------------
 log "systemctl daemon-reload"
 systemctl daemon-reload
 
 log "启用 cardien-update.path"
 systemctl enable --now cardien-update.path
 
-if systemctl list-unit-files | grep -q '^cardien-api.service'; then
-  log "重启 cardien-api 以应用 StateDirectory"
-  systemctl restart cardien-api
+if systemctl list-unit-files | grep -q "^${SERVICE}\.service"; then
+  log "重启 $SERVICE 以应用 StateDirectory"
+  systemctl restart "$SERVICE"
 fi
 
 log "完成。当前状态："

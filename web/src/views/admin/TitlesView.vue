@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
-import { CUSTOM_TITLE_COLOR_PRESETS, MAX_CUSTOM_TITLES_PER_USER } from '@shared/constants';
+import {
+  CUSTOM_TITLE_COLOR_PATTERN,
+  CUSTOM_TITLE_COLOR_PRESETS,
+  MAX_CUSTOM_TITLES_PER_USER,
+} from '@shared/constants';
 import { api, ApiError, type CustomTitleItem } from '@web/api/client';
 import { useSiteStore } from '@web/stores/site';
 import { confirmAction } from '@web/composables/useConfirm';
@@ -42,16 +46,37 @@ async function loadTitles() {
   }
 }
 
+function normalizeHexColor(raw: string): string | null {
+  const s = String(raw || '').trim();
+  if (CUSTOM_TITLE_COLOR_PATTERN.test(s)) {
+    return s.toUpperCase();
+  }
+  const rgbMatch = /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/i.exec(s);
+  if (rgbMatch) {
+    const channels = [rgbMatch[1], rgbMatch[2], rgbMatch[3]].map((v) =>
+      Math.max(0, Math.min(255, Number(v)))
+    );
+    return `#${channels.map((c) => c.toString(16).padStart(2, '0')).join('').toUpperCase()}`;
+  }
+  return null;
+}
+
 async function createTitle() {
   const name = newName.value.trim();
   if (!name) {
     site.notify('请输入称号名称', 'warning');
     return;
   }
+  const color = normalizeHexColor(newColor.value);
+  if (!color) {
+    site.notify('请选择有效的 #RRGGBB 颜色', 'warning');
+    return;
+  }
   creating.value = true;
   try {
-    await api.adminCreateTitle({ name, color: newColor.value });
+    await api.adminCreateTitle({ name, color });
     newName.value = '';
+    newColor.value = color;
     site.notify('已创建称号', 'success');
     await loadTitles();
   } catch (err) {
@@ -73,12 +98,22 @@ function cancelEdit() {
 
 async function saveEdit() {
   if (!editingId.value) return;
+  const name = editName.value.trim();
+  if (!name) {
+    site.notify('请输入称号名称', 'warning');
+    return;
+  }
+  const color = normalizeHexColor(editColor.value);
+  if (!color) {
+    site.notify('请选择有效的 #RRGGBB 颜色', 'warning');
+    return;
+  }
   saving.value = true;
   try {
     await api.adminUpdateTitle({
       id: editingId.value,
-      name: editName.value.trim(),
-      color: editColor.value,
+      name,
+      color,
     });
     site.notify('已更新', 'success');
     editingId.value = '';
@@ -115,12 +150,13 @@ onMounted(loadTitles);
   <div class="flex flex-col gap-4">
     <t-card title="称号库" :bordered="true">
       <template #actions>
-        <t-button size="small" :loading="loading" @click="loadTitles">刷新</t-button>
+        <div class="flex items-center gap-2">
+          <t-tag size="small" variant="light" class="tabular-nums">
+            上限 {{ MAX_CUSTOM_TITLES_PER_USER }} 个/人
+          </t-tag>
+          <t-button size="small" :loading="loading" @click="loadTitles">刷新</t-button>
+        </div>
       </template>
-
-      <p class="mb-3 text-[0.8125rem] text-[var(--ds-color-text-3)]">
-        先在此创建称号（名称 + 颜色），再到「用户」页选中用户批量授予。每位用户最多持有 {{ MAX_CUSTOM_TITLES_PER_USER }} 个称号。
-      </p>
 
       <div class="flex flex-wrap items-center gap-2 mb-4">
         <t-input
@@ -131,7 +167,13 @@ onMounted(loadTitles);
           class="!w-[160px]"
           @enter="createTitle"
         />
-        <t-color-picker v-model="newColor" size="small" :swatch-colors="[...CUSTOM_TITLE_COLOR_PRESETS]" />
+        <t-color-picker
+          v-model="newColor"
+          size="small"
+          format="HEX"
+          :color-modes="['monochrome']"
+          :swatch-colors="[...CUSTOM_TITLE_COLOR_PRESETS]"
+        />
         <span
           class="ds-badge"
           :style="{
@@ -204,7 +246,12 @@ onMounted(loadTitles);
         </div>
         <div>
           <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">颜色</div>
-          <t-color-picker v-model="editColor" :swatch-colors="[...CUSTOM_TITLE_COLOR_PRESETS]" />
+          <t-color-picker
+            v-model="editColor"
+            format="HEX"
+            :color-modes="['monochrome']"
+            :swatch-colors="[...CUSTOM_TITLE_COLOR_PRESETS]"
+          />
         </div>
       </div>
     </t-dialog>

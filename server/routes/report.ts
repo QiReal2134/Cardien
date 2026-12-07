@@ -28,6 +28,7 @@ import { randomId } from '../services/password';
 import {
   broadcastChatEvent,
   fail,
+  invalidateBlocksCache,
   ok,
   parseJsonBody,
   recountParentComments,
@@ -80,6 +81,7 @@ export function createReportRoutes(deps: AppDeps) {
           blockIsPrivate: blocks.isPrivate,
           authorRole: users.role,
           authorPermissions: users.permissions,
+          authorIsBanned: users.isBanned,
         })
         .from(posts)
         .leftJoin(blocks, eq(blocks.id, posts.blockId))
@@ -90,6 +92,12 @@ export function createReportRoutes(deps: AppDeps) {
       const target = targetRows[0];
       if (!target || target.isDeleted) {
         return fail(c, ERROR_CODES.NOT_FOUND, '举报目标不存在或已删除', 404);
+      }
+      if (target.authorIsBanned && !hasPerm(user.permissions, PERM.MODERATE_POST)) {
+        return fail(c, ERROR_CODES.NOT_FOUND, '举报目标不存在或已删除', 404);
+      }
+      if (target.authorId === user.id) {
+        return fail(c, ERROR_CODES.INVALID_OPERATION, '不能举报自己发布的内容', 400);
       }
       isOfficialAuthor = Boolean(
         (target.authorRole && target.authorRole !== 'user') ||
@@ -152,15 +160,33 @@ export function createReportRoutes(deps: AppDeps) {
         .select({
           id: chatMessages.id,
           roomId: chatMessages.roomId,
+          authorId: chatMessages.authorId,
+          moderationStatus: chatMessages.moderationStatus,
           isDeleted: chatMessages.isDeleted,
+          authorRole: users.role,
+          authorPermissions: users.permissions,
+          authorIsBanned: users.isBanned,
         })
         .from(chatMessages)
+        .leftJoin(users, eq(users.id, chatMessages.authorId))
         .where(eq(chatMessages.id, targetId))
         .limit(1);
       const msg = msgRows[0];
-      if (!msg || msg.isDeleted) {
+      if (
+        !msg ||
+        msg.isDeleted ||
+        msg.moderationStatus !== 'approved' ||
+        (msg.authorIsBanned && !hasPerm(user.permissions, PERM.MODERATE_POST))
+      ) {
         return fail(c, ERROR_CODES.NOT_FOUND, '消息不存在或已撤回', 404);
       }
+      if (msg.authorId === user.id) {
+        return fail(c, ERROR_CODES.INVALID_OPERATION, '不能举报自己发送的消息', 400);
+      }
+      isOfficialAuthor = Boolean(
+        (msg.authorRole && msg.authorRole !== 'user') ||
+          hasPerm(msg.authorPermissions, PERM.ACCESS_ADMIN)
+      );
       chatRoomId = msg.roomId;
     }
 
@@ -173,6 +199,23 @@ export function createReportRoutes(deps: AppDeps) {
 
     try {
       await db.transaction(async (tx) => {
+        /* 串行化同一目标的并发举报计数，防止 READ COMMITTED 下 2/3 号举报互相不可见而跳过自动折叠 */
+        if (targetType === 'post' || targetType === 'comment') {
+          await tx
+            .select({ id: posts.id })
+            .from(posts)
+            .where(eq(posts.id, targetId))
+            .for('update')
+            .limit(1);
+        } else if (targetType === 'chat_message') {
+          await tx
+            .select({ id: chatMessages.id })
+            .from(chatMessages)
+            .where(eq(chatMessages.id, targetId))
+            .for('update')
+            .limit(1);
+        }
+
         const inserted = await tx
           .insert(contentReports)
           .values({
@@ -246,7 +289,7 @@ export function createReportRoutes(deps: AppDeps) {
         } else if (targetType === 'chat_message' && autoFolded) {
           const recalledRows = await tx
             .update(chatMessages)
-            .set({ isDeleted: true, moderationStatus: 'recalled' })
+            .set({ isDeleted: true, moderationStatus: 'recalled', recalledAt: now })
             .where(and(eq(chatMessages.id, targetId), eq(chatMessages.isDeleted, false)))
             .returning({ id: chatMessages.id });
           newlyFolded = recalledRows.length > 0;
@@ -301,6 +344,10 @@ export function createReportRoutes(deps: AppDeps) {
     }
 
     if (newlyFolded) {
+      if (targetType === 'post') {
+        await invalidateBlocksCache(kv);
+      }
+
       await moderation.notifyReportAutofold({
         targetType,
         targetId,

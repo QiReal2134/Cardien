@@ -9,6 +9,7 @@ import {
 } from '@shared/permissions';
 import { api, clearApiCache, registerSessionExpiredHandler, type SessionUser } from '@web/api/client';
 import { usePrefsStore } from './prefs';
+import { useSiteStore } from './site';
 
 export type AuthModalTab = 'login' | 'register';
 
@@ -62,6 +63,9 @@ export const useAuthStore = defineStore('auth', () => {
       sessionExpired.value = false;
       sessionExpiredNotice.value = '';
     } else {
+      if (user.value !== null) {
+        clearApiCache();
+      }
       user.value = null;
       permissionsRaw.value = '0';
     }
@@ -73,6 +77,7 @@ export const useAuthStore = defineStore('auth', () => {
    * NEVER clears compose drafts (P1-6). Preserves editor state and prompts re-login.
    */
   function markSessionExpired(notice?: string): void {
+    clearApiCache();
     if (!user.value && !lastKnownUid.value) {
       openAuthModal('login', notice || '请先登录校园账号');
       return;
@@ -189,6 +194,14 @@ export const useAuthStore = defineStore('auth', () => {
       lastKnownUid.value = null;
       sessionExpired.value = false;
       sessionExpiredNotice.value = '';
+      try {
+        const site = useSiteStore();
+        site.unreadMessages = 0;
+        site.unreadNotifications = 0;
+        site.wallBlocked = site.config.loginWall === 'hard';
+      } catch {
+        // Ignore if Pinia site store is unavailable in isolated unit tests
+      }
     }
   }
 

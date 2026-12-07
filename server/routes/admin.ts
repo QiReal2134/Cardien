@@ -3,6 +3,7 @@
    全量统一使用 @shared/permissions `canAdminCap()` 门禁（根治 CODE-REVIEW P1-8）
    ========================================================================== */
 
+import { createHash } from 'node:crypto';
 import { Hono } from 'hono';
 import {
   and,
@@ -22,6 +23,7 @@ import {
 import {
   ERROR_CODES,
   MAX_CUSTOM_TITLES_PER_USER,
+  MAX_IMAGE_SIZE_BYTES,
   PRESIGN_READ_EXPIRES_SEC,
   type PostStatus,
 } from '../../shared/constants';
@@ -37,6 +39,8 @@ import {
 } from '../../shared/levels';
 import {
   ADMIN_CAPABILITY_PERMS,
+  ADMIN_PERMISSIONS,
+  ALL_PERMISSIONS,
   MUTE_STRIP_PERMS,
   PERM,
   canAdminCap,
@@ -53,6 +57,7 @@ import {
   adminDeleteBlockSchema,
   adminForbiddenWordsCreateSchema,
   adminForbiddenWordsDeleteSchema,
+  adminForbiddenWordsQuerySchema,
   adminForbiddenWordsTestSchema,
   adminForbiddenWordsUpdateSchema,
   adminIpLogsQuerySchema,
@@ -68,6 +73,7 @@ import {
   adminUpdateUserSchema,
   adminUsersQuerySchema,
 } from '../../shared/schemas/admin';
+import { MIN_IMAGE_SIZE_BYTES } from '../../shared/schemas/upload';
 import { isPgUniqueViolation, type DbExecutor } from '../db/client';
 import { ilikeEscaped } from '../db/escape';
 import { saveSiteConfig } from '../db/queries/config';
@@ -104,6 +110,7 @@ import { validateNicknameWithRules } from '../services/profile';
 import { checkForUpdate } from '../services/update-check';
 import {
   isUpdateDirWritable,
+  isValidUpdateTargetTag,
   readUpdateStatus,
   requestUpdate,
   resolveUpdateStateDir,
@@ -126,6 +133,13 @@ import {
 } from './context';
 
 const SHANGHAI_OFFSET_MS = 8 * 3600_000;
+const VERIFIED_BLOCKLIST_PROVIDERS = ['tencent-ims', 'human', 'sha256_blocklist'] as const;
+const SUPER_ADMIN_REQUIRED_SELF_PERMS: bigint =
+  PERM.ENTER_SITE |
+  PERM.ACCESS_ADMIN |
+  PERM.MANAGE_USER |
+  PERM.MANAGE_CONFIG |
+  PERM.MANAGE_BLOCK;
 
 function requireAdminCap(
   c: AppContext,
@@ -361,6 +375,7 @@ export function createAdminRoutes(deps: AppDeps) {
                         ? ne(auditLogs.targetType, 'post')
                         : and(
                             ne(auditLogs.targetType, 'post'),
+                            ne(auditLogs.targetType, 'block'),
                             ne(auditLogs.action, 'block_forbidden_post')
                           ),
                       and(eq(auditLogs.targetType, 'post'), sql`${posts.id} IS NOT NULL`, ...scopeConds)
@@ -510,6 +525,7 @@ export function createAdminRoutes(deps: AppDeps) {
       const rows = await db
         .select({
           id: posts.id,
+          parentId: posts.parentId,
           title: posts.title,
           content: posts.content,
           mediaIds: posts.mediaIds,
@@ -541,7 +557,12 @@ export function createAdminRoutes(deps: AppDeps) {
           ? db
               .select()
               .from(moderationLogs)
-              .where(and(eq(moderationLogs.targetType, 'post'), inArray(moderationLogs.targetId, postIds)))
+              .where(
+                and(
+                  inArray(moderationLogs.targetType, ['post', 'comment']),
+                  inArray(moderationLogs.targetId, postIds)
+                )
+              )
               .orderBy(desc(moderationLogs.createdAt))
           : Promise.resolve([]),
         allMediaIds.length > 0
@@ -615,13 +636,15 @@ export function createAdminRoutes(deps: AppDeps) {
 
         return {
           id: p.id,
-          targetType: 'post' as const,
+          parentId: p.parentId ?? null,
+          targetType: p.parentId ? ('comment' as const) : ('post' as const),
           title: p.title,
           content: p.content,
           blockName: p.blockName || '未分类',
           blockSlug: p.blockSlug || null,
           authorId: canManageUsers || !p.isAnonymous ? p.authorId : null,
           authorName: p.isAnonymous ? '匿名同学' : p.authorName || '未知',
+          authorNickname: canManageUsers || !p.isAnonymous ? p.authorName || null : null,
           authorUsername: canManageUsers ? p.authorUsername || null : null,
           isAnonymous: p.isAnonymous,
           status: p.status,
@@ -681,16 +704,21 @@ export function createAdminRoutes(deps: AppDeps) {
         .select({
           id: posts.id,
           parentId: posts.parentId,
+          replyToId: posts.replyToId,
           authorId: posts.authorId,
+          authorName: users.name,
+          isAnonymous: posts.isAnonymous,
           blockId: posts.blockId,
           visibility: posts.visibility,
           status: posts.status,
           title: posts.title,
+          content: posts.content,
           mediaIds: posts.mediaIds,
           isDeleted: posts.isDeleted,
           blockIsPrivate: blocks.isPrivate,
         })
         .from(posts)
+        .leftJoin(users, eq(users.id, posts.authorId))
         .leftJoin(blocks, eq(blocks.id, posts.blockId))
         .where(eq(posts.id, id))
         .limit(1);
@@ -743,7 +771,7 @@ export function createAdminRoutes(deps: AppDeps) {
               .returning({ id: posts.id });
 
             if (upd.length === 0) return { kind: 'conflict' };
-            /* 首次审核通过：若是评论则同步递增父帖 commentCount 并补发评论 EXP；主帖补发发帖 EXP */
+            /* 首次审核通过：若是评论则同步递增父帖 commentCount、补发评论 EXP 并发送回复通知；主帖补发发帖 EXP */
             if (postRow.parentId) {
               await tx
                 .update(posts)
@@ -752,6 +780,43 @@ export function createAdminRoutes(deps: AppDeps) {
                   updatedAt: now,
                 })
                 .where(and(eq(posts.id, postRow.parentId), eq(posts.isDeleted, false)));
+
+              let recipientId: string | null = null;
+              if (postRow.replyToId) {
+                const [replyTarget] = await tx
+                  .select({ authorId: posts.authorId })
+                  .from(posts)
+                  .where(and(eq(posts.id, postRow.replyToId), eq(posts.isDeleted, false)))
+                  .limit(1);
+                recipientId = replyTarget?.authorId ?? null;
+              }
+              if (!recipientId) {
+                const [parentPost] = await tx
+                  .select({ authorId: posts.authorId })
+                  .from(posts)
+                  .where(and(eq(posts.id, postRow.parentId), eq(posts.isDeleted, false)))
+                  .limit(1);
+                recipientId = parentPost?.authorId ?? null;
+              }
+              if (recipientId && recipientId !== postRow.authorId) {
+                const actorLabel = postRow.isAnonymous ? '匿名同学' : postRow.authorName || '同学';
+                await tx
+                  .insert(notifications)
+                  .values({
+                    id: randomId('ntf'),
+                    userId: recipientId,
+                    actorId: postRow.isAnonymous ? null : postRow.authorId,
+                    type: 'reply',
+                    title: postRow.replyToId
+                      ? `${actorLabel} 回复了你的评论`
+                      : `${actorLabel} 评论了你的帖子`,
+                    body: String(postRow.content || '').slice(0, 120),
+                    link: `/post/${postRow.parentId}`,
+                    isRead: false,
+                    createdAt: now,
+                  })
+                  .catch(() => {});
+              }
             }
             if (postRow.authorId) {
               await bumpUserExp(
@@ -969,22 +1034,86 @@ export function createAdminRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.NOT_FOUND, '帖子已删除，无法执行该操作', 404);
       }
 
-      /* 事务提交成功后再将隔离区媒体转正并更新 media_assets，失败则保持 review 可重试 */
+      /* 事务提交成功后再将隔离区媒体重新核验 Magic Bytes / 大小 / SHA-256 黑名单后转正，禁止跳过校验直接放行 */
       let pendingMediaCount = 0;
       for (const m of reviewMediasToPromote) {
         try {
-          const safeMime =
-            m.mimeType === 'image/webp' ||
-            m.mimeType === 'image/jpeg' ||
-            m.mimeType === 'image/png' ||
-            m.mimeType === 'image/gif'
-              ? m.mimeType
-              : undefined;
-          const promoted = await storage.promoteFromQuarantine(m.r2Key, m.visibility, safeMime);
-          await db
-            .update(mediaAssets)
-            .set({ r2Key: promoted.key, status: 'approved', updatedAt: now })
-            .where(and(eq(mediaAssets.id, m.id), eq(mediaAssets.status, 'review')));
+          const magic = await storage.inspectObjectMagicBytes(m.r2Key);
+          const rawBytes = await storage.getObjectBytes(m.r2Key, MAX_IMAGE_SIZE_BYTES + 1);
+          if (
+            !magic.valid ||
+            !magic.detectedMime ||
+            !rawBytes ||
+            rawBytes.byteLength < MIN_IMAGE_SIZE_BYTES ||
+            rawBytes.byteLength > MAX_IMAGE_SIZE_BYTES
+          ) {
+            if (magic.failureKind === 'content' || (rawBytes && (rawBytes.byteLength < MIN_IMAGE_SIZE_BYTES || rawBytes.byteLength > MAX_IMAGE_SIZE_BYTES))) {
+              await storage.deleteObject(m.r2Key).catch(() => {});
+              await db
+                .update(mediaAssets)
+                .set({
+                  status: 'blocked',
+                  modProvider: 'human',
+                  modDetail: { reason: 'failed_reverify_before_promote', magicReason: magic.reason ?? null },
+                  updatedAt: now,
+                })
+                .where(and(eq(mediaAssets.id, m.id), eq(mediaAssets.status, 'review')));
+            } else {
+              pendingMediaCount += 1;
+            }
+            continue;
+          }
+
+          const actualSha256 = createHash('sha256').update(rawBytes).digest('hex');
+          const blockedHit = await db
+            .select({ id: mediaAssets.id })
+            .from(mediaAssets)
+            .where(
+              and(
+                eq(mediaAssets.sha256, actualSha256),
+                eq(mediaAssets.status, 'blocked'),
+                inArray(mediaAssets.modProvider, [...VERIFIED_BLOCKLIST_PROVIDERS])
+              )
+            )
+            .limit(1);
+          if (blockedHit.length > 0) {
+            await storage.deleteObject(m.r2Key).catch(() => {});
+            await db
+              .update(mediaAssets)
+              .set({
+                sha256: actualSha256,
+                status: 'blocked',
+                modProvider: 'sha256_blocklist',
+                modDetail: { reason: 'matched_blocked_sha256_on_promote' },
+                updatedAt: now,
+              })
+              .where(and(eq(mediaAssets.id, m.id), eq(mediaAssets.status, 'review')));
+            continue;
+          }
+
+          const promoted = await storage.promoteFromQuarantine(
+            m.r2Key,
+            m.visibility,
+            magic.detectedMime,
+            { deferDelete: true }
+          );
+          try {
+            await db
+              .update(mediaAssets)
+              .set({
+                r2Key: promoted.key,
+                sha256: actualSha256,
+                mimeType: magic.detectedMime,
+                sizeBytes: rawBytes.byteLength,
+                status: 'approved',
+                updatedAt: now,
+              })
+              .where(and(eq(mediaAssets.id, m.id), eq(mediaAssets.status, 'review')));
+          } catch (dbErr) {
+            await storage.deleteObject(promoted.key).catch(() => {});
+            throw dbErr;
+          }
+          await storage.deleteObject(m.r2Key).catch(() => {});
         } catch (err) {
           pendingMediaCount += 1;
           console.error('[Media promotion failed]', { mediaId: m.id, error: String(err) });
@@ -1053,8 +1182,12 @@ export function createAdminRoutes(deps: AppDeps) {
       const gate = requireAdminCap(c, 'forbiddenWords');
       if (!gate.ok) return gate.response;
 
-      const categoryFilter = (c.req.query('category') || '').trim();
-      const q = (c.req.query('q') || '').trim().slice(0, 64);
+      const parsed = parseQuery(c, adminForbiddenWordsQuerySchema);
+      if (!parsed.ok) return parsed.response;
+
+      const categoryFilter = parsed.data.category ?? '';
+      const q = (parsed.data.q || '').trim().slice(0, 64);
+      const limit = parsed.data.limit ?? 500;
 
       const conds: SQL[] = [];
       if (categoryFilter && categoryFilter !== 'all') {
@@ -1068,7 +1201,8 @@ export function createAdminRoutes(deps: AppDeps) {
         .select()
         .from(forbiddenWords)
         .where(conds.length > 0 ? and(...conds) : undefined)
-        .orderBy(desc(forbiddenWords.createdAt), asc(forbiddenWords.word));
+        .orderBy(desc(forbiddenWords.createdAt), asc(forbiddenWords.word))
+        .limit(limit);
 
       const items = rows.map((r) => ({
         id: r.id,
@@ -1347,6 +1481,7 @@ export function createAdminRoutes(deps: AppDeps) {
       if (!parsed.ok) return parsed.response;
       const q = (parsed.data.q || '').trim();
       const limit = parsed.data.limit ?? 100;
+      const offset = parsed.data.offset ?? 0;
 
       /* 手机号属站长（super_admin）专属可见字段：非站长既不能读取，也不能用手机号检索反推 */
       const isSuperAdmin = user.role === 'super_admin';
@@ -1359,30 +1494,38 @@ export function createAdminRoutes(deps: AppDeps) {
           )
         : undefined;
 
-      const rows = await db
-        .select({
-          id: users.id,
-          username: users.username,
-          phone: users.phone,
-          name: users.name,
-          role: users.role,
-          level: users.level,
-          exp: users.exp,
-          nameColor: users.nameColor,
-          badge: users.badge,
-          specialTitle: users.specialTitle,
-          permissions: users.permissions,
-          isBanned: users.isBanned,
-          invitedBy: users.invitedBy,
-          lastCheckinDate: users.lastCheckinDate,
-          checkinStreak: users.checkinStreak,
-          totalCheckins: users.totalCheckins,
-          createdAt: users.createdAt,
-        })
-        .from(users)
-        .where(whereCond)
-        .orderBy(desc(users.createdAt))
-        .limit(limit);
+      const [rows, countRows] = await Promise.all([
+        db
+          .select({
+            id: users.id,
+            username: users.username,
+            phone: users.phone,
+            name: users.name,
+            role: users.role,
+            level: users.level,
+            exp: users.exp,
+            nameColor: users.nameColor,
+            badge: users.badge,
+            specialTitle: users.specialTitle,
+            permissions: users.permissions,
+            isBanned: users.isBanned,
+            invitedBy: users.invitedBy,
+            lastCheckinDate: users.lastCheckinDate,
+            checkinStreak: users.checkinStreak,
+            totalCheckins: users.totalCheckins,
+            createdAt: users.createdAt,
+          })
+          .from(users)
+          .where(whereCond)
+          .orderBy(desc(users.createdAt), desc(users.id))
+          .limit(limit)
+          .offset(offset),
+        db
+          .select({ c: sql<number>`COUNT(*)::int` })
+          .from(users)
+          .where(whereCond),
+      ]);
+      const totalCount = Number(countRows[0]?.c ?? 0);
 
       const customTitleMap = await loadCustomTitlesForUsers(
         db,
@@ -1476,7 +1619,14 @@ export function createAdminRoutes(deps: AppDeps) {
         };
       });
 
-      return ok(c, { items, users: items, total: items.length });
+      const nextOffset = offset + items.length;
+      return ok(c, {
+        items,
+        users: items,
+        total: totalCount,
+        hasMore: nextOffset < totalCount,
+        nextOffset,
+      });
     })
 
     .patch('/users', async (c) => handleUpdateAdminUser(c, deps))
@@ -1572,6 +1722,20 @@ export function createAdminRoutes(deps: AppDeps) {
       const existing = existingRows[0];
       if (!existing) return fail(c, ERROR_CODES.NOT_FOUND, '称号不存在', 404);
 
+      if (user.role !== 'super_admin') {
+        const holders = await db
+          .select({ role: users.role, permissions: users.permissions })
+          .from(userCustomTitles)
+          .innerJoin(users, eq(users.id, userCustomTitles.userId))
+          .where(eq(userCustomTitles.titleId, id));
+        const hasAdminHolder = holders.some(
+          (h) => h.role !== 'user' || hasPerm(h.permissions, PERM.ACCESS_ADMIN)
+        );
+        if (hasAdminHolder) {
+          return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可修改已被管理员持有的称号', 403);
+        }
+      }
+
       if (name !== undefined) {
         const rules = await loadEnabledForbiddenWords(db, deps.kv);
         const nameMod = evaluateForbiddenWords(rules, { content: name });
@@ -1617,6 +1781,20 @@ export function createAdminRoutes(deps: AppDeps) {
       const parsed = await parseJsonBody(c, adminTitleDeleteSchema);
       if (!parsed.ok) return parsed.response;
       const { id } = parsed.data;
+
+      if (user.role !== 'super_admin') {
+        const holders = await db
+          .select({ role: users.role, permissions: users.permissions })
+          .from(userCustomTitles)
+          .innerJoin(users, eq(users.id, userCustomTitles.userId))
+          .where(eq(userCustomTitles.titleId, id));
+        const hasAdminHolder = holders.some(
+          (h) => h.role !== 'user' || hasPerm(h.permissions, PERM.ACCESS_ADMIN)
+        );
+        if (hasAdminHolder) {
+          return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可删除已被管理员持有的称号', 403);
+        }
+      }
 
       const [deleted] = await db
         .delete(customTitles)
@@ -1988,7 +2166,7 @@ export function createAdminRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.VALIDATION_ERROR, '请求体 JSON 格式非法', 400);
       }
       const targetTag = typeof body.targetTag === 'string' ? body.targetTag.trim() : '';
-      if (targetTag && !/^v?\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(targetTag)) {
+      if (targetTag && !isValidUpdateTargetTag(targetTag)) {
         return fail(c, ERROR_CODES.VALIDATION_ERROR, '目标版本号格式非法', 400);
       }
 
@@ -2108,32 +2286,65 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
   }
 
   let nextPermBig = parsePerm(target.permissions);
+  const prevPermBig = nextPermBig;
   if (body.permissions !== undefined) {
     if (user.role !== 'super_admin') {
       return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可直接编辑权限掩码', 403);
     }
     nextPermBig = parsePerm(body.permissions);
-    /* 禁止站长把自己锁死在后台之外：自身权限掩码不得丢失 ACCESS_ADMIN */
-    if (target.id === user.id && !hasPerm(nextPermBig, PERM.ACCESS_ADMIN)) {
-      return fail(c, ERROR_CODES.INVALID_OPERATION, '不能移除当前登录账号的后台访问权限', 400);
+    /* 禁止站长把自己锁死在站点或后台之外：自身权限掩码必须保留核心管理位 */
+    if (
+      target.id === user.id &&
+      user.role === 'super_admin' &&
+      !hasPerm(nextPermBig, SUPER_ADMIN_REQUIRED_SELF_PERMS)
+    ) {
+      return fail(
+        c,
+        ERROR_CODES.INVALID_OPERATION,
+        '不能移除当前超级管理员账号的核心访问或管理权限',
+        400
+      );
     }
   }
   if (typeof body.isMuted === 'boolean') {
     if (target.id === user.id && body.isMuted) {
       return fail(c, ERROR_CODES.INVALID_OPERATION, '不能禁言当前登录的管理员账号', 400);
     }
-    /* 禁言覆盖评论、根帖与投票三类内容产出，避免被禁言用户继续发帖/投票 */
-    nextPermBig = body.isMuted
-      ? nextPermBig & ~MUTE_STRIP_PERMS
-      : nextPermBig | MUTE_STRIP_PERMS;
+    /* 禁言覆盖评论、根帖与投票三类内容产出；解禁时仅对确实处于禁言状态的账号恢复，防止普通管理员误恢复站长单独剥夺的权限位 */
+    const wasMuted = !hasPerm(target.permissions, PERM.CREATE_COMMENT);
+    if (body.isMuted) {
+      nextPermBig = nextPermBig & ~MUTE_STRIP_PERMS;
+    } else if (user.role === 'super_admin' || wasMuted) {
+      nextPermBig = nextPermBig | MUTE_STRIP_PERMS;
+    }
   }
-  /* 角色被降级为普通用户且未显式重设权限时，必须回收残留的后台管理能力位 */
-  if (nextRole === 'user' && target.role !== 'user' && body.permissions === undefined) {
+
+  /* 角色升降级同步权限与特殊称号（根治 AUD-008）：
+     - 降级为普通用户时无条件回收全部后台能力位（含 PIN_POST），并在未显式指定称号时清除 Admin/dev 称号与管理徽章；
+     - 普通用户升为管理员且未显式传 permissions 时授予标准 ADMIN_PERMISSIONS；
+     - 升为超级管理员且未显式传 permissions 时授予 ALL_PERMISSIONS。 */
+  let nextBadge = target.badge;
+  if (nextRole === 'user' && target.role !== 'user') {
     nextPermBig = nextPermBig & ~ADMIN_CAPABILITY_PERMS;
+    if (body.specialTitle === undefined) {
+      const curSpecial = normalizeSpecialTitle(nextSpecialTitle);
+      if (curSpecial === 'dev' || curSpecial === 'Admin') {
+        nextSpecialTitle = null;
+      }
+    }
+    if (nextBadge === '站长' || normalizeSpecialTitle(nextBadge)) {
+      nextBadge = null;
+    }
+  } else if (nextRole === 'admin' && target.role === 'user' && body.permissions === undefined) {
+    nextPermBig = nextPermBig | ADMIN_PERMISSIONS;
+  } else if (nextRole === 'super_admin' && target.role !== 'super_admin' && body.permissions === undefined) {
+    nextPermBig = ALL_PERMISSIONS;
   }
+
   const nextMuted = !hasPerm(nextPermBig, PERM.CREATE_COMMENT);
 
-  let nextExp = Math.max(0, Number(target.exp || 0));
+  const prevExp = Math.max(0, Number(target.exp || 0));
+  let nextExp = prevExp;
   const hasExp = body.exp !== undefined;
   if (hasExp) {
     nextExp = Math.max(0, Math.floor(body.exp!));
@@ -2142,12 +2353,19 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
   let nextLevel = clampLevel(target.level || 1);
   if (body.level !== undefined) {
     const parsedLevel = clampLevel(body.level);
-    nextLevel = hasExp ? Math.max(parsedLevel, computeLevelFromExp(nextExp)) : parsedLevel;
-    if (!hasExp) {
-      const floorExp = LEVEL_THRESHOLDS[nextLevel - 1] ?? 0;
-      if (nextExp < floorExp || computeLevelFromExp(nextExp) > nextLevel) {
+    nextLevel = parsedLevel;
+    const floorExp = LEVEL_THRESHOLDS[nextLevel - 1] ?? 0;
+    const nextThreshold = LEVEL_THRESHOLDS[nextLevel];
+    const ceilingExp = nextThreshold !== undefined ? nextThreshold - 1 : Number.MAX_SAFE_INTEGER;
+    const expEffectivelyUnchanged = !hasExp || nextExp === prevExp;
+    if (expEffectivelyUnchanged) {
+      if (nextExp < floorExp || nextExp > ceilingExp) {
         nextExp = floorExp;
       }
+    } else if (nextExp < floorExp) {
+      nextExp = floorExp;
+    } else if (nextExp > ceilingExp) {
+      nextExp = ceilingExp;
     }
   } else if (hasExp) {
     nextLevel = computeLevelFromExp(nextExp);
@@ -2155,8 +2373,30 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
 
   const nextColor = computeNameColor(nextRole, nextLevel);
   const now = new Date();
+  const removesSuperAdminPower =
+    target.role === 'super_admin' &&
+    (nextRole !== 'super_admin' ||
+      nextBanned ||
+      !hasPerm(nextPermBig, SUPER_ADMIN_REQUIRED_SELF_PERMS));
 
-  await db.transaction(async (tx) => {
+  const txOutcome = await db.transaction(async (tx) => {
+    if (removesSuperAdminPower) {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('super-admin-guard'))`);
+      const otherOwners = await tx
+        .select({ c: sql<number>`COUNT(*)::int` })
+        .from(users)
+        .where(
+          and(
+            eq(users.role, 'super_admin'),
+            eq(users.isBanned, false),
+            ne(users.id, targetId)
+          )
+        );
+      if (Number(otherOwners[0]?.c ?? 0) === 0) {
+        return { kind: 'last_super_admin' as const };
+      }
+    }
+
     await tx
       .update(users)
       .set({
@@ -2165,6 +2405,7 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
         exp: nextExp,
         name: nextName,
         nameColor: nextColor,
+        badge: nextBadge,
         specialTitle: nextSpecialTitle,
         isBanned: nextBanned,
         permissions: nextPermBig,
@@ -2182,7 +2423,7 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
       role: nextRole,
       isBanned: nextBanned,
       specialTitle: nextSpecialTitle,
-      badge: target.badge,
+      badge: nextBadge,
     });
     const statusTags: string[] = [];
     if (nextBanned) statusTags.push('已封禁');
@@ -2196,6 +2437,10 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
       targetId,
       {
         message: `调整用户「${nextName}」：${titleInfo.titles.join(' + ')}${statusTags.length ? `（${statusTags.join('、')}）` : ''}`,
+        prevRole: target.role,
+        nextRole,
+        prevPermissions: prevPermBig.toString(),
+        nextPermissions: nextPermBig.toString(),
         isBanned: nextBanned,
         isMuted: nextMuted,
         level: levelInfo.level,
@@ -2203,7 +2448,18 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
       },
       now
     );
+
+    return { kind: 'ok' as const };
   });
+
+  if (txOutcome.kind === 'last_super_admin') {
+    return fail(
+      c,
+      ERROR_CODES.INVALID_OPERATION,
+      '不能降级、封禁或剥夺最后一个超级管理员的核心权限',
+      400
+    );
+  }
 
   const levelInfo = computeLevelInfo(nextExp, nextLevel);
   const titleInfo = resolveUserTitles({
@@ -2211,7 +2467,7 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
     role: nextRole,
     isBanned: nextBanned,
     specialTitle: nextSpecialTitle,
-    badge: target.badge,
+    badge: nextBadge,
   });
 
   const updatedDto = {

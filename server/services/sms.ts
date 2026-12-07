@@ -52,9 +52,20 @@ function isPrivateOrLoopbackHost(rawHostname: string): boolean {
     return false;
   }
 
-  // IPv6 loopback / link-local / ULA / IPv4-mapped private
-  if (host === '::1' || host === '::' || host === '0:0:0:0:0:0:0:1') return true;
-  if (host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')) return true;
+  // IPv6 loopback / link-local (fe80::/10) / ULA (fc00::/7) / IPv4-mapped private
+  if (
+    host === '::1' ||
+    host === '::' ||
+    host === '0:0:0:0:0:0:0:1' ||
+    host === '0:0:0:0:0:0:0:0'
+  ) {
+    return true;
+  }
+  if (host.includes(':')) {
+    if (/^fe[89ab][0-9a-f]:/i.test(host) || /^f[cd][0-9a-f]{2}:/i.test(host)) {
+      return true;
+    }
+  }
   if (host.startsWith('::ffff:')) {
     const mapped = host.slice('::ffff:'.length);
     if (mapped.includes('.')) {
@@ -85,6 +96,9 @@ function validateSmsWebhookUrl(rawUrl: string, isProd: boolean): string {
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new SmsDeliveryError('短信服务配置无效，请联系管理员');
+  }
+  if (isProd && parsed.protocol !== 'https:') {
+    throw new SmsDeliveryError('生产环境短信服务地址必须使用 HTTPS');
   }
   if (isProd && isPrivateOrLoopbackHost(parsed.hostname)) {
     throw new SmsDeliveryError('短信服务地址不合法，请联系管理员');
@@ -124,7 +138,7 @@ export function createSmsSender(env: AppEnv, fetchFn: typeof fetch = fetch): Sms
           throw new SmsDeliveryError('短信服务未配置，请联系管理员');
         }
         console.info(`[sms:dev] ${phone} verification code: ${code}`);
-        return { devCode: code };
+        return env.SMS_DEV_ECHO ? { devCode: code } : {};
       }
 
       const webhookUrl = validateSmsWebhookUrl(rawWebhookUrl, isProd);

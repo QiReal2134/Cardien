@@ -10,9 +10,11 @@
    ========================================================================== */
 
 import { createHash } from 'node:crypto';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { inArray } from 'drizzle-orm';
 import { ALL_PERMISSIONS, PERM, computeNameColor, parsePerm, type UserRole } from '@shared/permissions';
 import { clampLevel } from '@shared/levels';
 import { IMAGE_MIME_TO_EXT } from '@shared/constants';
@@ -24,6 +26,7 @@ import {
   createPgDb,
   type DbClient,
 } from '../server/db/client.js';
+import { reconcileBaselineMigrations } from './migrate-runtime.js';
 import { normalizeConfig, SITE_CONFIG_KEY } from '../server/db/queries/config.js';
 import {
   auditLogs,
@@ -77,6 +80,8 @@ export interface MigrateFromV1Options {
   /** Required when legacy posts contain media URLs. */
   storage?: StorageService;
   fetchFn?: typeof fetch;
+  /** Optional DNS lookup override for testing DNS-rebinding SSRF protection. */
+  lookupFn?: (hostname: string) => Promise<Array<{ address: string }>>;
 }
 
 export interface MigrateFromV1Stats {
@@ -239,10 +244,67 @@ const LEGACY_MEDIA_MAX_BYTES = 5 * 1024 * 1024;
 const OWNER_ONLY_PERM_MASK = PERM.MANAGE_BLOCK | PERM.MANAGE_CONFIG;
 
 /**
+ * 判断单个 IPv4 / IPv6 地址是否属于内网、回环、链路本地、文档或保留地址段。
+ */
+export function isPrivateOrReservedIp(rawIp: string): boolean {
+  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!ip) return true;
+
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    const c = Number(ipv4[3]);
+    const d = Number(ipv4[4]);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 192 && b === 0 && c === 0) ||
+      (a === 198 && (b === 18 || b === 19)) ||
+      a >= 224
+    );
+  }
+
+  if (ip.includes(':')) {
+    if (ip === '::' || ip === '::1' || ip === '0:0:0:0:0:0:0:1' || ip === '0:0:0:0:0:0:0:0') {
+      return true;
+    }
+    if (ip.startsWith('::ffff:')) {
+      const mapped = ip.slice('::ffff:'.length);
+      if (mapped.includes('.')) return isPrivateOrReservedIp(mapped);
+      const hexParts = mapped.split(':');
+      if (hexParts.length === 2) {
+        const hi = parseInt(hexParts[0]!, 16);
+        const lo = parseInt(hexParts[1]!, 16);
+        if (Number.isFinite(hi) && Number.isFinite(lo)) {
+          return isPrivateOrReservedIp(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`);
+        }
+      }
+      return true;
+    }
+    // IPv6 ULA fc00::/7 与 Link-Local fe80::/10（仅在 IPv6 地址上判定，不误杀 fcdn.* 等公网域名）
+    if (/^f[cd][0-9a-f]{2}:/i.test(ip) || /^fe[89ab][0-9a-f]:/i.test(ip)) {
+      return true;
+    }
+    if (/^ff[0-9a-f]{2}:/i.test(ip)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
  * SSRF 防护：旧库中的媒体 URL 由历史数据完全可控，下载前必须拒绝内网/回环/链路本地目标，
  * 避免迁移脚本被用作内网探测或元数据服务读取跳板。
  */
-function assertSafeLegacyMediaUrl(rawUrl: string): URL {
+export function assertSafeLegacyMediaUrl(rawUrl: string): URL {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -253,33 +315,46 @@ function assertSafeLegacyMediaUrl(rawUrl: string): URL {
     throw new Error(`旧媒体 URL 协议不受支持: ${rawUrl}`);
   }
   const host = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  let isPrivate = false;
-  if (ipv4) {
-    const a = Number(ipv4[1]);
-    const b = Number(ipv4[2]);
-    isPrivate =
-      a === 0 || a === 10 || a === 127 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 100 && b >= 64 && b <= 127);
-  } else if (
+  const isBlockedHost =
+    !host ||
     host === 'localhost' ||
     host.endsWith('.localhost') ||
     host.endsWith('.local') ||
     host.endsWith('.internal') ||
-    host === '::1' ||
-    host === '::' ||
-    host.startsWith('fe80:') ||
-    host.startsWith('fc') ||
-    host.startsWith('fd') ||
-    host.startsWith('::ffff:')
-  ) {
-    isPrivate = true;
-  }
-  if (isPrivate) {
+    isPrivateOrReservedIp(host);
+  if (isBlockedHost) {
     throw new Error(`旧媒体 URL 指向内网或回环地址，已拒绝下载: ${rawUrl}`);
+  }
+  return parsed;
+}
+
+/**
+ * 结合 DNS 解析做二次 SSRF 防护，阻断 DNS Rebinding 或指向内网 IP 的公网域名。
+ */
+export async function assertSafeLegacyMediaUrlWithDns(
+  rawUrl: string,
+  lookupFn?: (hostname: string) => Promise<Array<{ address: string }>>
+): Promise<URL> {
+  const parsed = assertSafeLegacyMediaUrl(rawUrl);
+  const host = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  // 若本身已是字面 IP（已通过上面检查），无需 DNS 查询
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
+    return parsed;
+  }
+  const resolver =
+    lookupFn ??
+    (async (h: string) => {
+      const records = await dnsLookup(h, { all: true });
+      return records.map((r) => ({ address: r.address }));
+    });
+  let resolved: Array<{ address: string }>;
+  try {
+    resolved = await resolver(host);
+  } catch {
+    throw new Error(`旧媒体域名无法解析，已拒绝下载: ${rawUrl}`);
+  }
+  if (!resolved.length || resolved.some((r) => isPrivateOrReservedIp(r.address))) {
+    throw new Error(`旧媒体域名解析到内网或保留地址，已拒绝下载: ${rawUrl}`);
   }
   return parsed;
 }
@@ -416,27 +491,95 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
 
     const { roots: rootPosts, comments: commentPosts } = orderPostsTopologically(rawPosts);
 
+    const userIds = new Set<string>(rawUsers.map((u) => String(u.id ?? '')).filter(Boolean));
+    const blockIds = new Set<string>(rawBlocks.map((b) => String(b.id ?? '')).filter(Boolean));
+    blockIds.add('b_discussion');
+    blockIds.add('b_confession');
+
+    // 预过滤出有效帖子/评论/表白/关注等，保证 dryRun 与实际写入统计一致且不引入孤儿媒体 FK 违约
+    const validRootPosts = rootPosts.filter((p) => {
+      const id = String(p.id ?? '');
+      const authorId = String(p.author_id ?? '');
+      return Boolean(id && userIds.has(authorId));
+    });
+    const validPostIdSet = new Set<string>(validRootPosts.map((p) => String(p.id)));
+    const validCommentPosts: Record<string, unknown>[] = [];
+    for (const c of commentPosts) {
+      const id = String(c.id ?? '');
+      const authorId = String(c.author_id ?? '');
+      const parentId = c.parent_id ? String(c.parent_id) : null;
+      if (!id || !userIds.has(authorId) || !parentId || !validPostIdSet.has(parentId)) continue;
+      validCommentPosts.push(c);
+      validPostIdSet.add(id);
+    }
+    const validConfessions = rawConfessions.filter((cf) => {
+      const rawId = String(cf.id ?? '');
+      const authorId = String(cf.author_id ?? '');
+      return Boolean(rawId && userIds.has(authorId));
+    });
+    for (const cf of validConfessions) {
+      validPostIdSet.add(`legacy_conf_${String(cf.id)}`.slice(0, 64));
+    }
+
+    const validVoteIdSet = new Set<string>();
+    for (const v of rawVotes) {
+      const id = String(v.id ?? '');
+      const authorId = String(v.author_id ?? '');
+      if (id && userIds.has(authorId)) validVoteIdSet.add(id);
+    }
+
+    const validFollowsCount = rawFollows.filter((r) => {
+      const followerId = String(r.follower_id ?? '');
+      const followingId = String(r.following_id ?? '');
+      return userIds.has(followerId) && userIds.has(followingId) && followerId !== followingId;
+    }).length;
+
+    const validLikesCount = rawLikes.filter((r) => {
+      const userId = String(r.user_id ?? '');
+      const targetType = String(r.target_type ?? 'post');
+      const targetId = String(r.target_id ?? '');
+      if (!userIds.has(userId) || !targetId) return false;
+      if ((targetType === 'post' || targetType === 'comment') && !validPostIdSet.has(targetId)) return false;
+      return true;
+    }).length;
+
     const stats: MigrateFromV1Stats = {
       siteConfig: rawConfig.length,
-      users: rawUsers.length,
+      users: userIds.size,
       sessions: 0,
-      blocks: rawBlocks.length,
-      blockMembers: rawBlockMembers.length,
-      posts: rootPosts.length,
-      comments: commentPosts.length,
-      legacyConfessions: rawConfessions.length,
-      postVisibilityAllow: rawVisAllow.length,
-      postLikes: rawLikes.length,
-      bookmarks: rawBookmarks.length,
-      follows: rawFollows.length,
-      votes: rawVotes.length,
-      voteRecords: rawVoteRecords.length,
-      pinnedItems: rawPinned.length,
-      chatMessages: rawChat.length,
-      userCheckins: rawCheckins.length,
-      forbiddenWords: rawWords.length,
-      ipAccessLogs: rawIpLogs.length,
-      auditLogs: rawAuditLogs.length,
+      blocks: rawBlocks.filter((b) => Boolean(String(b.id ?? ''))).length,
+      blockMembers: rawBlockMembers.filter(
+        (bm) => blockIds.has(String(bm.block_id ?? '')) && userIds.has(String(bm.user_id ?? ''))
+      ).length,
+      posts: validRootPosts.length,
+      comments: validCommentPosts.length,
+      legacyConfessions: validConfessions.length,
+      postVisibilityAllow: rawVisAllow.filter(
+        (r) => validPostIdSet.has(String(r.post_id ?? '')) && userIds.has(String(r.user_id ?? ''))
+      ).length,
+      postLikes: validLikesCount,
+      bookmarks: rawBookmarks.filter(
+        (r) => userIds.has(String(r.user_id ?? '')) && validPostIdSet.has(String(r.post_id ?? ''))
+      ).length,
+      follows: validFollowsCount,
+      votes: validVoteIdSet.size,
+      voteRecords: rawVoteRecords.filter(
+        (vr) => validVoteIdSet.has(String(vr.vote_id ?? '')) && userIds.has(String(vr.user_id ?? ''))
+      ).length,
+      pinnedItems: rawPinned.filter(
+        (pi) => Boolean(String(pi.id ?? '') && String(pi.target_type ?? '') && String(pi.target_id ?? ''))
+      ).length,
+      chatMessages: rawChat.filter(
+        (m) => Boolean(String(m.id ?? '')) && userIds.has(String(m.author_id ?? ''))
+      ).length,
+      userCheckins: rawCheckins.filter(
+        (c) => Boolean(String(c.id ?? '') && String(c.checkin_date ?? '')) && userIds.has(String(c.user_id ?? ''))
+      ).length,
+      forbiddenWords: rawWords.filter(
+        (fw) => Boolean(String(fw.id ?? '') && String(fw.word ?? '').trim())
+      ).length,
+      ipAccessLogs: rawIpLogs.filter((row) => Boolean(String(row.ip ?? '').trim())).length,
+      auditLogs: rawAuditLogs.filter((log) => Boolean(String(log.id ?? ''))).length,
       mediaAssets: 0,
     };
 
@@ -444,52 +587,87 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
       return stats;
     }
 
-    const userIds = new Set<string>(rawUsers.map((u) => String(u.id ?? '')).filter(Boolean));
-    const blockIds = new Set<string>(rawBlocks.map((b) => String(b.id ?? '')).filter(Boolean));
     /* 仅记录实际成功写入的 post / vote ID，避免缺失作者导致后续关联表外键违约回滚整次迁移 */
     const insertedPostIds = new Set<string>();
     const insertedVoteIds = new Set<string>();
     const legacyMedia = new Map<string, string>();
     const mediaJobs = new Map<string, { url: string; id: string; uploaderId: string; visibility: 'public' | 'private' }>();
-    const mediaRows: Array<typeof mediaAssets.$inferInsert> = [];
+    const mediaRowsById = new Map<string, typeof mediaAssets.$inferInsert>();
     const uploadedKeys: string[] = [];
-    const resolveMediaIds = (raw: unknown, authorId: string, visibility: PostVisibility): string[] => {
+    const resolveMediaIds = (
+      raw: unknown,
+      authorId: string,
+      visibility: PostVisibility,
+      collectJobs: boolean
+    ): string[] => {
       const ids: string[] = [];
+      const vis: 'public' | 'private' = visibility === 'public' ? 'public' : 'private';
       for (const value of parseMediaIds(raw)) {
         const isUrl = /^https?:\/\//i.test(value);
-        const cached = legacyMedia.get(value);
-        if (cached) {
-          ids.push(cached);
-          continue;
-        }
         if (!isUrl) {
           ids.push(value);
+          continue;
+        }
+        const cacheKey = vis === 'public' ? `public:${value}` : `private:${authorId}:${value}`;
+        const cached = legacyMedia.get(cacheKey);
+        if (cached) {
+          ids.push(cached);
           continue;
         }
         if (!options.storage?.putObjectBytes) {
           throw new Error('迁移包含旧媒体 URL，必须提供支持 putObjectBytes 的 storage 以导入媒体资产');
         }
         const legacyKey = createHash('sha256').update(`${visibility}:${authorId}:${value}`).digest('hex').slice(0, 24);
-        const record = { url: value, id: `med_legacy_${legacyKey}`, uploaderId: authorId, visibility: visibility === 'public' ? 'public' as const : 'private' as const };
-        if (record.visibility === 'public') legacyMedia.set(value, record.id);
-        mediaJobs.set(`${record.visibility}:${record.id}`, record);
-        ids.push(record.id);
-        mediaRows.push({ id: record.id, uploaderId: authorId, r2Key: '', sha256: '', mimeType: 'image/webp', sizeBytes: 0, visibility: record.visibility, status: 'review' });
+        const id = `med_legacy_${legacyKey}`;
+        legacyMedia.set(cacheKey, id);
+        ids.push(id);
+        if (collectJobs && !mediaJobs.has(id)) {
+          mediaJobs.set(id, { url: value, id, uploaderId: authorId, visibility: vis });
+          mediaRowsById.set(id, {
+            id,
+            uploaderId: authorId,
+            r2Key: '',
+            sha256: '',
+            mimeType: 'image/webp',
+            sizeBytes: 0,
+            visibility: vis,
+            status: 'review',
+          });
+        }
       }
       return ids;
     };
 
-    if (mediaRows.length === 0 && [...rootPosts, ...commentPosts, ...rawConfessions].some((p) => parseMediaIds(p.media_json).some((v) => /^https?:\/\//i.test(v)))) {
-      // Resolve first so missing storage fails before any network/database work.
-      for (const p of [...rootPosts, ...commentPosts, ...rawConfessions]) {
-        resolveMediaIds(p.media_json, String(p.author_id ?? ''), toPostVisibility(p.visibility));
+    // 仅扫描有效帖子/评论/表白（已过滤孤儿作者，避免 media_assets.uploader_id 外键违约）
+    for (const p of [...validRootPosts, ...validCommentPosts]) {
+      resolveMediaIds(p.media_json, String(p.author_id ?? ''), toPostVisibility(p.visibility), true);
+    }
+    for (const cf of validConfessions) {
+      resolveMediaIds(cf.media_json, String(cf.author_id ?? ''), 'public', true);
+    }
+
+    // 幂等检查：已存在于 media_assets 的旧媒体不重复下载上传，避免重试失败误删线上 R2 对象
+    const candidateMediaIds = [...mediaJobs.keys()];
+    const existingMediaIdSet = new Set<string>();
+    if (candidateMediaIds.length > 0) {
+      const existingRows = await options.db
+        .select({ id: mediaAssets.id })
+        .from(mediaAssets)
+        .where(inArray(mediaAssets.id, candidateMediaIds));
+      for (const row of existingRows) {
+        existingMediaIdSet.add(row.id);
+        mediaRowsById.delete(row.id);
       }
     }
-    const downloads = [...mediaJobs.values()];
+
+    const downloads = [...mediaJobs.values()].filter((job) => !existingMediaIdSet.has(job.id));
     try {
       for (const record of downloads) {
         const url = record.url;
-        const safeUrl = assertSafeLegacyMediaUrl(url);
+        const safeUrl =
+          options.lookupFn || !options.fetchFn
+            ? await assertSafeLegacyMediaUrlWithDns(url, options.lookupFn)
+            : assertSafeLegacyMediaUrl(url);
         const fetchFn = options.fetchFn ?? fetch;
         const response = await fetchFn(safeUrl.toString(), {
           signal: AbortSignal.timeout(30_000),
@@ -503,7 +681,7 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
         const key = buildQuarantineKey(IMAGE_MIME_TO_EXT[magic.detectedMime], new Date(0), record.id);
         await options.storage!.putObjectBytes!(key, bytes, magic.detectedMime);
         uploadedKeys.push(key);
-        const row = mediaRows.find((item) => item.id === record.id)!;
+        const row = mediaRowsById.get(record.id)!;
         row.r2Key = key;
         row.sha256 = createHash('sha256').update(bytes).digest('hex');
         row.mimeType = magic.detectedMime;
@@ -511,10 +689,12 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
         stats.mediaAssets += 1;
       }
     } catch (err) {
-      /* 下载/上传中途失败时清理已写入 R2 的对象，避免遗留孤儿文件 */
+      /* 仅清理本次新上传到 R2 的对象，绝不删除既有的已迁移对象 */
       await Promise.allSettled(uploadedKeys.map((key) => options.storage!.deleteObject(key)));
       throw err;
     }
+
+    const mediaRows = [...mediaRowsById.values()];
 
     try {
     await options.db.transaction(async (tx) => {
@@ -571,14 +751,14 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
             id,
             /* v1 学号仅用于派生初始用户名，迁移后系统不再有学号概念 */
             username: deriveUsername(u.student_id, id),
-            name: String(u.name ?? '校园用户'),
+            name: String(u.name ?? '校园用户').slice(0, 128),
             passwordHash: String(u.password_hash ?? ''),
             role,
             level,
             exp,
-            nameColor: String(u.name_color || computeNameColor(role, level)),
-            badge: u.badge ? String(u.badge) : null,
-            specialTitle: u.special_title ? String(u.special_title) : null,
+            nameColor: String(u.name_color || computeNameColor(role, level)).slice(0, 32),
+            badge: u.badge ? String(u.badge).slice(0, 64) : null,
+            specialTitle: u.special_title ? String(u.special_title).slice(0, 64) : null,
             permissions: permBig,
             isBanned: toBool(u.is_banned, false),
             lastCheckinDate: u.last_checkin_date ? String(u.last_checkin_date) : null,
@@ -634,9 +814,9 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
           .insert(blocks)
           .values({
             id,
-            slug: String(b.slug ?? id),
-            name: String(b.name ?? id),
-            description: String(b.description ?? ''),
+            slug: String(b.slug ?? id).slice(0, 64),
+            name: String(b.name ?? id).slice(0, 128),
+            description: String(b.description ?? '').slice(0, 500),
             isAnonymous: toBool(b.is_anonymous, false),
             isPrivate: toBool(b.is_private, false),
             sortOrder: Math.floor(Number(b.sort_order ?? 0) || 0),
@@ -685,9 +865,9 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
             authorId,
             blockId,
             parentId,
-            title: String(p.title ?? ''),
+            title: String(p.title ?? '').slice(0, 255),
             content: String(p.content ?? ''),
-            mediaIds: resolveMediaIds(p.media_json, authorId, toPostVisibility(p.visibility)),
+            mediaIds: resolveMediaIds(p.media_json, authorId, toPostVisibility(p.visibility), false),
             pollJson: parsePollJson(p.poll_json),
             isAnonymous: toBool(p.is_anonymous, false),
             visibility: toPostVisibility(p.visibility),
@@ -731,7 +911,7 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
             parentId: null,
             title: '',
             content: String(cf.content ?? ''),
-            mediaIds: resolveMediaIds(cf.media_json, authorId, 'public'),
+            mediaIds: resolveMediaIds(cf.media_json, authorId, 'public', false),
             pollJson: null,
             isAnonymous: toBool(cf.is_anonymous, true),
             visibility: 'public',
@@ -801,7 +981,7 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
       for (const r of rawFollows) {
         const followerId = String(r.follower_id ?? '');
         const followingId = String(r.following_id ?? '');
-        if (!userIds.has(followerId) || !userIds.has(followingId)) continue;
+        if (!userIds.has(followerId) || !userIds.has(followingId) || followerId === followingId) continue;
         await tx
           .insert(follows)
           .values({
@@ -828,7 +1008,7 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
             id,
             authorId,
             postId: mappedPostId,
-            title: String(v.title ?? ''),
+            title: String(v.title ?? '').slice(0, 255),
             optionsJson: parseVoteOptions(v.options_json),
             expiresAt: toOptionalDate(v.expires_at),
             isDeleted: toBool(v.is_deleted, false),
@@ -929,8 +1109,8 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
           .insert(forbiddenWords)
           .values({
             id,
-            word,
-            category: String(fw.category ?? 'general'),
+            word: word.slice(0, 128),
+            category: String(fw.category ?? 'general').slice(0, 32),
             action: toForbiddenAction(fw.action),
             isEnabled: toBool(fw.is_enabled, true),
             createdBy: rawCreator && userIds.has(rawCreator) ? rawCreator : null,
@@ -1051,6 +1231,7 @@ if (isDirectExecution) {
     try {
       if (args.applySchema && !args.dryRun) {
         await applyInitialSchemaToPg(handle.client);
+        await reconcileBaselineMigrations(handle.db);
       }
       const env = parseEnv();
       const storage = env.R2_ENDPOINT && env.R2_BUCKET && env.R2_ACCESS_KEY_ID && env.R2_SECRET_ACCESS_KEY

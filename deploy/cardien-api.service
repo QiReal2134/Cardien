@@ -1,5 +1,5 @@
 # =============================================================================
-# Cardien v2.0 · systemd 服务单元（单机部署）
+# Cardien v2.6 · systemd 服务单元（单机部署）
 #
 # 部署位置：/etc/systemd/system/cardien-api.service
 #   sudo systemctl daemon-reload
@@ -7,16 +7,16 @@
 #   sudo systemctl status cardien-api
 #   journalctl -u cardien-api -f
 #
-# 运行账号 cardien 需对代码目录有读权限、对 /var/www/cardien/web/dist 有写权限（构建产物）。
+# 最小权限原则：运行账号 cardien 对代码与 web/dist 仅需读权限；
+# web/dist 由外部部署脚本 deploy/update.sh 更新，API 进程本身不可写代码或前端产物。
 #   sudo useradd --system --home /var/www/cardien --shell /usr/sbin/nologin cardien
 # =============================================================================
 
 [Unit]
-Description=Cardien v2.0 API (Hono on Node.js)
+Description=Cardien v2.6 API (Hono on Node.js)
 Documentation=https://github.com/QiReal2134/Cardien
 After=network-online.target postgresql.service
-Wants=network-online.target
-Requires=postgresql.service
+Wants=network-online.target postgresql.service
 
 [Service]
 Type=simple
@@ -24,13 +24,16 @@ User=cardien
 Group=cardien
 WorkingDirectory=/var/www/cardien
 
-# 环境变量从独立文件加载（权限建议 600，属主 cardien）
-EnvironmentFile=/etc/cardien/api.env
+# 默认值放在 EnvironmentFile 之前，使 /etc/cardien/api.env 可以按需覆盖 HOST / PORT；
+# 生产入口 server/prod-server.ts 会强制锁定 NODE_ENV=production。
+# 建议 /etc/cardien/api.env 权限为 0640，属主 root:cardien。
 Environment=NODE_ENV=production
 Environment=HOST=127.0.0.1
 Environment=PORT=8788
+EnvironmentFile=/etc/cardien/api.env
 
-ExecStart=/usr/bin/npm run start
+# 直接启动 tsx，避免 npm -> sh -> tsx 多层包装损耗内存并干扰 SIGTERM 优雅关闭
+ExecStart=/var/www/cardien/node_modules/.bin/tsx server/prod-server.ts
 Restart=on-failure
 RestartSec=5s
 
@@ -55,13 +58,11 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 
-# 仅放开必需的写入路径（构建产物、运行期临时目录）
-# 注意：不要加回 /var/www/cardien/.pglite-data —— 生产走 PostgreSQL（见 prod-server.ts），
-# PGlite 仅用于本地测试；放开它属于多余的写权限（最小权限原则）。
-ReadWritePaths=/var/www/cardien/web/dist
+# 不放开 /var/www/cardien/web/dist 写权限（最小权限原则）：
+# 前端产物仅由外部 update.sh 替换，防止 API 被攻陷后篡改前端页面植入持久 XSS。
 
-# 后台一键更新的状态/触发目录：systemd 自动创建 /var/lib/cardien 并放开写入
-# （ProtectSystem=strict 下必须显式放行，否则 API 写不了 request.json）
+# 后台一键更新的状态/触发目录父路径：systemd 自动创建 /var/lib/cardien
+# （/var/lib/cardien/update 子目录由 install-update-units.sh 创建）
 StateDirectory=cardien
 
 # ---- 资源限制 ---------------------------------------------------------------

@@ -6,7 +6,7 @@ import { resolveUserTitles } from '@shared/levels';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { extractPlainExcerpt, highlightSearchHtml } from '@web/utils/text';
-import { formatRelativeTime, resolveAdaptiveNameColor } from '@web/utils/format';
+import { formatRelativeTime, resolveAdaptiveNameColor, displayAuthorName } from '@web/utils/format';
 import AvatarBadge from './AvatarBadge.vue';
 import CustomTitleBadges from './CustomTitleBadges.vue';
 import IconSvg from './IconSvg.vue';
@@ -56,9 +56,7 @@ watch(
   }
 );
 
-const displayName = computed(() =>
-  props.post.isAnonymous ? '匿名同学' : props.post.authorName || '校园同学'
-);
+const displayName = computed(() => displayAuthorName(props.post));
 
 const titles = computed(() =>
   props.post.isAnonymous
@@ -93,7 +91,7 @@ const hasPollResult = computed(
 
 async function onLike() {
   if (!auth.isLoggedIn) {
-    auth.openAuthModal('login', '登录后即可点赞互动');
+    auth.openAuthModal('login', '请先登录');
     return;
   }
   if (liking.value) return;
@@ -128,7 +126,7 @@ async function onLike() {
 
 async function onBookmark() {
   if (!auth.isLoggedIn) {
-    auth.openAuthModal('login', '登录后即可收藏帖子');
+    auth.openAuthModal('login', '请先登录');
     return;
   }
   if (bookmarking.value) return;
@@ -159,7 +157,7 @@ async function onBookmark() {
 
 async function onVote(idx: number) {
   if (!auth.isLoggedIn) {
-    auth.openAuthModal('login', '登录后即可参与投票');
+    auth.openAuthModal('login', '请先登录');
     return;
   }
   if (votingIdx.value !== null || hasPollResult.value) return;
@@ -295,6 +293,7 @@ function optionPct(votes: number): number {
         :key="img.id"
         type="button"
         :disabled="!img.url"
+        :aria-label="img.url ? '预览图片' : undefined"
         class="group/thumb relative aspect-[16/10] overflow-hidden rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] bg-[var(--ds-color-surface-soft)] p-0 transition-[border-color,transform] duration-150"
         :class="img.url ? 'cursor-zoom-in hover:border-[var(--ds-color-border-hover)] active:scale-[0.985]' : 'cursor-default'"
         @click="img.url && emit('previewImage', img.url)"
@@ -370,6 +369,8 @@ function optionPct(votes: number): number {
           type="button"
           class="ds-btn ds-btn--ghost ds-btn--sm tabular-nums"
           :aria-busy="liking"
+          :aria-pressed="localLiked"
+          :aria-label="localLiked ? '取消点赞' : '点赞'"
           :style="localLiked ? { color: 'var(--ds-color-danger)' } : undefined"
           @click="onLike"
         >
@@ -386,6 +387,7 @@ function optionPct(votes: number): number {
         </button>
         <RouterLink
           :to="`/post/${post.id}#comments`"
+          aria-label="评论"
           class="ds-btn ds-btn--ghost ds-btn--sm tabular-nums no-underline hover:no-underline"
         >
           <IconSvg name="comment" :size="16" />
@@ -395,6 +397,7 @@ function optionPct(votes: number): number {
           type="button"
           class="ds-btn ds-btn--ghost ds-btn--sm"
           :aria-busy="bookmarking"
+          :aria-pressed="localBookmarked"
           :style="localBookmarked ? { color: 'var(--ds-color-brand-text)' } : undefined"
           :aria-label="localBookmarked ? '取消收藏' : '收藏'"
           @click="onBookmark"
@@ -415,6 +418,7 @@ function optionPct(votes: number): number {
       <button
         type="button"
         class="ds-btn ds-btn--ghost ds-btn--sm"
+        aria-label="举报"
         title="举报不当内容"
         @click="emit('report', post.id)"
       >

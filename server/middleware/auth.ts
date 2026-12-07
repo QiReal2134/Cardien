@@ -153,7 +153,7 @@ export function isValidUsername(raw: string): boolean {
  * 学号 / 校园邮箱已从系统移除。
  */
 export function normalizeAccount(account: string): NormalizedAccount {
-  const clean = String(account || '').trim().toLowerCase();
+  const clean = String(account || '').normalize('NFKC').trim().toLowerCase();
   if (!clean) return { username: '', phone: '', isPhone: false, valid: false };
   if (PHONE_RE.test(clean)) {
     return { username: '', phone: clean, isPhone: true, valid: true };
