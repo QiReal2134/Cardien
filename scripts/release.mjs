@@ -69,11 +69,21 @@ function step(title) {
   console.log(`\n=== ${title} ===`);
 }
 
+const USE_SHELL = process.platform === 'win32';
+
+// Windows 下必须走 shell 才能执行 npm.cmd / npx.cmd，但 Node 不会替我们引用参数，
+// 带空格的参数（如 tag 注释、文件路径）会被拆开，导致 git 把 "Cardien v2.9.1" 拆成两个参数。
+function quoteArg(arg) {
+  const s = String(arg);
+  if (!USE_SHELL) return s;
+  return /[\s"^&|<>()%!]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
 function run(cmd, args, { capture = false, allowFail = false, cwd = ROOT } = {}) {
-  const res = spawnSync(cmd, args, {
+  const res = spawnSync(cmd, args.map(quoteArg), {
     cwd,
     encoding: 'utf8',
-    shell: process.platform === 'win32',
+    shell: USE_SHELL,
     maxBuffer: 64 * 1024 * 1024,
     stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
   });
