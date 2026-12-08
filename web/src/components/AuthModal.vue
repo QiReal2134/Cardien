@@ -1,10 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { useModalA11y } from '@web/composables/useModalA11y';
 import { ApiError } from '@web/api/client';
 import IconSvg from './IconSvg.vue';
+
+type LegalDocKey = 'privacy' | 'guidelines';
+
+const LegalDocModal = defineAsyncComponent(() => import('./LegalDocModal.vue'));
 
 const auth = useAuthStore();
 const site = useSiteStore();
@@ -19,6 +23,9 @@ const smsSending = ref(false);
 const smsCooldown = ref(0);
 const remember = ref(true);
 const showPassword = ref(false);
+const agreed = ref(false);
+const legalOpen = ref(false);
+const legalDoc = ref<LegalDocKey>('privacy');
 const errorMsg = ref('');
 const inviteRequired = computed(() => site.config.requireInviteCode === true);
 const dialogRef = ref<HTMLElement | null>(null);
@@ -36,6 +43,7 @@ watch(
     if (open) {
       errorMsg.value = '';
       showPassword.value = false;
+      legalOpen.value = false;
       if (auth.user?.username && !account.value) {
         account.value = auth.user.username;
       }
@@ -55,6 +63,8 @@ function clearSensitiveFields(clearAccount: boolean) {
   inviteCode.value = '';
   password.value = '';
   showPassword.value = false;
+  agreed.value = false;
+  legalOpen.value = false;
   if (clearAccount) {
     account.value = '';
   }
@@ -124,6 +134,11 @@ async function sendSmsCode() {
   }
 }
 
+function openLegal(doc: LegalDocKey) {
+  legalDoc.value = doc;
+  legalOpen.value = true;
+}
+
 async function submit() {
   if (auth.loading) return;
   errorMsg.value = '';
@@ -150,6 +165,10 @@ async function submit() {
       }
       if (!/^\d{6}$/.test(smsCode.value.trim())) {
         errorMsg.value = '请输入 6 位短信验证码';
+        return;
+      }
+      if (!agreed.value) {
+        errorMsg.value = '请先阅读并同意隐私政策与社区公约';
         return;
       }
       await auth.register({
@@ -383,6 +402,32 @@ async function submit() {
           </Transition>
 
           <Transition name="ds-expand">
+            <div v-if="auth.authModalTab === 'register'" class="flex items-start gap-2 text-[0.8125rem] text-[var(--ds-color-text-3)]">
+              <input
+                id="auth-agree"
+                v-model="agreed"
+                type="checkbox"
+                class="mt-0.5 accent-[var(--ds-color-brand)] cursor-pointer"
+              />
+              <label for="auth-agree" class="leading-relaxed cursor-pointer select-none">
+                我已阅读并同意
+                <button type="button" class="legal-link" @click="openLegal('privacy')">《隐私政策》</button>
+                与
+                <button type="button" class="legal-link" @click="openLegal('guidelines')">《社区公约》</button>
+              </label>
+            </div>
+          </Transition>
+
+          <Transition name="ds-fade">
+            <p v-if="auth.authModalTab === 'login'" class="text-[0.75rem] leading-relaxed text-[var(--ds-color-text-3)]">
+              登录即表示你已阅读
+              <button type="button" class="legal-link" @click="openLegal('privacy')">《隐私政策》</button>
+              与
+              <button type="button" class="legal-link" @click="openLegal('guidelines')">《社区公约》</button>
+            </p>
+          </Transition>
+
+          <Transition name="ds-expand">
             <p
               v-if="errorMsg"
               role="alert"
@@ -401,9 +446,24 @@ async function submit() {
       </div>
     </Transition>
   </Teleport>
+
+  <LegalDocModal v-if="legalOpen" :open="legalOpen" :doc="legalDoc" @close="legalOpen = false" />
 </template>
 
 <style scoped>
+.legal-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: var(--ds-color-brand);
+  cursor: pointer;
+}
+
+.legal-link:hover {
+  text-decoration: underline;
+}
+
 .auth-tab-indicator {
   position: absolute;
   top: 4px;
