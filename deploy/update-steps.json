@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "steps": [
+    {
+      "id": "2026-12-08-ensure-deploy-scripts-executable",
+      "since": "2.10.0",
+      "phase": "pre",
+      "description": "确保部署脚本具备可执行位，避免后台一键更新因退出码 126 失败",
+      "command": "chmod 0755 deploy/update.sh deploy/update-runner.sh deploy/install-update-units.sh",
+      "timeoutSec": 30
+    },
+    {
+      "id": "2026-12-08-reinstall-update-units",
+      "since": "2.10.0",
+      "phase": "post",
+      "requiresRoot": true,
+      "description": "update-runner.sh 改为用 bash 显式调用 update.sh（不再依赖可执行位），需重新安装 systemd 单元与 root 执行器",
+      "command": "sudo bash /var/www/cardien/deploy/install-update-units.sh"
+    }
+  ]
+}
