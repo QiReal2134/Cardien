@@ -144,7 +144,7 @@ export const useAuthStore = defineStore('auth', () => {
     phone: string;
     smsCode: string;
     password: string;
-    inviteCode: string;
+    inviteCode?: string;
   }): Promise<SessionUser> {
     loading.value = true;
     try {
@@ -154,7 +154,7 @@ export const useAuthStore = defineStore('auth', () => {
         phone: payload.phone.trim(),
         smsCode: payload.smsCode.trim(),
         password: payload.password,
-        inviteCode: payload.inviteCode.trim(),
+        ...(payload.inviteCode?.trim() ? { inviteCode: payload.inviteCode.trim() } : {}),
       });
       applySessionUser(res.user, res.permissions);
       authModalOpen.value = false;

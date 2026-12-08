@@ -5,6 +5,7 @@
 import { z } from 'zod';
 import {
   LOGIN_WALL_MODES,
+  MAX_PASSWORD_INPUT_LENGTH,
   MAX_PASSWORD_LENGTH,
   MIN_PASSWORD_LENGTH,
   SITE_THEMES,
@@ -27,7 +28,7 @@ export const usernameSchema = z
 
 export const loginSchema = z.object({
   account: z.string().trim().min(1, '请输入手机号或用户名').max(64, '账号长度不能超过 64 位'),
-  password: z.string().min(1, '请输入密码').max(MAX_PASSWORD_LENGTH, '密码长度超出上限'),
+  password: z.string().min(1, '请输入密码').max(MAX_PASSWORD_INPUT_LENGTH, '密码长度超出上限'),
   remember: z.boolean().optional(),
 });
 
@@ -52,7 +53,8 @@ export const registerSchema = z
       .max(MAX_PASSWORD_LENGTH, `密码长度需为 ${MIN_PASSWORD_LENGTH}–${MAX_PASSWORD_LENGTH} 位`),
     nickname: z.string().trim().min(1, '昵称不能为空').max(24, '昵称最多 24 个字符').optional(),
     name: z.string().trim().min(1, '昵称不能为空').max(24, '昵称最多 24 个字符').optional(),
-    inviteCode: z.string().trim().min(1, '请输入邀请码').max(128, '邀请码长度不能超过 128 位'),
+    /** 选填：站点开启「注册需邀请码」时由服务端强制校验 */
+    inviteCode: z.string().trim().max(128, '邀请码长度不能超过 128 位').optional(),
     remember: z.boolean().optional(),
   })
   .refine((data) => Boolean(data.nickname || data.name), {
@@ -74,8 +76,8 @@ export const updateProfileSchema = z
 
 export const changePasswordSchema = z
   .object({
-    oldPassword: z.string().min(1).max(MAX_PASSWORD_LENGTH).optional(),
-    currentPassword: z.string().min(1).max(MAX_PASSWORD_LENGTH).optional(),
+    oldPassword: z.string().min(1).max(MAX_PASSWORD_INPUT_LENGTH).optional(),
+    currentPassword: z.string().min(1).max(MAX_PASSWORD_INPUT_LENGTH).optional(),
     newPassword: z
       .string()
       .min(MIN_PASSWORD_LENGTH, `新密码长度需为 ${MIN_PASSWORD_LENGTH}–${MAX_PASSWORD_LENGTH} 位`)

@@ -145,7 +145,7 @@ beforeAll(async () => {
     },
     body: JSON.stringify({
       adminUsername: 'bootstrap_admin',
-      adminPassword: 'AdminPassword123!',
+      adminPassword: 'AdminPwd123!',
       loginWall: 'none',
     }),
   });

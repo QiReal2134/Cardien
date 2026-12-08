@@ -144,7 +144,7 @@ describe('Wave 2 Audit Hardening Regression Suite (AUD-007 ~ AUD-048)', () => {
       body: {
         siteName: '审计回归测试墙',
         adminUsername: 'root_init',
-        adminPassword: 'OwnerPassword123!',
+        adminPassword: 'OwnerPwd123!',
         loginWall: 'none',
       },
     });

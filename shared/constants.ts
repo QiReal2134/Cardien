@@ -85,7 +85,9 @@ export function isValidPostId(raw: unknown): boolean {
 
 export const SESSION_COOKIE_NAME = 'cardien_session';
 export const MIN_PASSWORD_LENGTH = 8;
-export const MAX_PASSWORD_LENGTH = 128;
+export const MAX_PASSWORD_LENGTH = 12;
+/** 登录与「当前密码」校验的宽松上限：兼容历史长密码，仅用于防滥用 */
+export const MAX_PASSWORD_INPUT_LENGTH = 128;
 export const MAX_SESSIONS_PER_USER = 5;
 export const SESSION_REMEMBER_MAX_AGE_SEC = 14 * 86400;
 export const SESSION_SHORT_MAX_AGE_SEC = 86400;
@@ -340,6 +342,8 @@ export interface SiteConfig {
   creditsTitle: string;
   /** 鸣谢名单（站长在后台自行填写） */
   credits: CreditEntry[];
+  /** 注册是否必须填写邀请码（关闭后邀请码为选填） */
+  requireInviteCode: boolean;
 }
 
 export const DEFAULT_RECOMMEND_WEIGHTS: Readonly<RecommendWeights> = {
@@ -378,6 +382,7 @@ export const DEFAULT_SITE_CONFIG: Readonly<SiteConfig> = {
   creditsEnabled: false,
   creditsTitle: '鸣谢',
   credits: [],
+  requireInviteCode: false,
 };
 
 /* ---------- 统一错误码 ---------- */
@@ -467,7 +472,7 @@ export const ERROR_CODE_MESSAGES: Readonly<Record<ErrorCode, string>> = {
   INVALID_INVITE_CODE: '注册邀请码无效或缺失',
   INVITE_QUOTA_EXCEEDED: '邀请次数已用尽或超出可用额度',
   INVALID_PASSWORD: '当前密码不正确',
-  WEAK_PASSWORD: '密码长度需为 8–128 位',
+  WEAK_PASSWORD: `密码长度需为 ${MIN_PASSWORD_LENGTH}–${MAX_PASSWORD_LENGTH} 位`,
   SAME_PASSWORD: '新密码不能与当前密码相同',
   RESERVED_NAME: '该昵称为系统保留名称，请更换其他昵称',
   USERNAME_CHANGE_COOLDOWN: '@ 名称每 30 天只能修改一次',

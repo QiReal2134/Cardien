@@ -85,7 +85,7 @@ beforeAll(async () => {
     body: {
       siteName: '性能优化测试墙',
       adminUsername: 'admin_perf',
-      adminPassword: 'AdminPassword123!',
+      adminPassword: 'AdminPwd123!',
       loginWall: 'none',
     },
   });

@@ -20,6 +20,7 @@ const smsCooldown = ref(0);
 const remember = ref(true);
 const showPassword = ref(false);
 const errorMsg = ref('');
+const inviteRequired = computed(() => site.config.requireInviteCode === true);
 const dialogRef = ref<HTMLElement | null>(null);
 const accountInputEl = ref<HTMLInputElement | null>(null);
 const nicknameInputEl = ref<HTMLInputElement | null>(null);
@@ -135,11 +136,11 @@ async function submit() {
       await auth.login(account.value, password.value, remember.value);
       site.notify('欢迎回来！', 'success');
     } else {
-      if (!nickname.value.trim() || password.value.length < 8) {
-        errorMsg.value = '请填写昵称与至少 8 位密码';
+      if (!nickname.value.trim() || password.value.length < 8 || password.value.length > 12) {
+        errorMsg.value = '请填写昵称与 8–12 位密码';
         return;
       }
-      if (!inviteCode.value.trim()) {
+      if (inviteRequired.value && !inviteCode.value.trim()) {
         errorMsg.value = '请输入有效的用户邀请码';
         return;
       }
@@ -156,7 +157,7 @@ async function submit() {
         phone: phone.value.trim(),
         smsCode: smsCode.value.trim(),
         password: password.value,
-        inviteCode: inviteCode.value,
+        inviteCode: inviteCode.value.trim() || undefined,
       });
       site.notify('注册成功', 'success');
     }
@@ -338,10 +339,10 @@ async function submit() {
                 id="auth-password"
                 v-model="password"
                 :type="showPassword ? 'text' : 'password'"
-                maxlength="128"
+                :maxlength="auth.authModalTab === 'login' ? 128 : 12"
                 :autocomplete="auth.authModalTab === 'login' ? 'current-password' : 'new-password'"
                 class="ds-input !pr-10"
-                :placeholder="auth.authModalTab === 'login' ? '登录密码' : '8–128 位密码'"
+                :placeholder="auth.authModalTab === 'login' ? '登录密码' : '8–12 位密码'"
                 required
               />
               <button
@@ -360,7 +361,7 @@ async function submit() {
           <Transition name="ds-expand">
             <div v-if="auth.authModalTab === 'register'" class="flex flex-col gap-1.5">
               <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-invite">
-                邀请码 <span class="font-normal text-[var(--ds-color-danger)]">*</span>
+                邀请码 <span v-if="inviteRequired" class="font-normal text-[var(--ds-color-danger)]">*</span>
               </label>
               <input
                 id="auth-invite"
@@ -369,7 +370,7 @@ async function submit() {
                 maxlength="128"
                 class="ds-input"
                 placeholder="邀请码"
-                required
+                :required="inviteRequired"
               />
             </div>
           </Transition>

@@ -750,7 +750,7 @@ export const api = {
     phone: string;
     smsCode: string;
     password: string;
-    inviteCode: string;
+    inviteCode?: string;
     remember?: boolean;
   }) =>
     apiRequest<{ user: SessionUser; permissions?: string }>('/api/auth/register', {
@@ -762,7 +762,7 @@ export const api = {
         phone: payload.phone,
         smsCode: payload.smsCode,
         password: payload.password,
-        inviteCode: payload.inviteCode,
+        ...(payload.inviteCode ? { inviteCode: payload.inviteCode } : {}),
         remember: payload.remember ?? true,
       },
       silentAuth: true,

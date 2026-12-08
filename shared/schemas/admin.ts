@@ -78,6 +78,7 @@ export const siteConfigSchema = z.object({
   creditsEnabled: z.boolean(),
   creditsTitle: z.string().trim().min(1).max(24),
   credits: z.array(creditEntrySchema).max(MAX_CREDIT_ENTRIES),
+  requireInviteCode: z.boolean(),
 });
 
 export const adminUpdateConfigSchema = z.object({
@@ -102,6 +103,7 @@ export const adminUpdateConfigSchema = z.object({
   creditsEnabled: z.boolean().optional(),
   creditsTitle: z.string().trim().min(1).max(24).optional(),
   credits: z.array(creditEntrySchema).max(MAX_CREDIT_ENTRIES).optional(),
+  requireInviteCode: z.boolean().optional(),
 });
 
 export { commentIdSchema };

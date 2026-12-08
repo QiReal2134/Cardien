@@ -285,6 +285,7 @@ async function saveConfig() {
       creditsEnabled: form.value.creditsEnabled,
       creditsTitle: form.value.creditsTitle.trim() || '鸣谢',
       credits: cleanedCredits,
+      requireInviteCode: form.value.requireInviteCode,
     });
     if (res.config) {
       form.value = hydrateFormConfig(res.config);
@@ -335,6 +336,10 @@ onMounted(loadConfig);
         <div class="flex items-center justify-between px-3 py-2 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)]">
           <span class="text-[0.8125rem] font-semibold">允许匿名</span>
           <t-switch v-model="form.allowAnonymous" aria-label="允许匿名" />
+        </div>
+        <div class="flex items-center justify-between px-3 py-2 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)]">
+          <span class="text-[0.8125rem] font-semibold">注册需邀请码</span>
+          <t-switch v-model="form.requireInviteCode" aria-label="注册需邀请码" />
         </div>
       </div>
     </t-card>

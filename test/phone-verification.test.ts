@@ -79,7 +79,7 @@ async function createHarness(smsSenderOverride?: { send: (input: { phone: string
     headers: { 'x-setup-token': SETUP_TOKEN },
     body: {
       adminUsername: 'admin2024',
-      adminPassword: 'AdminPassword123!',
+      adminPassword: 'AdminPwd123!',
       siteName: '手机号验证测试墙',
       loginWall: 'none',
     },
@@ -87,7 +87,7 @@ async function createHarness(smsSenderOverride?: { send: (input: { phone: string
   expect(setup.status).toBe(200);
 
   const login = await json<{ user: { id: string } }>('/api/auth/login', {
-    body: { account: 'admin2024', password: 'AdminPassword123!' },
+    body: { account: 'admin2024', password: 'AdminPwd123!' },
   });
   expect(login.status).toBe(200);
   const adminCookie = extractSessionCookie(login.res);
@@ -153,7 +153,7 @@ describe('registration phone verification', () => {
         nickname: '验证码测试',
         phone,
         smsCode: wrongCode,
-        password: 'UserPass1234!',
+        password: 'UserPass123!',
         inviteCode: h.inviteCode,
       },
       ip: '203.0.113.12',
@@ -173,7 +173,7 @@ describe('registration phone verification', () => {
         nickname: '验证码测试',
         phone,
         smsCode: code,
-        password: 'UserPass1234!',
+        password: 'UserPass123!',
         inviteCode: h.inviteCode,
       },
       ip: '203.0.113.12',
@@ -213,7 +213,7 @@ describe('registration phone verification', () => {
         nickname: '过期验证码',
         phone,
         smsCode: code,
-        password: 'UserPass1234!',
+        password: 'UserPass123!',
         inviteCode: h.inviteCode,
       },
       ip: '203.0.113.15',

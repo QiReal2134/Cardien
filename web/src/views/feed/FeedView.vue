@@ -437,8 +437,8 @@ const pwdError = ref('');
 
 async function handleChangePassword() {
   pwdError.value = '';
-  if (newPassword.value.length < 8) {
-    pwdError.value = '新密码至少 8 位';
+  if (newPassword.value.length < 8 || newPassword.value.length > 12) {
+    pwdError.value = '新密码需为 8–12 位';
     return;
   }
   pwdSubmitting.value = true;
@@ -705,9 +705,9 @@ onUnmounted(() => {
                     type="password"
                     autocomplete="new-password"
                     minlength="8"
-                    maxlength="128"
+                    maxlength="12"
                     class="ds-input"
-                    placeholder="新密码（8–128 位）"
+                    placeholder="新密码（8–12 位）"
                     aria-label="新密码"
                     required
                   />

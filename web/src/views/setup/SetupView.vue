@@ -58,8 +58,8 @@ onMounted(() => {
 async function submit() {
   if (submitting.value) return;
   errorMsg.value = '';
-  if (adminPassword.value.length < 8) {
-    errorMsg.value = '站长密码至少 8 位';
+  if (adminPassword.value.length < 8 || adminPassword.value.length > 12) {
+    errorMsg.value = '站长密码需为 8–12 位';
     return;
   }
   const normalizedUsername = adminUsername.value.trim().toLowerCase();
@@ -147,8 +147,8 @@ async function submit() {
             </div>
 
             <div class="flex flex-col gap-1">
-              <label class="text-[0.8125rem] font-semibold" for="setup-admin-pwd">站长密码（至少 8 位）</label>
-              <input id="setup-admin-pwd" v-model="adminPassword" type="password" maxlength="128" class="ds-input" required />
+              <label class="text-[0.8125rem] font-semibold" for="setup-admin-pwd">站长密码（8–12 位）</label>
+              <input id="setup-admin-pwd" v-model="adminPassword" type="password" minlength="8" maxlength="12" class="ds-input" required />
             </div>
 
             <div class="flex flex-col gap-1">

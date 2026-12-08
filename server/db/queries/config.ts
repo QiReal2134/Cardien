@@ -239,6 +239,8 @@ export function normalizeConfig(raw: unknown): SiteConfig {
     creditsTitle:
       sanitizeText(src.creditsTitle ?? '', true).slice(0, 24) || DEFAULT_SITE_CONFIG.creditsTitle,
     credits: normalizeCredits(src.credits),
+    /* 缺省视为「不强制」：老配置未写入该字段时不阻断注册 */
+    requireInviteCode: src.requireInviteCode === true,
   };
 }
 

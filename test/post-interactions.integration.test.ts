@@ -169,14 +169,14 @@ describe('帖子互动增强：评论回复 / 可见性修改 / 删除 / 管理�
       body: {
         siteName: '互动测试墙',
         adminUsername: 'admin2024',
-        adminPassword: 'SuperAdminPassword123!',
+        adminPassword: 'SupAdmin123!',
         loginWall: 'none',
       },
     });
     expect(init.status).toBe(200);
 
     const adminLogin = await h.json('/api/auth/login', {
-      body: { account: 'admin2024', password: 'SuperAdminPassword123!' },
+      body: { account: 'admin2024', password: 'SupAdmin123!' },
     });
     expect(adminLogin.status).toBe(200);
     adminCookie = extractSessionCookie(adminLogin.res);
@@ -208,7 +208,7 @@ describe('帖子互动增强：评论回复 / 可见性修改 / 删除 / 管理�
       if (!code) throw new Error(`missing sms code for ${phone}`);
       const r = await h.json<{ user: { id: string } }>('/api/auth/register', {
         ip,
-        body: { username, nickname, phone, smsCode: code, password: 'UserPass1234!', inviteCode },
+        body: { username, nickname, phone, smsCode: code, password: 'UserPass123!', inviteCode },
       });
       expect(r.status).toBe(200);
       return { id: r.body.data!.user.id, cookie: extractSessionCookie(r.res) };

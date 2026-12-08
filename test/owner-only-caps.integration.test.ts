@@ -73,7 +73,7 @@ beforeAll(async () => {
       'Content-Type': 'application/json',
       'x-setup-token': TOKEN,
     },
-    body: JSON.stringify({ adminUsername: 'owner', adminPassword: 'OwnerPassword123!' }),
+    body: JSON.stringify({ adminUsername: 'owner', adminPassword: 'OwnerPwd123!' }),
   });
   expect(init.status).toBe(200);
 

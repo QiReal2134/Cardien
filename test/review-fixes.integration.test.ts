@@ -54,13 +54,13 @@ beforeAll(async () => {
     env: { NODE_ENV: 'production', SETUP_TOKEN: TOKEN, SITE_ORIGIN: ORIGIN, IP_RATE_LIMIT: 1000 },
   });
   const init = await req('/api/setup/initialize', '', {
-    adminUsername: 'admin', adminPassword: 'AdminPassword123!',
+    adminUsername: 'admin', adminPassword: 'AdminPwd123!',
   });
   // Setup requires the token header; use a direct request for deterministic initialization.
   if (init.status !== 200) {
     const response = await app.request(`${ORIGIN}/api/setup/initialize`, {
       method: 'POST', headers: { Origin: ORIGIN, 'Sec-Fetch-Site': 'same-origin', 'EO-Connecting-IP': '198.51.100.80', 'Content-Type': 'application/json', 'x-setup-token': TOKEN },
-      body: JSON.stringify({ adminUsername: 'admin', adminPassword: 'AdminPassword123!' }),
+      body: JSON.stringify({ adminUsername: 'admin', adminPassword: 'AdminPwd123!' }),
     });
     expect(response.status).toBe(200);
   }

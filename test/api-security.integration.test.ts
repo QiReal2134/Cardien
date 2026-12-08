@@ -198,7 +198,7 @@ describe('P0-4: production startup fail-fast & setup lifecycle', () => {
       const init = await h.json('/api/setup/initialize', {
         ip: '127.0.0.1',
         headers: { 'x-cardien-client-ip': '127.0.0.1', 'x-forwarded-for': '127.0.0.1' },
-        body: { adminUsername: 'admin2024', adminPassword: 'AdminPassword123!' },
+        body: { adminUsername: 'admin2024', adminPassword: 'AdminPwd123!' },
       });
       expect(init.status).toBe(403);
       expect(init.body.error?.code).toBe('SETUP_TOKEN_REQUIRED');
@@ -212,7 +212,7 @@ describe('P0-4: production startup fail-fast & setup lifecycle', () => {
     try {
       const badTok = await h.json('/api/setup/initialize', {
         headers: { 'x-setup-token': 'wrong-token' },
-        body: { adminUsername: 'admin2024', adminPassword: 'AdminPassword123!' },
+        body: { adminUsername: 'admin2024', adminPassword: 'AdminPwd123!' },
       });
       expect(badTok.status).toBe(403);
 
@@ -221,7 +221,7 @@ describe('P0-4: production startup fail-fast & setup lifecycle', () => {
         body: {
           siteName: '三初校园墙 v2',
           adminUsername: 'admin2024',
-          adminPassword: 'AdminPassword123!',
+          adminPassword: 'AdminPwd123!',
           loginWall: 'none',
         },
       });
@@ -230,7 +230,7 @@ describe('P0-4: production startup fail-fast & setup lifecycle', () => {
 
       const again = await h.json('/api/setup/initialize', {
         headers: { 'x-setup-token': SETUP_TOKEN },
-        body: { adminUsername: 'admin2024b', adminPassword: 'AdminPassword123!' },
+        body: { adminUsername: 'admin2024b', adminPassword: 'AdminPwd123!' },
       });
       expect(again.status).toBe(409);
       expect(again.body.error?.code).toBe('ALREADY_INITIALIZED');
@@ -262,7 +262,7 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
       body: {
         siteName: '三初测试墙',
         adminUsername: 'admin2024',
-        adminPassword: 'SuperAdminPassword123!',
+        adminPassword: 'SupAdmin123!',
         loginWall: 'none',
       },
     });
@@ -270,7 +270,7 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
 
     // 2. Login super_admin
     const adminLogin = await h.json<{ user: { id: string } }>('/api/auth/login', {
-      body: { account: 'admin2024', password: 'SuperAdminPassword123!' },
+      body: { account: 'admin2024', password: 'SupAdmin123!' },
     });
     expect(adminLogin.status).toBe(200);
     adminCookie = extractSessionCookie(adminLogin.res);
@@ -309,7 +309,7 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
           nickname,
           phone,
           smsCode,
-          password: 'UserPass1234!',
+          password: 'UserPass123!',
           inviteCode: seedInviteCode,
         },
       });
@@ -367,7 +367,7 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
         h.advanceMs(1000);
         const r = await h.json('/api/auth/login', {
           ip: '203.0.113.31',
-          body: { account: '20260101', password: 'UserPass1234!' },
+          body: { account: '20260101', password: 'UserPass123!' },
         });
         expect(r.status).toBe(200);
         cookies.push(extractSessionCookie(r.res));
@@ -400,7 +400,7 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
     it('sets HttpOnly; Secure; SameSite=Lax on production Set-Cookie', async () => {
       const r = await h.req('/api/auth/login', {
         ip: '203.0.113.32',
-        body: { account: '20260102', password: 'UserPass1234!' },
+        body: { account: '20260102', password: 'UserPass123!' },
       });
       expect(r.status).toBe(200);
       const sc = r.headers.get('set-cookie') || '';
@@ -436,7 +436,7 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
       // Victim from another IP is NOT locked out!
       const victimLogin = await h.json('/api/auth/login', {
         ip: victimIp,
-        body: { account: '20260103', password: 'UserPass1234!' },
+        body: { account: '20260103', password: 'UserPass123!' },
       });
       expect(victimLogin.status).toBe(200);
       charlieCookie = extractSessionCookie(victimLogin.res);
@@ -445,14 +445,14 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
       // (while lockout is still active) entering the CORRECT password clears lock & succeeds
       const burstBlocked = await h.json('/api/auth/login', {
         ip: attackerIp,
-        body: { account: '20260103', password: 'UserPass1234!' },
+        body: { account: '20260103', password: 'UserPass123!' },
       });
       expect(burstBlocked.status).toBe(429);
 
       h.advanceMs(61_000);
       const clearOnCorrect = await h.json('/api/auth/login', {
         ip: attackerIp,
-        body: { account: '20260103', password: 'UserPass1234!' },
+        body: { account: '20260103', password: 'UserPass123!' },
       });
       expect(clearOnCorrect.status).toBe(200);
 
@@ -1026,32 +1026,69 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
   });
 
   describe('Invite-only registration & per-level/role invite quotas', () => {
-    it('blocks registration without a valid invite code', async () => {
-      const noCode = await h.json('/api/auth/register', {
+    it('invite code is optional by default and enforced when requireInviteCode is on', async () => {
+      // 默认关闭：无邀请码可直接注册
+      const optPhone = '13820269001';
+      const optSms = await h.sendPhoneCode(optPhone, '203.0.113.80');
+      const noCode = await h.json<{ user: { id: string } }>('/api/auth/register', {
         ip: '203.0.113.80',
         body: {
           username: '20269001',
           nickname: '无码同学',
-          phone: '13820269001',
-          smsCode: '123456',
-          password: 'UserPass1234!',
+          phone: optPhone,
+          smsCode: optSms,
+          password: 'UserPass123!',
         },
       });
-      expect(noCode.status).toBe(400);
+      expect(noCode.status).toBe(200);
 
+      // 填写了无效邀请码仍然拒绝（选填不等于免校验）
+      const badPhone = '13820269002';
+      const badSms = await h.sendPhoneCode(badPhone, '203.0.113.80');
       const badCode = await h.json('/api/auth/register', {
         ip: '203.0.113.80',
         body: {
-          username: '20269001',
+          username: '20269002',
           nickname: '错码同学',
-          phone: '13820269001',
-          smsCode: '123456',
-          password: 'UserPass1234!',
+          phone: badPhone,
+          smsCode: badSms,
+          password: 'UserPass123!',
           inviteCode: 'NOTEXIST9',
         },
       });
       expect(badCode.status).toBe(403);
       expect(badCode.body.error?.code).toBe('INVALID_INVITE_CODE');
+
+      // 打开开关后必须填写
+      const switchOn = await h.json('/api/admin/config', {
+        method: 'PUT',
+        cookie: adminCookie,
+        body: { requireInviteCode: true },
+      });
+      expect(switchOn.status).toBe(200);
+
+      const reqPhone = '13820269003';
+      const reqSms = await h.sendPhoneCode(reqPhone, '203.0.113.80');
+      const missing = await h.json('/api/auth/register', {
+        ip: '203.0.113.80',
+        body: {
+          username: '20269003',
+          nickname: '强制同学',
+          phone: reqPhone,
+          smsCode: reqSms,
+          password: 'UserPass123!',
+        },
+      });
+      expect(missing.status).toBe(403);
+      expect(missing.body.error?.code).toBe('INVALID_INVITE_CODE');
+
+      // 还原开关，避免影响后续用例
+      const switchOff = await h.json('/api/admin/config', {
+        method: 'PUT',
+        cookie: adminCookie,
+        body: { requireInviteCode: false },
+      });
+      expect(switchOff.status).toBe(200);
     });
 
     it('enforces Lv1=2 quota, deducts from inviter on registration, unlocks more on level-up, and supports dev custom maxUses & revoke', async () => {
@@ -1070,7 +1107,7 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
           nickname: '新生Lv1',
           phone: freshPhone,
           smsCode: freshSmsCode,
-          password: 'UserPass1234!',
+          password: 'UserPass123!',
           inviteCode: seedInv.body.data!.invite.code,
         },
       });
@@ -1114,7 +1151,7 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
           nickname: '受邀一',
           phone: phone1,
           smsCode: smsCode1,
-          password: 'UserPass1234!',
+          password: 'UserPass123!',
           inviteCode: codeA,
         },
       });
@@ -1128,7 +1165,7 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
           nickname: '受邀二',
           phone: phone2,
           smsCode: smsCode2,
-          password: 'UserPass1234!',
+          password: 'UserPass123!',
           inviteCode: codeA,
         },
       });
@@ -1178,7 +1215,7 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
           nickname: '作废码',
           phone: '13820269013',
           smsCode: '123456',
-          password: 'UserPass1234!',
+          password: 'UserPass123!',
           inviteCode: cRev.body.data!.invite.code,
         },
       });
