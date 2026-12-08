@@ -341,25 +341,26 @@ export async function resolveSession(
     return { session: null, user: null, token: null, clearCookie: true };
   }
 
-  let latestCheckin: LatestCheckinRow | null = null;
   const includeCheckinDetails = options.includeCheckinDetails ?? true;
-  if (includeCheckinDetails && row.lastCheckinDate) {
-    const chkRows = await db
-      .select({
-        checkinDate: userCheckins.checkinDate,
-        luckValue: userCheckins.luckValue,
-        dailyQuote: userCheckins.dailyQuote,
-        createdAt: userCheckins.createdAt,
-      })
-      .from(userCheckins)
-      .where(eq(userCheckins.userId, row.id))
-      .orderBy(desc(userCheckins.checkinDate), desc(userCheckins.createdAt))
-      .limit(1);
-    latestCheckin = chkRows[0] ?? null;
-  }
+  const [chkRows, customTitles] = await Promise.all([
+    includeCheckinDetails && row.lastCheckinDate
+      ? db
+          .select({
+            checkinDate: userCheckins.checkinDate,
+            luckValue: userCheckins.luckValue,
+            dailyQuote: userCheckins.dailyQuote,
+            createdAt: userCheckins.createdAt,
+          })
+          .from(userCheckins)
+          .where(eq(userCheckins.userId, row.id))
+          .orderBy(desc(userCheckins.checkinDate), desc(userCheckins.createdAt))
+          .limit(1)
+      : Promise.resolve([]),
+    loadCustomTitlesForUser(db, row.id),
+  ]);
+  const latestCheckin: LatestCheckinRow | null = chkRows[0] ?? null;
 
   const user = serializeAuthUser(row, latestCheckin, nowMs);
-  const customTitles = await loadCustomTitlesForUser(db, row.id);
   user.customTitles = customTitles;
   const expiresAtIso =
     row.expiresAt instanceof Date ? row.expiresAt.toISOString() : String(row.expiresAt);

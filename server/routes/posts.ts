@@ -586,39 +586,70 @@ export function createPostRoutes(deps: AppDeps) {
         let hasVoted = false;
         let votedIndex: number | null = null;
         let canPin = false;
-        if (user) {
-          const [lk, bm, vk, userCanPin] = await Promise.all([
-            db
-              .select({ targetId: postLikes.targetId })
-              .from(postLikes)
-              .where(
-                and(
-                  eq(postLikes.userId, user.id),
-                  eq(postLikes.targetType, 'post'),
-                  eq(postLikes.targetId, id)
-                )
-              )
-              .limit(1),
-            db
-              .select({ postId: bookmarks.postId })
-              .from(bookmarks)
-              .where(and(eq(bookmarks.userId, user.id), eq(bookmarks.postId, id)))
-              .limit(1),
-            row.pollJson
-              ? db
-                  .select({ optionIndex: postLikes.optionIndex })
-                  .from(postLikes)
-                  .where(
-                    and(
-                      eq(postLikes.userId, user.id),
-                      eq(postLikes.targetType, 'poll'),
-                      eq(postLikes.targetId, id)
-                    )
+
+        const clientIp = c.get('clientIp') || 'unknown';
+        const viewerKey = user ? `u:${user.id}` : `ip:${clientIp}`;
+        const shouldCountView = !user || (
+          row.authorId !== user.id && !canAdminCap(user.permissions, 'moderatePost', user.role)
+        );
+        const mediaIds = Array.isArray(row.mediaIds) ? row.mediaIds : [];
+
+        const userFlagsPromise = user
+          ? Promise.all([
+              db
+                .select({ targetId: postLikes.targetId })
+                .from(postLikes)
+                .where(
+                  and(
+                    eq(postLikes.userId, user.id),
+                    eq(postLikes.targetType, 'post'),
+                    eq(postLikes.targetId, id)
                   )
-                  .limit(1)
-              : Promise.resolve([]),
-            canPinPost(db, user, row.blockId),
-          ]);
+                )
+                .limit(1),
+              db
+                .select({ postId: bookmarks.postId })
+                .from(bookmarks)
+                .where(and(eq(bookmarks.userId, user.id), eq(bookmarks.postId, id)))
+                .limit(1),
+              row.pollJson
+                ? db
+                    .select({ optionIndex: postLikes.optionIndex })
+                    .from(postLikes)
+                    .where(
+                      and(
+                        eq(postLikes.userId, user.id),
+                        eq(postLikes.targetType, 'poll'),
+                        eq(postLikes.targetId, id)
+                      )
+                    )
+                    .limit(1)
+                : Promise.resolve([]),
+              canPinPost(db, user, row.blockId),
+            ])
+          : Promise.resolve(null);
+
+        const viewCountPromise = (async (): Promise<{ viewCount: number } | undefined> => {
+          if (!shouldCountView) return undefined;
+          const viewHits = await kv.incrWithTtl(`view:${id}:${viewerKey}`, 300).catch(() => 1);
+          if (viewHits !== 1) return undefined;
+          const updatedRows = await db
+            .update(posts)
+            .set({ viewCount: sql`${posts.viewCount} + 1` })
+            .where(and(eq(posts.id, id), isNull(posts.parentId), eq(posts.status, 'published')))
+            .returning({ viewCount: posts.viewCount });
+          return updatedRows[0];
+        })();
+
+        const [userFlags, viewUpdated, mediaMap, customTitleMap] = await Promise.all([
+          userFlagsPromise,
+          viewCountPromise,
+          hydrateApprovedMediaMap(db, storage, mediaIds),
+          loadCustomTitlesForUsers(db, [row.authorId]),
+        ]);
+
+        if (userFlags) {
+          const [lk, bm, vk, userCanPin] = userFlags;
           liked = lk.length > 0;
           bookmarked = bm.length > 0;
           hasVoted = vk.length > 0;
@@ -626,26 +657,9 @@ export function createPostRoutes(deps: AppDeps) {
           canPin = userCanPin;
         }
 
-        const clientIp = c.get('clientIp') || 'unknown';
-        const viewerKey = user ? `u:${user.id}` : `ip:${clientIp}`;
-        const shouldCountView = !user || (
-          row.authorId !== user.id && !canAdminCap(user.permissions, 'moderatePost', user.role)
-        );
-        let viewUpdated: { viewCount: number } | undefined;
-        if (shouldCountView) {
-          const viewHits = await kv.incrWithTtl(`view:${id}:${viewerKey}`, 300).catch(() => 1);
-          if (viewHits === 1) {
-            const updatedRows = await db
-              .update(posts)
-              .set({ viewCount: sql`${posts.viewCount} + 1` })
-              .where(and(eq(posts.id, id), isNull(posts.parentId), eq(posts.status, 'published')))
-              .returning({ viewCount: posts.viewCount });
-            viewUpdated = updatedRows[0];
-          }
-        }
         const nextViewCount = Number(viewUpdated?.viewCount ?? row.viewCount ?? 0);
         if (viewUpdated && VIEW_MILESTONES.has(nextViewCount) && row.authorId) {
-          await db
+          const ntfPromise = db
             .insert(notifications)
             .values({
               id: randomId('ntf'),
@@ -658,15 +672,14 @@ export function createPostRoutes(deps: AppDeps) {
               isRead: false,
             })
             .catch(() => {});
+          if (hasExecutionCtx(c) || deps.waitUntil) {
+            scheduleBackground(c, deps, ntfPromise);
+          } else {
+            await ntfPromise;
+          }
         }
 
-        const mediaMap = await hydrateApprovedMediaMap(
-          db,
-          storage,
-          Array.isArray(row.mediaIds) ? row.mediaIds : []
-        );
         const includeReviewReason = Boolean(user && hasPerm(user.permissions, PERM.MODERATE_POST));
-        const customTitleMap = await loadCustomTitlesForUsers(db, [row.authorId]);
         const serialized = serializePostItem(
           row,
           { liked, bookmarked, votedIndex },
@@ -2485,25 +2498,28 @@ export function createPostRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.NOT_FOUND, '用户不存在', 404);
       }
 
-      const statRows = await db
-        .select({
-          postCount: sql<number>`COUNT(*)::int`,
-          likeSum: sql<number>`COALESCE(SUM(${posts.likeCount}), 0)::int`,
-        })
-        .from(posts)
-        .leftJoin(blocks, eq(blocks.id, posts.blockId))
-        .where(
-          and(
-            eq(posts.authorId, u.id),
-            isNull(posts.parentId),
-            eq(posts.isDeleted, false),
-            eq(posts.isArchived, false),
-            eq(posts.status, 'published'),
-            eq(posts.visibility, 'public'),
-            eq(posts.isAnonymous, false),
-            or(isNull(blocks.isPrivate), eq(blocks.isPrivate, false))
-          )
-        );
+      const [statRows, customTitleMap] = await Promise.all([
+        db
+          .select({
+            postCount: sql<number>`COUNT(*)::int`,
+            likeSum: sql<number>`COALESCE(SUM(${posts.likeCount}), 0)::int`,
+          })
+          .from(posts)
+          .leftJoin(blocks, eq(blocks.id, posts.blockId))
+          .where(
+            and(
+              eq(posts.authorId, u.id),
+              isNull(posts.parentId),
+              eq(posts.isDeleted, false),
+              eq(posts.isArchived, false),
+              eq(posts.status, 'published'),
+              eq(posts.visibility, 'public'),
+              eq(posts.isAnonymous, false),
+              or(isNull(blocks.isPrivate), eq(blocks.isPrivate, false))
+            )
+          ),
+        loadCustomTitlesForUsers(db, [u.id]),
+      ]);
 
       const levelInfo = computeLevelInfo(u.exp, u.level);
       const titleInfo = resolveUserTitles({
@@ -2533,7 +2549,7 @@ export function createPostRoutes(deps: AppDeps) {
         specialTitle: titleInfo.specialTitle,
         levelTitle: titleInfo.levelTitle,
         titles: titleInfo.titles,
-        customTitles: await loadCustomTitlesForUsers(db, [u.id]).then((m) => m.get(u.id) ?? []),
+        customTitles: customTitleMap.get(u.id) ?? [],
         isBanned: u.isBanned,
         checkinStreak: activeStreak,
         totalCheckins: Number(u.totalCheckins || 0),

@@ -153,6 +153,8 @@ export function createApp(options: CreateAppOptions) {
     waitUntil: options.waitUntil,
   };
 
+  const compressMiddleware = compress();
+
   /* 严格遵循架构文档 §5.1 的 7 层请求管线顺序，并保持完整 Hono RPC 类型链 */
   const app = new Hono<AppHonoEnv>()
     /* 1. 安全头 & Body 256KB 上限 & 2. 可信 IP 提取 (EO-Connecting-IP) */
@@ -212,7 +214,7 @@ export function createApp(options: CreateAppOptions) {
         await next();
         return;
       }
-      return compress()(c, next);
+      return compressMiddleware(c, next);
     })
     .use('/api/*', createEtagMiddleware())
     /* 挂载全部 12 组业务路由模块（链式调用以完整导出 Hono RPC AppType） */

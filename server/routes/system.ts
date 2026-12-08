@@ -297,26 +297,31 @@ export function createSystemRoutes(deps: AppDeps) {
         const memberPerms = new Map<string, bigint>();
         const memberBlockIds = new Set<string>();
 
-        if (user && !canManageAll) {
-          const bmRows = await db
-            .select({ blockId: blockMembers.blockId, permissions: blockMembers.permissions })
-            .from(blockMembers)
-            .where(eq(blockMembers.userId, user.id));
-          for (const bm of bmRows) {
-            memberPerms.set(bm.blockId, bm.permissions);
-            if (hasBlockPerm(bm.permissions, BLOCK_PERM.VIEW)) {
-              memberBlockIds.add(bm.blockId);
-            }
-          }
-        }
+        const bmPromise =
+          user && !canManageAll
+            ? db
+                .select({ blockId: blockMembers.blockId, permissions: blockMembers.permissions })
+                .from(blockMembers)
+                .where(eq(blockMembers.userId, user.id))
+                .then((bmRows) => {
+                  for (const bm of bmRows) {
+                    memberPerms.set(bm.blockId, bm.permissions);
+                    if (hasBlockPerm(bm.permissions, BLOCK_PERM.VIEW)) {
+                      memberBlockIds.add(bm.blockId);
+                    }
+                  }
+                })
+            : Promise.resolve();
 
         const [blockRows, activePinned, dmUnreadRows, notifUnreadRows] = await Promise.all([
           loadBlocksWithPostCounts(db, kv),
-          listActivePinned(
-            db,
-            user ? { id: user.id, permissions: user.permissions, role: user.role } : null,
-            user && !canManageAll ? memberBlockIds : null,
-            { excerptLimit: 600, revealAnonymousAuthor: Boolean(user && isSiteOwner(user.role)) }
+          bmPromise.then(() =>
+            listActivePinned(
+              db,
+              user ? { id: user.id, permissions: user.permissions, role: user.role } : null,
+              user && !canManageAll ? memberBlockIds : null,
+              { excerptLimit: 600, revealAnonymousAuthor: Boolean(user && isSiteOwner(user.role)) }
+            )
           ),
           user
             ? db

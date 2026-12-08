@@ -21,7 +21,11 @@ function hasSessionCookie(request: Request): boolean {
   return false;
 }
 
-export function checkCsrfOrigin(request: Request, env: AppEnv): boolean {
+export function checkCsrfOrigin(
+  request: Request,
+  env: AppEnv,
+  precomputedTrustedSet?: ReadonlySet<string>
+): boolean {
   if (SAFE_METHODS.has(request.method)) return true;
 
   let reqOrigin = '';
@@ -31,7 +35,7 @@ export function checkCsrfOrigin(request: Request, env: AppEnv): boolean {
     return false;
   }
 
-  const trustedSet = resolveTrustedOrigins(env);
+  const trustedSet = precomputedTrustedSet ?? resolveTrustedOrigins(env);
   /* 生产环境下反代上游可能为 http://（Host 透传），不得因 reqOrigin 为 http:// 而放行明文 Origin */
   const allowReqOrigin = env.NODE_ENV !== 'production' || reqOrigin.startsWith('https://');
   const isAllowedOrigin = (val: string): boolean =>
@@ -94,12 +98,14 @@ export function hasStrictJsonContentType(request: Request): boolean {
 }
 
 export function createCsrfMiddleware(env: AppEnv): MiddlewareHandler {
+  const trustedSet = resolveTrustedOrigins(env);
+
   return async (c, next) => {
     if (c.req.method === 'OPTIONS') {
       return c.body(null, 204);
     }
 
-    if (!checkCsrfOrigin(c.req.raw, env)) {
+    if (!checkCsrfOrigin(c.req.raw, env, trustedSet)) {
       return c.json(
         {
           success: false,

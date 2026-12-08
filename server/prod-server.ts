@@ -74,6 +74,11 @@ async function startProdServer(): Promise<void> {
     db: dbHandle.db,
     env,
     resolveSocketIp: (req) => socketIpMap.get(req),
+    waitUntil: (p) => {
+      void p.catch((err) => {
+        console.error('[prod][bg-task]', err);
+      });
+    },
   });
 
   const server = serve(
@@ -96,6 +101,10 @@ async function startProdServer(): Promise<void> {
       );
     }
   );
+  if ('keepAliveTimeout' in server) {
+    server.keepAliveTimeout = 65_000;
+    server.headersTimeout = 66_000;
+  }
 
   let shuttingDown = false;
   const shutdown = async (signal: string, exitCode = 0) => {

@@ -511,9 +511,9 @@ export async function recordIpAccess(
 ): Promise<void> {
   const ip = (params.ip || 'unknown').slice(0, 64);
   const nowMs = params.nowMs ?? Date.now();
-  const safeMethod = sanitizeTextInput(params.method || 'GET', { singleLine: true }).slice(0, 16) || 'GET';
-  const safePath = sanitizeTextInput(params.path || '/', { singleLine: true }).slice(0, 255) || '/';
-  const safeUa = sanitizeTextInput(params.userAgent || '', { singleLine: true }).slice(0, 255);
+  const safeMethod = sanitizeTextInput((params.method || 'GET').slice(0, 32), { singleLine: true }).slice(0, 16) || 'GET';
+  const safePath = sanitizeTextInput((params.path || '/').slice(0, 512), { singleLine: true }).slice(0, 255) || '/';
+  const safeUa = sanitizeTextInput((params.userAgent || '').slice(0, 512), { singleLine: true }).slice(0, 255);
 
   const buf = getIpBuffer(db, nowMs);
   const existing = buf.entries.get(ip);

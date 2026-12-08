@@ -68,13 +68,38 @@ export function createBlockRoutes(deps: AppDeps) {
       if (!parsed.ok) return parsed.response;
       const key = (parsed.data.id || parsed.data.slug || '').trim();
 
-      const rows = await db
-        .select()
-        .from(blocks)
-        .where(or(eq(blocks.id, key), eq(blocks.slug, key)))
-        .limit(1);
-
-      const row = rows[0];
+      const allBlocks = await loadBlocksWithPostCounts(db, kv);
+      let row = allBlocks.find((b) => b.id === key || b.slug === key);
+      if (!row) {
+        const rows = await db
+          .select({
+            id: blocks.id,
+            slug: blocks.slug,
+            name: blocks.name,
+            description: blocks.description,
+            isAnonymous: blocks.isAnonymous,
+            isPrivate: blocks.isPrivate,
+            sortOrder: blocks.sortOrder,
+            createdAt: blocks.createdAt,
+          })
+          .from(blocks)
+          .where(or(eq(blocks.id, key), eq(blocks.slug, key)))
+          .limit(1);
+        const dbRow = rows[0];
+        if (dbRow) {
+          row = {
+            id: dbRow.id,
+            slug: dbRow.slug,
+            name: dbRow.name,
+            description: dbRow.description,
+            isAnonymous: dbRow.isAnonymous,
+            isPrivate: dbRow.isPrivate,
+            sortOrder: dbRow.sortOrder,
+            postCount: 0,
+            createdAt: dbRow.createdAt instanceof Date ? dbRow.createdAt.toISOString() : String(dbRow.createdAt),
+          };
+        }
+      }
       if (!row) return fail(c, ERROR_CODES.NOT_FOUND, '板块不存在', 404);
 
       if (row.isPrivate) {
@@ -93,7 +118,7 @@ export function createBlockRoutes(deps: AppDeps) {
         isAnonymous: row.isAnonymous,
         isPrivate: row.isPrivate,
         sortOrder: row.sortOrder,
-        createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
+        createdAt: row.createdAt,
       };
 
       return ok(c, { ...dto, block: dto });

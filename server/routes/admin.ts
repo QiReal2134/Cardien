@@ -283,7 +283,6 @@ export function createAdminRoutes(deps: AppDeps) {
 
       const nowMs = deps.now ? deps.now() : Date.now();
       const now = new Date(nowMs);
-      await cleanupExpiredSessions(db, now);
 
       const canModerate = canAdminCap(user.permissions, 'moderatePost', user.role);
       const canManageBlocks = canAdminCap(user.permissions, 'manageBlocks', user.role);
@@ -295,7 +294,10 @@ export function createAdminRoutes(deps: AppDeps) {
       const todayStart = new Date(todayStartMs);
       const monthAgo = new Date(todayStartMs - 29 * 86400_000);
 
-      const viewableBlocks = !canManageBlocks ? await loadViewableBlockIds(db, user.id) : null;
+      const [, viewableBlocks] = await Promise.all([
+        cleanupExpiredSessions(db, now),
+        !canManageBlocks ? loadViewableBlockIds(db, user.id) : Promise.resolve(null),
+      ]);
       const scopeConds = buildAdminPostScopeConditions(user, canManageBlocks, viewableBlocks);
 
       const baseRootPostConds = [isNull(posts.parentId), eq(posts.isDeleted, false), ...scopeConds];
@@ -583,7 +585,11 @@ export function createAdminRoutes(deps: AppDeps) {
       const [modLogRows, mediaRows] = await Promise.all([
         postIds.length > 0
           ? db
-              .select()
+              .select({
+                targetId: moderationLogs.targetId,
+                riskTags: moderationLogs.riskTags,
+                detail: moderationLogs.detail,
+              })
               .from(moderationLogs)
               .where(
                 and(
@@ -595,7 +601,13 @@ export function createAdminRoutes(deps: AppDeps) {
           : Promise.resolve([]),
         allMediaIds.length > 0
           ? db
-              .select()
+              .select({
+                id: mediaAssets.id,
+                r2Key: mediaAssets.r2Key,
+                visibility: mediaAssets.visibility,
+                status: mediaAssets.status,
+                mimeType: mediaAssets.mimeType,
+              })
               .from(mediaAssets)
               .where(inArray(mediaAssets.id, allMediaIds))
           : Promise.resolve([]),
@@ -1567,47 +1579,45 @@ export function createAdminRoutes(deps: AppDeps) {
       ]);
       const totalCount = Number(countRows[0]?.c ?? 0);
 
-      const customTitleMap = await loadCustomTitlesForUsers(
-        db,
-        rows.map((r) => r.id),
-      );
-
-      /* 邀请人信息（注册时填写的邀请码归属者）：仅本接口的 manageUsers 门禁内可见 */
       const inviterIds = [
         ...new Set(rows.map((r) => r.invitedBy).filter((v): v is string => Boolean(v))),
       ];
+      const userIds = rows.map((r) => r.id);
+
+      const [customTitleMap, inviterRows, registerLogs] = await Promise.all([
+        loadCustomTitlesForUsers(db, userIds),
+        inviterIds.length > 0
+          ? db
+              .select({ id: users.id, name: users.name, username: users.username })
+              .from(users)
+              .where(inArray(users.id, inviterIds))
+          : Promise.resolve([]),
+        userIds.length > 0
+          ? db
+              .select({ targetId: auditLogs.targetId, detail: auditLogs.detail })
+              .from(auditLogs)
+              .where(
+                and(
+                  eq(auditLogs.action, 'register'),
+                  eq(auditLogs.targetType, 'user'),
+                  inArray(auditLogs.targetId, userIds),
+                ),
+              )
+          : Promise.resolve([]),
+      ]);
+
+      /* 邀请人信息（注册时填写的邀请码归属者）：仅本接口的 manageUsers 门禁内可见 */
       const inviterMap = new Map<string, { id: string; name: string; username: string | null }>();
-      if (inviterIds.length > 0) {
-        const inviterRows = await db
-          .select({ id: users.id, name: users.name, username: users.username })
-          .from(users)
-          .where(inArray(users.id, inviterIds));
-        for (const r of inviterRows) inviterMap.set(r.id, r);
-      }
+      for (const r of inviterRows) inviterMap.set(r.id, r);
 
       /* 注册时实际使用的邀请码：取自 register 审计日志 detail.inviteCode */
       const inviteCodeMap = new Map<string, string>();
-      if (rows.length > 0) {
-        const registerLogs = await db
-          .select({ targetId: auditLogs.targetId, detail: auditLogs.detail })
-          .from(auditLogs)
-          .where(
-            and(
-              eq(auditLogs.action, 'register'),
-              eq(auditLogs.targetType, 'user'),
-              inArray(
-                auditLogs.targetId,
-                rows.map((r) => r.id),
-              ),
-            ),
-          );
-        for (const log of registerLogs) {
-          if (!log.targetId || inviteCodeMap.has(log.targetId)) continue;
-          const det = log.detail;
-          if (!det || typeof det !== 'object') continue;
-          const code = (det as { inviteCode?: unknown }).inviteCode;
-          if (typeof code === 'string' && code) inviteCodeMap.set(log.targetId, code);
-        }
+      for (const log of registerLogs) {
+        if (!log.targetId || inviteCodeMap.has(log.targetId)) continue;
+        const det = log.detail;
+        if (!det || typeof det !== 'object') continue;
+        const code = (det as { inviteCode?: unknown }).inviteCode;
+        if (typeof code === 'string' && code) inviteCodeMap.set(log.targetId, code);
       }
 
       const items = rows.map((u) => {

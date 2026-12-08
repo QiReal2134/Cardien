@@ -374,7 +374,10 @@ export function createSecurityMiddleware(
           replayHeaders.set('content-length', String(readResult.bytes.byteLength));
           const bodyCopy =
             readResult.bytes.byteLength > 0
-              ? new Uint8Array(readResult.bytes).buffer
+              ? readResult.bytes.byteOffset === 0 &&
+                readResult.bytes.byteLength === readResult.bytes.buffer.byteLength
+                ? (readResult.bytes.buffer as ArrayBuffer)
+                : readResult.bytes.slice().buffer
               : undefined;
           const replayed = new Request(c.req.raw.url, {
             method: c.req.raw.method,
