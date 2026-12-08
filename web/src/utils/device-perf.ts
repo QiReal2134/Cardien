@@ -9,12 +9,18 @@ interface NavigatorWithDeviceInfo extends Navigator {
   };
 }
 
+let cachedBackdropFilterSupport: boolean | null = null;
+
 export function supportsBackdropFilter(): boolean {
-  if (typeof CSS === 'undefined' || typeof CSS.supports !== 'function') return false;
-  return (
+  if (cachedBackdropFilterSupport !== null) return cachedBackdropFilterSupport;
+  if (typeof CSS === 'undefined' || typeof CSS.supports !== 'function') {
+    cachedBackdropFilterSupport = false;
+    return false;
+  }
+  cachedBackdropFilterSupport =
     CSS.supports('backdrop-filter', 'blur(2px)') ||
-    CSS.supports('-webkit-backdrop-filter', 'blur(2px)')
-  );
+    CSS.supports('-webkit-backdrop-filter', 'blur(2px)');
+  return cachedBackdropFilterSupport;
 }
 
 export function prefersReducedMotionMedia(): boolean {

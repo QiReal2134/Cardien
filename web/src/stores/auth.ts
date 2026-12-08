@@ -30,6 +30,7 @@ export const useAuthStore = defineStore('auth', () => {
 
   const authModalOpen = ref(false);
   const authModalTab = ref<AuthModalTab>('login');
+  let sessionPromise: Promise<SessionUser | null> | null = null;
 
   const isLoggedIn = computed(() => Boolean(user.value && !sessionExpired.value));
   const currentUid = computed<string | null>(() => user.value?.id ?? null);
@@ -104,17 +105,22 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   async function fetchSession(): Promise<SessionUser | null> {
+    if (sessionPromise) return sessionPromise;
     loading.value = true;
-    try {
-      const res = await api.getSession();
-      applySessionUser(res.user ?? null, res.permissions);
-      return user.value;
-    } catch {
-      initialized.value = true;
-      return null;
-    } finally {
-      loading.value = false;
-    }
+    sessionPromise = (async () => {
+      try {
+        const res = await api.getSession();
+        applySessionUser(res.user ?? null, res.permissions);
+        return user.value;
+      } catch {
+        initialized.value = true;
+        return null;
+      } finally {
+        loading.value = false;
+        sessionPromise = null;
+      }
+    })();
+    return sessionPromise;
   }
 
   async function login(account: string, password: string, remember = true): Promise<SessionUser> {

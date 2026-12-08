@@ -154,10 +154,16 @@ export const useDmStore = defineStore('dm', () => {
       const nextNotifications = Number(counts.unreadNotifications || 0);
       const changed = nextMessages !== prevMessages || nextNotifications !== prevNotifications;
 
-      site.unreadMessages = nextMessages;
-      site.unreadNotifications = nextNotifications;
+      site.syncUnreadCounts(nextMessages, nextNotifications);
 
-      if (!baselineDone || nextNotifications > prevNotifications || nextMessages > prevMessages || changed) {
+      if (!baselineDone) {
+        if (nextNotifications > 0) {
+          await syncDmNotifications(gen);
+          if (gen !== runGen || !running.value || !auth.isLoggedIn) return;
+        } else {
+          baselineDone = true;
+        }
+      } else if (nextNotifications > prevNotifications || nextMessages > prevMessages) {
         await syncDmNotifications(gen);
         if (gen !== runGen || !running.value || !auth.isLoggedIn) return;
       }
@@ -185,6 +191,7 @@ export const useDmStore = defineStore('dm', () => {
   function schedule(overrideMs?: number): void {
     stopTimer();
     if (!running.value) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
     timer = window.setTimeout(() => {
       void tick();
     }, overrideMs ?? delayMs);

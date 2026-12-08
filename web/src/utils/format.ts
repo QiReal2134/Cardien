@@ -29,16 +29,38 @@ function toDate(input: string | number | Date | null | undefined): Date | null {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
+const MAX_TIME_FMT_CACHE = 256;
+const fullFmtCache = new Map<number, string>();
+const timeFmtCache = new Map<number, string>();
+
+function setTimeCache(cache: Map<number, string>, ts: number, value: string): void {
+  if (cache.size >= MAX_TIME_FMT_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(ts, value);
+}
+
 export function formatShanghaiFull(input: string | number | Date | null | undefined): string {
   const d = toDate(input);
   if (!d) return '';
-  return SHANGHAI_FULL_FMT.format(d).replace(/\//g, '-');
+  const ts = d.getTime();
+  const cached = fullFmtCache.get(ts);
+  if (cached !== undefined) return cached;
+  const formatted = SHANGHAI_FULL_FMT.format(d).replace(/\//g, '-');
+  setTimeCache(fullFmtCache, ts, formatted);
+  return formatted;
 }
 
 export function formatShanghaiTime(input: string | number | Date | null | undefined): string {
   const d = toDate(input);
   if (!d) return '';
-  return SHANGHAI_TIME_FMT.format(d);
+  const ts = d.getTime();
+  const cached = timeFmtCache.get(ts);
+  if (cached !== undefined) return cached;
+  const formatted = SHANGHAI_TIME_FMT.format(d);
+  setTimeCache(timeFmtCache, ts, formatted);
+  return formatted;
 }
 
 export function formatRelativeTime(input: string | number | Date | null | undefined): string {

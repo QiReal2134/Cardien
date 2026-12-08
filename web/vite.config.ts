@@ -81,18 +81,28 @@ export default defineConfig({
       },
     },
   },
+  esbuild: {
+    drop: ['debugger'],
+  },
   build: {
     outDir: path.resolve(webDir, 'dist'),
     emptyOutDir: true,
     target: ['es2020', 'chrome87', 'safari14'],
     cssCodeSplit: true,
     sourcemap: false,
+    chunkSizeWarningLimit: 600,
     rollupOptions: {
       output: {
         manualChunks(id) {
           const normalized = id.replace(/\\/g, '/');
           if (normalized.includes('/node_modules/marked/')) return 'markdown-parser';
           if (normalized.includes('/node_modules/dompurify/')) return 'markdown-sanitizer';
+          if (
+            normalized.includes('/node_modules/tdesign-vue-next/') ||
+            normalized.includes('/node_modules/tdesign-icons-vue-next/')
+          ) {
+            return 'vendor-tdesign';
+          }
           if (
             normalized.includes('/node_modules/vue/') ||
             normalized.includes('/node_modules/@vue/') ||

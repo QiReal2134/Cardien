@@ -35,6 +35,7 @@ export const useSiteStore = defineStore('site', () => {
   const loading = ref(false);
   const toasts = ref<ToastItem[]>([]);
   let bootstrapPromise: Promise<void> | null = null;
+  let blocksPromise: Promise<void> | null = null;
 
   function notify(message: string, type: ToastItem['type'] = 'info', durationMs = 3400): void {
     const id = toastSeq++;
@@ -140,6 +141,12 @@ export const useSiteStore = defineStore('site', () => {
     return bootstrapPromise;
   }
 
+  function syncUnreadCounts(messages: number, notifications: number): void {
+    unreadMessages.value = Number(messages || 0);
+    unreadNotifications.value = Number(notifications || 0);
+    lastUnreadFetchAt.value = Date.now();
+  }
+
   async function refreshUnread(force = false): Promise<void> {
     const auth = useAuthStore();
     if (!auth.isLoggedIn) {
@@ -153,8 +160,7 @@ export const useSiteStore = defineStore('site', () => {
     lastUnreadFetchAt.value = nowMs;
     try {
       const res = await api.getUnreadCounts();
-      unreadMessages.value = res.unreadMessages || 0;
-      unreadNotifications.value = res.unreadNotifications || 0;
+      syncUnreadCounts(res.unreadMessages || 0, res.unreadNotifications || 0);
     } catch {
       // ignore transient error
     }
@@ -165,13 +171,19 @@ export const useSiteStore = defineStore('site', () => {
     if (!force && blocks.value.length > 0 && nowMs - lastBlocksFetchAt.value < 30_000) {
       return;
     }
-    try {
-      const res = await api.listBlocks();
-      blocks.value = res.blocks || [];
-      lastBlocksFetchAt.value = Date.now();
-    } catch {
-      // keep previous blocks
-    }
+    if (!force && blocksPromise) return blocksPromise;
+    blocksPromise = (async () => {
+      try {
+        const res = await api.listBlocks();
+        blocks.value = res.blocks || [];
+        lastBlocksFetchAt.value = Date.now();
+      } catch {
+        // keep previous blocks
+      } finally {
+        blocksPromise = null;
+      }
+    })();
+    return blocksPromise;
   }
 
   return {
@@ -191,6 +203,7 @@ export const useSiteStore = defineStore('site', () => {
     dismissToast,
     applyConfig,
     loadBootstrap,
+    syncUnreadCounts,
     refreshUnread,
     refreshBlocks,
   };

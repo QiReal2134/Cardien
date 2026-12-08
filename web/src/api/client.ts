@@ -441,8 +441,12 @@ export interface RequestOptions {
   signal?: AbortSignal;
   /** Suppress triggering global 401 session-expired handler (e.g. initial session probe) */
   silentAuth?: boolean;
-  /** 强制取最新数据：跳过 ETag 复用与同 URL 并发合并（手动刷新类操作） */
+  /** 强制取最新数据：跳过短缓存、ETag 复用与同 URL 并发合并（手动刷新类操作） */
   fresh?: boolean;
+  /** 短生命周期内存缓存 TTL（毫秒），仅对 GET 请求生效 */
+  cacheTtlMs?: number;
+  /** 请求超时时间（毫秒，默认 15000；设为 0 禁用超时） */
+  timeoutMs?: number;
 }
 
 function buildUrl(path: string, query?: RequestOptions['query']): string {
@@ -462,8 +466,16 @@ interface EtagCacheEntry {
   data: unknown;
 }
 
+interface ShortCacheEntry {
+  expiresAt: number;
+  data: unknown;
+}
+
+const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_ETAG_CACHE_ENTRIES = 64;
+const MAX_SHORT_CACHE_ENTRIES = 64;
 const etagCache = new Map<string, EtagCacheEntry>();
+const shortCache = new Map<string, ShortCacheEntry>();
 const inFlightGets = new Map<string, Promise<unknown>>();
 let cacheEpoch = 0;
 
@@ -486,7 +498,31 @@ function cloneCacheData<T>(value: T): T {
 export function clearApiCache(): void {
   cacheEpoch += 1;
   etagCache.clear();
+  shortCache.clear();
   inFlightGets.clear();
+}
+
+function getShortCache(url: string): unknown | undefined {
+  const entry = shortCache.get(url);
+  if (!entry) return undefined;
+  if (Date.now() > entry.expiresAt) {
+    shortCache.delete(url);
+    return undefined;
+  }
+  shortCache.delete(url);
+  shortCache.set(url, entry);
+  return entry.data;
+}
+
+function setShortCache(url: string, data: unknown, ttlMs: number): void {
+  if (ttlMs <= 0) return;
+  if (shortCache.has(url)) {
+    shortCache.delete(url);
+  } else if (shortCache.size >= MAX_SHORT_CACHE_ENTRIES) {
+    const oldest = shortCache.keys().next().value;
+    if (oldest !== undefined) shortCache.delete(oldest);
+  }
+  shortCache.set(url, { expiresAt: Date.now() + ttlMs, data });
 }
 
 function setEtagCache(url: string, etag: string, data: unknown): void {
@@ -523,6 +559,27 @@ async function performApiRequest<T>(
     headers['If-None-Match'] = cachedEntry.etag;
   }
 
+  if (opts.signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timedOut = false;
+  let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+  const onExternalAbort = () => controller?.abort();
+  if (controller) {
+    if (opts.signal) {
+      opts.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    if (timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
+    }
+  }
+
   let response: Response;
   try {
     response = await fetch(url, {
@@ -530,22 +587,36 @@ async function performApiRequest<T>(
       credentials: 'same-origin',
       headers,
       body: serializedBody,
-      signal: opts.signal,
+      signal: controller ? controller.signal : opts.signal,
     });
   } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
+    if (timedOut) {
+      throw new ApiError('请求超时，请检查网络后重试', {
+        status: 408,
+        code: 'TIMEOUT',
+      });
+    }
+    if (opts.signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
       throw err;
     }
     throw new ApiError('网络连接异常，请检查网络后重试', {
       status: 0,
       code: 'NETWORK_ERROR',
     });
+  } finally {
+    if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+    if (opts.signal && controller) {
+      opts.signal.removeEventListener('abort', onExternalAbort);
+    }
   }
 
   /* 304 Not Modified -> 0 字节响应体，直接复用本地缓存数据（深拷贝隔离调用方变更） */
   if (response.status === 304 && cachedEntry) {
     const nextEtag = response.headers.get('ETag');
     if (nextEtag && reqEpoch === cacheEpoch) setEtagCache(url, nextEtag, cachedEntry.data);
+    if (reqEpoch === cacheEpoch && (opts.cacheTtlMs ?? 0) > 0) {
+      setShortCache(url, cachedEntry.data, opts.cacheTtlMs!);
+    }
     return cloneCacheData(cachedEntry.data as T);
   }
 
@@ -614,6 +685,9 @@ async function performApiRequest<T>(
     if (method === 'GET') {
       const etag = response.headers.get('ETag');
       if (etag && reqEpoch === cacheEpoch) setEtagCache(url, etag, cloneCacheData(result));
+      if (reqEpoch === cacheEpoch && (opts.cacheTtlMs ?? 0) > 0) {
+        setShortCache(url, cloneCacheData(result), opts.cacheTtlMs!);
+      }
     } else {
       clearApiCache();
     }
@@ -635,6 +709,9 @@ async function performApiRequest<T>(
   if (method === 'GET') {
     const etag = response.headers.get('ETag');
     if (etag && reqEpoch === cacheEpoch) setEtagCache(url, etag, cloneCacheData(json));
+    if (reqEpoch === cacheEpoch && (opts.cacheTtlMs ?? 0) > 0) {
+      setShortCache(url, cloneCacheData(json), opts.cacheTtlMs!);
+    }
   } else {
     clearApiCache();
   }
@@ -647,6 +724,12 @@ export async function apiRequest<T>(path: string, opts: RequestOptions = {}): Pr
 
   if (opts.fresh) {
     etagCache.delete(url);
+    shortCache.delete(url);
+  } else if (method === 'GET' && (opts.cacheTtlMs ?? 0) > 0) {
+    const cached = getShortCache(url);
+    if (cached !== undefined) {
+      return cloneCacheData(cached as T);
+    }
   }
 
   /* 同 URL 并发 GET 请求去重合并（避免路由切换或组件挂载时重复拉取；按调用方克隆防共享变更） */
@@ -728,7 +811,7 @@ export const api = {
     loginWall?: 'none' | 'soft' | 'hard';
   }) => apiRequest<{ initialized: boolean }>('/api/setup/initialize', { method: 'POST', body: payload, silentAuth: true }),
   bootstrap: () => apiRequest<BootstrapResponse>('/api/bootstrap', { silentAuth: true }),
-  getConfig: () => apiRequest<Partial<SiteConfig>>('/api/config', { silentAuth: true }),
+  getConfig: () => apiRequest<Partial<SiteConfig>>('/api/config', { silentAuth: true, cacheTtlMs: 15_000 }),
 
   // Auth
   getSession: () => apiRequest<{ user: SessionUser | null; permissions?: string }>('/api/auth/get-session', { silentAuth: true }),
@@ -824,8 +907,9 @@ export const api = {
     }),
 
   // Blocks & Recommend & Posts
-  listBlocks: () => apiRequest<{ blocks: BlockItem[] }>('/api/block/list'),
-  getBlock: (params: { id?: string; slug?: string }) => apiRequest<{ block: BlockItem }>('/api/block', { query: params }),
+  listBlocks: () => apiRequest<{ blocks: BlockItem[] }>('/api/block/list', { cacheTtlMs: 15_000 }),
+  getBlock: (params: { id?: string; slug?: string }) =>
+    apiRequest<{ block: BlockItem }>('/api/block', { query: params, cacheTtlMs: 15_000 }),
   getRecommend: (params: { cursor?: string; limit?: number; block?: string; includePinned?: 0 | 1 } = {}) =>
     apiRequest<{ items: PostItem[]; nextCursor?: string | null; hasMore?: boolean; pinned?: PinnedItem[] }>(
       '/api/recommend',
@@ -837,7 +921,7 @@ export const api = {
       { query: params }
     ),
   getPost: (id: string) =>
-    apiRequest<{ post: PostItem; canPin?: boolean; hasVoted?: boolean; votedIndex?: number | null; isOwner?: boolean }>('/api/post', { query: { id } }),
+    apiRequest<{ post: PostItem; canPin?: boolean; hasVoted?: boolean; votedIndex?: number | null; isOwner?: boolean }>('/api/post', { query: { id }, cacheTtlMs: 5_000 }),
   createPost: (payload: {
     blockId?: string;
     block?: string;
@@ -899,6 +983,7 @@ export const api = {
   getUserProfile: (userId: string) =>
     apiRequest<{ user: SessionUser; stats?: { posts: number; likes: number } }>('/api/user/profile', {
       query: { id: userId },
+      cacheTtlMs: 10_000,
     }),
 
   // Upload (R2 presign + complete + private read)
@@ -938,7 +1023,7 @@ export const api = {
   }),
 
   // Chat (single public room)
-  getChatRooms: () => apiRequest<{ rooms: ChatRoomInfo[] }>('/api/chat/rooms'),
+  getChatRooms: () => apiRequest<{ rooms: ChatRoomInfo[] }>('/api/chat/rooms', { cacheTtlMs: 5_000 }),
   getChatMessages: (
     params: {
       room?: ChatRoomId;
@@ -972,7 +1057,7 @@ export const api = {
     }),
 
   // Check-in
-  getCheckinStatus: () => apiRequest<CheckinStatusData>('/api/checkin/status'),
+  getCheckinStatus: () => apiRequest<CheckinStatusData>('/api/checkin/status', { cacheTtlMs: 10_000 }),
   doCheckin: () =>
     apiRequest<{
       streak: number;

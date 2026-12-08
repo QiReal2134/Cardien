@@ -176,12 +176,73 @@ router.beforeEach(async (to) => {
   return true;
 });
 
+const prefetchedRoutes = new Set<string>();
+
+function isPrefetchFriendlyConnection(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const conn = (navigator as Navigator & {
+    connection?: { saveData?: boolean; effectiveType?: string };
+  }).connection;
+  if (!conn) return true;
+  if (conn.saveData) return false;
+  if (conn.effectiveType === '2g' || conn.effectiveType === 'slow-2g') return false;
+  return true;
+}
+
+function scheduleIdle(task: () => void, timeoutMs = 2000): void {
+  if (typeof window === 'undefined') return;
+  const win = window as Window & {
+    requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+  };
+  if (typeof win.requestIdleCallback === 'function') {
+    win.requestIdleCallback(task, { timeout: timeoutMs });
+  } else {
+    window.setTimeout(task, 1200);
+  }
+}
+
+export function prefetchRouteByName(name: string): void {
+  if (!name || prefetchedRoutes.has(name)) return;
+  if (!isPrefetchFriendlyConnection()) return;
+  const record = router.getRoutes().find((r) => r.name === name);
+  const loader = record?.components?.default;
+  if (typeof loader === 'function') {
+    prefetchedRoutes.add(name);
+    try {
+      void Promise.resolve((loader as () => unknown)()).catch(() => {
+        prefetchedRoutes.delete(name);
+      });
+    } catch {
+      prefetchedRoutes.delete(name);
+    }
+  }
+}
+
+const FOREGROUND_PREFETCH_QUEUE = ['post-detail', 'articles', 'compose', 'messages', 'chat'] as const;
+let foregroundPrefetchScheduled = false;
+
 router.afterEach((to) => {
   if (typeof document === 'undefined') return;
   const site = useSiteStore();
   const siteName = site.config.siteName || 'Cardien';
   const pageTitle = to.meta.title;
   document.title = pageTitle ? `${pageTitle} · ${siteName}` : siteName;
+
+  if (to.meta.layout !== 'admin' && !foregroundPrefetchScheduled) {
+    foregroundPrefetchScheduled = true;
+    scheduleIdle(() => {
+      for (const routeName of FOREGROUND_PREFETCH_QUEUE) {
+        if (routeName !== to.name) {
+          prefetchRouteByName(routeName);
+        }
+      }
+    });
+  } else if (to.meta.layout === 'admin') {
+    scheduleIdle(() => {
+      prefetchRouteByName('admin-overview');
+      prefetchRouteByName('admin-review');
+    });
+  }
 });
 
 export default router;

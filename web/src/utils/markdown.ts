@@ -103,16 +103,41 @@ marked.setOptions({
   breaks: true,
 });
 
+const MAX_MARKDOWN_CACHE_ENTRIES = 120;
+const MAX_CACHEABLE_MARKDOWN_LEN = 32_768;
+const markdownCache = new Map<string, string>();
+
 export function renderSafeMarkdown(markdown: string): string {
   const src = String(markdown || '');
   if (!src.trim()) return '';
+
+  const canCache = typeof window !== 'undefined' && src.length <= MAX_CACHEABLE_MARKDOWN_LEN;
+  if (canCache) {
+    const cached = markdownCache.get(src);
+    if (cached !== undefined) {
+      markdownCache.delete(src);
+      markdownCache.set(src, cached);
+      return cached;
+    }
+  }
+
   ensurePurifyHooks();
   const rawHtml = marked.parse(src, { async: false }) as string;
-  return DOMPurify.sanitize(rawHtml, {
+  const sanitized = DOMPurify.sanitize(rawHtml, {
     ALLOWED_TAGS,
     ALLOWED_ATTR,
     FORBID_TAGS,
     ALLOW_DATA_ATTR: false,
     ALLOW_UNKNOWN_PROTOCOLS: false,
   });
+
+  if (canCache) {
+    if (markdownCache.size >= MAX_MARKDOWN_CACHE_ENTRIES) {
+      const oldest = markdownCache.keys().next().value;
+      if (oldest !== undefined) markdownCache.delete(oldest);
+    }
+    markdownCache.set(src, sanitized);
+  }
+
+  return sanitized;
 }

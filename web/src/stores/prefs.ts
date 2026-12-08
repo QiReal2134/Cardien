@@ -354,11 +354,15 @@ export const usePrefsStore = defineStore('prefs', () => {
 
   function syncSiteDefaultTheme(theme: SiteTheme | undefined): void {
     if (theme === 'light' || theme === 'dark') {
+      const prevSiteTheme = siteDefaultTheme.value;
+      const prevPref = themePref.value;
       siteDefaultTheme.value = theme;
       if (!hasExplicitTheme.value) {
         themePref.value = theme;
       }
-      applyDomTheme();
+      if (prevSiteTheme !== theme || prevPref !== themePref.value) {
+        applyDomTheme();
+      }
     }
   }
 
