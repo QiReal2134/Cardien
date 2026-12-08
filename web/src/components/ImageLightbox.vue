@@ -105,6 +105,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown));
       <img
         :src="activeSrc"
         :alt="alt || '图片预览'"
+        decoding="async"
         referrerpolicy="no-referrer"
         class="max-w-[94vw] max-h-[86dvh] object-contain rounded-[var(--ds-radius-md)] shadow-2xl select-none"
       />

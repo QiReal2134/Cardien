@@ -189,6 +189,8 @@ onUnmounted(() => {
             <img
               :src="slide.url"
               alt=""
+              width="1600"
+              height="600"
               :loading="idx === 0 ? 'eager' : 'lazy'"
               :decoding="idx === 0 ? 'auto' : 'async'"
               :fetchpriority="idx === 0 ? 'high' : 'low'"
@@ -199,6 +201,8 @@ onUnmounted(() => {
             v-else
             :src="slide.url"
             alt=""
+            width="1600"
+            height="600"
             :loading="idx === 0 ? 'eager' : 'lazy'"
             :decoding="idx === 0 ? 'auto' : 'async'"
             :fetchpriority="idx === 0 ? 'high' : 'low'"

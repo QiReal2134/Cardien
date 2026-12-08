@@ -242,22 +242,32 @@ function clearSearch() {
   });
 }
 
-function titleHtml(post: PostItem): string {
-  return highlightSearchHtml(post.title || '无标题', searchQuery.value);
-}
+const blockSlugByName = computed(() => {
+  const map = new Map<string, string>();
+  for (const b of site.blocks) {
+    map.set(b.name, b.slug);
+  }
+  return map;
+});
 
-function excerptHtml(post: PostItem): string {
-  return highlightSearchHtml(extractPlainExcerpt(post.content || '', 150), searchQuery.value);
-}
-
-function authorSpecialTitle(post: PostItem): string | null {
-  if (post.isAnonymous) return null;
-  return resolveUserTitles({
-    level: post.authorLevel ?? 1,
-    role: post.authorRole ?? 'user',
-    specialTitle: post.authorSpecialTitle ?? null,
-  }).specialTitle;
-}
+const renderedRowMap = computed(() => {
+  const q = searchQuery.value;
+  const map = new Map<string, { titleHtml: string; excerptHtml: string; specialTitle: string | null }>();
+  for (const post of visibleItems.value) {
+    map.set(post.id, {
+      titleHtml: highlightSearchHtml(post.title || '无标题', q),
+      excerptHtml: post.content ? highlightSearchHtml(extractPlainExcerpt(post.content, 150), q) : '',
+      specialTitle: post.isAnonymous
+        ? null
+        : resolveUserTitles({
+            level: post.authorLevel ?? 1,
+            role: post.authorRole ?? 'user',
+            specialTitle: post.authorSpecialTitle ?? null,
+          }).specialTitle,
+    });
+  }
+  return map;
+});
 
 async function onLike(post: PostItem) {
   if (!auth.isLoggedIn) {
@@ -876,7 +886,21 @@ onUnmounted(() => {
         <article
           v-for="(post, idx) in visibleItems"
           :key="post.id"
-          class="group/row relative px-4 sm:px-6 py-4 sm:py-5 flex items-start justify-between gap-3 sm:gap-5 cursor-pointer transition-colors hover:bg-[var(--td-bg-color-container-hover)]"
+          v-memo="[
+            post.liked,
+            post.likeCount,
+            post.bookmarked,
+            post.commentCount,
+            post.viewCount,
+            post.isPinned,
+            post.status,
+            post.title,
+            post.content,
+            post.blockName,
+            searchQuery,
+            mode === 'feed' && !searchQuery ? idx : -1,
+          ]"
+          class="group/row ds-cv-row relative px-4 sm:px-6 py-4 sm:py-5 flex items-start justify-between gap-3 sm:gap-5 cursor-pointer transition-colors hover:bg-[var(--td-bg-color-container-hover)]"
           @click="onRowClick($event, post.id)"
         >
           <div
@@ -901,7 +925,7 @@ onUnmounted(() => {
               <RouterLink
                 :to="`/post/${post.id}`"
                 class="text-[1rem] sm:text-[1.0625rem] font-semibold leading-[1.42] tracking-[-0.015em] text-[var(--ds-color-text)] hover:text-[var(--ds-color-brand-text)] no-underline break-words transition-colors"
-                v-html="titleHtml(post)"
+                v-html="renderedRowMap.get(post.id)?.titleHtml || ''"
               />
               <span v-if="post.status === 'pending'" class="ds-badge ds-badge--accent shrink-0">审核中</span>
               <span v-else-if="post.status === 'folded'" class="ds-badge ds-badge--danger shrink-0">已折叠</span>
@@ -914,7 +938,7 @@ onUnmounted(() => {
             <p
               v-if="post.content"
               class="mt-1.5 text-[0.9375rem] leading-[1.6] text-[var(--ds-color-text-2)] line-clamp-2 break-words max-w-[68ch]"
-              v-html="excerptHtml(post)"
+              v-html="renderedRowMap.get(post.id)?.excerptHtml || ''"
             />
 
             <!-- Quiet Author + Board Meta + Compact Actions -->
@@ -942,8 +966,8 @@ onUnmounted(() => {
                   :titles="post.authorCustomTitles"
                   size="sm"
                 />
-                <span v-if="authorSpecialTitle(post)" class="ds-badge ds-badge--accent !h-[18px] !text-[0.6875rem]">
-                  {{ authorSpecialTitle(post) }}
+                <span v-if="renderedRowMap.get(post.id)?.specialTitle" class="ds-badge ds-badge--accent !h-[18px] !text-[0.6875rem]">
+                  {{ renderedRowMap.get(post.id)?.specialTitle }}
                 </span>
                 <span aria-hidden="true" class="opacity-40">·</span>
                 <span class="tabular-nums">{{ formatRelativeTime(post.createdAt) }}</span>
@@ -952,7 +976,7 @@ onUnmounted(() => {
                   <button
                     type="button"
                     class="border-0 bg-transparent p-0 text-[0.8125rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-brand-text)] cursor-pointer transition-colors"
-                    @click="selectBlock(post.blockSlug || site.blocks.find((b) => b.name === post.blockName)?.slug || '')"
+                    @click="selectBlock(post.blockSlug || blockSlugByName.get(post.blockName) || '')"
                   >
                     {{ post.blockName }}
                   </button>
@@ -1030,6 +1054,8 @@ onUnmounted(() => {
             <img
               :src="post.media[0].url"
               alt=""
+              width="120"
+              height="80"
               loading="lazy"
               decoding="async"
               referrerpolicy="no-referrer"

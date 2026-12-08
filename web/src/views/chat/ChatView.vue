@@ -532,6 +532,7 @@ onUnmounted(() => {
           <div
             v-for="msg in messages"
             :key="msg.id"
+            v-memo="[msg.id, msg.isDeleted, msg.content]"
             class="group flex items-start gap-2.5"
           >
             <AvatarBadge

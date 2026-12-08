@@ -455,6 +455,10 @@ onMounted(loadConfig);
                   v-if="credit.avatarUrl"
                   :src="credit.avatarUrl"
                   alt=""
+                  width="80"
+                  height="80"
+                  loading="lazy"
+                  decoding="async"
                   class="w-full h-full object-cover block"
                 />
                 <span v-else class="text-[0.6875rem] text-[var(--ds-color-text-3)]">无头像</span>

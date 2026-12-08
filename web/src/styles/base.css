@@ -475,7 +475,7 @@ body {
     width 260ms var(--ds-ease),
     height 260ms var(--ds-ease),
     opacity var(--dur-fast) var(--ds-ease);
-  will-change: transform, width, height, opacity;
+  will-change: transform, opacity;
 }
 .rail-indicator::before {
   content: '';
@@ -1035,11 +1035,45 @@ mark.search-hl {
   animation: ds-pop-bounce 260ms var(--ease-out);
 }
 
+/* ---------- Content Visibility & List Virtualization Hints ---------- */
+.ds-cv-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 128px;
+}
+.ds-cv-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 260px;
+}
+.ds-cv-comment {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
+}
+
 /* ---------- Adaptive Device Performance & Liquid Glass Fallbacks ---------- */
 :root[data-perf='balanced'] {
   --ds-glass-blur: 14px;
   --ds-glass-blur-clear: 8px;
   --ds-glass-sat: 1.3;
+}
+:root[data-perf='low'] {
+  --ds-shadow-card-hover: 0 1px 4px rgba(0, 0, 0, 0.06);
+  --ds-shadow-float: 0 4px 12px rgba(0, 0, 0, 0.12);
+}
+:root[data-perf='low'] body {
+  text-rendering: auto;
+}
+:root[data-perf='low'] .ds-card,
+:root[data-perf='low'] .ds-btn--primary,
+:root[data-perf='low'] .ds-modal,
+:root[data-perf='low'] .ds-popover {
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+}
+:root[data-perf='low'] .animate-pulse {
+  animation: none !important;
+}
+:root[data-perf='low'] .rail-indicator,
+:root[data-perf='low'] .toptab-indicator {
+  will-change: auto;
 }
 :root[data-motion='reduced'] {
   --dur-fast: 90ms;

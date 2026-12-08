@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onUnmounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import { api, ApiError, type PollData, type PostItem } from '@web/api/client';
 import { resolveUserTitles } from '@shared/levels';
@@ -41,6 +41,13 @@ const localVotedIndex = ref<number | null>(
   props.post.votedIndex ?? props.post.poll?.votedIndex ?? props.post.poll?.userVote ?? props.post.poll?.myVote ?? null
 );
 const votingIdx = ref<number | null>(null);
+let likePopRaf = 0;
+let bookmarkPopRaf = 0;
+
+onUnmounted(() => {
+  if (likePopRaf) cancelAnimationFrame(likePopRaf);
+  if (bookmarkPopRaf) cancelAnimationFrame(bookmarkPopRaf);
+});
 
 watch(
   () => props.post,
@@ -102,7 +109,9 @@ async function onLike() {
   localLikeCount.value = Math.max(0, prevCount + (localLiked.value ? 1 : -1));
   if (localLiked.value) {
     likePop.value = false;
-    requestAnimationFrame(() => {
+    if (likePopRaf) cancelAnimationFrame(likePopRaf);
+    likePopRaf = requestAnimationFrame(() => {
+      likePopRaf = 0;
       likePop.value = true;
     });
   }
@@ -135,7 +144,9 @@ async function onBookmark() {
   localBookmarked.value = !prev;
   if (localBookmarked.value) {
     bookmarkPop.value = false;
-    requestAnimationFrame(() => {
+    if (bookmarkPopRaf) cancelAnimationFrame(bookmarkPopRaf);
+    bookmarkPopRaf = requestAnimationFrame(() => {
+      bookmarkPopRaf = 0;
       bookmarkPop.value = true;
     });
   }
@@ -221,7 +232,7 @@ function optionPct(votes: number): number {
 </script>
 
 <template>
-  <article class="ds-card ds-card-interactive p-4 sm:p-5 flex flex-col gap-3">
+  <article class="ds-card ds-card-interactive ds-cv-card p-4 sm:p-5 flex flex-col gap-3">
     <!-- Author header -->
     <div class="flex items-center justify-between gap-2 flex-wrap">
       <div class="flex items-center gap-2 min-w-0">
@@ -302,6 +313,8 @@ function optionPct(votes: number): number {
           v-if="img.url"
           :src="img.url"
           alt="帖子附图"
+          width="420"
+          height="262"
           loading="lazy"
           decoding="async"
           referrerpolicy="no-referrer"

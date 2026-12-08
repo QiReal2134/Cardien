@@ -132,17 +132,38 @@ const postId = computed(() => String(route.params.id || '').trim());
 
 const sanitizedBody = computed(() => renderSafeMarkdown(post.value?.content || ''));
 
+const commentHtmlCache = new Map<string, { content: string; html: string }>();
+
+function getCachedCommentHtml(id: string, content: string): string {
+  const hit = commentHtmlCache.get(id);
+  if (hit && hit.content === content) return hit.html;
+  const html = renderSafeMarkdown(content);
+  commentHtmlCache.set(id, { content, html });
+  return html;
+}
+
 const renderedCommentHtml = computed<Record<string, string>>(() => {
   const map: Record<string, string> = {};
   for (const c of comments.value) {
-    map[c.id] = renderSafeMarkdown(c.content);
+    map[c.id] = getCachedCommentHtml(c.id, c.content);
     if (c.replies?.length) {
       for (const r of c.replies) {
-        map[r.id] = renderSafeMarkdown(r.content);
+        map[r.id] = getCachedCommentHtml(r.id, r.content);
       }
     }
   }
   return map;
+});
+
+const activeReplyRootId = computed<string | null>(() => {
+  const tid = replyTarget.value?.id;
+  if (!tid) return null;
+  for (const c of comments.value) {
+    if (c.id === tid || c.replies?.some((r) => r.id === tid)) {
+      return c.id;
+    }
+  }
+  return null;
 });
 
 const lightboxImages = computed<string[]>(() => {
@@ -184,20 +205,22 @@ const myPollVote = computed(
 
 async function resolvePrivateMedia(p: PostItem, seq: number) {
   if (!p.media?.length) return;
-  for (const m of p.media) {
-    if (seq !== loadSeq) return;
-    if (m.url) {
-      resolvedMediaUrls.value[m.id] = m.url;
-    } else if (m.visibility === 'private' && m.id) {
-      try {
-        const res = await api.getPrivateMediaUrl(m.id);
-        if (seq !== loadSeq) return;
-        if (res.url) resolvedMediaUrls.value[m.id] = res.url;
-      } catch {
-        // user lacks view rights or media still pending
+  await Promise.all(
+    p.media.map(async (m) => {
+      if (seq !== loadSeq) return;
+      if (m.url) {
+        resolvedMediaUrls.value[m.id] = m.url;
+      } else if (m.visibility === 'private' && m.id) {
+        try {
+          const res = await api.getPrivateMediaUrl(m.id);
+          if (seq !== loadSeq) return;
+          if (res.url) resolvedMediaUrls.value[m.id] = res.url;
+        } catch {
+          // user lacks view rights or media still pending
+        }
       }
-    }
-  }
+    })
+  );
 }
 
 async function loadPostAndComments() {
@@ -843,10 +866,10 @@ onUnmounted(() => {
                   loading="lazy"
                   decoding="async"
                   referrerpolicy="no-referrer"
-                  class="w-full max-h-[420px] object-cover block"
+                  class="w-full aspect-[16/10] max-h-[420px] object-cover block"
                 />
               </button>
-              <div v-else class="p-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
+              <div v-else class="min-h-[160px] flex items-center justify-center p-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
                 {{ img.status === 'review' ? '审核中' : '无查看权限' }}
               </div>
             </div>
@@ -1036,7 +1059,21 @@ onUnmounted(() => {
               tag="div"
               class="flex flex-col divide-y divide-[var(--ds-color-border)]"
             >
-              <div v-for="c in comments" :key="c.id" class="group/c py-3.5 first:pt-1 last:pb-1 flex flex-col gap-2.5">
+              <div
+                v-for="c in comments"
+                :key="c.id"
+                v-memo="[
+                  c.id,
+                  c.content,
+                  c.replies?.length ?? 0,
+                  activeReplyRootId === c.id,
+                  activeReplyRootId === c.id ? replyTarget?.id : '',
+                  activeReplyRootId === c.id ? replyInput : '',
+                  activeReplyRootId === c.id ? commentAnon : false,
+                  activeReplyRootId === c.id ? replySubmitting : false,
+                ]"
+                class="group/c ds-cv-comment py-3.5 first:pt-1 last:pb-1 flex flex-col gap-2.5"
+              >
                 <div class="flex gap-3">
                   <AvatarBadge
                     :name="c.isAnonymous ? '匿名同学' : c.authorName"

@@ -425,6 +425,7 @@ onUnmounted(() => {
               <button
                 v-for="c in conversations"
                 :key="c.peerId"
+                v-memo="[c.peerId, c.lastMessage, c.lastAt, c.unreadCount, activePeerId === c.peerId]"
                 type="button"
                 class="w-full px-3.5 py-3 border-0 text-left flex items-center gap-2.5 cursor-pointer transition-[background-color,transform] duration-200 ease-out hover:bg-[var(--td-bg-color-container-hover)] active:scale-[0.99]"
                 :style="
@@ -519,6 +520,7 @@ onUnmounted(() => {
               <div
                 v-for="m in messages"
                 :key="m.id"
+                v-memo="[m.id, m.content]"
                 class="flex flex-col max-w-[78%]"
                 :class="m.senderId === auth.user?.id ? 'self-end items-end' : 'self-start items-start'"
               >

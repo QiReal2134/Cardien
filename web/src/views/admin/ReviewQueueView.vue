@@ -420,6 +420,8 @@ onUnmounted(() => {
                   >
                     <img
                       :src="m.url"
+                      loading="lazy"
+                      decoding="async"
                       referrerpolicy="no-referrer"
                       alt="待审图片"
                       class="w-full h-full object-cover block"
