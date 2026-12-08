@@ -23,7 +23,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -127,9 +127,9 @@ function sha256File(path) {
   return createHash('sha256').update(readFileSync(path)).digest('hex');
 }
 
-function verifyTarball(tarPath) {
+function verifyTarball(tarName, cwd) {
   const problems = [];
-  const listing = run('tar', ['-tvzf', tarPath], { capture: true, allowFail: true });
+  const listing = run('tar', ['-tvzf', tarName], { capture: true, allowFail: true, cwd });
   if (!listing.ok) die('产物不是有效的 tar.gz');
 
   for (const line of listing.stdout.split(/\r?\n/)) {
@@ -138,7 +138,7 @@ function verifyTarball(tarPath) {
     if (type !== '-' && type !== 'd') problems.push(`存在非普通文件/目录条目：${line.trim()}`);
   }
 
-  const entries = run('tar', ['-tzf', tarPath], { capture: true });
+  const entries = run('tar', ['-tzf', tarName], { capture: true, cwd });
   const names = entries.stdout.split(/\r?\n/).filter(Boolean);
   let indexHtml = 0;
   let assets = 0;
@@ -153,7 +153,7 @@ function verifyTarball(tarPath) {
   if (indexHtml !== 1) problems.push(`dist/index.html 应恰好出现 1 次，实际 ${indexHtml} 次`);
   if (assets === 0) problems.push('缺少 dist/assets/ 目录');
 
-  const size = statSync(tarPath).size;
+  const size = statSync(join(cwd, tarName)).size;
   if (size < MIN_TAR_BYTES || size > MAX_TAR_BYTES) {
     problems.push(`产物体积异常：${size} B（期望 ${MIN_TAR_BYTES}~${MAX_TAR_BYTES} B）`);
   }
@@ -196,6 +196,20 @@ function buildNotes(version, tag, lastTag, notesFile) {
   return `${lines.join('\n')}\n`;
 }
 
+let activeWorktree = null;
+
+// die() 走 process.exit()，不会执行 finally；这里用 exit 事件兜底清理临时 worktree
+process.on('exit', () => {
+  if (!activeWorktree) return;
+  const opts = { cwd: ROOT, shell: process.platform === 'win32' };
+  try {
+    spawnSync('git', ['worktree', 'remove', '--force', activeWorktree], opts);
+    spawnSync('git', ['worktree', 'prune'], opts);
+  } catch {
+    /* 清理失败不阻断退出 */
+  }
+});
+
 function createCleanWorktree() {
   const dir = join(tmpdir(), `cardien-release-wt-${process.pid}-${Date.now()}`);
   const res = git(['worktree', 'add', '--detach', dir, 'HEAD'], { allowFail: true });
@@ -203,6 +217,7 @@ function createCleanWorktree() {
     console.error(res.stderr || '');
     die(`无法创建干净 worktree：${dir}`);
   }
+  activeWorktree = dir;
   return dir;
 }
 
@@ -214,6 +229,7 @@ function removeCleanWorktree(dir) {
     console.error(`[release][WARN] worktree 清理失败，请手动执行：git worktree remove --force ${dir}`);
   }
   git(['worktree', 'prune'], { allowFail: true });
+  activeWorktree = null;
 }
 
 function main() {
@@ -295,16 +311,25 @@ function main() {
     const assetName = ASSET_TEMPLATE(target.version);
     const tarPath = join(ROOT, assetName);
     const shaPath = `${tarPath}.sha256`;
-    rmSync(tarPath, { force: true });
-    rmSync(shaPath, { force: true });
-    run('tar', ['-czf', tarPath, '-C', join(buildRoot, 'web'), 'dist']);
-    const digest = sha256File(tarPath);
-    writeFileSync(shaPath, `${digest}  ${assetName}\n`, 'utf8');
+    // 注意：tar 参数一律用相对路径 + cwd。
+    // Windows 下 GNU tar 会把 `C:\...` 当成 `host:file` 远程路径而报
+    // "Cannot connect to C: resolve failed"。
+    run('tar', ['-czf', assetName, '-C', 'web', 'dist'], { cwd: buildRoot });
+    const digest = sha256File(join(buildRoot, assetName));
+    writeFileSync(join(buildRoot, `${assetName}.sha256`), `${digest}  ${assetName}\n`, 'utf8');
     console.log(`  ${assetName}`);
     console.log(`  sha256 ${digest}`);
 
     step(`${opts.cleanBuild ? '7' : '6'}. 产物自检（正斜杠 / dist 范围 / 无符号链接 / 体积）`);
-    verifyTarball(tarPath);
+    verifyTarball(assetName, buildRoot);
+
+    if (buildRoot !== ROOT) {
+      rmSync(tarPath, { force: true });
+      rmSync(shaPath, { force: true });
+      copyFileSync(join(buildRoot, assetName), tarPath);
+      copyFileSync(join(buildRoot, `${assetName}.sha256`), shaPath);
+      console.log(`  已复制到仓库根目录：${tarPath}`);
+    }
 
     if (opts.dryRun) {
       console.log('\n[release] dry-run 完成：未提交、未打 tag、未发布。');
