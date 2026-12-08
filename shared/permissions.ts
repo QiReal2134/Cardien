@@ -15,6 +15,8 @@ export const PERM = {
   MANAGE_USER: 1n << 20n,
   ACCESS_ADMIN: 1n << 24n,
   MANAGE_CONFIG: 1n << 28n,
+  /** 称号库（新建/编辑/删除称号 + 授予/收回）独立权限位，可单独授予管理员 */
+  MANAGE_TITLE: 1n << 32n,
 } as const;
 
 export type PermKey = keyof typeof PERM;
@@ -52,11 +54,11 @@ export const MODERATOR_PERMISSIONS: bigint =
   DEFAULT_USER_PERMISSIONS | PERM.PIN_POST | PERM.MODERATE_POST;
 
 /**
- * 常规后台管理员预设权限：仅用户管理与内容审核
+ * 常规后台管理员预设权限：用户管理、内容审核与称号库
  * 板块管理与站点配置属于站长（super_admin）专属能力
  */
 export const ADMIN_PERMISSIONS: bigint =
-  MODERATOR_PERMISSIONS | PERM.ACCESS_ADMIN | PERM.MANAGE_USER;
+  MODERATOR_PERMISSIONS | PERM.ACCESS_ADMIN | PERM.MANAGE_USER | PERM.MANAGE_TITLE;
 
 /**
  * 禁言（isMuted）会一并剥夺的全部内容产出权限位：
@@ -74,6 +76,7 @@ export const ADMIN_CAPABILITY_PERMS: bigint =
   PERM.MANAGE_USER |
   PERM.MANAGE_BLOCK |
   PERM.MANAGE_CONFIG |
+  PERM.MANAGE_TITLE |
   PERM.PIN_POST;
 
 /**
@@ -181,6 +184,11 @@ export const ADMIN_CAPS = {
     label: '用户管理',
     all: [PERM.ACCESS_ADMIN, PERM.MANAGE_USER],
   },
+  manageTitles: {
+    key: 'manageTitles',
+    label: '称号库',
+    all: [PERM.ACCESS_ADMIN, PERM.MANAGE_TITLE],
+  },
   manageBlocks: {
     key: 'manageBlocks',
     label: '板块管理',
@@ -230,6 +238,53 @@ export function canAdminCap(
 /** 别名导出，兼容架构文档中的 canCap 命名 */
 export const canCap = canAdminCap;
 
+/* ==========================================================================
+   op 等级（操作权限层级）
+   统一规则：操作方只能改动 op 严格低于自己的目标；同级与更高一律拒绝。
+   ========================================================================== */
+
+export const OP_LEVEL = {
+  /** 普通用户 */
+  USER: 0,
+  /** 角色为 user 但持有 ACCESS_ADMIN 的后台账号 */
+  BACKOFFICE: 1,
+  /** 管理员 */
+  ADMIN: 2,
+  /** 站长 */
+  OWNER: 3,
+} as const;
+
+export type OpLevel = (typeof OP_LEVEL)[keyof typeof OP_LEVEL];
+
+export interface OpLevelInput {
+  role?: UserRole | string | null;
+  permissions?: PermInput;
+}
+
+/**
+ * 由角色 + 权限位推导 op 等级（单一数据源，前后端共用）。
+ * 站长只认 role，不看权限位残留；普通用户持有 ACCESS_ADMIN 记为后台账号。
+ */
+export function getOpLevel(input: OpLevelInput = {}): OpLevel {
+  const role = input.role ?? 'user';
+  if (role === 'super_admin') return OP_LEVEL.OWNER;
+  if (role === 'admin') return OP_LEVEL.ADMIN;
+  return hasPerm(input.permissions ?? 0n, PERM.ACCESS_ADMIN)
+    ? OP_LEVEL.BACKOFFICE
+    : OP_LEVEL.USER;
+}
+
+/**
+ * 操作方能否改动目标：仅当目标 op 严格低于操作方时放行。
+ * 同级（含自己）一律拒绝，防止同级管理员互相降级、封禁或授予称号。
+ */
+export function canOperateOn(
+  actor: OpLevelInput,
+  target: OpLevelInput,
+): boolean {
+  return getOpLevel(target) < getOpLevel(actor);
+}
+
 export function getAdminCaps(
   userPerm: PermInput,
   role?: UserRole | string | null,
@@ -242,6 +297,7 @@ export function getAdminCaps(
     forbiddenWords: canAdminCap(perm, 'forbiddenWords', role),
     manageConfig: canAdminCap(perm, 'manageConfig', role),
     manageUsers: canAdminCap(perm, 'manageUsers', role),
+    manageTitles: canAdminCap(perm, 'manageTitles', role),
     manageBlocks: canAdminCap(perm, 'manageBlocks', role),
   };
 }

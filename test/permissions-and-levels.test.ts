@@ -11,13 +11,16 @@ import {
   PERM,
   canAdminCap,
   canCap,
+  canOperateOn,
   computeNameColor,
   getAdminCaps,
+  getOpLevel,
   hasAnyPerm,
   hasBlockPerm,
   hasPerm,
   listAdminCaps,
   parsePerm,
+  OP_LEVEL,
   type AdminCapKey,
 } from '@shared/permissions';
 import {
@@ -130,6 +133,7 @@ describe('unified ADMIN_CAPS (P1-8 single source of truth)', () => {
     'forbiddenWords',
     'manageConfig',
     'manageUsers',
+    'manageTitles',
     'manageBlocks',
   ];
 
@@ -176,13 +180,18 @@ describe('unified ADMIN_CAPS (P1-8 single source of truth)', () => {
     }
   });
 
-  it('manageConfig / manageUsers / manageBlocks require their specific bit', () => {
+  it('manageConfig / manageUsers / manageTitles / manageBlocks require their specific bit', () => {
     expect(canAdminCap(PERM.ACCESS_ADMIN | PERM.MANAGE_USER, 'manageConfig', 'super_admin')).toBe(false);
     expect(canAdminCap(PERM.ACCESS_ADMIN | PERM.MANAGE_CONFIG, 'manageConfig', 'super_admin')).toBe(true);
     expect(canAdminCap(PERM.ACCESS_ADMIN | PERM.MANAGE_CONFIG, 'manageUsers')).toBe(false);
     expect(canAdminCap(PERM.ACCESS_ADMIN | PERM.MANAGE_USER, 'manageUsers')).toBe(true);
     expect(canAdminCap(PERM.ACCESS_ADMIN | PERM.MANAGE_BLOCK, 'manageBlocks', 'super_admin')).toBe(true);
     expect(canAdminCap(PERM.ACCESS_ADMIN, 'manageBlocks', 'super_admin')).toBe(false);
+    /* 称号库是独立权限位：仅有 MANAGE_USER 不再放行 */
+    expect(canAdminCap(PERM.ACCESS_ADMIN | PERM.MANAGE_USER, 'manageTitles')).toBe(false);
+    expect(canAdminCap(PERM.ACCESS_ADMIN | PERM.MANAGE_TITLE, 'manageTitles')).toBe(true);
+    expect(canAdminCap(PERM.MANAGE_TITLE, 'manageTitles')).toBe(false);
+    expect(canAdminCap(PERM.ACCESS_ADMIN | PERM.MANAGE_TITLE, 'manageUsers')).toBe(false);
   });
 
   it('unknown cap is denied; canCap alias is identical', () => {
@@ -203,6 +212,46 @@ describe('unified ADMIN_CAPS (P1-8 single source of truth)', () => {
   it('string permissions (as serialized by API) produce the same verdicts', () => {
     const perm = PERM.ACCESS_ADMIN | PERM.MODERATE_POST;
     expect(getAdminCaps(perm.toString())).toEqual(getAdminCaps(perm));
+  });
+});
+
+describe('op level hierarchy (只能操作 op 严格低于自己的账号)', () => {
+  const owner = { role: 'super_admin', permissions: ALL_PERMISSIONS };
+  const admin = { role: 'admin', permissions: ADMIN_PERMISSIONS };
+  const backoffice = { role: 'user', permissions: DEFAULT_USER_PERMISSIONS | PERM.ACCESS_ADMIN };
+  const plain = { role: 'user', permissions: DEFAULT_USER_PERMISSIONS };
+
+  it('derives op level from role + permission bits', () => {
+    expect(getOpLevel(owner)).toBe(OP_LEVEL.OWNER);
+    expect(getOpLevel(admin)).toBe(OP_LEVEL.ADMIN);
+    expect(getOpLevel(backoffice)).toBe(OP_LEVEL.BACKOFFICE);
+    expect(getOpLevel(plain)).toBe(OP_LEVEL.USER);
+    /* 站长只看 role，不看权限位残留 */
+    expect(getOpLevel({ role: 'super_admin', permissions: 0n })).toBe(OP_LEVEL.OWNER);
+    expect(getOpLevel({ role: 'admin', permissions: 0n })).toBe(OP_LEVEL.ADMIN);
+    expect(getOpLevel({})).toBe(OP_LEVEL.USER);
+  });
+
+  it('only strictly lower op targets are operable', () => {
+    // 站长：可操作管理员 / 后台账号 / 普通用户，不可操作其他站长
+    expect(canOperateOn(owner, admin)).toBe(true);
+    expect(canOperateOn(owner, backoffice)).toBe(true);
+    expect(canOperateOn(owner, plain)).toBe(true);
+    expect(canOperateOn(owner, owner)).toBe(false);
+
+    // 管理员：可操作后台账号 / 普通用户，不可操作同级管理员与站长
+    expect(canOperateOn(admin, backoffice)).toBe(true);
+    expect(canOperateOn(admin, plain)).toBe(true);
+    expect(canOperateOn(admin, admin)).toBe(false);
+    expect(canOperateOn(admin, owner)).toBe(false);
+
+    // 后台账号：只能操作普通用户
+    expect(canOperateOn(backoffice, plain)).toBe(true);
+    expect(canOperateOn(backoffice, backoffice)).toBe(false);
+    expect(canOperateOn(backoffice, admin)).toBe(false);
+
+    // 普通用户：谁都不能操作
+    expect(canOperateOn(plain, plain)).toBe(false);
   });
 });
 

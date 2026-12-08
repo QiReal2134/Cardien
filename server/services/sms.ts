@@ -3,6 +3,7 @@
    Generic webhook provider with a development-only fallback.
    ========================================================================== */
 
+import { lookup } from 'node:dns/promises';
 import type { AppEnv } from '../env';
 
 export interface SmsSendInput {
@@ -87,7 +88,16 @@ function isPrivateOrLoopbackHost(rawHostname: string): boolean {
   return false;
 }
 
-function validateSmsWebhookUrl(rawUrl: string, isProd: boolean): string {
+function isIpLiteral(rawHostname: string): boolean {
+  const host = rawHostname.trim().replace(/^\[|\]$/g, '');
+  return /^(\d{1,3}\.){3}\d{1,3}$/.test(host) || host.includes(':');
+}
+
+async function validateSmsWebhookUrl(
+  rawUrl: string,
+  isProd: boolean,
+  checkDns: boolean,
+): Promise<string> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -102,6 +112,17 @@ function validateSmsWebhookUrl(rawUrl: string, isProd: boolean): string {
   }
   if (isProd && isPrivateOrLoopbackHost(parsed.hostname)) {
     throw new SmsDeliveryError('短信服务地址不合法，请联系管理员');
+  }
+  if (isProd && checkDns && !isIpLiteral(parsed.hostname)) {
+    try {
+      const resolved = await lookup(parsed.hostname, { all: true });
+      if (resolved.some((entry) => isPrivateOrLoopbackHost(entry.address))) {
+        throw new SmsDeliveryError('短信服务地址不合法，请联系管理员');
+      }
+    } catch (err) {
+      if (err instanceof SmsDeliveryError) throw err;
+      throw new SmsDeliveryError('短信服务地址解析失败，请联系管理员');
+    }
   }
   return parsed.toString();
 }
@@ -141,7 +162,7 @@ export function createSmsSender(env: AppEnv, fetchFn: typeof fetch = fetch): Sms
         return env.SMS_DEV_ECHO ? { devCode: code } : {};
       }
 
-      const webhookUrl = validateSmsWebhookUrl(rawWebhookUrl, isProd);
+      const webhookUrl = await validateSmsWebhookUrl(rawWebhookUrl, isProd, fetchFn === fetch);
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 8_000);
       try {

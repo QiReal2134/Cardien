@@ -387,6 +387,8 @@ export interface AdminUserItem {
   canEdit?: boolean;
   canBan?: boolean;
   canMute?: boolean;
+  /** 是否可向该用户授予 / 收回自定义称号（manageTitles 能力 + op 低于自己） */
+  canGrantTitle?: boolean;
   /** 注册时填写的邀请码归属者（邀请人） */
   invitedBy?: string | null;
   inviter?: AdminUserInviter | null;
@@ -484,6 +486,7 @@ function cloneCacheData<T>(value: T): T {
 export function clearApiCache(): void {
   cacheEpoch += 1;
   etagCache.clear();
+  inFlightGets.clear();
 }
 
 function setEtagCache(url: string, etag: string, data: unknown): void {
@@ -861,7 +864,7 @@ export const api = {
       { query: { postId, id: postId, ...params } }
     ),
   createComment: (payload: { postId: string; content: string; isAnonymous?: boolean; replyToId?: string }) =>
-    apiRequest<{ comment: CommentItem; status?: PostStatus; message?: string }>('/api/post/comments', {
+    apiRequest<{ comment: CommentItem; status?: PostStatus; message?: string; expAwarded?: number }>('/api/post/comments', {
       method: 'POST',
       body: payload,
     }),

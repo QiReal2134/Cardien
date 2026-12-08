@@ -82,16 +82,33 @@ async function startLocalServer(): Promise<void> {
     }
   );
 
-  const shutdown = async (signal: string) => {
+  let shuttingDown = false;
+  const shutdown = async (signal: string, exitCode = 0) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.info(`[dev:api] Received ${signal}, shutting down...`);
+    const forceTimer = setTimeout(() => {
+      console.error('[dev:api] Graceful shutdown timed out, forcing exit');
+      process.exit(exitCode || 1);
+    }, 5_000);
+    forceTimer.unref();
     server.close();
+    (server as { closeAllConnections?: () => void }).closeAllConnections?.();
     await flushIpAccessLogs(dbHandle.db).catch(() => {});
     await dbHandle.close().catch(() => {});
-    process.exit(0);
+    clearTimeout(forceTimer);
+    process.exit(exitCode);
   };
 
-  process.once('SIGINT', () => void shutdown('SIGINT'));
-  process.once('SIGTERM', () => void shutdown('SIGTERM'));
+  process.once('SIGINT', () => void shutdown('SIGINT', 0));
+  process.once('SIGTERM', () => void shutdown('SIGTERM', 0));
+  process.on('unhandledRejection', (reason) => {
+    console.error('[dev:api] unhandledRejection:', reason);
+  });
+  process.on('uncaughtException', (err) => {
+    console.error('[dev:api] uncaughtException:', err);
+    void shutdown('uncaughtException', 1);
+  });
 }
 
 startLocalServer().catch((err) => {

@@ -319,8 +319,8 @@ async function runChunkedAliyunText(
         error: prev.error ?? res.error,
       };
     }
-    if (aggregate.decision === 'block') {
-      return { result: aggregate, hasUninspectedTail: false };
+    if (aggregate.decision === 'block' || res.quotaExceeded) {
+      return { result: aggregate, hasUninspectedTail: Boolean(res.quotaExceeded) };
     }
   }
 
@@ -896,7 +896,10 @@ export async function runModerationPipeline(
       const aliyunCfg = input.aliyun;
       const imageInputs: AliyunImageInput[] = input.images.map((img) => ({
         imageUrl: img.fileUrl,
-        imageContentBase64: img.fileContentBase64,
+        imageContentBase64: img.fileUrl
+          ? undefined
+          : (img.fileContentBase64 ??
+            (img.fileBytes ? Buffer.from(img.fileBytes).toString('base64') : undefined)),
         dataId: img.dataId,
       }));
       const deadlineAt = Date.now() + 10_000;
@@ -909,9 +912,21 @@ export async function runModerationPipeline(
           const idx = nextIdx;
           if (idx >= imageInputs.length) return;
           nextIdx += 1;
-          if (deadlineAt - Date.now() < 500) return;
 
-          const res = await moderateImageWithAliyun(aliyunCfg, imageInputs[idx]);
+          let res: AliyunImageResult;
+          if (deadlineAt - Date.now() < 500) {
+            res = {
+              skipped: false,
+              failed: true,
+              provider: 'aliyun-green-image',
+              decision: aliyunCfg.failPolicy ?? 'review',
+              score: 0,
+              riskTags: [],
+              error: 'Aliyun image moderation total deadline budget exceeded',
+            };
+          } else {
+            res = await moderateImageWithAliyun(aliyunCfg, imageInputs[idx]);
+          }
           aliyunImageResults.push(res);
           if (res.skipped) {
             if (res.quotaExceeded) blockedEarly = true;
@@ -931,7 +946,7 @@ export async function runModerationPipeline(
               quotaExceeded: res.quotaExceeded ?? false,
             },
           });
-          if (decision === 'block') {
+          if (decision === 'block' || res.quotaExceeded) {
             blockedEarly = true;
             return;
           }
@@ -1345,9 +1360,13 @@ export function createModerationService(config: ModerationServiceConfig = {}): M
       // Alibaba Cloud Green fallback: only when Tencent IMS produced no verdict.
       let aliyun: AliyunImageResult | null = null;
       if (ims.skipped && config.aliyun?.accessKeyId && config.aliyun?.accessKeySecret) {
+        const imageContentBase64 = input.fileUrl
+          ? undefined
+          : (input.fileContentBase64 ??
+            (input.fileBytes ? Buffer.from(input.fileBytes).toString('base64') : undefined));
         aliyun = await moderateImageWithAliyun(config.aliyun, {
           imageUrl: input.fileUrl,
-          imageContentBase64: input.fileContentBase64,
+          imageContentBase64,
           dataId: input.dataId,
         });
         if (!aliyun.skipped) {

@@ -83,6 +83,19 @@ describe('update-apply · 状态目录与触发', () => {
     expect(result.reason).toBe('in_progress');
   });
 
+  it('并发调用 requestUpdate 串行化，仅第一个成功', async () => {
+    const dir = await makeStateDir();
+    const [r1, r2] = await Promise.all([
+      requestUpdate({ dir, requestedBy: '站长1', targetTag: 'v2.6.0' }),
+      requestUpdate({ dir, requestedBy: '站长2', targetTag: 'v2.6.0' }),
+    ]);
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(false);
+    if (!r2.ok) {
+      expect(r2.reason).toBe('in_progress');
+    }
+  });
+
   it('running 但长时间无进展（stale）时允许重新触发', async () => {
     const dir = await makeStateDir();
     const old = new Date(Date.now() - 30 * 60_000).toISOString();

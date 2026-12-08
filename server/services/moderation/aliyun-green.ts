@@ -352,9 +352,20 @@ export async function moderateTextWithAliyun(
   }
 
   const nowMs = (config.now ?? Date.now)();
-  const quota = await checkDailyQuota(config.kv, 'text', config.dailyTextLimit ?? 20_000, nowMs);
+  const textLimit = config.dailyTextLimit ?? 20_000;
+  const quota = await checkDailyQuota(config.kv, 'text', textLimit, nowMs);
   if (!quota.allowed) {
-    return { ...base, quotaExceeded: quota.exceeded, error: 'daily text quota reached' };
+    if (textLimit <= 0) {
+      return { ...base, quotaExceeded: quota.exceeded, error: 'daily text quota disabled' };
+    }
+    return {
+      ...base,
+      skipped: false,
+      failed: true,
+      decision: config.failPolicy ?? 'review',
+      quotaExceeded: quota.exceeded,
+      error: 'daily text quota reached',
+    };
   }
 
   const service = input.service
@@ -459,9 +470,20 @@ export async function moderateImageWithAliyun(
   }
 
   const nowMs = (config.now ?? Date.now)();
-  const quota = await checkDailyQuota(config.kv, 'image', config.dailyImageLimit ?? 5_000, nowMs);
+  const imageLimit = config.dailyImageLimit ?? 5_000;
+  const quota = await checkDailyQuota(config.kv, 'image', imageLimit, nowMs);
   if (!quota.allowed) {
-    return { ...base, quotaExceeded: quota.exceeded, error: 'daily image quota reached' };
+    if (imageLimit <= 0) {
+      return { ...base, quotaExceeded: quota.exceeded, error: 'daily image quota disabled' };
+    }
+    return {
+      ...base,
+      skipped: false,
+      failed: true,
+      decision: config.failPolicy ?? 'review',
+      quotaExceeded: quota.exceeded,
+      error: 'daily image quota reached',
+    };
   }
 
   const service = input.service ?? config.imageService ?? 'baselineCheck';

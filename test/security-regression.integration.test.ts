@@ -636,4 +636,133 @@ describe('PATCH /api/admin/users · 越权与封禁踢会话', () => {
     });
     expect(afterBan.status).toBe(401);
   });
+
+  it('普通管理员不能自解禁言、自刷经验/等级或给自己授予/收回称号（仅站长可自助编辑）', async () => {
+    const owner = await addUser('adm-owner-5', ADMIN_PERMISSIONS | PERM.MANAGE_CONFIG, 'super_admin');
+    const admin = await addUser('adm-self-op', ADMIN_PERMISSIONS, 'admin');
+
+    // 站长先禁言该普通管理员
+    const muteRes = await req('/api/admin/users', {
+      method: 'PATCH',
+      cookie: owner,
+      body: { id: 'adm-self-op', isMuted: true },
+    });
+    expect(muteRes.status).toBe(200);
+
+    // 普通管理员试图自解禁言 / 自刷 EXP / 自升等级 -> 403
+    const selfUnmute = await req('/api/admin/users', {
+      method: 'PATCH',
+      cookie: admin,
+      body: { id: 'adm-self-op', isMuted: false },
+    });
+    expect(selfUnmute.status).toBe(403);
+
+    const selfExp = await req('/api/admin/users', {
+      method: 'PATCH',
+      cookie: admin,
+      body: { id: 'adm-self-op', exp: 9999, level: 6 },
+    });
+    expect(selfExp.status).toBe(403);
+
+    const createdTitle = await req('/api/admin/titles', {
+      cookie: admin,
+      body: { name: '自授测试称号', color: '#0052D9' },
+    });
+    expect(createdTitle.status).toBe(201);
+    const titleId = createdTitle.body.data!.id as string;
+
+    const selfGrant = await req('/api/admin/titles/grant', {
+      cookie: admin,
+      body: { titleId, userIds: ['adm-self-op'] },
+    });
+    expect(selfGrant.status).toBe(403);
+
+    // 站长仍可编辑自身 EXP/名称
+    const ownerSelfEdit = await req('/api/admin/users', {
+      method: 'PATCH',
+      cookie: owner,
+      body: { id: 'adm-owner-5', exp: 1500 },
+    });
+    expect(ownerSelfEdit.status).toBe(200);
+  });
+
+  it('快审队列对非站长（含 manageUsers 权限的普通管理员）隐藏匿名帖真实作者身份', async () => {
+    const owner = await addUser('adm-owner-6', ADMIN_PERMISSIONS | PERM.MANAGE_CONFIG, 'super_admin');
+    const admin = await addUser('adm-anon-mod', ADMIN_PERMISSIONS, 'admin');
+    await addUser('anon-author-1', DEFAULT_USER_PERMISSIONS);
+
+    await addPost('9051', 'anon-author-1', {
+      isAnonymous: true,
+      status: 'pending',
+      title: '匿名待审帖',
+    });
+
+    const adminQueue = await req('/api/admin/review-queue?status=pending&limit=50', { cookie: admin });
+    expect(adminQueue.status).toBe(200);
+    const adminItem = (adminQueue.body.data!.items as Array<Record<string, unknown>>).find((i) => i.id === '9051');
+    expect(adminItem).toBeTruthy();
+    expect(adminItem?.authorId).toBeNull();
+    expect(adminItem?.authorNickname).toBeNull();
+    expect(adminItem?.authorUsername).toBeNull();
+
+    const ownerQueue = await req('/api/admin/review-queue?status=pending&limit=50', { cookie: owner });
+    expect(ownerQueue.status).toBe(200);
+    const ownerItem = (ownerQueue.body.data!.items as Array<Record<string, unknown>>).find((i) => i.id === '9051');
+    expect(ownerItem?.authorId).toBe('anon-author-1');
+    expect(ownerItem?.authorNickname).toBe('anon-author-1');
+    expect(ownerItem?.authorUsername).toBe('anon_author_1');
+  });
+
+  it('hide -> approve 循环不会重复发放帖子 EXP', async () => {
+    const admin = await addUser('adm-hide-loop', ADMIN_PERMISSIONS, 'admin');
+    const authorCookie = await addUser('exp-loop-author', DEFAULT_USER_PERMISSIONS);
+
+    const created = await req('/api/post', {
+      cookie: authorCookie,
+      body: { title: '循环审核测 EXP', content: '正常内容文本', blockId: PUBLIC_BLOCK_ID },
+    });
+    expect(created.status).toBe(200);
+    const postId = created.body.data!.id as string;
+
+    const [beforeHide] = await handle.db.select().from(users).where(eq(users.id, 'exp-loop-author'));
+    const expAfterCreate = Number(beforeHide?.exp ?? 0);
+    expect(expAfterCreate).toBeGreaterThan(0);
+
+    const hideRes = await req('/api/admin/post-status', {
+      cookie: admin,
+      body: { id: postId, action: 'hide', reason: '复审' },
+    });
+    expect(hideRes.status).toBe(200);
+
+    const approveRes = await req('/api/admin/post-status', {
+      cookie: admin,
+      body: { id: postId, action: 'approve' },
+    });
+    expect(approveRes.status).toBe(200);
+
+    const [afterApprove] = await handle.db.select().from(users).where(eq(users.id, 'exp-loop-author'));
+    expect(Number(afterApprove?.exp ?? 0)).toBe(expAfterCreate);
+  });
+
+  it('站点配置拒绝 posterSlides 与 credits.avatarUrl 中的 javascript: 协议', async () => {
+    const owner = await addUser(
+      'adm-owner-7',
+      ADMIN_PERMISSIONS | PERM.MANAGE_CONFIG | PERM.MANAGE_BLOCK,
+      'super_admin',
+    );
+
+    const badSlide = await req('/api/admin/config', {
+      method: 'PUT',
+      cookie: owner,
+      body: { posterSlides: [{ url: '/poster.png', link: 'javascript:alert(1)' }] },
+    });
+    expect(badSlide.status).toBe(400);
+
+    const badCredit = await req('/api/admin/config', {
+      method: 'PUT',
+      cookie: owner,
+      body: { credits: [{ name: '测试', description: '', avatarUrl: 'javascript:alert(1)' }] },
+    });
+    expect(badCredit.status).toBe(400);
+  });
 });

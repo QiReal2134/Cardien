@@ -481,7 +481,8 @@ async function submitPost() {
         router.push('/me');
       }
     } else {
-      site.notify('发布成功！+10 EXP', 'success');
+      const awarded = typeof res.expAwarded === 'number' ? res.expAwarded : 10;
+      site.notify(awarded > 0 ? `发布成功！+${awarded} EXP` : '发布成功', 'success');
       router.push(res.post?.id ? `/post/${res.post.id}` : '/');
     }
   } catch (err) {

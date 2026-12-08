@@ -104,7 +104,7 @@ const allTabs: AdminNavItem[] = [
   { to: '/admin/review', label: '内容审核', cap: 'moderatePost' },
   { to: '/admin/words', label: '违禁词', cap: 'forbiddenWords' },
   { to: '/admin/users', label: '用户', cap: 'manageUsers' },
-  { to: '/admin/titles', label: '称号库', cap: 'manageUsers' },
+  { to: '/admin/titles', label: '称号库', cap: 'manageTitles' },
   { to: '/admin/config', label: '站点配置', cap: 'manageConfig' },
   { to: '/admin/blocks', label: '板块', cap: 'manageBlocks' },
 ];

@@ -45,9 +45,12 @@ import {
   PERM,
   canAdminCap,
   canManageAllBlocks,
+  canOperateOn,
   computeNameColor,
   getAdminCaps,
+  getOpLevel,
   hasPerm,
+  isSiteOwner,
   parsePerm,
   type AdminCapKey,
   type UserRole,
@@ -160,6 +163,30 @@ function requireAdminCap(
   }
   return { ok: true, user };
 }
+
+/** 目标账号的 op 判定入参（角色 + 权限位） */
+interface OpTargetRow {
+  id?: string | null;
+  role?: string | null;
+  permissions?: bigint | string | null;
+}
+
+/**
+ * op 越权统一判定：仅允许操作 op 严格低于自己的目标。
+ * 同级（其他管理员 / 其他站长）与更高等级一律拒绝。
+ * 自身账号不适用 op 比较，沿用各接口既有的自锁防护（不能封禁/降级/剥夺自己核心权限）。
+ */
+function canOperateOnRow(actor: AuthUser, target: OpTargetRow): boolean {
+  if (target.id && target.id === actor.id) {
+    return isSiteOwner(actor.role);
+  }
+  return canOperateOn(
+    { role: actor.role, permissions: actor.permissions },
+    { role: target.role ?? 'user', permissions: target.permissions ?? 0n },
+  );
+}
+
+const OP_DENIED_MESSAGE = '仅可操作权限等级低于自己的账号';
 
 async function fetchIpStatsAndLogs(
   db: DbExecutor,
@@ -499,6 +526,7 @@ export function createAdminRoutes(deps: AppDeps) {
 
       const canManageBlocks = canAdminCap(user.permissions, 'manageBlocks', user.role);
       const canManageUsers = canAdminCap(user.permissions, 'manageUsers', user.role);
+      const revealAnonymousAuthor = isSiteOwner(user.role);
       const viewableBlocks = !canManageBlocks ? await loadViewableBlockIds(db, user.id) : null;
       const scopeConds = buildAdminPostScopeConditions(user, canManageBlocks, viewableBlocks);
 
@@ -642,10 +670,10 @@ export function createAdminRoutes(deps: AppDeps) {
           content: p.content,
           blockName: p.blockName || '未分类',
           blockSlug: p.blockSlug || null,
-          authorId: canManageUsers || !p.isAnonymous ? p.authorId : null,
+          authorId: revealAnonymousAuthor || !p.isAnonymous ? p.authorId : null,
           authorName: p.isAnonymous ? '匿名同学' : p.authorName || '未知',
-          authorNickname: canManageUsers || !p.isAnonymous ? p.authorName || null : null,
-          authorUsername: canManageUsers ? p.authorUsername || null : null,
+          authorNickname: revealAnonymousAuthor || !p.isAnonymous ? p.authorName || null : null,
+          authorUsername: canManageUsers && (revealAnonymousAuthor || !p.isAnonymous) ? p.authorUsername || null : null,
           isAnonymous: p.isAnonymous,
           status: p.status,
           reportCount: p.reportCount,
@@ -757,6 +785,20 @@ export function createAdminRoutes(deps: AppDeps) {
       const outcome: Outcome = await db.transaction(async (tx) => {
         if (action === 'approve') {
           if (postRow.status === 'pending') {
+            const priorHumanReview = await tx
+              .select({ id: moderationLogs.id })
+              .from(moderationLogs)
+              .where(
+                and(
+                  eq(moderationLogs.targetType, 'post'),
+                  eq(moderationLogs.targetId, id),
+                  eq(moderationLogs.stage, 'human'),
+                  inArray(moderationLogs.decision, ['approve', 'review'])
+                )
+              )
+              .limit(1);
+            const isFirstApproval = priorHumanReview.length === 0;
+
             const upd = await tx
               .update(posts)
               .set({
@@ -772,7 +814,7 @@ export function createAdminRoutes(deps: AppDeps) {
 
             if (upd.length === 0) return { kind: 'conflict' };
             /* 首次审核通过：若是评论则同步递增父帖 commentCount、补发评论 EXP 并发送回复通知；主帖补发发帖 EXP */
-            if (postRow.parentId) {
+            if (isFirstApproval && postRow.parentId) {
               await tx
                 .update(posts)
                 .set({
@@ -818,7 +860,7 @@ export function createAdminRoutes(deps: AppDeps) {
                   .catch(() => {});
               }
             }
-            if (postRow.authorId) {
+            if (isFirstApproval && postRow.authorId) {
               await bumpUserExp(
                 tx,
                 postRow.authorId,
@@ -979,10 +1021,8 @@ export function createAdminRoutes(deps: AppDeps) {
               .where(eq(users.id, postRow.authorId))
               .limit(1);
             const author = authorRows[0];
-            const canBanTarget =
-              author &&
-              (user.role === 'super_admin' ||
-                (author.role === 'user' && !hasPerm(author.permissions, PERM.ACCESS_ADMIN)));
+            /* 连带封禁同样受 op 约束：只能封禁 op 严格低于自己的作者 */
+            const canBanTarget = Boolean(author) && canOperateOnRow(user, author!);
             if (canBanTarget) {
               await tx
                 .update(users)
@@ -1581,8 +1621,14 @@ export function createAdminRoutes(deps: AppDeps) {
         });
         const targetHasAdminAccess = hasPerm(u.permissions, PERM.ACCESS_ADMIN);
         const targetIsMuted = !hasPerm(u.permissions, PERM.CREATE_COMMENT);
-        const canEdit = isSuperAdmin || (u.role === 'user' && !targetHasAdminAccess);
+        /* canEdit 严格跟随 op：同级与更高等级一律不可编辑 */
+        const canEdit = canOperateOnRow(user, {
+          id: u.id,
+          role: u.role,
+          permissions: u.permissions,
+        });
         const canBan = canEdit && u.id !== user.id;
+        const canGrantTitle = canEdit && canAdminCap(user.permissions, 'manageTitles', user.role);
         const inviter = u.invitedBy ? inviterMap.get(u.invitedBy) ?? null : null;
 
         return {
@@ -1596,6 +1642,7 @@ export function createAdminRoutes(deps: AppDeps) {
           canEdit,
           canBan,
           canMute: canBan,
+          canGrantTitle,
           invitedBy: u.invitedBy ?? null,
           inviter: inviter
             ? { id: inviter.id, name: inviter.name, username: inviter.username ?? null }
@@ -1632,9 +1679,10 @@ export function createAdminRoutes(deps: AppDeps) {
     .patch('/users', async (c) => handleUpdateAdminUser(c, deps))
     .put('/users', async (c) => handleUpdateAdminUser(c, deps))
 
-    /* 7.1 自定义称号库：先建称号（名称 + 颜色），再批量授予 / 收回 */
+    /* 7.1 自定义称号库：先建称号（名称 + 颜色），再批量授予 / 收回
+       独立 manageTitles 门禁；所有改动均受 op 等级约束（只能动比自己低的账号） */
     .get('/titles', async (c) => {
-      const gate = requireAdminCap(c, 'manageUsers');
+      const gate = requireAdminCap(c, 'manageTitles');
       if (!gate.ok) return gate.response;
 
       const rows = await db
@@ -1663,7 +1711,7 @@ export function createAdminRoutes(deps: AppDeps) {
     })
 
     .post('/titles', async (c) => {
-      const gate = requireAdminCap(c, 'manageUsers');
+      const gate = requireAdminCap(c, 'manageTitles');
       if (!gate.ok) return gate.response;
       const { user } = gate;
 
@@ -1710,7 +1758,7 @@ export function createAdminRoutes(deps: AppDeps) {
     })
 
     .patch('/titles', async (c) => {
-      const gate = requireAdminCap(c, 'manageUsers');
+      const gate = requireAdminCap(c, 'manageTitles');
       if (!gate.ok) return gate.response;
       const { user } = gate;
 
@@ -1722,18 +1770,14 @@ export function createAdminRoutes(deps: AppDeps) {
       const existing = existingRows[0];
       if (!existing) return fail(c, ERROR_CODES.NOT_FOUND, '称号不存在', 404);
 
-      if (user.role !== 'super_admin') {
-        const holders = await db
-          .select({ role: users.role, permissions: users.permissions })
-          .from(userCustomTitles)
-          .innerJoin(users, eq(users.id, userCustomTitles.userId))
-          .where(eq(userCustomTitles.titleId, id));
-        const hasAdminHolder = holders.some(
-          (h) => h.role !== 'user' || hasPerm(h.permissions, PERM.ACCESS_ADMIN)
-        );
-        if (hasAdminHolder) {
-          return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可修改已被管理员持有的称号', 403);
-        }
+      /* 称号改动会影响全部持有者：只要有持有者 op 不低于自己即拒绝 */
+      const holders = await db
+        .select({ id: users.id, role: users.role, permissions: users.permissions })
+        .from(userCustomTitles)
+        .innerJoin(users, eq(users.id, userCustomTitles.userId))
+        .where(eq(userCustomTitles.titleId, id));
+      if (holders.some((h) => !canOperateOnRow(user, h))) {
+        return fail(c, ERROR_CODES.FORBIDDEN, '该称号被权限等级不低于你的账号持有，无法修改', 403);
       }
 
       if (name !== undefined) {
@@ -1774,7 +1818,7 @@ export function createAdminRoutes(deps: AppDeps) {
     })
 
     .delete('/titles', async (c) => {
-      const gate = requireAdminCap(c, 'manageUsers');
+      const gate = requireAdminCap(c, 'manageTitles');
       if (!gate.ok) return gate.response;
       const { user } = gate;
 
@@ -1782,18 +1826,14 @@ export function createAdminRoutes(deps: AppDeps) {
       if (!parsed.ok) return parsed.response;
       const { id } = parsed.data;
 
-      if (user.role !== 'super_admin') {
-        const holders = await db
-          .select({ role: users.role, permissions: users.permissions })
-          .from(userCustomTitles)
-          .innerJoin(users, eq(users.id, userCustomTitles.userId))
-          .where(eq(userCustomTitles.titleId, id));
-        const hasAdminHolder = holders.some(
-          (h) => h.role !== 'user' || hasPerm(h.permissions, PERM.ACCESS_ADMIN)
-        );
-        if (hasAdminHolder) {
-          return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可删除已被管理员持有的称号', 403);
-        }
+      /* 删除会连带剥夺全部持有者：只要有持有者 op 不低于自己即拒绝 */
+      const holders = await db
+        .select({ id: users.id, role: users.role, permissions: users.permissions })
+        .from(userCustomTitles)
+        .innerJoin(users, eq(users.id, userCustomTitles.userId))
+        .where(eq(userCustomTitles.titleId, id));
+      if (holders.some((h) => !canOperateOnRow(user, h))) {
+        return fail(c, ERROR_CODES.FORBIDDEN, '该称号被权限等级不低于你的账号持有，无法删除', 403);
       }
 
       const [deleted] = await db
@@ -1817,7 +1857,7 @@ export function createAdminRoutes(deps: AppDeps) {
     })
 
     .post('/titles/grant', async (c) => {
-      const gate = requireAdminCap(c, 'manageUsers');
+      const gate = requireAdminCap(c, 'manageTitles');
       if (!gate.ok) return gate.response;
       const { user } = gate;
 
@@ -1835,13 +1875,10 @@ export function createAdminRoutes(deps: AppDeps) {
         .where(inArray(users.id, uniqueIds));
       if (targets.length === 0) return fail(c, ERROR_CODES.NOT_FOUND, '未找到目标用户', 404);
 
-      if (user.role !== 'super_admin') {
-        const blocked = targets.find(
-          (t) => t.role !== 'user' || hasPerm(t.permissions, PERM.ACCESS_ADMIN),
-        );
-        if (blocked) {
-          return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可向管理员或后台账号授予称号', 403);
-        }
+      /* op 校验：只能授予 op 严格低于自己的账号 */
+      const blocked = targets.find((t) => !canOperateOnRow(user, t));
+      if (blocked) {
+        return fail(c, ERROR_CODES.FORBIDDEN, OP_DENIED_MESSAGE, 403);
       }
 
       /* 单人持有上限校验 + 授予必须在同一事务内完成。
@@ -1914,7 +1951,7 @@ export function createAdminRoutes(deps: AppDeps) {
     })
 
     .post('/titles/revoke', async (c) => {
-      const gate = requireAdminCap(c, 'manageUsers');
+      const gate = requireAdminCap(c, 'manageTitles');
       if (!gate.ok) return gate.response;
       const { user } = gate;
 
@@ -1926,17 +1963,14 @@ export function createAdminRoutes(deps: AppDeps) {
       if (!title) return fail(c, ERROR_CODES.NOT_FOUND, '称号不存在', 404);
 
       const uniqueIds = [...new Set(userIds)];
-      if (user.role !== 'super_admin') {
-        const targets = await db
-          .select({ id: users.id, role: users.role, permissions: users.permissions })
-          .from(users)
-          .where(inArray(users.id, uniqueIds));
-        const blocked = targets.find(
-          (t) => t.role !== 'user' || hasPerm(t.permissions, PERM.ACCESS_ADMIN),
-        );
-        if (blocked) {
-          return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可收回管理员或后台账号的称号', 403);
-        }
+      /* op 校验：只能收回 op 严格低于自己的账号 */
+      const targets = await db
+        .select({ id: users.id, role: users.role, permissions: users.permissions })
+        .from(users)
+        .where(inArray(users.id, uniqueIds));
+      const blocked = targets.find((t) => !canOperateOnRow(user, t));
+      if (blocked) {
+        return fail(c, ERROR_CODES.FORBIDDEN, OP_DENIED_MESSAGE, 403);
       }
 
       const now = new Date();
@@ -2227,13 +2261,10 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
   const target = targetRows[0];
   if (!target) return fail(c, ERROR_CODES.NOT_FOUND, '用户不存在', 404);
 
-  if (user.role !== 'super_admin') {
-    if (target.role === 'super_admin') {
-      return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可修改站长账号属性', 403);
-    }
-    if (target.role !== 'user' || hasPerm(target.permissions, PERM.ACCESS_ADMIN)) {
-      return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可修改管理员或后台账号属性', 403);
-    }
+  /* op 校验：只能改动 op 严格低于自己的账号；同级与更高一律拒绝。
+     角色 / 权限掩码 / 管理称号等提权项另有 super_admin 专属校验（见下方）。 */
+  if (!canOperateOnRow(user, { id: target.id, role: target.role, permissions: target.permissions })) {
+    return fail(c, ERROR_CODES.FORBIDDEN, OP_DENIED_MESSAGE, 403);
   }
 
   let nextName = target.name;

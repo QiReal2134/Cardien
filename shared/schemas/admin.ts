@@ -26,15 +26,41 @@ const optionalIntParam = (min: number, max: number) =>
     z.coerce.number().int().min(min).max(max).optional(),
   );
 
+function isSafeHttpOrRelativeUrl(raw: string, allowEmpty = false): boolean {
+  if (!raw) return allowEmpty;
+  if (raw.startsWith('/')) return !raw.startsWith('//');
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 export const posterSlideSchema = z.object({
-  url: z.string().trim().min(1).max(500),
-  link: z.string().trim().max(500).default(''),
+  url: z
+    .string()
+    .trim()
+    .min(1)
+    .max(500)
+    .refine((v) => isSafeHttpOrRelativeUrl(v, false), '图片地址仅支持 http(s):// 或站内相对路径'),
+  link: z
+    .string()
+    .trim()
+    .max(500)
+    .default('')
+    .refine((v) => isSafeHttpOrRelativeUrl(v, true), '跳转链接仅支持 http(s):// 或站内相对路径'),
 });
 
 export const creditEntrySchema = z.object({
   name: z.string().trim().min(1).max(MAX_CREDIT_NAME_LENGTH),
   description: z.string().trim().max(MAX_CREDIT_DESCRIPTION_LENGTH).default(''),
-  avatarUrl: z.string().trim().max(500).default(''),
+  avatarUrl: z
+    .string()
+    .trim()
+    .max(500)
+    .default('')
+    .refine((v) => isSafeHttpOrRelativeUrl(v, true), '头像地址仅支持 http(s):// 或站内相对路径'),
 });
 
 export const recommendWeightsSchema = z.object({

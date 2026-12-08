@@ -381,14 +381,19 @@ describe('Wave 2 Audit Hardening Regression Suite (AUD-007 ~ AUD-048)', () => {
       .where(and(eq(notifications.userId, aliceId), eq(notifications.link, `/post/${rootId}`)));
     expect(notifBefore).toHaveLength(0);
 
-    // AUD-020: /api/admin/review-queue 正确返回 targetType='comment'、parentId、真实 authorNickname
+    // AUD-020: /api/admin/review-queue 正确返回 targetType='comment'、parentId，且仅站长可见匿名真实 authorNickname
     const queue = await req('/api/admin/review-queue?status=pending', { cookie: adminCookie });
     expect(queue.status).toBe(200);
     const qItem = queue.body.data.items.find((x: any) => x.id === commentId);
     expect(qItem).toBeTruthy();
     expect(qItem.targetType).toBe('comment');
     expect(qItem.parentId).toBe(rootId);
-    expect(qItem.authorNickname).toBe('鲍勃');
+    expect(qItem.authorNickname).toBeNull();
+
+    const ownerQueue = await req('/api/admin/review-queue?status=pending', { cookie: ownerCookie });
+    expect(ownerQueue.status).toBe(200);
+    const ownerItem = ownerQueue.body.data.items.find((x: any) => x.id === commentId);
+    expect(ownerItem?.authorNickname).toBe('鲍勃');
 
     // 管理员放行后补发 reply 通知给 Alice
     const approve = await req('/api/admin/post-status', {
@@ -653,5 +658,145 @@ describe('Wave 2 Audit Hardening Regression Suite (AUD-007 ~ AUD-048)', () => {
         { address: '93.184.216.34' },
       ]),
     ).resolves.toBeInstanceOf(URL);
+  });
+
+  it('称号库独立权限位 + op 等级：仅 manageTitles 可用，且只能操作 op 更低的账号', async () => {
+    /* 1. 仅有 MANAGE_USER（无 MANAGE_TITLE）的后台账号不得访问称号库 */
+    const noTitleCapCookie = await addUser({
+      id: 'aud_title_nocap',
+      username: 'aud_title_nocap',
+      name: '无称号权限',
+      role: 'admin',
+      permissions: ADMIN_PERMISSIONS & ~PERM.MANAGE_TITLE,
+    });
+    const deniedList = await req('/api/admin/titles', { cookie: noTitleCapCookie });
+    expect(deniedList.status).toBe(403);
+
+    /* 同级管理员（op 相同但不是自己）与二号站长，用于越权断言 */
+    const peerAdminId = 'aud_peer_admin';
+    await addUser({
+      id: peerAdminId,
+      username: 'aud_peer_admin',
+      name: '同级管理员',
+      role: 'admin',
+      permissions: ADMIN_PERMISSIONS,
+      specialTitle: 'Admin',
+    });
+    const secondOwnerId = 'aud_owner_2';
+    await addUser({
+      id: secondOwnerId,
+      username: 'aud_owner_2',
+      name: '站长二号',
+      role: 'super_admin',
+      permissions: ALL_PERMISSIONS,
+      specialTitle: 'dev',
+    });
+
+    /* 2. 管理员可建称号，但授予同级管理员 / 站长必须 403 */
+    const created = await req('/api/admin/titles', {
+      cookie: adminCookie,
+      body: { name: 'op测试称号', color: '#0052D9' },
+    });
+    expect(created.status).toBe(201);
+    const titleId = created.body.data.id;
+
+    const grantPeerAdmin = await req('/api/admin/titles/grant', {
+      cookie: adminCookie,
+      body: { titleId, userIds: [peerAdminId] },
+    });
+    expect(grantPeerAdmin.status).toBe(403);
+
+    const grantOwner = await req('/api/admin/titles/grant', {
+      cookie: adminCookie,
+      body: { titleId, userIds: [ownerId] },
+    });
+    expect(grantOwner.status).toBe(403);
+
+    /* 3. 授予 op 更低的普通用户放行 */
+    const grantPlain = await req('/api/admin/titles/grant', {
+      cookie: adminCookie,
+      body: { titleId, userIds: [charlieId] },
+    });
+    expect(grantPlain.status).toBe(200);
+    expect(grantPlain.body.data.granted).toBe(1);
+
+    /* 4. 站长授予同级管理员（op 更低）放行；随后另一管理员不得再改删此称号 */
+    const grantAdminByOwner = await req('/api/admin/titles/grant', {
+      cookie: ownerCookie,
+      body: { titleId, userIds: [peerAdminId] },
+    });
+    expect(grantAdminByOwner.status).toBe(200);
+
+    const patchByAdmin = await req('/api/admin/titles', {
+      method: 'PATCH',
+      cookie: adminCookie,
+      body: { id: titleId, name: '越权改名' },
+    });
+    expect(patchByAdmin.status).toBe(403);
+
+    const delByAdmin = await req('/api/admin/titles', {
+      method: 'DELETE',
+      cookie: adminCookie,
+      body: { id: titleId },
+    });
+    expect(delByAdmin.status).toBe(403);
+
+    /* 4b. 仅被 op 更低的普通用户持有时，管理员可正常改删 */
+    const ownTitle = await req('/api/admin/titles', {
+      cookie: adminCookie,
+      body: { name: '仅普通用户持有', color: '#008858' },
+    });
+    expect(ownTitle.status).toBe(201);
+    const ownTitleId = ownTitle.body.data.id;
+    await req('/api/admin/titles/grant', {
+      cookie: adminCookie,
+      body: { titleId: ownTitleId, userIds: [daveId] },
+    });
+    const patchOwn = await req('/api/admin/titles', {
+      method: 'PATCH',
+      cookie: adminCookie,
+      body: { id: ownTitleId, name: '合法改名' },
+    });
+    expect(patchOwn.status).toBe(200);
+    const delOwn = await req('/api/admin/titles', {
+      method: 'DELETE',
+      cookie: adminCookie,
+      body: { id: ownTitleId },
+    });
+    expect(delOwn.status).toBe(200);
+
+    /* 5. 用户管理同样受 op 约束：管理员不可改同级管理员 / 站长 */
+    const patchPeerAdmin = await req('/api/admin/users', {
+      method: 'PATCH',
+      cookie: adminCookie,
+      body: { id: peerAdminId, isBanned: true },
+    });
+    expect(patchPeerAdmin.status).toBe(403);
+
+    const patchOwner = await req('/api/admin/users', {
+      method: 'PATCH',
+      cookie: adminCookie,
+      body: { id: ownerId, isBanned: true },
+    });
+    expect(patchOwner.status).toBe(403);
+
+    /* 6. 站长之间互不可改（同级拒绝） */
+    const patchOtherOwner = await req('/api/admin/users', {
+      method: 'PATCH',
+      cookie: ownerCookie,
+      body: { id: secondOwnerId, isBanned: true },
+    });
+    expect(patchOtherOwner.status).toBe(403);
+
+    /* 7. 管理员改 op 更低的普通用户仍然放行 */
+    const patchPlain = await req('/api/admin/users', {
+      method: 'PATCH',
+      cookie: adminCookie,
+      body: { id: charlieId, level: 4 },
+    });
+    expect(patchPlain.status).toBe(200);
+
+    await handle.db.delete(userCustomTitles).where(eq(userCustomTitles.titleId, titleId));
+    await handle.db.delete(customTitles).where(eq(customTitles.id, titleId));
   });
 });

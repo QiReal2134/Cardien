@@ -126,6 +126,7 @@ function openLightbox(url: string | null) {
 // Reading progress (rAF-throttled direct DOM transform so scrolling never re-renders comments)
 const progressBarRef = ref<HTMLElement | null>(null);
 let rafPending = false;
+let scrollRafId = 0;
 
 const postId = computed(() => String(route.params.id || '').trim());
 
@@ -209,20 +210,37 @@ async function loadPostAndComments() {
   loading.value = true;
   errorMsg.value = '';
   try {
-    const [postRes, commentRes] = await Promise.all([
+    const [postSettled, commentSettled] = await Promise.allSettled([
       api.getPost(postId.value) as Promise<PostDetailResponse>,
       api.getComments(postId.value, { limit: 50 }),
     ]);
     if (seq !== loadSeq) return;
+    if (postSettled.status === 'rejected') {
+      const err = postSettled.reason;
+      errorMsg.value = err instanceof ApiError ? err.message : '加载帖子详情失败';
+      return;
+    }
+    const postRes = postSettled.value;
     post.value = postRes.post;
     isOwner.value = Boolean(postRes.isOwner);
     hasVoted.value = Boolean(postRes.hasVoted ?? postRes.post?.hasVoted);
     votedOptionIdx.value =
       postRes.votedIndex ?? postRes.post?.votedIndex ?? postRes.post?.poll?.votedIndex ?? null;
     serverCanPin.value = Boolean(postRes.canPin ?? postRes.post?.canPin);
-    comments.value = commentRes.items || commentRes.comments || [];
-    commentsNextOffset.value = commentRes.nextOffset ?? null;
-    commentsHasMore.value = Boolean(commentRes.hasMore);
+    if (commentSettled.status === 'fulfilled') {
+      const commentRes = commentSettled.value;
+      comments.value = commentRes.items || commentRes.comments || [];
+      commentsNextOffset.value = commentRes.nextOffset ?? null;
+      commentsHasMore.value = Boolean(commentRes.hasMore);
+    } else {
+      comments.value = [];
+      commentsNextOffset.value = null;
+      commentsHasMore.value = false;
+      const cErr = commentSettled.reason;
+      if (!(cErr instanceof ApiError && cErr.code === 'LOGIN_WALL_REQUIRED')) {
+        site.notify(cErr instanceof ApiError ? cErr.message : '加载评论失败', 'error');
+      }
+    }
     if (post.value) {
       void resolvePrivateMedia(post.value, seq);
     }
@@ -348,7 +366,11 @@ async function submitComment() {
       } else {
         await loadPostAndComments();
       }
-      site.notify('评论发布成功 +5 EXP', 'success', 2400);
+      const awarded = typeof res.expAwarded === 'number' ? res.expAwarded : 5;
+      if (awarded > 0 && auth.user) {
+        auth.updateLocalExpLevel({ exp: (auth.user.exp ?? 0) + awarded });
+      }
+      site.notify(awarded > 0 ? `评论发布成功 +${awarded} EXP` : '评论发布成功', 'success', 2400);
     }
   } catch (err) {
     site.notify(err instanceof ApiError ? err.message : '发布评论失败', 'error');
@@ -413,7 +435,11 @@ async function submitReply() {
     } else if (res.comment) {
       appendReplyToTree(res.comment);
       post.value.commentCount = Number(post.value.commentCount ?? 0) + 1;
-      site.notify('回复发布成功 +5 EXP', 'success', 2400);
+      const awarded = typeof res.expAwarded === 'number' ? res.expAwarded : 5;
+      if (awarded > 0 && auth.user) {
+        auth.updateLocalExpLevel({ exp: (auth.user.exp ?? 0) + awarded });
+      }
+      site.notify(awarded > 0 ? `回复发布成功 +${awarded} EXP` : '回复发布成功', 'success', 2400);
     } else {
       await loadPostAndComments();
     }
@@ -568,8 +594,9 @@ function optionPct(votes: number): number {
 function onScroll() {
   if (rafPending) return;
   rafPending = true;
-  requestAnimationFrame(() => {
+  scrollRafId = requestAnimationFrame(() => {
     rafPending = false;
+    scrollRafId = 0;
     const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
     const progress = Math.min(1, Math.max(0, window.scrollY / maxScroll));
     if (progressBarRef.value) {
@@ -621,6 +648,11 @@ watch(
 onMounted(() => window.addEventListener('scroll', onScroll, { passive: true }));
 onUnmounted(() => {
   window.removeEventListener('scroll', onScroll);
+  if (scrollRafId) {
+    cancelAnimationFrame(scrollRafId);
+    scrollRafId = 0;
+  }
+  rafPending = false;
   if (shareTimer !== null) window.clearTimeout(shareTimer);
 });
 </script>

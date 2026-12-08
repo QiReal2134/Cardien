@@ -21,6 +21,7 @@ import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
 const site = useSiteStore();
 const auth = useAuthStore();
 const canManageIdentity = computed(() => auth.user?.role === 'super_admin');
+const canManageTitles = computed(() => auth.canAdmin('manageTitles'));
 
 const PAGE_SIZE = 50;
 const users = ref<AdminUserItem[]>([]);
@@ -61,6 +62,7 @@ const PERM_LABELS: Array<{ key: PermKey; label: string }> = [
   { key: 'MODERATE_POST', label: '内容审核与词库' },
   { key: 'MANAGE_BLOCK', label: '板块管理' },
   { key: 'MANAGE_USER', label: '用户管理' },
+  { key: 'MANAGE_TITLE', label: '称号库' },
   { key: 'ACCESS_ADMIN', label: '进入管理后台' },
   { key: 'MANAGE_CONFIG', label: '修改站点配置' },
 ];
@@ -215,6 +217,10 @@ function openEdit(row: AdminUserItem) {
 }
 
 async function loadTitleLibrary() {
+  if (!canManageTitles.value) {
+    titleLibrary.value = [];
+    return;
+  }
   try {
     const res = await api.adminListTitles();
     titleLibrary.value = res.items || [];
@@ -226,6 +232,10 @@ async function loadTitleLibrary() {
 async function grantTitle() {
   const target = editingUser.value;
   if (!target || !selectedTitleId.value || granting.value) return;
+  if (target.canGrantTitle === false) {
+    site.notify('仅可授予权限等级低于自己的账号', 'warning');
+    return;
+  }
   granting.value = true;
   try {
     const res = await api.adminGrantTitle({ titleId: selectedTitleId.value, userIds: [target.id] });
@@ -245,6 +255,10 @@ async function grantTitle() {
 async function revokeTitle(titleId: string) {
   const target = editingUser.value;
   if (!target || granting.value) return;
+  if (target.canGrantTitle === false) {
+    site.notify('仅可收回权限等级低于自己的账号的称号', 'warning');
+    return;
+  }
   granting.value = true;
   try {
     await api.adminRevokeTitle({ titleId, userIds: [target.id] });
@@ -515,7 +529,7 @@ onMounted(() => {
           </div>
         </div>
 
-        <div class="pt-3 border-t border-[var(--ds-color-border)]">
+        <div v-if="canManageTitles" class="pt-3 border-t border-[var(--ds-color-border)]">
           <div class="text-[0.75rem] mb-2 text-[var(--ds-color-text-3)]">
             自定义称号（{{ (editingUser?.customTitles?.length ?? 0) }}/{{ MAX_CUSTOM_TITLES_PER_USER }}）
           </div>
@@ -533,8 +547,8 @@ onMounted(() => {
               {{ t.name }}
               <button
                 type="button"
-                class="border-0 bg-transparent p-0 ml-1 cursor-pointer opacity-60 hover:opacity-100"
-                :disabled="granting"
+                class="border-0 bg-transparent p-0 ml-1 cursor-pointer opacity-60 hover:opacity-100 disabled:opacity-30 disabled:cursor-not-allowed"
+                :disabled="granting || editingUser.canGrantTitle === false"
                 aria-label="收回称号"
                 @click="revokeTitle(t.id)"
               >
@@ -552,7 +566,7 @@ onMounted(() => {
               size="small"
               theme="primary"
               :loading="granting"
-              :disabled="!selectedTitleId"
+              :disabled="!selectedTitleId || editingUser?.canGrantTitle === false"
               @click="grantTitle"
             >
               授予

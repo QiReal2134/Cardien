@@ -29,7 +29,7 @@ export interface ParsedSemver {
 export function parseSemver(raw: unknown): ParsedSemver | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim().replace(/^v/i, '');
-  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(trimmed);
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(trimmed);
   if (!match) return null;
   return {
     major: Number(match[1]),

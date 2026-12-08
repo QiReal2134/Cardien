@@ -721,7 +721,6 @@ export class AcAutomaton {
   }
 }
 
-const automatonCache = new WeakMap<readonly ForbiddenWordRule[], AcAutomaton>();
 const AUTOMATON_LRU_MAX = 16;
 const automatonBySignature = new Map<string, AcAutomaton>();
 
@@ -737,16 +736,12 @@ function buildRulesSignature(rules: readonly ForbiddenWordRule[]): string {
 }
 
 export function compileForbiddenWords(rules: readonly ForbiddenWordRule[]): AcAutomaton {
-  const cachedByRef = automatonCache.get(rules);
-  if (cachedByRef) return cachedByRef;
-
   const sig = buildRulesSignature(rules);
   const cachedBySig = automatonBySignature.get(sig);
   if (cachedBySig) {
     // Refresh LRU recency
     automatonBySignature.delete(sig);
     automatonBySignature.set(sig, cachedBySig);
-    automatonCache.set(rules, cachedBySig);
     return cachedBySig;
   }
 
@@ -756,7 +751,6 @@ export function compileForbiddenWords(rules: readonly ForbiddenWordRule[]): AcAu
     if (oldestSig !== undefined) automatonBySignature.delete(oldestSig);
   }
   automatonBySignature.set(sig, automaton);
-  automatonCache.set(rules, automaton);
   return automaton;
 }
 

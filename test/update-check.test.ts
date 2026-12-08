@@ -23,6 +23,8 @@ describe('update-check · 语义化版本比对', () => {
     expect(parseSemver('v2.3.0')).toEqual({ major: 2, minor: 3, patch: 0, prerelease: '' });
     expect(parseSemver('2.3.0-beta.1')?.prerelease).toBe('beta.1');
     expect(parseSemver('not-a-version')).toBeNull();
+    expect(parseSemver('v2.3.0../../evil')).toBeNull();
+    expect(parseSemver('2.3.0;id')).toBeNull();
     expect(parseSemver(42)).toBeNull();
   });
 

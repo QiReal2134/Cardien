@@ -688,10 +688,14 @@ export class R2StorageService implements StorageService {
         }),
       );
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
       console.warn(
         `[storage-r2] Failed to delete source object "${key}" after moving to "${destKey}":`,
-        err instanceof Error ? err.message : err,
+        msg,
       );
+      if (key.startsWith('approved/public/') && visibility !== 'public') {
+        throw new Error(`Failed to remove public object "${key}" after moving to private: ${msg}`);
+      }
     }
 
     return {
@@ -858,6 +862,7 @@ export class MemoryStorageService implements StorageService {
   }
 
   async deleteObject(key: string): Promise<void> {
+    if (!isSafeStorageKey(key)) return;
     this.objects.delete(key);
   }
 
@@ -917,6 +922,7 @@ export class MemoryStorageService implements StorageService {
   }
 
   async getObjectBytes(key: string, maxBytes?: number): Promise<Uint8Array | null> {
+    if (!isSafeStorageKey(key)) return null;
     const obj = this.objects.get(key);
     if (!obj) return null;
     if (typeof maxBytes === 'number' && maxBytes > 0 && obj.bytes.length > maxBytes) {

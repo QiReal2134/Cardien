@@ -12,6 +12,7 @@ import { confirmAction } from '@web/composables/useConfirm';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { formatShanghaiFull } from '@web/utils/format';
+import { sanitizeUrl } from '@web/utils/text';
 
 const auth = useAuthStore();
 const site = useSiteStore();
@@ -37,6 +38,7 @@ const canCheckUpdate = computed(() => auth.canAdmin('manageConfig'));
 const updateChecking = ref(false);
 const updateResult = ref<UpdateCheckResult | null>(null);
 const updateError = ref('');
+const safeReleaseUrl = computed(() => sanitizeUrl(updateResult.value?.releaseUrl || '', false));
 
 /* 一键更新：API 只写触发文件，进度由 update-runner.sh 写回 status.json */
 const updateConfigured = ref<boolean | null>(null);
@@ -302,8 +304,8 @@ onUnmounted(stopUpdatePolling);
             {{ updateStatusText }}
           </t-tag>
           <a
-            v-if="updateResult.releaseUrl"
-            :href="updateResult.releaseUrl"
+            v-if="safeReleaseUrl"
+            :href="safeReleaseUrl"
             target="_blank"
             rel="noopener noreferrer"
             class="text-[var(--ds-color-brand-text)] no-underline hover:underline"

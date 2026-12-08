@@ -12,7 +12,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { access, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { access, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 export const DEFAULT_UPDATE_STATE_DIR = '/var/lib/cardien/update';
@@ -159,8 +159,15 @@ async function atomicWriteJson(targetPath: string, payload: unknown): Promise<vo
   const suffix = `${process.pid}.${randomBytes(6).toString('hex')}`;
   const tmp = `${targetPath}.tmp.${suffix}`;
   await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-  await rename(tmp, targetPath);
+  try {
+    await rename(tmp, targetPath);
+  } catch (err) {
+    await unlink(tmp).catch(() => {});
+    throw err;
+  }
 }
+
+const pendingUpdateRequests = new Map<string, Promise<RequestUpdateResult>>();
 
 export interface RequestUpdateOptions {
   dir: string;
@@ -174,6 +181,22 @@ export interface RequestUpdateOptions {
  * 写入更新触发文件。已存在未完成的更新时拒绝重复触发（除非已 stale）。
  */
 export async function requestUpdate(opts: RequestUpdateOptions): Promise<RequestUpdateResult> {
+  const dir = opts.dir;
+  const prev = pendingUpdateRequests.get(dir) ?? Promise.resolve(undefined as unknown as RequestUpdateResult);
+  const next = prev
+    .catch(() => undefined as unknown as RequestUpdateResult)
+    .then(() => executeRequestUpdate(opts));
+  pendingUpdateRequests.set(dir, next);
+  try {
+    return await next;
+  } finally {
+    if (pendingUpdateRequests.get(dir) === next) {
+      pendingUpdateRequests.delete(dir);
+    }
+  }
+}
+
+async function executeRequestUpdate(opts: RequestUpdateOptions): Promise<RequestUpdateResult> {
   const nowMs = opts.now ? opts.now() : Date.now();
   const dir = opts.dir;
 

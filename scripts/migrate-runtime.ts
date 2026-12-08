@@ -146,6 +146,16 @@ async function isKnownMigrationApplied(db: DbClient, tag: string): Promise<boole
         (await columnExists(db, 'chat_messages', 'recalled_at')) &&
         (await columnExists(db, 'posts', 'root_comment_id'))
       );
+    case '0012_manage_title_cap': {
+      // 幂等数据迁移：无独立 DDL 对象；若已无「应持有 MANAGE_TITLE 却缺失」的账号则视为已应用
+      const res = await db.execute(
+        sql`SELECT 1 AS ok FROM users
+             WHERE (role IN ('admin', 'super_admin') OR (permissions & 1048576::bigint) <> 0)
+               AND (permissions & 4294967296::bigint) = 0
+             LIMIT 1`
+      );
+      return extractRows(res).length === 0;
+    }
     default:
       return false;
   }

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   AcAutomaton,
   checkDuplicateSpam,
+  compileForbiddenWords,
   detectCampusPatterns,
   evaluateForbiddenWords,
   foldConfusables,
@@ -564,5 +565,89 @@ describe('Layer 2A: Tencent Cloud TMS / IMS adapter', () => {
     expect(r.internalDetail.matchedWords).toContain('机密违禁词甲');
     expect(r.userMessage).toBeTruthy();
     expect(r.userMessage).not.toContain('机密违禁词甲');
+  });
+
+  it('forwards fileBytes to Aliyun ImageModeration in pipeline and moderateImage', async () => {
+    const { createModerationService } = await import('@server/services/moderation/pipeline');
+    const seenBodies: string[] = [];
+    const aliyunFetch = (async (_url: unknown, init?: RequestInit) => {
+      seenBodies.push(String(init?.body ?? ''));
+      return new Response(
+        JSON.stringify({
+          Code: 200,
+          Data: { RiskLevel: 'none', Result: [{ Label: 'nonLabel', RiskLevel: 'none' }] },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const expectedB64 = Buffer.from(bytes).toString('base64');
+
+    const svc = createModerationService({
+      aliyun: { accessKeyId: 'ak', accessKeySecret: 'sk', fetchFn: aliyunFetch },
+    });
+    const imgRes = await svc.moderateImage({ fileBytes: bytes });
+    expect(imgRes.aliyun?.skipped).toBe(false);
+    expect(seenBodies[0]).toContain(encodeURIComponent(expectedB64));
+
+    const pipeRes = await runModerationPipeline(
+      base({
+        mode: 'normal',
+        content: '正常配图',
+        hasImages: true,
+        images: [{ fileBytes: bytes }],
+        aliyun: { accessKeyId: 'ak', accessKeySecret: 'sk', fetchFn: aliyunFetch },
+      }),
+    );
+    expect(pipeRes.internalDetail.aliyunImageResults).toHaveLength(1);
+    expect(pipeRes.internalDetail.aliyunImageResults[0].skipped).toBe(false);
+  });
+
+  it('Aliyun daily quota exhaustion fails closed (review) instead of pass', async () => {
+    const { moderateTextWithAliyun, moderateImageWithAliyun } = await import(
+      '@server/services/moderation/aliyun-green'
+    );
+    const kv = new MemoryKvStore();
+    const okFetch = (async () =>
+      new Response(
+        JSON.stringify({ Code: 200, Data: { labels: 'nonLabel', reason: '{"riskLevel":"none"}' } }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )) as unknown as typeof fetch;
+
+    const cfg = {
+      accessKeyId: 'ak',
+      accessKeySecret: 'sk',
+      dailyTextLimit: 1,
+      dailyImageLimit: 1,
+      kv,
+      fetchFn: okFetch,
+    };
+
+    const t1 = await moderateTextWithAliyun(cfg, { content: '第一条正常内容' });
+    expect(t1.decision).toBe('pass');
+    const t2 = await moderateTextWithAliyun(cfg, { content: '第二条超出配额' });
+    expect(t2.skipped).toBe(false);
+    expect(t2.failed).toBe(true);
+    expect(t2.quotaExceeded).toBe(true);
+    expect(t2.decision).toBe('review');
+
+    const i1 = await moderateImageWithAliyun(cfg, { imageUrl: 'https://r2.test/1.webp' });
+    expect(i1.decision).toBe('pass');
+    const i2 = await moderateImageWithAliyun(cfg, { imageUrl: 'https://r2.test/2.webp' });
+    expect(i2.skipped).toBe(false);
+    expect(i2.failed).toBe(true);
+    expect(i2.quotaExceeded).toBe(true);
+    expect(i2.decision).toBe('review');
+  });
+
+  it('compileForbiddenWords does not return stale automaton after in-place rules mutation', () => {
+    const mutableRules: ForbiddenWordRule[] = [{ word: '旧违禁词', category: 'general', action: 'block' }];
+    const a1 = compileForbiddenWords(mutableRules);
+    expect(a1.scan('包含新违禁词').decision).toBe('pass');
+
+    mutableRules.push({ word: '新违禁词', category: 'general', action: 'block' });
+    const a2 = compileForbiddenWords(mutableRules);
+    expect(a2.scan('包含新违禁词').decision).toBe('block');
   });
 });

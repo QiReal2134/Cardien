@@ -98,26 +98,33 @@ async function startProdServer(): Promise<void> {
   );
 
   let shuttingDown = false;
-  const shutdown = async (signal: string) => {
+  const shutdown = async (signal: string, exitCode = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.info(`[prod] 收到 ${signal}，开始优雅关闭…`);
+    const forceTimer = setTimeout(() => {
+      console.error('[prod] 优雅关闭超时，强制退出');
+      process.exit(exitCode || 1);
+    }, 10_000);
+    forceTimer.unref();
     server.close();
+    (server as { closeAllConnections?: () => void }).closeAllConnections?.();
     await flushIpAccessLogs(dbHandle.db).catch(() => {});
     await dbHandle.close().catch(() => {});
+    clearTimeout(forceTimer);
     console.info('[prod] 已安全退出');
-    process.exit(0);
+    process.exit(exitCode);
   };
 
-  process.once('SIGINT', () => void shutdown('SIGINT'));
-  process.once('SIGTERM', () => void shutdown('SIGTERM'));
+  process.once('SIGINT', () => void shutdown('SIGINT', 0));
+  process.once('SIGTERM', () => void shutdown('SIGTERM', 0));
 
   process.on('unhandledRejection', (reason) => {
     console.error('[prod] unhandledRejection:', reason);
   });
   process.on('uncaughtException', (err) => {
     console.error('[prod] uncaughtException:', err);
-    void shutdown('uncaughtException');
+    void shutdown('uncaughtException', 1);
   });
 }
 
