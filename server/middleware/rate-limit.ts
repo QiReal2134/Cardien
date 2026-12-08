@@ -283,9 +283,9 @@ export async function recordAuthFailure(
       .onConflictDoUpdate({
         target: authLockout.lockKey,
         set: {
-          failures: sql`CASE WHEN ${authLockout.resetAt} > ${nowDate} THEN LEAST(${MAX_LOCKOUT_FAILURES}, ${authLockout.failures} + 1) ELSE 1 END`,
-          resetAt: sql`CASE WHEN ${authLockout.resetAt} > ${nowDate} THEN ${authLockout.resetAt} ELSE ${freshResetDate} END`,
-          lockUntil: sql`CASE WHEN ${authLockout.resetAt} <= ${nowDate} AND COALESCE(${authLockout.lockUntil}, ${nowDate}) <= ${nowDate} THEN NULL ELSE ${authLockout.lockUntil} END`,
+          failures: sql`CASE WHEN ${authLockout.resetAt} > ${nowDate.toISOString()}::timestamptz THEN LEAST(${MAX_LOCKOUT_FAILURES}, ${authLockout.failures} + 1) ELSE 1 END`,
+          resetAt: sql`CASE WHEN ${authLockout.resetAt} > ${nowDate.toISOString()}::timestamptz THEN ${authLockout.resetAt} ELSE ${freshResetDate.toISOString()}::timestamptz END`,
+          lockUntil: sql`CASE WHEN ${authLockout.resetAt} <= ${nowDate.toISOString()}::timestamptz AND COALESCE(${authLockout.lockUntil}, ${nowDate.toISOString()}::timestamptz) <= ${nowDate.toISOString()}::timestamptz THEN NULL ELSE ${authLockout.lockUntil} END`,
           updatedAt: nowDate,
         },
       })
@@ -315,7 +315,7 @@ export async function recordAuthFailure(
         await db
           .update(authLockout)
           .set({
-            lockUntil: sql`GREATEST(COALESCE(${authLockout.lockUntil}, ${lockUntilDate}), ${lockUntilDate})`,
+            lockUntil: sql`GREATEST(COALESCE(${authLockout.lockUntil}, ${lockUntilDate.toISOString()}::timestamptz), ${lockUntilDate.toISOString()}::timestamptz)`,
             updatedAt: nowDate,
           })
           .where(eq(authLockout.lockKey, lockKey));

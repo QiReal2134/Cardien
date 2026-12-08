@@ -351,7 +351,7 @@ export function createChatRoutes(deps: AppDeps) {
             and(
               eq(chatMessages.roomId, room),
               eq(chatMessages.isDeleted, true),
-              sql`COALESCE(${chatMessages.recalledAt}, ${chatMessages.createdAt}) >= ${recallSince}`,
+              sql`COALESCE(${chatMessages.recalledAt}, ${chatMessages.createdAt}) >= CAST(${recallSince.toISOString()} AS TIMESTAMPTZ)`,
               or(isNull(users.isBanned), eq(users.isBanned, false))
             )
           )
