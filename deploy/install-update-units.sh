@@ -108,9 +108,14 @@ systemctl daemon-reload
 log "启用 cardien-update.path"
 systemctl enable --now cardien-update.path
 
-if systemctl list-unit-files | grep -q "^${SERVICE}\.service"; then
-  log "重启 $SERVICE 以应用 StateDirectory"
+# 注意：不要写成 `systemctl list-unit-files | grep -q "^${SERVICE}.service"`。
+# 脚本开了 pipefail，grep -q 命中后立即退出会让上游 systemctl 收到 SIGPIPE（141），
+# 整条管道判为失败，if 分支被静默跳过 —— 2026-12-08 线上实测 API 因此没有被重启。
+if systemctl cat "${SERVICE}.service" >/dev/null 2>&1; then
+  log "重启 $SERVICE"
   systemctl restart "$SERVICE"
+else
+  log "[WARN] 未找到 ${SERVICE}.service，跳过重启"
 fi
 
 log "完成。当前状态："
