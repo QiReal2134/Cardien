@@ -278,7 +278,12 @@ function main() {
     die(`目标版本 ${target.version} 低于当前版本 ${current.version}`);
   }
   if (git(['rev-parse', '-q', '--verify', `refs/tags/${target.tag}`], { allowFail: true }).ok) {
-    die(`tag ${target.tag} 已存在`);
+    die(`本地已存在 tag ${target.tag}`);
+  }
+  const remoteTag = git(['ls-remote', '--tags', '--exit-code', 'origin', `refs/tags/${target.tag}`], { allowFail: true });
+  if (remoteTag.ok && remoteTag.stdout.trim()) {
+    const sha = remoteTag.stdout.trim().split(/\s+/)[0].slice(0, 7);
+    die(`远端已存在 tag ${target.tag}（指向 ${sha}）。产物必须与 tag 指向的提交一致，请改用新的版本号`);
   }
 
   // ---- 版本号提交必须在构建之前：产物必须与 tag 指向的提交一致 ----
