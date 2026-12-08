@@ -200,8 +200,12 @@ run_as_cardien env \
     log_path="$1"
     script_path="$2"
     [ ! -L "$log_path" ] || { echo "[runner][FATAL] 日志路径不得为符号链接" >&2; exit 1; }
+    [ -f "$script_path" ] || { echo "[runner][FATAL] 缺少更新脚本: $script_path" >&2; exit 1; }
+    [ ! -L "$script_path" ] || { echo "[runner][FATAL] 更新脚本不得为符号链接" >&2; exit 1; }
     exec >> "$log_path" 2>&1
-    exec "$script_path"
+    # 显式用 bash 调用：不再依赖仓库内 update.sh 的可执行位，
+    # 避免 git 模式退化为 100644 时后台一键更新直接以退出码 126 失败。
+    exec bash "$script_path"
   ' _ "$LOG_FILE" "$APP_DIR/deploy/update.sh"
 UPDATE_EXIT=$?
 set -e

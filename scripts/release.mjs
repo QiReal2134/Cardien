@@ -1,0 +1,364 @@
+#!/usr/bin/env node
+/**
+ * Cardien 一键发布脚本
+ *
+ * 用法：
+ *   node scripts/release.mjs --version 2.10.0            # 完整发布（含提交、打 tag、推送、创建 Release）
+ *   node scripts/release.mjs --version 2.10.0 --dry-run  # 只做校验 + 构建 + 打包自检，不提交不发布
+ *   node scripts/release.mjs --version 2.10.0 --no-publish  # 提交并推送，但不创建 GitHub Release
+ *
+ * 选项：
+ *   --version <v>     目标版本号（语义化，可带 v 前缀）。省略则使用 package.json 当前版本。
+ *   --dry-run         只执行校验/构建/打包/自检，不改 git、不发布。
+ *   --clean-build     在临时 git worktree（HEAD 的干净检出）里装依赖、类型检查、测试、构建，
+ *                     保证产物与 tag 指向的提交完全一致，不受工作区未提交改动影响。
+ *   --no-publish      跳过 gh release create。
+ *   --skip-tests      跳过 vitest（不推荐）。
+ *   --allow-dirty     允许工作区有未提交改动（仅在配合 --clean-build 时安全）。
+ *   --notes <file>    自定义 Release 说明文件；省略则按 git log 自动生成。
+ *   --repo <owner/name>  GitHub 仓库（默认 QiReal2134/Cardien）。
+ *
+ * 铁律（见 RELEASE.md）：编译只在本地完成，服务器只解压产物。
+ */
+
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { tmpdir } from 'node:os';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
+const ASSET_TEMPLATE = (version) => `cardien-web-dist-v${version}.tar.gz`;
+const MIN_TAR_BYTES = 200 * 1024;
+const MAX_TAR_BYTES = 12 * 1024 * 1024;
+
+function parseArgs(argv) {
+  const opts = {
+    version: null,
+    dryRun: false,
+    cleanBuild: false,
+    publish: true,
+    skipTests: false,
+    allowDirty: false,
+    notes: null,
+    repo: 'QiReal2134/Cardien',
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--version') opts.version = argv[++i] ?? null;
+    else if (arg === '--dry-run') opts.dryRun = true;
+    else if (arg === '--clean-build') opts.cleanBuild = true;
+    else if (arg === '--no-publish') opts.publish = false;
+    else if (arg === '--skip-tests') opts.skipTests = true;
+    else if (arg === '--allow-dirty') opts.allowDirty = true;
+    else if (arg === '--notes') opts.notes = argv[++i] ?? null;
+    else if (arg === '--repo') opts.repo = argv[++i] ?? opts.repo;
+    else die(`未知参数：${arg}`);
+  }
+  return opts;
+}
+
+function die(message) {
+  console.error(`\n[release][FATAL] ${message}`);
+  process.exit(1);
+}
+
+function step(title) {
+  console.log(`\n=== ${title} ===`);
+}
+
+function run(cmd, args, { capture = false, allowFail = false, cwd = ROOT } = {}) {
+  const res = spawnSync(cmd, args, {
+    cwd,
+    encoding: 'utf8',
+    shell: process.platform === 'win32',
+    maxBuffer: 64 * 1024 * 1024,
+    stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+  });
+  if (res.error) {
+    if (allowFail) return { ok: false, stdout: '', stderr: String(res.error) };
+    die(`执行失败：${cmd} ${args.join(' ')} → ${res.error.message}`);
+  }
+  const ok = res.status === 0;
+  if (!ok && !allowFail) {
+    if (capture) {
+      console.error(res.stdout || '');
+      console.error(res.stderr || '');
+    }
+    die(`命令退出码 ${res.status}：${cmd} ${args.join(' ')}`);
+  }
+  return { ok, stdout: res.stdout ?? '', stderr: res.stderr ?? '', status: res.status };
+}
+
+function requireCmd(cmd) {
+  const res = run(cmd, ['--version'], { capture: true, allowFail: true });
+  if (!res.ok) die(`缺少必需命令：${cmd}`);
+}
+
+function readPkg() {
+  return JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+}
+
+function git(args, opts = {}) {
+  return run('git', args, { capture: true, ...opts });
+}
+
+function normalizeVersion(raw) {
+  const m = SEMVER_RE.exec(String(raw || '').trim());
+  if (!m) die(`非法版本号：${raw}`);
+  return { version: `${m[1]}.${m[2]}.${m[3]}${m[4] ? `-${m[4]}` : ''}`, tag: `v${m[1]}.${m[2]}.${m[3]}${m[4] ? `-${m[4]}` : ''}` };
+}
+
+function compareSemver(a, b) {
+  const pa = SEMVER_RE.exec(a);
+  const pb = SEMVER_RE.exec(b);
+  for (let i = 1; i <= 3; i += 1) {
+    const d = Number(pa[i]) - Number(pb[i]);
+    if (d !== 0) return d > 0 ? 1 : -1;
+  }
+  if (pa[4] && !pb[4]) return -1;
+  if (!pa[4] && pb[4]) return 1;
+  return 0;
+}
+
+function sha256File(path) {
+  return createHash('sha256').update(readFileSync(path)).digest('hex');
+}
+
+function verifyTarball(tarPath) {
+  const problems = [];
+  const listing = run('tar', ['-tvzf', tarPath], { capture: true, allowFail: true });
+  if (!listing.ok) die('产物不是有效的 tar.gz');
+
+  for (const line of listing.stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const type = line.trim()[0];
+    if (type !== '-' && type !== 'd') problems.push(`存在非普通文件/目录条目：${line.trim()}`);
+  }
+
+  const entries = run('tar', ['-tzf', tarPath], { capture: true });
+  const names = entries.stdout.split(/\r?\n/).filter(Boolean);
+  let indexHtml = 0;
+  let assets = 0;
+  for (const entry of names) {
+    if (entry.includes('\\')) problems.push(`条目含反斜杠（zip 打包痕迹）：${entry}`);
+    if (entry.startsWith('/')) problems.push(`条目为绝对路径：${entry}`);
+    if (entry === '..' || entry.startsWith('../') || entry.includes('/../')) problems.push(`条目路径穿越：${entry}`);
+    if (entry !== 'dist' && !entry.startsWith('dist/')) problems.push(`条目超出 dist/ 范围：${entry}`);
+    if (entry === 'dist/index.html') indexHtml += 1;
+    if (entry.startsWith('dist/assets/')) assets += 1;
+  }
+  if (indexHtml !== 1) problems.push(`dist/index.html 应恰好出现 1 次，实际 ${indexHtml} 次`);
+  if (assets === 0) problems.push('缺少 dist/assets/ 目录');
+
+  const size = statSync(tarPath).size;
+  if (size < MIN_TAR_BYTES || size > MAX_TAR_BYTES) {
+    problems.push(`产物体积异常：${size} B（期望 ${MIN_TAR_BYTES}~${MAX_TAR_BYTES} B）`);
+  }
+
+  if (problems.length > 0) {
+    for (const p of problems) console.error(`  - ${p}`);
+    die(`产物自检未通过（共 ${problems.length} 项）`);
+  }
+  console.log(`  条目 ${names.length} 个，assets ${assets} 个，体积 ${(size / 1024).toFixed(1)} KB`);
+  return { entries: names.length, assets, size };
+}
+
+function buildNotes(version, tag, lastTag, notesFile) {
+  if (notesFile) {
+    if (!existsSync(notesFile)) die(`--notes 指定的文件不存在：${notesFile}`);
+    return readFileSync(notesFile, 'utf8');
+  }
+  const range = lastTag ? `${lastTag}..HEAD` : 'HEAD';
+  const log = git(['log', '--pretty=format:%s', range], { allowFail: true });
+  const subjects = (log.stdout || '')
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const lines = [
+    `## Cardien v${version}`,
+    '',
+    lastTag ? `自 ${lastTag} 以来的变更：` : '本次发布变更：',
+    '',
+    ...(subjects.length > 0 ? subjects.map((s) => `- ${s}`) : ['- （无新增提交）']),
+    '',
+    '### 部署说明',
+    '',
+    '- 服务器端执行 `deploy/update.sh`（后台「立即更新」或 `sudo -u cardien /var/www/cardien/deploy/update.sh`）。',
+    '- 步骤清单 `deploy/update-steps.json` 中的 `requiresRoot` 步骤需人工以 root 执行，详见更新日志中的 `[MANUAL]` 行。',
+    '',
+    '### 产物校验',
+    '',
+    `- \`${ASSET_TEMPLATE(version)}\` 与 \`.sha256\` 必须成对使用。`,
+  ];
+  return `${lines.join('\n')}\n`;
+}
+
+function createCleanWorktree() {
+  const dir = join(tmpdir(), `cardien-release-wt-${process.pid}-${Date.now()}`);
+  const res = git(['worktree', 'add', '--detach', dir, 'HEAD'], { allowFail: true });
+  if (!res.ok) {
+    console.error(res.stderr || '');
+    die(`无法创建干净 worktree：${dir}`);
+  }
+  return dir;
+}
+
+function removeCleanWorktree(dir) {
+  if (!dir) return;
+  const res = git(['worktree', 'remove', '--force', dir], { allowFail: true });
+  if (!res.ok) {
+    console.error(res.stderr || '');
+    console.error(`[release][WARN] worktree 清理失败，请手动执行：git worktree remove --force ${dir}`);
+  }
+  git(['worktree', 'prune'], { allowFail: true });
+}
+
+function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  const pkg = readPkg();
+  const current = normalizeVersion(pkg.version);
+  const target = opts.version ? normalizeVersion(opts.version) : current;
+
+  console.log(`[release] 仓库：${ROOT}`);
+  console.log(`[release] 当前版本：${current.version} → 目标版本：${target.version}`);
+  console.log(`[release] 模式：${opts.dryRun ? 'dry-run（不提交不发布）' : opts.publish ? '完整发布' : '提交并推送（不创建 Release）'}`);
+  console.log(`[release] 构建方式：${opts.cleanBuild ? '干净 worktree（HEAD 检出）' : '当前工作区'}`);
+
+  step('0. 环境与前置检查');
+  requireCmd('git');
+  requireCmd('npm');
+  requireCmd('node');
+  requireCmd('tar');
+  if (opts.publish && !opts.dryRun) requireCmd('gh');
+
+  const branch = git(['rev-parse', '--abbrev-ref', 'HEAD']).stdout.trim();
+  if (branch !== 'main') die(`当前分支为 ${branch}，发布只在 main 上进行`);
+
+  const dirty = git(['status', '--porcelain']).stdout.trim();
+  if (dirty && !opts.allowDirty && !opts.cleanBuild) {
+    console.error(dirty);
+    die('工作区有未提交改动。请先提交，或使用 --clean-build（从 HEAD 干净检出构建，产物不受工作区影响）');
+  }
+  if (dirty && opts.cleanBuild) {
+    console.log('[release] 工作区有未提交改动；--clean-build 将从 HEAD 干净检出构建，这些改动不会进入产物');
+  } else if (dirty && opts.allowDirty) {
+    console.log('[release][WARN] --allow-dirty：工作区改动会进入本次构建产物，但不会进入提交');
+  }
+
+  if (compareSemver(target.version, current.version) < 0) {
+    die(`目标版本 ${target.version} 低于当前版本 ${current.version}`);
+  }
+  if (git(['rev-parse', '-q', '--verify', `refs/tags/${target.tag}`], { allowFail: true }).ok) {
+    die(`tag ${target.tag} 已存在`);
+  }
+
+  // ---- 版本号提交必须在构建之前：产物必须与 tag 指向的提交一致 ----
+  if (!opts.dryRun && target.version !== current.version) {
+    step('1. 写入版本号并提交');
+    const pkgPath = join(ROOT, 'package.json');
+    const raw = readFileSync(pkgPath, 'utf8');
+    const next = raw.replace(/("version"\s*:\s*")[^"]+(")/, `$1${target.version}$2`);
+    if (next === raw) die('未能更新 package.json 的 version 字段');
+    writeFileSync(pkgPath, next, 'utf8');
+    console.log(`  package.json: ${current.version} → ${target.version}`);
+    git(['add', 'package.json']);
+    git(['commit', '-m', `chore(release): bump version to ${target.tag}`]);
+  }
+
+  const buildRoot = opts.cleanBuild ? createCleanWorktree() : ROOT;
+  try {
+    if (opts.cleanBuild) {
+      step('2. 干净 worktree 装依赖（npm ci）');
+      console.log(`  worktree：${buildRoot}`);
+      run('npm', ['ci', '--no-audit', '--no-fund'], { cwd: buildRoot });
+    }
+
+    step(`${opts.cleanBuild ? '3' : '2'}. 类型检查（tsc --noEmit）`);
+    run('npx', ['tsc', '--noEmit'], { cwd: buildRoot });
+    console.log('  0 error');
+
+    if (opts.skipTests) {
+      step('测试（已按 --skip-tests 跳过）');
+    } else {
+      step(`${opts.cleanBuild ? '4' : '3'}. 全量测试（vitest run）`);
+      run('npx', ['vitest', 'run'], { cwd: buildRoot });
+    }
+
+    step(`${opts.cleanBuild ? '5' : '4'}. 编译前端（npm run build）`);
+    run('npm', ['run', 'build'], { cwd: buildRoot });
+    if (!existsSync(join(buildRoot, 'web', 'dist', 'index.html'))) die('构建产物缺少 web/dist/index.html');
+
+    step(`${opts.cleanBuild ? '6' : '5'}. 打包产物 + SHA-256`);
+    const assetName = ASSET_TEMPLATE(target.version);
+    const tarPath = join(ROOT, assetName);
+    const shaPath = `${tarPath}.sha256`;
+    rmSync(tarPath, { force: true });
+    rmSync(shaPath, { force: true });
+    run('tar', ['-czf', tarPath, '-C', join(buildRoot, 'web'), 'dist']);
+    const digest = sha256File(tarPath);
+    writeFileSync(shaPath, `${digest}  ${assetName}\n`, 'utf8');
+    console.log(`  ${assetName}`);
+    console.log(`  sha256 ${digest}`);
+
+    step(`${opts.cleanBuild ? '7' : '6'}. 产物自检（正斜杠 / dist 范围 / 无符号链接 / 体积）`);
+    verifyTarball(tarPath);
+
+    if (opts.dryRun) {
+      console.log('\n[release] dry-run 完成：未提交、未打 tag、未发布。');
+      console.log(`[release] 产物已生成：${tarPath}`);
+      return;
+    }
+
+    step('打 tag 并推送');
+    git(['tag', '-a', target.tag, '-m', `Cardien ${target.tag}`]);
+    git(['push', 'origin', 'main']);
+    git(['push', 'origin', target.tag]);
+    console.log(`  已推送 main 与 ${target.tag}`);
+
+    if (!opts.publish) {
+      console.log('\n[release] --no-publish：已跳过 GitHub Release 创建。');
+      return;
+    }
+
+    step('创建 GitHub Release 并上传产物');
+    const lastTagRes = git(['describe', '--tags', '--abbrev=0', `${target.tag}^`], { allowFail: true });
+    const lastTag = lastTagRes.ok ? lastTagRes.stdout.trim() : null;
+    const notes = buildNotes(target.version, target.tag, lastTag, opts.notes);
+    const notesPath = join(tmpdir(), `cardien-release-notes-${target.version}.md`);
+    mkdirSync(tmpdir(), { recursive: true });
+    writeFileSync(notesPath, notes, 'utf8');
+    console.log(`  Release 说明：${notesPath}`);
+
+    run('gh', [
+      'release',
+      'create',
+      target.tag,
+      '--repo',
+      opts.repo,
+      '--title',
+      `Cardien ${target.tag}`,
+      '--notes-file',
+      notesPath,
+      tarPath,
+      shaPath,
+    ]);
+
+    step('发布后校验');
+    const view = run('gh', ['release', 'view', target.tag, '--repo', opts.repo, '--json', 'assets,tagName'], { capture: true });
+    const info = JSON.parse(view.stdout || '{}');
+    const assetNames = (info.assets || []).map((a) => a.name);
+    for (const expected of [assetName, `${assetName}.sha256`]) {
+      if (!assetNames.includes(expected)) die(`Release 缺少资产：${expected}`);
+    }
+    console.log(`  ${info.tagName} 资产：${assetNames.join(', ')}`);
+    console.log(`\n[release] 发布完成：${target.tag}`);
+    console.log(`[release] https://github.com/${opts.repo}/releases/tag/${target.tag}`);
+  } finally {
+    if (opts.cleanBuild) removeCleanWorktree(buildRoot);
+  }
+}
+
+main();

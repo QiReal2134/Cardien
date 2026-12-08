@@ -26,6 +26,9 @@ cardien-web-dist-*.tar.gz
 cardien-web-dist-*.zip
 *.sha256
 
+# 更新步骤本地状态（服务器上优先写在 /var/lib/cardien/update）
+.update-steps-applied.json
+
 # 本地调试截图 / 临时产物
 .tmp-*/
 .tmp-shots/

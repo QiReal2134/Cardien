@@ -83,6 +83,38 @@ gh release create v<版本号> \
 
 版本号取自 `package.json` 的 `version` 字段（当前 `2.8.0`，对应 tag `v2.8.0`）。
 
+### 推荐：改用一键发布脚本
+
+上面的手工步骤已由 `scripts/release.mjs` 封装，**优先使用脚本**（它把易错点都做成了硬校验）：
+
+```bash
+# 完整发布：类型检查 → 全量测试 → 构建 → 打包 + sha256 → 产物自检 → 提交版本号 → tag → 推送 → 创建 Release
+npm run release -- --version 2.10.0
+
+# 只验证不发布（不提交、不打 tag、不创建 Release）
+npm run release -- --version 2.10.0 --dry-run
+
+# 工作区有并行 WIP 时：从 HEAD 的干净 worktree 构建，产物严格等于 tag 指向的提交
+npm run release -- --version 2.10.0 --clean-build
+```
+
+脚本会比手工流程多做的校验：
+
+| 校验 | 失败后果 |
+| :--- | :--- |
+| 必须在 `main` 分支 | 直接退出 |
+| 工作区脏（未加 `--clean-build` / `--allow-dirty`） | 直接退出，避免把 WIP 卷进产物 |
+| 目标版本不得低于当前版本、tag 不得已存在 | 直接退出 |
+| `tsc --noEmit` 0 error、全量 `vitest run` 全绿 | 直接退出 |
+| tar 条目必须正斜杠、全部在 `dist/` 下、无符号链接/硬链接/路径穿越 | 直接退出 |
+| 必须恰好 1 个 `dist/index.html`、至少 1 个 `dist/assets/` 条目 | 直接退出 |
+| 产物体积 200 KB ~ 12 MB（防把 `node_modules` 打进去） | 直接退出 |
+| Release 创建后回读资产列表，`.tar.gz` 与 `.sha256` 必须都在 | 报错提示 |
+
+`--clean-build` 的实现：在临时 `git worktree`（`HEAD` 的干净检出）里 `npm ci` → 类型检查 → 测试 → 构建 → 打包。
+这样即使你正在工作区写未完成的功能，产物也不会被污染，且**产物与 tag 指向的提交严格一致**。
+
+
 ---
 
 ## 二、发布后：服务器只做这四件事
@@ -184,3 +216,78 @@ Nginx 的 `root` 直接指向 `web/dist`，`/assets/` 配了 `Cache-Control: imm
 - [ ] `git push origin main` → 成功
 - [ ] `gh release create` → `.tar.gz` 与 `.tar.gz.sha256` 均已上传
 - [ ] 确认服务器端流程**不含** `npm run build` 与全量 `npm ci`
+- [ ] 本次是否需要新增 `deploy/update-steps.json` 步骤（见第六节）
+
+> 用 `npm run release -- --version <v>` 时，前 7 项由脚本自动完成并硬校验。
+
+---
+
+## 六、声明式更新步骤（`deploy/update-steps.json`）
+
+有些发布光靠「拉代码 → 装依赖 → 换产物 → 迁移 → 重启」不够，例如需要修权限位、清理缓存、
+重装 systemd 单元。这些**一次性命令**写在仓库内的清单里，由 `deploy/update.sh` 在更新时执行，
+不再依赖人工记忆，也不会因为漏做而让后台更新出问题。
+
+### 清单格式
+
+```json
+{
+  "schemaVersion": 1,
+  "steps": [
+    {
+      "id": "2026-12-08-ensure-deploy-scripts-executable",
+      "since": "2.10.0",
+      "phase": "pre",
+      "description": "确保部署脚本具备可执行位，避免后台一键更新因退出码 126 失败",
+      "command": "chmod 0755 deploy/update.sh deploy/update-runner.sh deploy/install-update-units.sh",
+      "timeoutSec": 30
+    },
+    {
+      "id": "2026-12-08-reinstall-update-units",
+      "since": "2.10.0",
+      "phase": "post",
+      "requiresRoot": true,
+      "description": "runner 改为用 bash 显式调用 update.sh，需重装 systemd 单元",
+      "command": "sudo bash /var/www/cardien/deploy/install-update-units.sh"
+    }
+  ]
+}
+```
+
+| 字段 | 必填 | 说明 |
+| :--- | :--- | :--- |
+| `id` | 是 | 唯一标识，`^[a-z0-9][a-z0-9._-]{2,63}$`。**已执行过的 id 不会重跑** |
+| `since` | 是 | 引入该步骤的版本号（语义化），仅作记录 |
+| `phase` | 否 | `pre`（拉代码后、装依赖前）或 `post`（迁移成功后、重启前），默认 `post` |
+| `description` | 是 | 一句话说明，会写进更新日志与后台状态 |
+| `command` | 是 | 单行命令，在 `$APP_DIR` 下以 `cardien` 身份执行；可引用 `$APP_DIR` / `$ENV_FILE` |
+| `timeoutSec` | 否 | 1–3600，默认 300 |
+| `allowFailure` | 否 | `true` 时失败只告警并继续，默认 `false`（失败即中断更新并回滚） |
+| `requiresRoot` | 否 | `true` 时 **update.sh 绝不执行**，只在日志打印 `[MANUAL]` 提示人工处理 |
+
+### 关键行为
+
+- **幂等**：每条步骤成功后按 `id` 写入状态文件，重复更新不会重跑。
+  状态文件优先 `/var/lib/cardien/update/steps-applied.json`，不可写时回落 `$APP_DIR/.update-steps-applied.json`（已 gitignore）。
+- **失败安全**：状态文件损坏、为符号链接或非普通文件时，更新**直接失败**，避免非幂等步骤被静默重跑。
+- **清单校验 fail-fast**：未知字段、非法 `id`、重复 `id`、`command` 含换行、`timeoutSec` 越界等都会在拉代码后立刻失败并回滚。
+- **安全边界**：步骤命令只以 `cardien` 身份执行；`update-runner.sh`（root）**不会**执行仓库内的任何命令，
+  需要 root 的操作一律用 `requiresRoot` 声明后人工执行。
+- **人工步骤不会被标记为已完成**，每次更新都会重新提示；执行完请从清单里删掉该步骤。
+
+### 排障
+
+```bash
+# 忽略已执行状态，强制重跑全部步骤
+sudo -u cardien env UPDATE_STEPS_FORCE=1 /var/www/cardien/deploy/update.sh
+
+# 查看已执行记录
+sudo cat /var/lib/cardien/update/steps-applied.json
+```
+
+### 什么时候该加步骤
+
+- 修复了某个**会导致更新失败**的环境问题（如脚本可执行位、目录权限）
+- 需要重装 systemd 单元 / 重载 Nginx（用 `requiresRoot`）
+- 需要做一次性的数据修正（**务必确认命令可重入**，或依赖 `id` 机制保证只跑一次）
+
