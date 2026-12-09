@@ -87,7 +87,7 @@ function parseCounterEnvelope(raw: string | null, nowMs: number): { count: numbe
 }
 
 /** Security-sensitive prefixes protected from eviction by high-volume IP/view keys in MemoryKvStore. */
-const PROTECTED_EVICTION_PREFIXES = ['sms:', 'lockout:', 'feedback:', 'mod:dup:', 'wh:cd:'];
+const PROTECTED_EVICTION_PREFIXES = ['sms:', 'lockout:', 'feedback:', 'mod:dup:', 'wh:cd:', 'moderation:aliyun:'];
 
 function isProtectedEvictionKey(key: string): boolean {
   for (const prefix of PROTECTED_EVICTION_PREFIXES) {

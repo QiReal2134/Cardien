@@ -158,6 +158,11 @@ async function isKnownMigrationApplied(db: DbClient, tag: string): Promise<boole
     }
     case '0013_user_avatar':
       return columnExists(db, 'users', 'avatar_url');
+    case '0016_student_verify_and_ban_until':
+      return (
+        (await columnExists(db, 'users', 'is_verified')) &&
+        (await columnExists(db, 'users', 'banned_until'))
+      );
     default:
       return false;
   }

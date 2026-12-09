@@ -143,11 +143,15 @@ export const useDmStore = defineStore('dm', () => {
     if (typeof document !== 'undefined' && document.hidden) return;
 
     const gen = runGen;
+    const site = useSiteStore();
+    if (site.loading) {
+      schedule(POLL_MIN_MS);
+      return;
+    }
     inFlight = true;
     try {
       const counts = await api.getUnreadCounts();
       if (gen !== runGen || !running.value || !auth.isLoggedIn) return;
-      const site = useSiteStore();
       const prevMessages = site.unreadMessages;
       const prevNotifications = site.unreadNotifications;
       const nextMessages = Number(counts.unreadMessages || 0);
@@ -200,12 +204,13 @@ export const useDmStore = defineStore('dm', () => {
   function start(): void {
     const auth = useAuthStore();
     if (running.value || !auth.isLoggedIn) return;
+    const site = useSiteStore();
     runGen += 1;
     running.value = true;
     delayMs = POLL_MIN_MS;
     baselineDone = false;
     seen.clear();
-    schedule(FIRST_TICK_MS);
+    schedule(site.bootstrapped ? POLL_MIN_MS : FIRST_TICK_MS);
   }
 
   function stop(): void {

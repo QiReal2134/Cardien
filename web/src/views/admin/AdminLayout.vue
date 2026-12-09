@@ -123,9 +123,9 @@ const hasCurrentRouteCap = computed(() => {
 });
 
 const roleLabel = computed(() => {
-  if (auth.user?.role === 'super_admin') return '超级管理员';
-  if (auth.user?.role === 'admin') return '管理员';
-  return '普通用户';
+  if (auth.user?.role === 'super_admin') return '站长 (SuperAdmin)';
+  if (auth.user?.role === 'admin') return '管理员 (Admin)';
+  return '普通用户 (User)';
 });
 
 watch(

@@ -113,11 +113,12 @@ async function startProdServer(): Promise<void> {
     console.info(`[prod] 收到 ${signal}，开始优雅关闭…`);
     const forceTimer = setTimeout(() => {
       console.error('[prod] 优雅关闭超时，强制退出');
+      (server as { closeAllConnections?: () => void }).closeAllConnections?.();
       process.exit(exitCode || 1);
     }, 10_000);
     forceTimer.unref();
     server.close();
-    (server as { closeAllConnections?: () => void }).closeAllConnections?.();
+    (server as { closeIdleConnections?: () => void }).closeIdleConnections?.();
     await flushIpAccessLogs(dbHandle.db).catch(() => {});
     await dbHandle.close().catch(() => {});
     clearTimeout(forceTimer);

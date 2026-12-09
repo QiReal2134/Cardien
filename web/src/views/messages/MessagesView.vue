@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api, ApiError } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { formatRelativeTime, formatShanghaiTime, resolveAdaptiveNameColor } from '@web/utils/format';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
+import ChatRoomPanel from '@web/components/ChatRoomPanel.vue';
 import IconSvg from '@web/components/IconSvg.vue';
 
 interface ConvItem {
@@ -35,7 +36,14 @@ const auth = useAuthStore();
 const site = useSiteStore();
 
 const conversations = ref<ConvItem[]>([]);
-const activePeerId = ref<string>(typeof route.query.peer === 'string' ? route.query.peer : '');
+const initialPeerQuery = typeof route.query.peer === 'string' ? route.query.peer.trim() : '';
+const activePeerId = ref<string>(initialPeerQuery);
+const activeRoom = ref<boolean>(
+  !initialPeerQuery && (route.query.room === '1' || (typeof window !== 'undefined' && window.innerWidth >= 768))
+);
+const hasActivePane = computed(() => activeRoom.value || Boolean(activePeerId.value));
+const canViewSoftRoom = computed(() => !auth.isLoggedIn && site.config.loginWall === 'soft');
+const showGuestWall = computed(() => !auth.isLoggedIn && !canViewSoftRoom.value);
 const activePeer = ref<{ id: string; name: string; username?: string | null; role?: string | null; level: number; nameColor: string | null } | null>(null);
 const messages = ref<DmItem[]>([]);
 const loadingList = ref(false);
@@ -68,8 +76,8 @@ async function loadConversations() {
     const res = await api.listConversations();
     if (isUnmounted || seq !== convReqSeq || !auth.isLoggedIn) return;
     conversations.value = res.items || [];
-    if (!activePeerId.value && conversations.value.length > 0 && window.innerWidth >= 768) {
-      selectPeer(conversations.value[0]!.peerId);
+    if (!activePeerId.value && !activeRoom.value && window.innerWidth >= 768) {
+      activeRoom.value = true;
     }
   } catch (err) {
     if (isUnmounted || seq !== convReqSeq) return;
@@ -116,7 +124,18 @@ async function loadThread(peerId: string) {
   }
 }
 
+function selectRoom() {
+  activeRoom.value = true;
+  activePeerId.value = '';
+  activePeer.value = null;
+  messages.value = [];
+  threadError.value = '';
+  newModalOpen.value = false;
+  router.replace({ path: '/messages', query: { room: '1' } });
+}
+
 function selectPeer(peerId: string) {
+  activeRoom.value = false;
   activePeerId.value = peerId;
   newModalOpen.value = false;
   router.replace({ path: '/messages', query: { peer: peerId } });
@@ -124,10 +143,19 @@ function selectPeer(peerId: string) {
 }
 
 function backToList() {
+  activeRoom.value = false;
   activePeerId.value = '';
   activePeer.value = null;
   messages.value = [];
   router.replace({ path: '/messages', query: {} });
+}
+
+function toggleNewDm() {
+  if (!auth.isLoggedIn) {
+    auth.openAuthModal('login');
+    return;
+  }
+  newModalOpen.value = !newModalOpen.value;
 }
 
 async function sendThreadMessage() {
@@ -295,16 +323,24 @@ function bootstrapMessagesView() {
 }
 
 watch(
-  () => route.query.peer,
-  (val) => {
-    const nextPeer = typeof val === 'string' ? val.trim() : '';
-    if (nextPeer !== activePeerId.value) {
-      activePeerId.value = nextPeer;
-      if (!nextPeer) {
-        activePeer.value = null;
-        messages.value = [];
-        threadError.value = '';
+  () => [route.query.peer, route.query.room] as const,
+  ([peerVal, roomVal]) => {
+    const nextPeer = typeof peerVal === 'string' ? peerVal.trim() : '';
+    if (nextPeer) {
+      if (nextPeer !== activePeerId.value || activeRoom.value) {
+        activeRoom.value = false;
+        activePeerId.value = nextPeer;
       }
+      return;
+    }
+    if (activePeerId.value) {
+      activePeerId.value = '';
+      activePeer.value = null;
+      messages.value = [];
+      threadError.value = '';
+    }
+    if (roomVal === '1') {
+      activeRoom.value = true;
     }
   }
 );
@@ -369,7 +405,7 @@ onUnmounted(() => {
 <template>
   <div class="max-w-[1160px] mx-auto">
     <Transition name="ds-fade" mode="out-in">
-      <div v-if="!auth.isLoggedIn" key="msg-guest" class="ds-card p-10 text-center flex flex-col items-center gap-3">
+      <div v-if="showGuestWall" key="msg-guest" class="ds-card p-10 text-center flex flex-col items-center gap-3">
         <p class="text-[0.875rem] text-[var(--ds-color-text-3)]">请先登录</p>
         <button type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">登录</button>
       </div>
@@ -378,11 +414,11 @@ onUnmounted(() => {
       <!-- Conversation List -->
       <aside
         class="border-b md:border-b-0 md:border-r border-[var(--ds-color-border)] flex flex-col min-h-0"
-        :class="activePeerId ? 'hidden md:flex' : 'flex'"
+        :class="hasActivePane ? 'hidden md:flex' : 'flex'"
       >
         <div class="px-4 py-3 border-b border-[var(--ds-color-border)] flex items-center justify-between gap-2">
           <h1 class="text-[0.9375rem] font-semibold tracking-[-0.015em]">私信</h1>
-          <button type="button" class="ds-btn ds-btn--sm" @click="newModalOpen = !newModalOpen">
+          <button type="button" class="ds-btn ds-btn--sm" @click="toggleNewDm">
             <Transition name="ds-icon-swap" mode="out-in">
               <IconSvg :key="newModalOpen ? 'x' : 'plus'" :name="newModalOpen ? 'x' : 'plus'" :size="14" />
             </Transition>
@@ -391,7 +427,7 @@ onUnmounted(() => {
         </div>
 
         <Transition name="ds-expand">
-          <form v-if="newModalOpen" class="p-3 border-b border-[var(--ds-color-border)] flex flex-col gap-2" @submit.prevent="sendNewMessage()">
+          <form v-if="newModalOpen && auth.isLoggedIn" class="p-3 border-b border-[var(--ds-color-border)] flex flex-col gap-2" @submit.prevent="sendNewMessage()">
             <input v-model="newPeerAccount" type="text" class="ds-input !h-10 sm:!h-8 text-[0.8125rem]" placeholder="对方手机号或昵称" aria-label="对方手机号或昵称" required />
             <input v-model="newMessageDraft" type="text" class="ds-input !h-10 sm:!h-8 text-[0.8125rem]" placeholder="输入消息…" aria-label="新私信内容" maxlength="2000" required />
             <div v-if="peerCandidates.length" class="flex flex-col gap-1.5">
@@ -412,7 +448,51 @@ onUnmounted(() => {
         </Transition>
 
         <div class="flex-1 overflow-y-auto">
-          <Transition name="ds-fade" mode="out-in">
+          <!-- Pinned Public Chatroom -->
+          <div class="border-b border-[var(--ds-color-border)]">
+            <button
+              type="button"
+              class="w-full px-3.5 py-3 border-0 text-left flex items-center gap-2.5 cursor-pointer transition-[background-color,transform] duration-200 ease-out hover:bg-[var(--td-bg-color-container-hover)] active:scale-[0.99]"
+              :style="activeRoom ? { background: 'var(--ds-color-brand-soft)' } : undefined"
+              @click="selectRoom"
+            >
+              <span
+                class="w-8 h-8 rounded-full inline-flex items-center justify-center shrink-0"
+                style="background: var(--ds-color-brand-soft); color: var(--ds-color-brand-text)"
+                aria-hidden="true"
+              >
+                <IconSvg name="chat" :size="16" />
+              </span>
+              <div class="min-w-0 flex-1">
+                <div class="flex items-center justify-between gap-1.5">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <span class="text-[0.8125rem] font-semibold truncate text-[var(--ds-color-text)]">
+                      {{ site.config.chatRoomName }}
+                    </span>
+                    <span
+                      class="px-1.5 py-0.5 rounded text-[0.625rem] font-medium shrink-0"
+                      style="background: var(--ds-color-brand-soft); color: var(--ds-color-brand-text)"
+                    >
+                      置顶
+                    </span>
+                  </div>
+                  <span class="text-[0.6875rem] font-medium shrink-0" style="color: var(--ds-color-success)">
+                    实时公屏
+                  </span>
+                </div>
+                <div class="text-[0.75rem] text-[var(--ds-color-text-3)] truncate mt-0.5">
+                  全校实时聊天广场
+                </div>
+              </div>
+            </button>
+          </div>
+
+          <div v-if="!auth.isLoggedIn" class="p-6 text-center flex flex-col items-center gap-2.5">
+            <span class="text-[0.8125rem] text-[var(--ds-color-text-3)]">登录后查看私信</span>
+            <button type="button" class="ds-btn ds-btn--primary ds-btn--sm" @click="auth.openAuthModal('login')">登录</button>
+          </div>
+
+          <Transition v-else name="ds-fade" mode="out-in">
             <div v-if="loadingList && !conversations.length" key="conv-loading" class="p-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
               加载中…
             </div>
@@ -421,7 +501,7 @@ onUnmounted(() => {
               <button type="button" class="ds-btn ds-btn--sm" @click="loadConversations">重试</button>
             </div>
             <div v-else-if="!conversations.length" key="conv-empty" class="p-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
-              暂无会话
+              暂无私聊会话
             </div>
             <TransitionGroup v-else key="conv-list" name="ds-list" tag="div" class="divide-y divide-[var(--ds-color-border)] relative">
               <button
@@ -469,11 +549,14 @@ onUnmounted(() => {
         </div>
       </aside>
 
-      <!-- Active Thread -->
+      <!-- Active Thread / Public Chatroom -->
       <section
         class="flex flex-col min-w-0 min-h-0"
-        :class="activePeerId ? 'flex' : 'hidden md:flex'"
+        :class="hasActivePane ? 'flex' : 'hidden md:flex'"
       >
+        <ChatRoomPanel v-if="activeRoom" :show-back="true" @back="backToList" />
+
+        <template v-else>
         <div class="px-4 py-3 border-b border-[var(--ds-color-border)] flex items-center gap-2.5 min-h-[49px]">
           <Transition name="ds-pop">
             <button
@@ -560,6 +643,7 @@ onUnmounted(() => {
             </button>
           </form>
         </Transition>
+        </template>
       </section>
       </div>
     </Transition>

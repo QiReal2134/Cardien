@@ -10,6 +10,7 @@ import {
   boolean,
   char,
   check,
+  customType,
   foreignKey,
   index,
   integer,
@@ -89,7 +90,9 @@ export const users = pgTable(
     badge: varchar('badge', { length: 64 }),
     specialTitle: varchar('special_title', { length: 64 }),
     permissions: bigint('permissions', { mode: 'bigint' }).notNull().default(31n),
+    isVerified: boolean('is_verified').notNull().default(false),
     isBanned: boolean('is_banned').notNull().default(false),
+    bannedUntil: timestamp('banned_until', { withTimezone: true }),
     lastCheckinDate: varchar('last_checkin_date', { length: 32 }),
     checkinStreak: integer('checkin_streak').notNull().default(0),
     totalCheckins: integer('total_checkins').notNull().default(0),
@@ -103,6 +106,8 @@ export const users = pgTable(
   (t) => [
     uniqueIndex('uq_users_phone').on(t.phone).where(sql`${t.phone} IS NOT NULL`),
     index('idx_users_created_at').on(t.createdAt),
+    index('idx_users_name_created').on(t.name, t.createdAt, t.id),
+    index('idx_users_invited_by').on(t.invitedBy),
     check('chk_users_role_valid', sql`${t.role} IN ('user', 'admin', 'super_admin')`),
     check('chk_users_level_range', sql`${t.level} >= 1 AND ${t.level} <= 6`),
     check('chk_users_exp_nonneg', sql`${t.exp} >= 0`),
@@ -372,6 +377,8 @@ export const follows = pgTable(
   (t) => [
     primaryKey({ columns: [t.followerId, t.followingId] }),
     index('idx_follows_following_id').on(t.followingId),
+    index('idx_follows_follower_created').on(t.followerId, t.createdAt),
+    index('idx_follows_following_created').on(t.followingId, t.createdAt),
     check('chk_follows_not_self', sql`${t.followerId} <> ${t.followingId}`),
   ],
 );
@@ -437,6 +444,7 @@ export const pinnedItems = pgTable(
   (t) => [
     uniqueIndex('uq_pinned_items_target').on(t.targetType, t.targetId),
     index('idx_pinned_items_expires').on(t.expiresAt, t.createdAt),
+    index('idx_pinned_items_created_at').on(t.createdAt),
   ],
 );
 
@@ -465,6 +473,7 @@ export const chatMessages = pgTable(
   (t) => [
     index('idx_chat_messages_room_time').on(t.roomId, t.isDeleted, t.createdAt),
     index('idx_chat_messages_author').on(t.authorId),
+    index('idx_chat_messages_reply_to').on(t.replyToId),
     index('idx_chat_messages_active_time').on(t.isDeleted, t.createdAt, t.roomId, t.authorId),
     index('idx_chat_messages_room_live_poll')
       .on(t.roomId, t.createdAt, t.id)
@@ -776,6 +785,164 @@ export const userCustomTitles = pgTable(
   ],
 );
 
+export type SiteConfigRecord = InferSelectModel<typeof siteConfig>;
+export type UserRow = InferSelectModel<typeof users>;
+export type NewUserRow = InferInsertModel<typeof users>;
+export type SessionRow = InferSelectModel<typeof sessions>;
+export type NewSessionRow = InferInsertModel<typeof sessions>;
+export type AuthLockoutRow = InferSelectModel<typeof authLockout>;
+export type PhoneVerificationCodeRow = InferSelectModel<typeof phoneVerificationCodes>;
+export type NewPhoneVerificationCodeRow = InferInsertModel<typeof phoneVerificationCodes>;
+export type BlockRow = InferSelectModel<typeof blocks>;
+export type NewBlockRow = InferInsertModel<typeof blocks>;
+export type BlockMemberRow = InferSelectModel<typeof blockMembers>;
+export type PostRow = InferSelectModel<typeof posts>;
+export type NewPostRow = InferInsertModel<typeof posts>;
+export type VoteRow = InferSelectModel<typeof votes>;
+export type VoteRecordRow = InferSelectModel<typeof voteRecords>;
+export type PinnedItemRow = InferSelectModel<typeof pinnedItems>;
+export type ChatMessageRow = InferSelectModel<typeof chatMessages>;
+export type UserCheckinRow = InferSelectModel<typeof userCheckins>;
+export type ForbiddenWordRow = InferSelectModel<typeof forbiddenWords>;
+export type IpAccessLogRow = InferSelectModel<typeof ipAccessLogs>;
+export type AuditLogRow = InferSelectModel<typeof auditLogs>;
+export type MediaAssetRow = InferSelectModel<typeof mediaAssets>;
+export type NewMediaAssetRow = InferInsertModel<typeof mediaAssets>;
+export type ContentReportRow = InferSelectModel<typeof contentReports>;
+export type NewContentReportRow = InferInsertModel<typeof contentReports>;
+export type ModerationLogRow = InferSelectModel<typeof moderationLogs>;
+export type NewModerationLogRow = InferInsertModel<typeof moderationLogs>;
+export type InviteCodeRow = InferSelectModel<typeof inviteCodes>;
+export type NewInviteCodeRow = InferInsertModel<typeof inviteCodes>;
+export type CustomTitleRow = InferSelectModel<typeof customTitles>;
+export type NewCustomTitleRow = InferInsertModel<typeof customTitles>;
+export type UserCustomTitleRow = InferSelectModel<typeof userCustomTitles>;
+
+/* --------------------------------------------------------------------------
+   29-33. 玩具板块：机房极速快传 / 默契考验 / 真心话挑战
+   -------------------------------------------------------------------------- */
+
+const bytea = customType<{ data: Buffer; driverData: Buffer | Uint8Array }>({
+  dataType() {
+    return 'bytea';
+  },
+  toDriver(value: Buffer): Buffer {
+    return value;
+  },
+  fromDriver(value: Buffer | Uint8Array): Buffer {
+    return Buffer.isBuffer(value) ? value : Buffer.from(value);
+  },
+});
+
+export interface ToyQuizQuestion {
+  prompt: string;
+  options: string[];
+  correctIndex: number;
+}
+
+export const toyTransfers = pgTable(
+  'toy_transfers',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    code: varchar('code', { length: 12 }).notNull().unique(),
+    creatorId: varchar('creator_id', { length: 64 }).references(() => users.id, { onDelete: 'set null' }),
+    textContent: text('text_content'),
+    fileName: varchar('file_name', { length: 255 }),
+    fileMime: varchar('file_mime', { length: 128 }),
+    fileSize: integer('file_size'),
+    fileData: bytea('file_data'),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_toy_transfers_expires_at').on(t.expiresAt),
+    check('chk_toy_transfers_file_size_nonneg', sql`${t.fileSize} IS NULL OR ${t.fileSize} >= 0`),
+  ],
+);
+
+export const toyQuizzes = pgTable(
+  'toy_quizzes',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    code: varchar('code', { length: 16 }).notNull().unique(),
+    authorId: varchar('author_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    title: varchar('title', { length: 120 }).notNull(),
+    questionsJson: jsonb('questions_json').$type<ToyQuizQuestion[]>().notNull(),
+    attemptCount: integer('attempt_count').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_toy_quizzes_author_created').on(t.authorId, t.createdAt),
+    index('idx_toy_quizzes_created_at').on(t.createdAt),
+    check('chk_toy_quizzes_attempt_count_nonneg', sql`${t.attemptCount} >= 0`),
+  ],
+);
+
+export const toyQuizAttempts = pgTable(
+  'toy_quiz_attempts',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    quizId: varchar('quiz_id', { length: 64 })
+      .notNull()
+      .references(() => toyQuizzes.id, { onDelete: 'cascade' }),
+    userId: varchar('user_id', { length: 64 }).references(() => users.id, { onDelete: 'set null' }),
+    takerName: varchar('taker_name', { length: 64 }).notNull(),
+    answersJson: jsonb('answers_json').$type<number[]>().notNull(),
+    correctCount: integer('correct_count').notNull(),
+    score: integer('score').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_toy_quiz_attempts_quiz_score').on(t.quizId, t.score, t.createdAt),
+    index('idx_toy_quiz_attempts_score').on(t.score, t.createdAt),
+    check('chk_toy_quiz_attempts_counts_nonneg', sql`${t.correctCount} >= 0 AND ${t.score} >= 0`),
+  ],
+);
+
+export const toyChallenges = pgTable(
+  'toy_challenges',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    code: varchar('code', { length: 16 }).notNull().unique(),
+    authorId: varchar('author_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    theme: varchar('theme', { length: 120 }).notNull(),
+    description: text('description').notNull().default(''),
+    questionCount: integer('question_count').notNull().default(0),
+    answeredCount: integer('answered_count').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_toy_challenges_author_created').on(t.authorId, t.createdAt),
+    index('idx_toy_challenges_created_at').on(t.createdAt),
+    check('chk_toy_challenges_counts_nonneg', sql`${t.questionCount} >= 0 AND ${t.answeredCount} >= 0`),
+  ],
+);
+
+export const toyChallengeQuestions = pgTable(
+  'toy_challenge_questions',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    challengeId: varchar('challenge_id', { length: 64 })
+      .notNull()
+      .references(() => toyChallenges.id, { onDelete: 'cascade' }),
+    content: text('content').notNull(),
+    answer: text('answer'),
+    answeredAt: timestamp('answered_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index('idx_toy_challenge_questions_challenge_created').on(t.challengeId, t.createdAt)],
+);
+
+export type ToyTransferRow = InferSelectModel<typeof toyTransfers>;
+export type ToyQuizRow = InferSelectModel<typeof toyQuizzes>;
+export type ToyQuizAttemptRow = InferSelectModel<typeof toyQuizAttempts>;
+export type ToyChallengeRow = InferSelectModel<typeof toyChallenges>;
+export type ToyChallengeQuestionRow = InferSelectModel<typeof toyChallengeQuestions>;
+
 /* --------------------------------------------------------------------------
    Schema Registry & Inferred Row Types
    -------------------------------------------------------------------------- */
@@ -809,39 +976,11 @@ export const schema = {
   inviteCodes,
   customTitles,
   userCustomTitles,
+  toyTransfers,
+  toyQuizzes,
+  toyQuizAttempts,
+  toyChallenges,
+  toyChallengeQuestions,
 };
 
 export type Schema = typeof schema;
-
-export type SiteConfigRecord = InferSelectModel<typeof siteConfig>;
-export type UserRow = InferSelectModel<typeof users>;
-export type NewUserRow = InferInsertModel<typeof users>;
-export type SessionRow = InferSelectModel<typeof sessions>;
-export type NewSessionRow = InferInsertModel<typeof sessions>;
-export type AuthLockoutRow = InferSelectModel<typeof authLockout>;
-export type PhoneVerificationCodeRow = InferSelectModel<typeof phoneVerificationCodes>;
-export type NewPhoneVerificationCodeRow = InferInsertModel<typeof phoneVerificationCodes>;
-export type BlockRow = InferSelectModel<typeof blocks>;
-export type NewBlockRow = InferInsertModel<typeof blocks>;
-export type BlockMemberRow = InferSelectModel<typeof blockMembers>;
-export type PostRow = InferSelectModel<typeof posts>;
-export type NewPostRow = InferInsertModel<typeof posts>;
-export type VoteRow = InferSelectModel<typeof votes>;
-export type VoteRecordRow = InferSelectModel<typeof voteRecords>;
-export type PinnedItemRow = InferSelectModel<typeof pinnedItems>;
-export type ChatMessageRow = InferSelectModel<typeof chatMessages>;
-export type UserCheckinRow = InferSelectModel<typeof userCheckins>;
-export type ForbiddenWordRow = InferSelectModel<typeof forbiddenWords>;
-export type IpAccessLogRow = InferSelectModel<typeof ipAccessLogs>;
-export type AuditLogRow = InferSelectModel<typeof auditLogs>;
-export type MediaAssetRow = InferSelectModel<typeof mediaAssets>;
-export type NewMediaAssetRow = InferInsertModel<typeof mediaAssets>;
-export type ContentReportRow = InferSelectModel<typeof contentReports>;
-export type NewContentReportRow = InferInsertModel<typeof contentReports>;
-export type ModerationLogRow = InferSelectModel<typeof moderationLogs>;
-export type NewModerationLogRow = InferInsertModel<typeof moderationLogs>;
-export type InviteCodeRow = InferSelectModel<typeof inviteCodes>;
-export type NewInviteCodeRow = InferInsertModel<typeof inviteCodes>;
-export type CustomTitleRow = InferSelectModel<typeof customTitles>;
-export type NewCustomTitleRow = InferInsertModel<typeof customTitles>;
-export type UserCustomTitleRow = InferSelectModel<typeof userCustomTitles>;

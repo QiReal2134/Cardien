@@ -10,6 +10,7 @@ import {
   type UserRole,
 } from '@shared/permissions';
 import { SPECIAL_TITLE_VALUES } from '@shared/levels';
+import { formatBanDuration, formatBannedLabel } from '@shared/ban';
 import { MAX_CUSTOM_TITLES_PER_USER } from '@shared/constants';
 import { api, ApiError, type AdminUserItem, type CustomTitleItem } from '@web/api/client';
 import { useSiteStore } from '@web/stores/site';
@@ -17,6 +18,7 @@ import { useAuthStore } from '@web/stores/auth';
 import { confirmAction } from '@web/composables/useConfirm';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
 import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
+import VerifiedBadges from '@web/components/VerifiedBadges.vue';
 
 const site = useSiteStore();
 const auth = useAuthStore();
@@ -43,9 +45,33 @@ const editExp = ref(0);
 const editSpecialTitle = ref<string>('');
 const editRole = ref<UserRole>('user');
 const editName = ref('');
+const editVerified = ref(false);
 const selectedPerms = ref<PermKey[]>([]);
 const permsDirty = ref(false);
 const saving = ref(false);
+
+// Ban duration dialog
+const banOpen = ref(false);
+const banTarget = ref<AdminUserItem | null>(null);
+const banDays = ref(1);
+const banHours = ref(0);
+const banMinutes = ref(0);
+const banSeconds = ref(0);
+const banPermanent = ref(false);
+const banSaving = ref(false);
+
+const banTotalSeconds = computed(() => {
+  const d = Math.max(0, Math.floor(Number(banDays.value) || 0));
+  const h = Math.max(0, Math.floor(Number(banHours.value) || 0));
+  const m = Math.max(0, Math.floor(Number(banMinutes.value) || 0));
+  const s = Math.max(0, Math.floor(Number(banSeconds.value) || 0));
+  return d * 86400 + h * 3600 + m * 60 + s;
+});
+
+const banDurationPreview = computed(() => {
+  if (banPermanent.value) return 'Banned (永久)';
+  return `Banned ${formatBanDuration(banTotalSeconds.value * 1000)}`;
+});
 
 // Custom title library + grant state
 const titleLibrary = ref<CustomTitleItem[]>([]);
@@ -73,8 +99,9 @@ const columns = computed(() => [
   { colKey: 'role', title: '角色与称号', width: 150 },
   { colKey: 'level', title: '等级 / EXP', width: 130 },
   { colKey: 'inviter', title: '邀请人', width: 170, ellipsis: true },
+  { colKey: 'isVerified', title: '同学认证', width: 92 },
   { colKey: 'isMuted', title: '禁言', width: 84 },
-  { colKey: 'isBanned', title: '封禁', width: 84 },
+  { colKey: 'isBanned', title: '封禁', width: 156 },
   { colKey: 'ops', title: '操作', width: 96 },
 ]);
 
@@ -157,25 +184,102 @@ async function toggleMute(row: AdminUserItem, nextMuted: boolean) {
   }
 }
 
-async function toggleBan(row: AdminUserItem, nextBanned: boolean) {
+async function toggleVerify(row: AdminUserItem, nextVerified: boolean) {
   const ok = await confirmAction({
-    title: nextBanned ? '封禁用户' : '解封用户',
-    message: nextBanned
-      ? `确定封禁「${row.name}」并立即清空其所有活跃会话吗？`
-      : `确定解除「${row.name}」的封禁状态吗？`,
-    confirmText: nextBanned ? '封禁' : '解封',
-    danger: nextBanned,
+    title: nextVerified ? '同学认证' : '取消同学认证',
+    message: nextVerified
+      ? `确定将「${row.name}」设为已认证同学吗？`
+      : `确定取消「${row.name}」的同学认证吗？`,
+    confirmText: nextVerified ? '认证' : '取消认证',
+    danger: !nextVerified,
+  });
+  if (!ok) return;
+
+  const prev = Boolean(row.isVerified);
+  row.isVerified = nextVerified;
+  try {
+    const res = await api.adminUpdateUser({ userId: row.id, isVerified: nextVerified });
+    if (res.user) {
+      row.isVerified = Boolean(res.user.isVerified);
+    }
+    site.notify(nextVerified ? `已认证 ${row.name}` : `已取消 ${row.name} 的同学认证`, 'success');
+  } catch (err) {
+    row.isVerified = prev;
+    site.notify(err instanceof ApiError ? err.message : '更新同学认证状态失败', 'error');
+  }
+}
+
+function setBanPreset(days: number, hours: number, minutes: number, seconds: number) {
+  banPermanent.value = false;
+  banDays.value = days;
+  banHours.value = hours;
+  banMinutes.value = minutes;
+  banSeconds.value = seconds;
+}
+
+async function toggleBan(row: AdminUserItem, nextBanned: boolean) {
+  if (nextBanned) {
+    banTarget.value = row;
+    banPermanent.value = false;
+    banDays.value = 1;
+    banHours.value = 0;
+    banMinutes.value = 0;
+    banSeconds.value = 0;
+    banOpen.value = true;
+    return;
+  }
+
+  const ok = await confirmAction({
+    title: '解封用户',
+    message: `确定解除「${row.name}」的封禁状态吗？`,
+    confirmText: '解封',
+    danger: false,
   });
   if (!ok) return;
 
   const prev = row.isBanned;
-  row.isBanned = nextBanned;
+  const prevUntil = row.bannedUntil ?? null;
+  row.isBanned = false;
+  row.bannedUntil = null;
   try {
-    await api.adminUpdateUser({ userId: row.id, isBanned: nextBanned });
-    site.notify(nextBanned ? `已封禁 ${row.name} 并清空其活跃会话` : `已解封 ${row.name}`, 'success');
+    await api.adminUpdateUser({ userId: row.id, isBanned: false });
+    site.notify(`已解封 ${row.name}`, 'success');
   } catch (err) {
     row.isBanned = prev;
+    row.bannedUntil = prevUntil;
     site.notify(err instanceof ApiError ? err.message : '更新封禁状态失败', 'error');
+  }
+}
+
+async function confirmBanWithDuration() {
+  const target = banTarget.value;
+  if (!target || banSaving.value) return;
+  if (!banPermanent.value && banTotalSeconds.value <= 0) {
+    site.notify('请设置大于 0 的封禁时长', 'warning');
+    return;
+  }
+
+  banSaving.value = true;
+  try {
+    const res = await api.adminUpdateUser({
+      userId: target.id,
+      isBanned: true,
+      ...(banPermanent.value
+        ? { bannedUntil: null }
+        : { banDurationSeconds: banTotalSeconds.value }),
+    });
+    if (res.user) {
+      target.isBanned = res.user.isBanned;
+      target.bannedUntil = res.user.bannedUntil ?? null;
+    } else {
+      target.isBanned = true;
+    }
+    site.notify(`已封禁 ${target.name}（${banDurationPreview.value}）`, 'success');
+    banOpen.value = false;
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '封禁用户失败', 'error');
+  } finally {
+    banSaving.value = false;
   }
 }
 
@@ -209,6 +313,7 @@ function openEdit(row: AdminUserItem) {
   editSpecialTitle.value = row.specialTitle || '';
   editRole.value = row.role;
   editName.value = row.name;
+  editVerified.value = Boolean(row.isVerified);
 
   const mask = parsePerm(row.permissions);
   selectedPerms.value = permsFromMask(mask);
@@ -290,6 +395,7 @@ async function saveEdit() {
     const roleChanged = editRole.value !== target.role;
     const levelChanged = editLevel.value !== (target.level ?? 1);
     const expChanged = editExp.value !== (target.exp ?? 0);
+    const verifiedChanged = editVerified.value !== Boolean(target.isVerified);
     const shouldSendPerms =
       canManageIdentity.value && (permsDirty.value || (roleChanged && editRole.value === 'super_admin'));
 
@@ -297,6 +403,7 @@ async function saveEdit() {
       userId: target.id,
       ...(levelChanged ? { level: editLevel.value } : {}),
       ...(expChanged ? { exp: editExp.value } : {}),
+      ...(verifiedChanged ? { isVerified: editVerified.value } : {}),
       ...(nextName && nextName !== target.name ? { name: nextName } : {}),
       ...(canManageIdentity.value
         ? {
@@ -364,9 +471,10 @@ onMounted(() => {
           empty="未找到匹配的用户"
         >
           <template #user="{ row }">
-            <div class="flex items-center gap-2">
+            <div class="flex items-center gap-1.5 min-w-0">
               <AvatarBadge :name="row.name" :avatar-url="row.avatarUrl" :role="row.role" :level="row.level" size="sm" />
               <span class="font-semibold truncate">{{ row.name }}</span>
+              <VerifiedBadges :role="row.role" :is-verified="row.isVerified" size="xs" />
             </div>
           </template>
           <template #username="{ row }">
@@ -379,13 +487,13 @@ onMounted(() => {
             <div class="flex items-center gap-1 flex-wrap">
               <t-tag
                 size="small"
-                :theme="row.role === 'super_admin' ? 'warning' : row.role === 'admin' ? 'danger' : 'default'"
+                :theme="row.role === 'super_admin' ? 'primary' : row.role === 'admin' ? 'danger' : 'default'"
                 variant="light"
               >
-                {{ row.role === 'super_admin' ? '超级管理员' : row.role === 'admin' ? '管理员' : '普通用户' }}
+                {{ row.role === 'super_admin' ? '站长 (SuperAdmin)' : row.role === 'admin' ? '管理员 (Admin)' : '普通用户 (User)' }}
               </t-tag>
-              <t-tag v-if="row.specialTitle" size="small" theme="primary" variant="outline">
-                {{ row.specialTitle }}
+              <t-tag v-if="row.isBanned" size="small" theme="danger" variant="outline">
+                {{ formatBannedLabel(row.isBanned, row.bannedUntil) }}
               </t-tag>
               <CustomTitleBadges :titles="row.customTitles" size="sm" />
             </div>
@@ -404,6 +512,14 @@ onMounted(() => {
             <span v-else-if="row.invitedBy" class="text-[0.8125rem] text-[var(--ds-color-text-3)]">邀请人已注销</span>
             <span v-else class="text-[0.8125rem] text-[var(--ds-color-text-3)]">—</span>
           </template>
+          <template #isVerified="{ row }">
+            <t-switch
+              :value="Boolean(row.isVerified)"
+              :disabled="row.canEdit === false"
+              :aria-label="`${row.isVerified ? '取消同学认证' : '同学认证'} ${row.name}`"
+              @change="(val: unknown) => toggleVerify(row, Boolean(val))"
+            />
+          </template>
           <template #isMuted="{ row }">
             <t-switch
               :value="Boolean(row.isMuted)"
@@ -413,12 +529,21 @@ onMounted(() => {
             />
           </template>
           <template #isBanned="{ row }">
-            <t-switch
-              :value="row.isBanned"
-              :disabled="row.canBan === false"
-              :aria-label="`${row.isBanned ? '解封' : '封禁'} ${row.name}`"
-              @change="(val: unknown) => toggleBan(row, Boolean(val))"
-            />
+            <div class="flex items-center gap-1.5">
+              <t-switch
+                :value="row.isBanned"
+                :disabled="row.canBan === false"
+                :aria-label="`${row.isBanned ? '解封' : '封禁'} ${row.name}`"
+                @change="(val: unknown) => toggleBan(row, Boolean(val))"
+              />
+              <span
+                v-if="row.isBanned"
+                class="text-[0.6875rem] text-[var(--ds-color-danger)] tabular-nums truncate"
+                :title="formatBannedLabel(row.isBanned, row.bannedUntil) || ''"
+              >
+                {{ formatBannedLabel(row.isBanned, row.bannedUntil) }}
+              </span>
+            </div>
           </template>
           <template #ops="{ row }">
             <t-button
@@ -465,6 +590,11 @@ onMounted(() => {
           <t-input v-model="editName" maxlength="24" placeholder="昵称" />
         </div>
 
+        <div class="flex items-center justify-between py-1">
+          <span class="text-[0.8125rem] text-[var(--ds-color-text)]">同学认证</span>
+          <t-switch v-model="editVerified" />
+        </div>
+
         <div>
           <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">邀请人</div>
           <div class="text-[0.8125rem]">
@@ -495,9 +625,9 @@ onMounted(() => {
           <div>
             <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">角色</div>
             <t-select v-model="editRole" :disabled="!canManageIdentity" @change="onEditRoleChange">
-              <t-option value="user" label="普通用户" />
-              <t-option value="admin" label="管理员" />
-              <t-option value="super_admin" label="超级管理员" />
+              <t-option value="user" label="普通用户 (User)" />
+              <t-option value="admin" label="管理员 (Admin)" />
+              <t-option value="super_admin" label="站长 (SuperAdmin)" />
             </t-select>
           </div>
           <div>
@@ -575,6 +705,57 @@ onMounted(() => {
           <p v-if="!titleLibrary.length" class="mt-2 text-[0.75rem] text-[var(--ds-color-text-3)]">
             暂无可选称号
           </p>
+        </div>
+      </div>
+    </t-dialog>
+
+    <!-- Ban Duration Dialog -->
+    <t-dialog
+      v-model:visible="banOpen"
+      :header="`封禁用户 · ${banTarget?.name || ''}`"
+      width="min(460px, 92vw)"
+      confirm-btn="确认封禁"
+      :confirm-loading="banSaving"
+      @confirm="confirmBanWithDuration"
+    >
+      <div class="flex flex-col gap-4">
+        <div class="flex flex-wrap gap-2">
+          <t-button size="small" variant="outline" @click="setBanPreset(0, 0, 10, 0)">10分钟</t-button>
+          <t-button size="small" variant="outline" @click="setBanPreset(0, 1, 0, 0)">1小时</t-button>
+          <t-button size="small" variant="outline" @click="setBanPreset(1, 0, 0, 0)">1天</t-button>
+          <t-button size="small" variant="outline" @click="setBanPreset(7, 0, 0, 0)">7天</t-button>
+          <t-button size="small" variant="outline" @click="setBanPreset(30, 0, 0, 0)">30天</t-button>
+          <t-button
+            size="small"
+            :theme="banPermanent ? 'danger' : 'default'"
+            :variant="banPermanent ? 'base' : 'outline'"
+            @click="banPermanent = !banPermanent"
+          >
+            永久封禁
+          </t-button>
+        </div>
+
+        <div v-if="!banPermanent" class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div>
+            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">天 (day)</div>
+            <t-input-number v-model="banDays" :min="0" :max="3650" style="width: 100%" />
+          </div>
+          <div>
+            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">时 (h)</div>
+            <t-input-number v-model="banHours" :min="0" :max="23" style="width: 100%" />
+          </div>
+          <div>
+            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">分 (m)</div>
+            <t-input-number v-model="banMinutes" :min="0" :max="59" style="width: 100%" />
+          </div>
+          <div>
+            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">秒 (s)</div>
+            <t-input-number v-model="banSeconds" :min="0" :max="59" style="width: 100%" />
+          </div>
+        </div>
+
+        <div class="text-[0.8125rem] text-[var(--ds-color-danger)] font-medium tabular-nums">
+          {{ banDurationPreview }}
         </div>
       </div>
     </t-dialog>

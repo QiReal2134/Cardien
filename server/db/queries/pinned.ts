@@ -64,6 +64,7 @@ export interface FeedPostQueryRow extends PostVisibilityRow {
   authorLevel: number | null;
   authorRole: string | null;
   authorSpecialTitle: string | null;
+  authorIsVerified?: boolean | null;
   authorIsBanned: boolean | null;
   blockName: string | null;
   blockSlug: string | null;
@@ -81,6 +82,7 @@ export interface SerializedAuthor {
   titles: string[];
   /** 管理员授予的自定义称号（名称 + 颜色） */
   customTitles: CustomTitleBadge[];
+  isVerified: boolean;
   isAnonymous: boolean;
   /** 仅站长可见：匿名帖真实作者昵称（其他角色恒为 null） */
   realName?: string | null;
@@ -210,6 +212,7 @@ export function formatPostAuthor(
     authorLevel?: number | null;
     authorRole?: string | null;
     authorSpecialTitle?: string | null;
+    authorIsVerified?: boolean | null;
     authorIsBanned?: boolean | null;
   },
   customTitles: readonly CustomTitleBadge[] = [],
@@ -227,6 +230,7 @@ export function formatPostAuthor(
       specialTitle: null,
       titles: [],
       customTitles: [],
+      isVerified: false,
       isAnonymous: true,
       realName: revealAnonymous ? (row.authorName || null) : null,
     };
@@ -249,6 +253,7 @@ export function formatPostAuthor(
     specialTitle: titleInfo.specialTitle,
     titles: titleInfo.titles,
     customTitles: [...customTitles],
+    isVerified: Boolean(row.authorIsVerified),
     isAnonymous: false,
   };
 }
@@ -454,59 +459,69 @@ export async function listActivePinned(
 ): Promise<PinnedFeedItem[]> {
   const now = new Date();
   const seen = new Set<string>();
-  const out: PinnedFeedItem[] = [];
+  const postOut: SerializedPostItem[] = [];
+  const voteOut: SerializedPinnedVoteItem[] = [];
 
-  const postRows = await db
-    .select({
-      id: posts.id,
-      authorId: posts.authorId,
-      blockId: posts.blockId,
-      parentId: posts.parentId,
-      title: posts.title,
-      content: sql<string>`SUBSTRING(${posts.content} FROM 1 FOR 601)`,
-      mediaIds: posts.mediaIds,
-      pollJson: posts.pollJson,
-      isAnonymous: posts.isAnonymous,
-      visibility: posts.visibility,
-      isPinned: posts.isPinned,
-      status: posts.status,
-      reviewReason: posts.reviewReason,
-      likeCount: posts.likeCount,
-      commentCount: posts.commentCount,
-      viewCount: posts.viewCount,
-      reportCount: posts.reportCount,
-      isDeleted: posts.isDeleted,
-      isArchived: posts.isArchived,
-      createdAt: posts.createdAt,
-      updatedAt: posts.updatedAt,
-      authorName: users.name,
-      authorColor: users.nameColor,
-      authorAvatarUrl: users.avatarUrl,
-      authorBadge: users.badge,
-      authorLevel: users.level,
-      authorRole: users.role,
-      authorSpecialTitle: users.specialTitle,
-      authorIsBanned: users.isBanned,
-      blockName: blocks.name,
-      blockSlug: blocks.slug,
-      blockIsPrivate: blocks.isPrivate,
-    })
-    .from(posts)
-    .leftJoin(users, eq(users.id, posts.authorId))
-    .leftJoin(blocks, eq(blocks.id, posts.blockId))
-    .where(
-      and(
-        eq(posts.isPinned, true),
-        isNull(posts.parentId),
-        eq(posts.isDeleted, false),
-        eq(posts.isArchived, false),
-        eq(posts.status, 'published'),
-        ne(posts.visibility, 'private'),
-        or(isNull(users.isBanned), eq(users.isBanned, false)),
-      ),
-    )
-    .orderBy(desc(posts.createdAt))
-    .limit(100);
+  const [postRows, extraList] = await Promise.all([
+    db
+      .select({
+        id: posts.id,
+        authorId: posts.authorId,
+        blockId: posts.blockId,
+        parentId: posts.parentId,
+        title: posts.title,
+        content: sql<string>`SUBSTRING(${posts.content} FROM 1 FOR 601)`,
+        mediaIds: posts.mediaIds,
+        pollJson: posts.pollJson,
+        isAnonymous: posts.isAnonymous,
+        visibility: posts.visibility,
+        isPinned: posts.isPinned,
+        status: posts.status,
+        reviewReason: posts.reviewReason,
+        likeCount: posts.likeCount,
+        commentCount: posts.commentCount,
+        viewCount: posts.viewCount,
+        reportCount: posts.reportCount,
+        isDeleted: posts.isDeleted,
+        isArchived: posts.isArchived,
+        createdAt: posts.createdAt,
+        updatedAt: posts.updatedAt,
+        authorName: users.name,
+        authorColor: users.nameColor,
+        authorAvatarUrl: users.avatarUrl,
+        authorBadge: users.badge,
+        authorLevel: users.level,
+        authorRole: users.role,
+        authorSpecialTitle: users.specialTitle,
+        authorIsVerified: users.isVerified,
+        authorIsBanned: users.isBanned,
+        blockName: blocks.name,
+        blockSlug: blocks.slug,
+        blockIsPrivate: blocks.isPrivate,
+      })
+      .from(posts)
+      .leftJoin(users, eq(users.id, posts.authorId))
+      .leftJoin(blocks, eq(blocks.id, posts.blockId))
+      .where(
+        and(
+          eq(posts.isPinned, true),
+          isNull(posts.parentId),
+          eq(posts.isDeleted, false),
+          eq(posts.isArchived, false),
+          eq(posts.status, 'published'),
+          ne(posts.visibility, 'private'),
+          or(isNull(users.isBanned), eq(users.isBanned, false)),
+        ),
+      )
+      .orderBy(desc(posts.createdAt))
+      .limit(100),
+    db
+      .select()
+      .from(pinnedItems)
+      .where(or(isNull(pinnedItems.expiresAt), gt(pinnedItems.expiresAt, now)))
+      .orderBy(desc(pinnedItems.createdAt))
+      .limit(100),
+  ]);
 
   const visCtx = await preloadVisibilityContext(db, postRows, user, preloadedMemberBlocks);
 
@@ -526,16 +541,9 @@ export async function listActivePinned(
     const key = `post:${row.id}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push(serializePostItem(row, { votedIndex: votedMap.get(row.id) ?? null }, optsWithTitles));
-    if (out.length >= 30) return out;
+    postOut.push(serializePostItem(row, { votedIndex: votedMap.get(row.id) ?? null }, optsWithTitles));
+    if (postOut.length >= 30) break;
   }
-
-  const extraList = await db
-    .select()
-    .from(pinnedItems)
-    .where(or(isNull(pinnedItems.expiresAt), gt(pinnedItems.expiresAt, now)))
-    .orderBy(desc(pinnedItems.createdAt))
-    .limit(100);
 
   const voteIds = extraList.filter((i) => i.targetType === 'vote').map((i) => i.targetId);
   const voteMap = new Map<
@@ -631,7 +639,7 @@ export async function listActivePinned(
         }
       }
       seen.add(key);
-      out.push({
+      voteOut.push({
         type: 'vote',
         targetType: 'vote',
         targetId: vt.id,
@@ -644,8 +652,9 @@ export async function listActivePinned(
       });
     }
 
-    if (out.length >= 30) break;
+    if (voteOut.length >= 30) break;
   }
 
-  return out;
+  const maxPosts = Math.max(0, 30 - voteOut.length);
+  return [...postOut.slice(0, maxPosts), ...voteOut];
 }

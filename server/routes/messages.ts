@@ -10,12 +10,14 @@
 
 import { Hono } from 'hono';
 import { and, asc, desc, eq, gt, inArray, or, sql } from 'drizzle-orm';
+import { z } from 'zod';
 import { ERROR_CODES } from '../../shared/constants';
 import { PERM, canAdminCap, hasPerm } from '../../shared/permissions';
 import {
   createDirectMessageSchema,
   markNotificationsReadSchema,
 } from '../../shared/schemas/chat';
+import { resourceIdSchema } from '../../shared/schemas/post';
 import { directMessages, moderationLogs, notifications, users } from '../db/schema';
 import { extractRows } from '../db/client';
 import { findUsersByIdentifier } from '../db/queries/user-lookup';
@@ -28,12 +30,29 @@ import {
   loadEnabledForbiddenWords,
   ok as apiOk,
   parseJsonBody,
+  parseQuery,
   resolveAdminUrl,
   scheduleBackground,
   writeAuditSafe,
   type AppDeps,
   type AppHonoEnv,
 } from './context';
+
+const optionalIntParam = (min: number, max: number) =>
+  z.preprocess(
+    (v) => (v === '' || v === null || v === undefined ? undefined : v),
+    z.coerce.number().int().min(min).max(max).optional()
+  );
+
+const messagesWithQuerySchema = z.object({
+  after: z.string().trim().max(64).optional(),
+  afterId: z.string().trim().max(64).optional(),
+});
+
+const notificationsQuerySchema = z.object({
+  limit: optionalIntParam(1, 100),
+  offset: optionalIntParam(0, 2000),
+});
 
 export function createMessageRoutes(deps: AppDeps) {
   return new Hono<AppHonoEnv>()
@@ -84,7 +103,10 @@ export function createMessageRoutes(deps: AppDeps) {
               dm.created_at,
               dm.id
             FROM direct_messages dm
-            WHERE dm.sender_id = ${user.id} OR dm.recipient_id = ${user.id}
+            INNER JOIN users peer_u
+              ON peer_u.id = (CASE WHEN dm.sender_id = ${user.id} THEN dm.recipient_id ELSE dm.sender_id END)
+            WHERE (dm.sender_id = ${user.id} OR dm.recipient_id = ${user.id})
+              AND peer_u.is_banned = false
             ORDER BY peer_id, dm.created_at DESC, dm.id DESC
           ) conv
           ORDER BY created_at DESC
@@ -160,10 +182,15 @@ export function createMessageRoutes(deps: AppDeps) {
         return apiErr(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
       }
 
-      const peerId = String(c.req.param('peerId') || '').trim();
-      if (!peerId) {
-        return apiErr(c, ERROR_CODES.VALIDATION_ERROR, '缺少对方用户 ID', 400);
+      const rawPeerId = String(c.req.param('peerId') || '').trim();
+      const peerParsed = resourceIdSchema.safeParse(rawPeerId);
+      if (!peerParsed.success) {
+        return apiErr(c, ERROR_CODES.VALIDATION_ERROR, peerParsed.error.issues[0]?.message || '缺少对方用户 ID', 400);
       }
+      const peerId = peerParsed.data;
+
+      const queryParsed = parseQuery(c, messagesWithQuerySchema);
+      if (!queryParsed.ok) return queryParsed.response;
 
       const canManageUsers = canAdminCap(user.permissions, 'manageUsers', user.role);
       const canSeeRole = hasPerm(user.permissions, PERM.ACCESS_ADMIN);
@@ -196,10 +223,16 @@ export function createMessageRoutes(deps: AppDeps) {
         avatarUrl: peerRow.avatarUrl || null,
       };
 
-      const afterRaw = (c.req.query('after') || '').trim();
-      const afterId = (c.req.query('afterId') || '').trim();
-      const afterDate = afterRaw ? new Date(afterRaw) : null;
-      const isDelta = Boolean(afterDate && Number.isFinite(afterDate.getTime()));
+      const afterRaw = queryParsed.data.after || '';
+      const afterId = queryParsed.data.afterId || '';
+      let afterDate: Date | null = null;
+      if (afterRaw) {
+        afterDate = new Date(afterRaw);
+        if (!Number.isFinite(afterDate.getTime())) {
+          return apiErr(c, ERROR_CODES.VALIDATION_ERROR, 'after 参数时间格式无效', 400);
+        }
+      }
+      const isDelta = Boolean(afterDate);
 
       const pairCond = or(
         and(eq(directMessages.senderId, user.id), eq(directMessages.recipientId, peerId)),
@@ -486,7 +519,12 @@ export function createMessageRoutes(deps: AppDeps) {
         return apiErr(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
       }
 
-      const rows = await deps.db
+      const parsed = parseQuery(c, notificationsQuerySchema);
+      if (!parsed.ok) return parsed.response;
+      const limit = parsed.data.limit ?? 50;
+      const offset = parsed.data.offset ?? 0;
+
+      const rawRows = await deps.db
         .select({
           id: notifications.id,
           type: notifications.type,
@@ -499,7 +537,12 @@ export function createMessageRoutes(deps: AppDeps) {
         .from(notifications)
         .where(eq(notifications.userId, user.id))
         .orderBy(desc(notifications.createdAt))
-        .limit(50);
+        .limit(limit + 1)
+        .offset(offset);
+
+      const hasMore = rawRows.length > limit;
+      const rows = hasMore ? rawRows.slice(0, limit) : rawRows;
+      const nextOffset = hasMore && offset + limit <= 2000 ? offset + limit : null;
 
       return apiOk(c, {
         items: rows.map((n) => ({
@@ -511,6 +554,8 @@ export function createMessageRoutes(deps: AppDeps) {
           isRead: n.isRead,
           createdAt: n.createdAt.toISOString(),
         })),
+        hasMore: nextOffset !== null,
+        nextOffset,
       });
     })
 

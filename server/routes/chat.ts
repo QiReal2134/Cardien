@@ -56,6 +56,7 @@ interface ChatRowWithAuthor {
   authorRole: string | null;
   authorLevel: number | null;
   authorSpecialTitle: string | null;
+  authorIsVerified?: boolean | null;
   authorIsBanned: boolean | null;
 }
 
@@ -112,6 +113,7 @@ function serializeChatMessage(
     authorSpecialTitle: titleInfo.specialTitle,
     authorTitles: titleInfo.titles,
     authorCustomTitles: [...customTitles],
+    authorIsVerified: Boolean(row.authorIsVerified),
     content: row.content,
     replyToId: row.replyToId,
     replyPreview,
@@ -177,6 +179,7 @@ export function createChatRoutes(deps: AppDeps) {
             and(
               eq(chatMessages.roomId, DEFAULT_CHAT_ROOM_ID),
               eq(chatMessages.isDeleted, false),
+              eq(chatMessages.moderationStatus, 'approved'),
               gte(chatMessages.createdAt, since),
               or(isNull(users.isBanned), eq(users.isBanned, false))
             )
@@ -237,32 +240,34 @@ export function createChatRoutes(deps: AppDeps) {
       let isAsc = false;
       if (after) {
         const afterDate = new Date(after);
-        if (Number.isFinite(afterDate.getTime())) {
-          isAsc = true;
-          if (afterId) {
-            conds.push(
-              or(
-                gt(chatMessages.createdAt, afterDate),
-                and(eq(chatMessages.createdAt, afterDate), gt(chatMessages.id, afterId))
-              )!
-            );
-          } else {
-            conds.push(gt(chatMessages.createdAt, afterDate));
-          }
+        if (!Number.isFinite(afterDate.getTime())) {
+          return fail(c, ERROR_CODES.VALIDATION_ERROR, 'after 参数时间格式无效', 400);
+        }
+        isAsc = true;
+        if (afterId) {
+          conds.push(
+            or(
+              gt(chatMessages.createdAt, afterDate),
+              and(eq(chatMessages.createdAt, afterDate), gt(chatMessages.id, afterId))
+            )!
+          );
+        } else {
+          conds.push(gt(chatMessages.createdAt, afterDate));
         }
       } else if (before) {
         const beforeDate = new Date(before);
-        if (Number.isFinite(beforeDate.getTime())) {
-          if (beforeId) {
-            conds.push(
-              or(
-                lt(chatMessages.createdAt, beforeDate),
-                and(eq(chatMessages.createdAt, beforeDate), lt(chatMessages.id, beforeId))
-              )!
-            );
-          } else {
-            conds.push(lt(chatMessages.createdAt, beforeDate));
-          }
+        if (!Number.isFinite(beforeDate.getTime())) {
+          return fail(c, ERROR_CODES.VALIDATION_ERROR, 'before 参数时间格式无效', 400);
+        }
+        if (beforeId) {
+          conds.push(
+            or(
+              lt(chatMessages.createdAt, beforeDate),
+              and(eq(chatMessages.createdAt, beforeDate), lt(chatMessages.id, beforeId))
+            )!
+          );
+        } else {
+          conds.push(lt(chatMessages.createdAt, beforeDate));
         }
       }
 
@@ -284,6 +289,7 @@ export function createChatRoutes(deps: AppDeps) {
           authorRole: users.role,
           authorLevel: users.level,
           authorSpecialTitle: users.specialTitle,
+          authorIsVerified: users.isVerified,
           authorIsBanned: users.isBanned,
         })
         .from(chatMessages)
@@ -328,6 +334,7 @@ export function createChatRoutes(deps: AppDeps) {
             and(
               eq(chatMessages.roomId, room),
               eq(chatMessages.isDeleted, false),
+              eq(chatMessages.moderationStatus, 'approved'),
               gte(chatMessages.createdAt, activeSince),
               or(isNull(users.isBanned), eq(users.isBanned, false))
             )
@@ -337,7 +344,7 @@ export function createChatRoutes(deps: AppDeps) {
         return cnt;
       };
 
-      const [replyMap, onlineCount, deletedRows] = await Promise.all([
+      const [replyMap, onlineCount, deletedRows, customTitleMap] = await Promise.all([
         loadReplyPreviewMap(ordered.map((r) => r.replyToId || '')),
         loadOnlineCount(),
         db
@@ -360,17 +367,16 @@ export function createChatRoutes(deps: AppDeps) {
           )
           .orderBy(desc(sql`COALESCE(${chatMessages.recalledAt}, ${chatMessages.createdAt})`))
           .limit(50),
+        loadCustomTitlesForUsers(
+          db,
+          ordered.map((r) => r.authorId),
+        ),
       ]);
 
       const canManageUsers = Boolean(
         user &&
           hasPerm(user.permissions, PERM.ACCESS_ADMIN) &&
           hasPerm(user.permissions, PERM.MANAGE_USER)
-      );
-
-      const customTitleMap = await loadCustomTitlesForUsers(
-        db,
-        ordered.map((r) => r.authorId),
       );
 
       const messages = ordered.map((r) =>
@@ -500,50 +506,53 @@ export function createChatRoutes(deps: AppDeps) {
         createdAt: now,
       });
 
-      const createdRows = await db
-        .select({
-          id: chatMessages.id,
-          roomId: chatMessages.roomId,
-          authorId: chatMessages.authorId,
-          replyToId: chatMessages.replyToId,
-          content: chatMessages.content,
-          moderationStatus: chatMessages.moderationStatus,
-          isDeleted: chatMessages.isDeleted,
-          createdAt: chatMessages.createdAt,
-          authorName: users.name,
-          authorUsername: users.username,
-          authorColor: users.nameColor,
-          authorAvatarUrl: users.avatarUrl,
-          authorBadge: users.badge,
-          authorRole: users.role,
-          authorLevel: users.level,
-          authorSpecialTitle: users.specialTitle,
-          authorIsBanned: users.isBanned,
-        })
-        .from(chatMessages)
-        .leftJoin(users, eq(users.id, chatMessages.authorId))
-        .where(eq(chatMessages.id, id))
-        .limit(1);
+      const [createdRows, replyMap] = await Promise.all([
+        db
+          .select({
+            id: chatMessages.id,
+            roomId: chatMessages.roomId,
+            authorId: chatMessages.authorId,
+            replyToId: chatMessages.replyToId,
+            content: chatMessages.content,
+            moderationStatus: chatMessages.moderationStatus,
+            isDeleted: chatMessages.isDeleted,
+            createdAt: chatMessages.createdAt,
+            authorName: users.name,
+            authorUsername: users.username,
+            authorColor: users.nameColor,
+            authorAvatarUrl: users.avatarUrl,
+            authorBadge: users.badge,
+            authorRole: users.role,
+            authorLevel: users.level,
+            authorSpecialTitle: users.specialTitle,
+            authorIsVerified: users.isVerified,
+            authorIsBanned: users.isBanned,
+          })
+          .from(chatMessages)
+          .leftJoin(users, eq(users.id, chatMessages.authorId))
+          .where(eq(chatMessages.id, id))
+          .limit(1),
+        loadReplyPreviewMap(replyToId ? [replyToId] : []),
+      ]);
 
       const created = createdRows[0];
       if (!created) return fail(c, ERROR_CODES.INTERNAL_ERROR, '消息发送后读取失败', 500);
 
-      const replyMap = await loadReplyPreviewMap(replyToId ? [replyToId] : []);
-      const createdTitles = await loadCustomTitlesForUsers(db, [created.authorId]);
+      const authorCustomTitles = user.customTitles ?? [];
       const serialized = serializeChatMessage(
         created,
         replyMap,
         true,
-        createdTitles.get(created.authorId) ?? [],
+        authorCustomTitles,
       );
 
-      /* 广播至 Supabase Realtime（未配置时自动静默跳过） */
-      await broadcastChatEvent(deps, room, 'new_message', {
+      /* 广播至 Supabase Realtime（后台异步派发，不阻塞聊天发送响应） */
+      const broadcastTask = broadcastChatEvent(deps, room, 'new_message', {
         message: serializeChatMessage(
           created,
           replyMap,
           false,
-          createdTitles.get(created.authorId) ?? [],
+          authorCustomTitles,
         ),
       });
 
@@ -596,7 +605,7 @@ export function createChatRoutes(deps: AppDeps) {
           console.error('[Chat moderation error]', { messageId: id, error: String(err) });
         }
       })();
-      scheduleBackground(c, deps, reviewTask);
+      scheduleBackground(c, deps, Promise.allSettled([broadcastTask, reviewTask]));
 
       return ok(c, { message: serialized });
     })

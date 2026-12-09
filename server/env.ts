@@ -2,7 +2,42 @@
    Runtime Environment Loader · Zod 强校验 + 启动期 Fail-Fast（根治 P0-4）
    ========================================================================== */
 
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { z } from 'zod';
+
+/**
+ * 本地开发/调试自动加载 `.env.local` 与 `.env`（不覆盖终端已显式传入的环境变量）。
+ * 生产环境（NODE_ENV=production）跳过，由 systemd EnvironmentFile 等显式注入。
+ */
+export function loadLocalEnvFiles(cwd: string = process.cwd()): string[] {
+  if (process.env.NODE_ENV === 'production') return [];
+  const loadedFrom: string[] = [];
+  for (const filename of ['.env.local', '.env']) {
+    const filePath = resolve(cwd, filename);
+    if (!existsSync(filePath)) continue;
+    const raw = readFileSync(filePath, 'utf8');
+    for (const rawLine of raw.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const clean = line.startsWith('export ') ? line.slice(7).trim() : line;
+      const eqIdx = clean.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const key = clean.slice(0, eqIdx).trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || key in process.env) continue;
+      let val = clean.slice(eqIdx + 1).trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+        (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+      ) {
+        val = val.slice(1, -1);
+      }
+      process.env[key] = val;
+    }
+    loadedFrom.push(filename);
+  }
+  return loadedFrom;
+}
 
 const boolFlagSchema = (defaultValue = false) =>
   z
@@ -76,6 +111,8 @@ export const envSchema = z.object({
 
   /* Cloudflare R2 私有对象存储 */
   R2_ENDPOINT: optionalTrimmedString(''),
+  /** 可选：后端直连对象存储的内网端点（如 http://127.0.0.1:9000），绕过 CDN 代理避免 S3 签名头被改写；预签名 URL 仍使用 R2_ENDPOINT */
+  R2_INTERNAL_ENDPOINT: optionalTrimmedString(''),
   R2_BUCKET: optionalTrimmedString(''),
   R2_ACCESS_KEY_ID: optionalTrimmedString(''),
   R2_SECRET_ACCESS_KEY: optionalTrimmedString(''),

@@ -189,5 +189,5 @@
 ### 复现方式
 
 ```bash
-npx tsx test/fixtures/verify-article.ts
+npx tsx scripts/verify-article.ts
 ```

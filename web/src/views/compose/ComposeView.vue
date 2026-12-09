@@ -540,9 +540,17 @@ async function submitPost() {
 }
 
 watch(
-  [blockId, title, content, isAnonymous, visibility, allowedUserIdsText, pollEnabled, pollOptions],
-  () => scheduleDraftSave(),
-  { deep: true }
+  [
+    blockId,
+    title,
+    content,
+    isAnonymous,
+    visibility,
+    allowedUserIdsText,
+    pollEnabled,
+    () => pollOptions.value.join('\0'),
+  ],
+  () => scheduleDraftSave()
 );
 
 watch(

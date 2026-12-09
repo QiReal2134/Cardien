@@ -60,8 +60,31 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/chat',
     name: 'chat',
-    component: () => import('@web/views/chat/ChatView.vue'),
-    meta: { layout: 'app', title: '校园聊天室' },
+    redirect: '/messages?room=1',
+  },
+  {
+    path: '/toys',
+    name: 'toys',
+    component: () => import('@web/views/toys/ToysView.vue'),
+    meta: { layout: 'app', title: '玩具' },
+  },
+  {
+    path: '/toys/transfer/:code?',
+    name: 'toys-transfer',
+    component: () => import('@web/views/toys/QuickTransferView.vue'),
+    meta: { layout: 'app', title: '机房极速快传' },
+  },
+  {
+    path: '/toys/quiz/:code?',
+    name: 'toys-quiz',
+    component: () => import('@web/views/toys/CompatibilityQuizView.vue'),
+    meta: { layout: 'app', title: '默契考验' },
+  },
+  {
+    path: '/toys/ama/:code?',
+    name: 'toys-ama',
+    component: () => import('@web/views/toys/TruthChallengeView.vue'),
+    meta: { layout: 'app', title: '真心话挑战' },
   },
   {
     path: '/credits',

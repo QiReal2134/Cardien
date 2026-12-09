@@ -11,6 +11,7 @@ import { extractPlainExcerpt } from '@web/utils/text';
 import { formatRelativeTime } from '@web/utils/format';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
 import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
+import VerifiedBadges from '@web/components/VerifiedBadges.vue';
 import IconSvg from '@web/components/IconSvg.vue';
 
 const InviteCodesPanel = defineAsyncComponent(() => import('@web/components/InviteCodesPanel.vue'));
@@ -66,14 +67,14 @@ const pwdError = ref('');
 const pwdSubmitting = ref(false);
 
 const visibleTabs = computed(() => {
-  const base: Array<{ key: SpaceTab; label: string; icon: 'home' | 'article' | 'bookmark' | 'heart' | 'shield'; count?: number }> = [
+  const base: Array<{ key: SpaceTab; label: string; icon: 'home' | 'article' | 'bookmark' | 'heart' | 'settings'; count?: number }> = [
     { key: 'home', label: '主页', icon: 'home' },
     { key: 'posts', label: '文章', icon: 'article', count: postCount.value },
     { key: 'saved', label: '收藏', icon: 'bookmark' },
     { key: 'liked', label: '点赞', icon: 'heart' },
   ];
   if (!visitorPreview.value) {
-    base.push({ key: 'settings', label: '设置', icon: 'shield' });
+    base.push({ key: 'settings', label: '设置', icon: 'settings' });
   }
   return base;
 });
@@ -109,9 +110,7 @@ const usernameCooldownDays = computed(() => {
   return Math.max(0, remain);
 });
 
-const totalViews = computed(() =>
-  items.value.reduce((acc, p) => acc + Number(p.viewCount ?? 0), 0)
-);
+const myTotalViews = ref(0);
 
 const pinnedPost = computed(() =>
   activeTab.value === 'home' ? items.value.find((p) => p.isPinned) ?? null : null
@@ -134,7 +133,11 @@ const filteredSortedItems = computed(() => {
   } else if (sortMode.value === 'views') {
     sorted.sort((a, b) => (b.viewCount ?? 0) - (a.viewCount ?? 0));
   } else {
-    sorted.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    const tsById = new Map<string, number>();
+    for (const p of sorted) {
+      tsById.set(p.id, Date.parse(p.createdAt) || 0);
+    }
+    sorted.sort((a, b) => (tsById.get(b.id) ?? 0) - (tsById.get(a.id) ?? 0));
   }
   if (activeTab.value === 'home') {
     return sorted.slice(0, 6);
@@ -208,6 +211,10 @@ async function loadStats() {
     followerCount.value = res.followerCount ?? res.stats?.followerCount ?? 0;
     followingCount.value = res.followingCount ?? res.stats?.followingCount ?? 0;
     userBio.value = res.user?.bio ?? null;
+    const recent = res.recentPosts || res.posts;
+    if (recent && myTotalViews.value === 0) {
+      myTotalViews.value = recent.reduce((acc, p) => acc + Number(p.viewCount ?? 0), 0);
+    }
   } catch {
     // Silent fallback to local counts
   } finally {
@@ -243,6 +250,9 @@ async function loadList(reset = true) {
     const nextItems = reset ? fetched : appendUniquePosts(items.value, fetched);
     const added = reset ? nextItems.length : nextItems.length - items.value.length;
     items.value = nextItems;
+    if (activeTab.value === 'home' || activeTab.value === 'posts') {
+      myTotalViews.value = nextItems.reduce((acc, p) => acc + Number(p.viewCount ?? 0), 0);
+    }
     nextOffset.value = res.nextOffset ?? null;
     hasMore.value = Boolean(res.hasMore && res.nextOffset !== null && fetched.length > 0 && added > 0);
   } catch (err) {
@@ -384,8 +394,15 @@ async function handleLogout() {
   router.push('/');
 }
 
-function goPost(id: string) {
-  router.push(`/post/${id}`);
+function onTabKeydown(e: KeyboardEvent) {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  const tabs = visibleTabs.value;
+  if (!tabs.length) return;
+  e.preventDefault();
+  const idx = tabs.findIndex((t) => t.key === activeTab.value);
+  const nextIdx = (idx + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+  const nextTab = tabs[nextIdx];
+  if (nextTab) selectTab(nextTab.key);
 }
 
 function postCoverUrl(post: PostItem): string | null {
@@ -460,13 +477,13 @@ onUnmounted(() => {
         <!-- Hero Banner -->
         <div
           class="relative min-h-[148px] sm:min-h-[176px] px-4 sm:px-6 py-4 sm:py-5 flex flex-col justify-end overflow-hidden"
-          style="background: linear-gradient(135deg, color-mix(in srgb, var(--ds-color-brand) 82%, #0f172a) 0%, color-mix(in srgb, var(--ds-color-brand) 52%, var(--ds-color-accent) 48%) 58%, color-mix(in srgb, var(--ds-color-accent) 78%, #1e293b) 100%);"
+          style="background: linear-gradient(135deg, color-mix(in srgb, var(--ds-color-brand) 68%, #0f172a) 0%, #162032 62%, #0f172a 100%);"
         >
           <!-- Subtle atmospheric glow & scrim -->
           <div
             aria-hidden="true"
             class="pointer-events-none absolute inset-0"
-            style="background: radial-gradient(circle at 82% 24%, rgba(255,255,255,0.22) 0%, transparent 45%), linear-gradient(to top, rgba(15, 23, 42, 0.72) 0%, rgba(15, 23, 42, 0.22) 55%, rgba(15, 23, 42, 0.05) 100%);"
+            style="background: radial-gradient(circle at 84% 20%, color-mix(in srgb, var(--ds-color-brand) 28%, transparent) 0%, transparent 48%), linear-gradient(to top, rgba(15, 23, 42, 0.56) 0%, rgba(15, 23, 42, 0.12) 60%, transparent 100%);"
           />
 
           <div class="relative z-10 flex items-end justify-between gap-4 flex-wrap">
@@ -485,7 +502,6 @@ onUnmounted(() => {
                   :level="auth.user.level"
                   :name-color="auth.user.nameColor"
                   size="xl"
-                  show-level
                 />
               </button>
 
@@ -495,18 +511,12 @@ onUnmounted(() => {
                     {{ auth.user.name }}
                   </h1>
                   <span
-                    class="inline-flex items-center px-1.5 py-0.5 rounded-[var(--ds-radius-sm)] text-[0.6875rem] font-semibold leading-none tracking-wide"
-                    style="background: rgba(255, 255, 255, 0.2); color: #ffffff; border: 1px solid rgba(255, 255, 255, 0.28)"
+                    class="inline-flex items-center px-2 py-0.5 rounded-[var(--ds-radius-sm)] text-[0.75rem] font-semibold leading-none tracking-wide"
+                    style="background: rgba(15, 23, 42, 0.56); color: var(--td-font-white-1); border: 1px solid rgba(255, 255, 255, 0.24)"
                   >
-                    LV{{ auth.user.level ?? 1 }}
+                    Lv{{ auth.user.level ?? 1 }}
                   </span>
-                  <span
-                    v-if="userTitles?.specialTitle"
-                    class="inline-flex items-center px-2 py-0.5 rounded-full text-[0.75rem] font-medium leading-none"
-                    style="background: var(--ds-color-accent); color: #1f2937"
-                  >
-                    {{ userTitles.specialTitle }}
-                  </span>
+                  <VerifiedBadges :role="auth.user.role" :is-verified="auth.user.isVerified" size="md" />
                   <CustomTitleBadges :titles="auth.user.customTitles" />
                 </div>
 
@@ -516,7 +526,7 @@ onUnmounted(() => {
                   <button
                     v-else-if="!visitorPreview"
                     type="button"
-                    class="border-0 bg-transparent p-0 text-[0.8125rem] text-white/75 hover:text-white cursor-pointer underline-offset-2 hover:underline"
+                    class="border border-white/25 bg-white/15 hover:bg-white/25 py-1 px-2.5 rounded-full text-[0.8125rem] text-white cursor-pointer transition-colors"
                     @click="selectTab('settings')"
                   >
                     编辑资料
@@ -525,24 +535,15 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <!-- Right: Perspective & Quick Controls -->
+            <!-- Right: Perspective Control -->
             <div class="flex items-center gap-2 ml-auto">
               <button
                 type="button"
-                class="ds-glass-clear h-8 px-3 rounded-[var(--ds-radius-md)] text-[0.8125rem] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                class="ds-glass-clear h-9 sm:h-8 px-3 rounded-[var(--ds-radius-md)] text-[0.8125rem] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
                 @click="toggleVisitorPreview"
               >
                 <IconSvg :name="visitorPreview ? 'eye' : 'user'" :size="14" />
                 <span>视角：{{ visitorPreview ? '访客' : '我自己' }}</span>
-              </button>
-              <button
-                type="button"
-                class="ds-glass-clear h-8 w-8 rounded-[var(--ds-radius-md)] inline-flex items-center justify-center cursor-pointer transition-colors"
-                :title="perfLabel"
-                :aria-label="perfLabel"
-                @click="prefs.cyclePerfMode()"
-              >
-                <IconSvg name="monitor" :size="15" />
               </button>
             </div>
           </div>
@@ -557,6 +558,7 @@ onUnmounted(() => {
               role="tablist"
               aria-label="个人空间导航"
               class="relative flex items-center gap-4 sm:gap-6 overflow-x-auto no-scrollbar"
+              @keydown="onTabKeydown"
             >
               <button
                 v-for="tab in visibleTabs"
@@ -594,21 +596,21 @@ onUnmounted(() => {
 
             <div
               v-if="activeTab !== 'settings'"
-              class="hidden md:flex items-center h-8 px-2.5 rounded-full border border-[var(--ds-color-border)] bg-[var(--ds-color-surface-soft)] focus-within:border-[var(--ds-color-brand)] transition-colors"
+              class="flex items-center h-9 sm:h-8 px-3 rounded-full border border-[var(--ds-color-border)] bg-[var(--ds-color-surface-soft)] focus-within:border-[var(--ds-color-brand)] transition-colors w-full sm:w-auto"
             >
               <input
                 v-model="searchText"
                 type="search"
                 placeholder="搜索文章"
                 aria-label="搜索文章"
-                class="w-36 bg-transparent border-0 outline-none text-[0.8125rem] text-[var(--ds-color-text)] placeholder:text-[var(--ds-color-text-3)]"
+                class="w-full sm:w-36 bg-transparent border-0 outline-none text-[0.8125rem] text-[var(--ds-color-text)] placeholder:text-[var(--ds-color-text-3)]"
               />
-              <IconSvg name="search" :size="14" class="text-[var(--ds-color-text-3)]" />
+              <IconSvg name="search" :size="14" class="text-[var(--ds-color-text-3)] shrink-0" />
             </div>
           </div>
 
           <!-- Right: 4-Column Numeric Stats -->
-          <div class="hidden sm:flex items-center gap-5 py-2.5 ml-auto">
+          <div class="flex items-center justify-around sm:justify-end gap-4 sm:gap-5 py-2.5 w-full sm:w-auto border-t sm:border-t-0 border-[var(--ds-color-border)] ml-auto">
             <div class="text-center min-w-[44px]">
               <div class="text-[0.75rem] text-[var(--ds-color-text-3)] leading-tight">关注</div>
               <div class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)] tabular-nums mt-0.5">
@@ -644,17 +646,8 @@ onUnmounted(() => {
           <!-- Settings Tab -->
           <template v-if="activeTab === 'settings' && !visitorPreview">
             <section class="ds-card p-4 sm:p-6 flex flex-col gap-5">
-              <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)]">基本资料</h2>
-
-              <div class="flex items-center gap-4 flex-wrap">
-                <AvatarBadge
-                  :name="auth.user.name"
-                  :avatar-url="auth.user.avatarUrl"
-                  :role="auth.user.role"
-                  :level="auth.user.level"
-                  :name-color="auth.user.nameColor"
-                  size="lg"
-                />
+              <div class="flex items-center justify-between gap-3 flex-wrap">
+                <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)]">基本资料</h2>
                 <input
                   ref="avatarInputRef"
                   type="file"
@@ -685,24 +678,27 @@ onUnmounted(() => {
 
               <form class="grid grid-cols-1 sm:grid-cols-2 gap-3" @submit.prevent="handleSaveProfile">
                 <div class="flex flex-col gap-1.5">
-                  <label class="text-[0.8125rem] font-medium text-[var(--ds-color-text-2)]">昵称</label>
+                  <label for="me-profile-nickname" class="text-[0.8125rem] font-medium text-[var(--ds-color-text-2)]">昵称</label>
                   <input
+                    id="me-profile-nickname"
                     v-model="profileNickname"
                     type="text"
                     maxlength="24"
                     class="ds-input"
-                    placeholder="昵称"
                     required
                   />
                 </div>
                 <div class="flex flex-col gap-1.5">
-                  <label class="text-[0.8125rem] font-medium text-[var(--ds-color-text-2)]">用户名</label>
+                  <label for="me-profile-username" class="text-[0.8125rem] font-medium text-[var(--ds-color-text-2)]">
+                    {{ usernameCooldownDays > 0 ? `用户名（${usernameCooldownDays} 天后可改）` : '用户名' }}
+                  </label>
                   <input
+                    id="me-profile-username"
                     v-model="profileUsername"
                     type="text"
                     maxlength="32"
                     class="ds-input"
-                    placeholder="@ 名称"
+                    placeholder="小写字母或数字"
                     :disabled="usernameCooldownDays > 0"
                   />
                 </div>
@@ -713,7 +709,7 @@ onUnmounted(() => {
                 >
                   {{ profileError }}
                 </p>
-                <div class="sm:col-span-2 flex justify-end">
+                <div class="sm:col-span-2 flex justify-end pt-2 border-t border-[var(--ds-color-border)]">
                   <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm" :disabled="profileSubmitting">
                     {{ profileSubmitting ? '保存中…' : '保存资料' }}
                   </button>
@@ -724,26 +720,31 @@ onUnmounted(() => {
             <section class="ds-card p-4 sm:p-6 flex flex-col gap-4">
               <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)]">账号与安全</h2>
               <form class="grid grid-cols-1 sm:grid-cols-2 gap-3" @submit.prevent="handleChangePassword">
-                <input
-                  v-model="currentPassword"
-                  type="password"
-                  autocomplete="current-password"
-                  class="ds-input"
-                  placeholder="当前密码"
-                  aria-label="当前密码"
-                  required
-                />
-                <input
-                  v-model="newPassword"
-                  type="password"
-                  autocomplete="new-password"
-                  minlength="8"
-                  maxlength="128"
-                  class="ds-input"
-                  placeholder="新密码（8–128 位）"
-                  aria-label="新密码"
-                  required
-                />
+                <div class="flex flex-col gap-1.5">
+                  <label for="me-current-pwd" class="text-[0.8125rem] font-medium text-[var(--ds-color-text-2)]">当前密码</label>
+                  <input
+                    id="me-current-pwd"
+                    v-model="currentPassword"
+                    type="password"
+                    autocomplete="current-password"
+                    class="ds-input"
+                    required
+                  />
+                </div>
+                <div class="flex flex-col gap-1.5">
+                  <label for="me-new-pwd" class="text-[0.8125rem] font-medium text-[var(--ds-color-text-2)]">新密码</label>
+                  <input
+                    id="me-new-pwd"
+                    v-model="newPassword"
+                    type="password"
+                    autocomplete="new-password"
+                    minlength="8"
+                    maxlength="128"
+                    class="ds-input"
+                    placeholder="8–128 位"
+                    required
+                  />
+                </div>
                 <p
                   v-if="pwdError"
                   class="sm:col-span-2 px-3 py-2 rounded-[var(--ds-radius-sm)] text-[0.8125rem]"
@@ -751,20 +752,21 @@ onUnmounted(() => {
                 >
                   {{ pwdError }}
                 </p>
-                <div class="sm:col-span-2 flex items-center justify-between gap-3 flex-wrap pt-1">
-                  <button type="button" class="ds-btn ds-btn--sm" @click="prefs.cyclePerfMode()">
-                    {{ perfLabel }}
+                <div class="sm:col-span-2 flex justify-end pt-2 border-t border-[var(--ds-color-border)]">
+                  <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm" :disabled="pwdSubmitting">
+                    {{ pwdSubmitting ? '修改中…' : '修改密码' }}
                   </button>
-                  <div class="flex items-center gap-2 ml-auto">
-                    <button type="button" class="ds-btn ds-btn--danger ds-btn--sm" @click="handleLogout">
-                      <IconSvg name="logout" :size="14" /> 退出登录
-                    </button>
-                    <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm" :disabled="pwdSubmitting">
-                      {{ pwdSubmitting ? '修改中…' : '修改密码' }}
-                    </button>
-                  </div>
                 </div>
               </form>
+
+              <div class="pt-4 border-t border-[var(--ds-color-border)] flex items-center justify-between gap-3 flex-wrap">
+                <button type="button" class="ds-btn ds-btn--sm" @click="prefs.cyclePerfMode()">
+                  {{ perfLabel }}
+                </button>
+                <button type="button" class="ds-btn ds-btn--danger ds-btn--sm" @click="handleLogout">
+                  <IconSvg name="logout" :size="14" /> 退出登录
+                </button>
+              </div>
             </section>
 
             <InviteCodesPanel />
@@ -773,10 +775,9 @@ onUnmounted(() => {
           <!-- Content Tabs (主页 / 文章 / 收藏 / 点赞) -->
           <template v-else>
             <!-- Pinned Highlight on Home Tab -->
-            <section
+            <article
               v-if="pinnedPost && !loading"
-              class="ds-card p-4 sm:p-5 cursor-pointer transition-colors hover:bg-[var(--td-bg-color-container-hover)]"
-              @click="goPost(pinnedPost.id)"
+              class="group relative ds-card p-4 sm:p-5 transition-colors hover:bg-[var(--td-bg-color-container-hover)] focus-within:ring-2 focus-within:ring-[var(--ds-color-focus)]"
             >
               <div class="flex items-center gap-2 mb-2">
                 <span class="ds-badge ds-badge--brand">
@@ -789,7 +790,12 @@ onUnmounted(() => {
               <div class="flex items-start justify-between gap-4">
                 <div class="min-w-0 flex-1">
                   <h3 class="text-[1rem] font-semibold text-[var(--ds-color-text)] truncate">
-                    {{ pinnedPost.title || '无标题' }}
+                    <RouterLink
+                      :to="`/post/${pinnedPost.id}`"
+                      class="text-inherit no-underline after:absolute after:inset-0 focus:outline-none group-hover:text-[var(--ds-color-brand-text)]"
+                    >
+                      {{ pinnedPost.title || '无标题' }}
+                    </RouterLink>
                   </h3>
                   <p class="mt-1 text-[0.875rem] text-[var(--ds-color-text-2)] line-clamp-2">
                     {{ extractPlainExcerpt(pinnedPost.content, 120) }}
@@ -815,7 +821,7 @@ onUnmounted(() => {
                   loading="lazy"
                 />
               </div>
-            </section>
+            </article>
 
             <!-- Posts Grid / List Card -->
             <section class="ds-card overflow-hidden">
@@ -829,7 +835,7 @@ onUnmounted(() => {
                     </span>
                   </h2>
 
-                  <div class="flex items-center gap-1.5">
+                  <div class="flex items-center gap-2 sm:gap-1.5">
                     <button
                       v-for="s in ([
                         { key: 'latest', label: '最新发布' },
@@ -838,7 +844,7 @@ onUnmounted(() => {
                       ] as const)"
                       :key="s.key"
                       type="button"
-                      class="h-7 px-2.5 rounded-[var(--ds-radius-sm)] text-[0.75rem] font-medium border-0 cursor-pointer transition-colors"
+                      class="h-9 sm:h-7 px-3 sm:px-2.5 rounded-[var(--ds-radius-sm)] text-[0.75rem] font-medium border-0 cursor-pointer transition-colors"
                       :class="sortMode === s.key
                         ? 'bg-[var(--ds-color-brand)] text-white'
                         : 'bg-[var(--ds-color-surface-soft)] text-[var(--ds-color-text-2)] hover:text-[var(--ds-color-text)]'"
@@ -852,7 +858,7 @@ onUnmounted(() => {
                 <button
                   v-if="activeTab === 'home' && items.length > 6"
                   type="button"
-                  class="h-7 px-2.5 rounded-[var(--ds-radius-sm)] border border-[var(--ds-color-border)] bg-transparent text-[0.75rem] text-[var(--ds-color-text-2)] hover:text-[var(--ds-color-text)] inline-flex items-center gap-1 cursor-pointer transition-colors"
+                  class="h-9 sm:h-7 px-3 sm:px-2.5 rounded-[var(--ds-radius-sm)] border border-[var(--ds-color-border)] bg-transparent text-[0.75rem] text-[var(--ds-color-text-2)] hover:text-[var(--ds-color-text)] inline-flex items-center gap-1 cursor-pointer transition-colors"
                   @click="selectTab('posts')"
                 >
                   <span>查看更多</span>
@@ -897,8 +903,8 @@ onUnmounted(() => {
                 <article
                   v-for="post in filteredSortedItems"
                   :key="post.id"
-                  class="group rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] bg-[var(--ds-color-surface)] overflow-hidden flex flex-col cursor-pointer transition-[border-color,box-shadow] duration-200 hover:border-[var(--ds-color-brand)] hover:shadow-[var(--ds-shadow-card-hover)]"
-                  @click="goPost(post.id)"
+                  v-memo="[post.title, post.content, post.blockName, post.status, post.likeCount, post.commentCount, post.viewCount, post.createdAt]"
+                  class="ds-cv-card group relative rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] bg-[var(--ds-color-surface)] overflow-hidden flex flex-col transition-[border-color,box-shadow] duration-200 hover:border-[var(--ds-color-brand)] hover:shadow-[var(--ds-shadow-card-hover)] focus-within:ring-2 focus-within:ring-[var(--ds-color-focus)]"
                 >
                   <div v-if="postCoverUrl(post)" class="relative h-36 overflow-hidden bg-[var(--ds-color-surface-soft)]">
                     <img
@@ -921,7 +927,11 @@ onUnmounted(() => {
 
                   <div class="p-3.5 flex-1 flex flex-col gap-1.5">
                     <div class="flex items-center gap-1.5 min-w-0">
-                      <span v-if="post.blockName" class="ds-badge ds-badge--brand shrink-0">
+                      <span
+                        v-if="post.blockName"
+                        class="ds-badge shrink-0"
+                        style="background: var(--ds-color-surface-soft); color: var(--ds-color-text-2)"
+                      >
                         {{ post.blockName }}
                       </span>
                       <span v-if="post.status === 'pending'" class="ds-badge ds-badge--accent shrink-0">
@@ -929,7 +939,12 @@ onUnmounted(() => {
                       </span>
                     </div>
                     <h3 class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)] line-clamp-1 group-hover:text-[var(--ds-color-brand-text)] transition-colors">
-                      {{ post.title || '无标题' }}
+                      <RouterLink
+                        :to="`/post/${post.id}`"
+                        class="text-inherit no-underline after:absolute after:inset-0 focus:outline-none"
+                      >
+                        {{ post.title || '无标题' }}
+                      </RouterLink>
                     </h3>
                     <p class="text-[0.8125rem] text-[var(--ds-color-text-3)] line-clamp-2 leading-relaxed">
                       {{ extractPlainExcerpt(post.content, 90) }}
@@ -986,15 +1001,10 @@ onUnmounted(() => {
 
           <!-- Creation Center Card -->
           <section v-if="!visitorPreview" class="ds-card p-4 sm:p-5 flex flex-col gap-3">
-            <div class="flex items-center justify-between">
-              <h2 class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)] flex items-center gap-1.5">
-                <IconSvg name="pen" :size="15" class="text-[var(--ds-color-brand-text)]" />
-                <span>创作中心</span>
-              </h2>
-              <RouterLink to="/compose" class="text-[0.75rem] text-[var(--ds-color-brand-text)] hover:underline no-underline">
-                发帖 →
-              </RouterLink>
-            </div>
+            <h2 class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)] flex items-center gap-1.5">
+              <IconSvg name="pen" :size="15" class="text-[var(--ds-color-brand-text)]" />
+              <span>创作中心</span>
+            </h2>
 
             <div class="grid grid-cols-2 gap-2">
               <RouterLink to="/compose" class="ds-btn ds-btn--sm justify-center no-underline">
@@ -1019,7 +1029,7 @@ onUnmounted(() => {
                 class="ds-btn ds-btn--sm justify-center"
                 @click="selectTab('settings')"
               >
-                <IconSvg name="user" :size="14" /> 资料设置
+                <IconSvg name="settings" :size="14" /> 资料设置
               </button>
             </div>
           </section>
@@ -1028,16 +1038,19 @@ onUnmounted(() => {
           <section class="ds-card p-4 sm:p-5 flex flex-col gap-2.5">
             <h2 class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)]">空间概览</h2>
             <div class="flex items-center justify-between text-[0.8125rem]">
-              <span class="text-[var(--ds-color-text-3)]">账号</span>
-              <span class="text-[var(--ds-color-text)] font-medium">@{{ auth.user.username || '—' }}</span>
-            </div>
-            <div class="flex items-center justify-between text-[0.8125rem]">
               <span class="text-[var(--ds-color-text-3)]">累计阅读</span>
-              <span class="text-[var(--ds-color-text)] font-medium tabular-nums">{{ totalViews }}</span>
+              <span class="text-[var(--ds-color-text)] font-medium tabular-nums">{{ myTotalViews }}</span>
             </div>
             <div class="flex items-center justify-between text-[0.8125rem]">
-              <span class="text-[var(--ds-color-text-3)]">获赞数</span>
-              <span class="text-[var(--ds-color-text)] font-medium tabular-nums">{{ likeCount }}</span>
+              <span class="text-[var(--ds-color-text-3)]">累计打卡</span>
+              <span class="text-[var(--ds-color-text)] font-medium tabular-nums">{{ auth.user.totalCheckins ?? 0 }} 天</span>
+            </div>
+            <div class="flex items-center justify-between text-[0.8125rem]">
+              <span class="text-[var(--ds-color-text-3)]">身份</span>
+              <span class="text-[var(--ds-color-text)] font-medium inline-flex items-center gap-1.5">
+                <VerifiedBadges :role="auth.user.role" :is-verified="auth.user.isVerified" size="xs" />
+                {{ auth.user.role === 'super_admin' ? '站长 (SuperAdmin)' : auth.user.role === 'admin' ? '管理员 (Admin)' : auth.user.isVerified ? '已认证同学' : '普通用户 (User)' }}
+              </span>
             </div>
           </section>
         </aside>

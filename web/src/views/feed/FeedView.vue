@@ -2,7 +2,6 @@
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { api, ApiError, uploadFileToPresignedUrl, type PostItem } from '@web/api/client';
-import { compressImageForUpload } from '@web/utils/image-compress';
 import { useAuthStore } from '@web/stores/auth';
 import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
@@ -13,6 +12,7 @@ import PosterCarousel from '@web/components/PosterCarousel.vue';
 import CheckinHeroWidget from '@web/components/CheckinHeroWidget.vue';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
 import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
+import VerifiedBadges from '@web/components/VerifiedBadges.vue';
 import IconSvg from '@web/components/IconSvg.vue';
 
 const ReportModal = defineAsyncComponent(() => import('@web/components/ReportModal.vue'));
@@ -158,6 +158,7 @@ async function handleAvatarFileChange(e: Event) {
   profileError.value = '';
   avatarUploading.value = true;
   try {
+    const { compressImageForUpload } = await import('@web/utils/image-compress');
     const compressed = await compressImageForUpload(file, {
       targetMaxBytes: 120 * 1024,
       maxDimension: 512,
@@ -555,9 +556,20 @@ async function handleLogout() {
   router.push('/');
 }
 
+let wasAuthInitialized = auth.initialized;
+
 watch(
-  () => [props.mode, activeBlock.value, searchQuery.value, auth.isLoggedIn],
-  () => {
+  () => [props.mode, activeBlock.value, searchQuery.value, auth.isLoggedIn] as const,
+  (next, prev) => {
+    const initializedBefore = wasAuthInitialized;
+    wasAuthInitialized = auth.initialized;
+    if (prev) {
+      const onlyAuthChanged =
+        next[0] === prev[0] && next[1] === prev[1] && next[2] === prev[2] && next[3] !== prev[3];
+      if (onlyAuthChanged && !initializedBefore && next[0] !== 'saved' && next[0] !== 'me') {
+        return;
+      }
+    }
     loadFeed(true);
   },
   { immediate: true }
@@ -686,9 +698,7 @@ onUnmounted(() => {
                   <div class="min-w-0">
                     <div class="flex items-center gap-2 flex-wrap">
                       <h1 class="text-[1.125rem] font-semibold truncate">{{ auth.user.name }}</h1>
-                      <span v-if="userTitles?.specialTitle" class="ds-badge ds-badge--accent">
-                        {{ userTitles.specialTitle }}
-                      </span>
+                      <VerifiedBadges :role="auth.user.role" :is-verified="auth.user.isVerified" size="md" />
                       <CustomTitleBadges :titles="auth.user.customTitles" />
                     </div>
                     <p class="text-[0.8125rem] text-[var(--ds-color-text-3)] mt-0.5 tabular-nums flex items-center gap-x-3 gap-y-0.5 flex-wrap">
@@ -1097,6 +1107,12 @@ onUnmounted(() => {
                     {{ displayAuthorName(post) }}
                   </span>
                 </template>
+                <VerifiedBadges
+                  v-if="!post.isAnonymous"
+                  :role="post.authorRole"
+                  :is-verified="post.authorIsVerified"
+                  size="xs"
+                />
                 <span v-if="!post.isAnonymous && post.authorLevel" class="hidden sm:inline text-[0.75rem] opacity-75 tabular-nums">
                   Lv{{ post.authorLevel }}
                 </span>
@@ -1105,9 +1121,6 @@ onUnmounted(() => {
                   :titles="post.authorCustomTitles"
                   size="sm"
                 />
-                <span v-if="renderedRowMap.get(post.id)?.specialTitle" class="ds-badge ds-badge--accent !h-[18px] !text-[0.6875rem]">
-                  {{ renderedRowMap.get(post.id)?.specialTitle }}
-                </span>
                 <span aria-hidden="true" class="opacity-40">·</span>
                 <span class="tabular-nums">{{ formatRelativeTime(post.createdAt) }}</span>
                 <template v-if="post.blockName">

@@ -19,6 +19,7 @@ import {
   type LevelInfo,
   type SpecialTitle,
 } from '../../shared/levels';
+import { isEffectivelyBanned } from '../../shared/ban';
 import type { UserRole } from '../../shared/permissions';
 import type { DbClient } from '../db/client';
 import { loadCustomTitlesForUser } from '../db/queries/custom-titles';
@@ -53,7 +54,9 @@ export interface AuthUser {
   dailyQuote: string | null;
   permissions: string;
   permissionsBigInt: bigint;
+  isVerified: boolean;
   isBanned: boolean;
+  bannedUntil: string | null;
   /** @handle 最近一次改名时间（用于 30 天冷却提示） */
   usernameChangedAt: string | null;
   createdAt: string;
@@ -173,7 +176,9 @@ export interface AuthUserSourceRow {
   badge: string | null;
   specialTitle: string | null;
   permissions: bigint | string;
+  isVerified?: boolean;
   isBanned: boolean;
+  bannedUntil?: Date | string | null;
   lastCheckinDate: string | null;
   checkinStreak: number;
   totalCheckins: number;
@@ -261,7 +266,14 @@ export function serializeAuthUser(
     dailyQuote,
     permissions: permBig.toString(),
     permissionsBigInt: permBig,
-    isBanned: Boolean(row.isBanned),
+    isVerified: Boolean(row.isVerified),
+    isBanned: isEffectivelyBanned(row.isBanned, row.bannedUntil, nowMs),
+    bannedUntil:
+      isEffectivelyBanned(row.isBanned, row.bannedUntil, nowMs) && row.bannedUntil
+        ? row.bannedUntil instanceof Date
+          ? row.bannedUntil.toISOString()
+          : String(row.bannedUntil)
+        : null,
     usernameChangedAt: row.usernameChangedAt
       ? row.usernameChangedAt instanceof Date
         ? row.usernameChangedAt.toISOString()
@@ -283,6 +295,63 @@ const CHECKIN_DETAIL_PATHS: ReadonlySet<string> = new Set([
   '/api/checkin/status',
   '/api/checkin',
 ]);
+
+const CUSTOM_TITLE_CACHE_TTL_MS = 60_000;
+const CUSTOM_TITLE_CACHE_MAX_ENTRIES = 2_000;
+
+interface CachedCustomTitlesEntry {
+  titles: CustomTitleBadge[];
+  expiresAt: number;
+}
+
+const customTitlesCacheByDb = new WeakMap<object, Map<string, CachedCustomTitlesEntry>>();
+
+function getCustomTitlesCache(db: DbClient): Map<string, CachedCustomTitlesEntry> {
+  let cache = customTitlesCacheByDb.get(db as object);
+  if (!cache) {
+    cache = new Map();
+    customTitlesCacheByDb.set(db as object, cache);
+  }
+  return cache;
+}
+
+/**
+ * 失效指定用户（或当前 DB 实例全部用户）的自定义称号微缓存。
+ */
+export function invalidateUserCustomTitlesCache(db: DbClient, userId?: string): void {
+  const cache = customTitlesCacheByDb.get(db as object);
+  if (!cache) return;
+  if (userId) {
+    cache.delete(userId);
+  } else {
+    cache.clear();
+  }
+}
+
+async function loadCachedCustomTitlesForUser(
+  db: DbClient,
+  userId: string,
+  nowMs: number
+): Promise<CustomTitleBadge[]> {
+  const cache = getCustomTitlesCache(db);
+  const hit = cache.get(userId);
+  if (hit) {
+    if (hit.expiresAt > nowMs) {
+      cache.delete(userId);
+      cache.set(userId, hit);
+      return hit.titles;
+    }
+    cache.delete(userId);
+  }
+
+  const titles = await loadCustomTitlesForUser(db, userId);
+  if (cache.size >= CUSTOM_TITLE_CACHE_MAX_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(userId, { titles, expiresAt: nowMs + CUSTOM_TITLE_CACHE_TTL_MS });
+  return titles;
+}
 
 export async function resolveSession(
   db: DbClient,
@@ -325,7 +394,9 @@ export async function resolveSession(
       badge: users.badge,
       specialTitle: users.specialTitle,
       permissions: users.permissions,
+      isVerified: users.isVerified,
       isBanned: users.isBanned,
+      bannedUntil: users.bannedUntil,
       lastCheckinDate: users.lastCheckinDate,
       checkinStreak: users.checkinStreak,
       totalCheckins: users.totalCheckins,
@@ -341,8 +412,17 @@ export async function resolveSession(
   if (!row) {
     return { session: null, user: null, token: null };
   }
-  if (row.isBanned) {
+  if (isEffectivelyBanned(row.isBanned, row.bannedUntil, nowMs)) {
     return { session: null, user: null, token: null, clearCookie: true };
+  }
+  if (row.isBanned) {
+    // 定时封禁已到期：自动清除封禁标记
+    await db
+      .update(users)
+      .set({ isBanned: false, bannedUntil: null, updatedAt: now })
+      .where(eq(users.id, row.id));
+    row.isBanned = false;
+    row.bannedUntil = null;
   }
 
   const includeCheckinDetails = options.includeCheckinDetails ?? true;
@@ -360,7 +440,7 @@ export async function resolveSession(
           .orderBy(desc(userCheckins.checkinDate), desc(userCheckins.createdAt))
           .limit(1)
       : Promise.resolve([]),
-    loadCustomTitlesForUser(db, row.id),
+    loadCachedCustomTitlesForUser(db, row.id, nowMs),
   ]);
   const latestCheckin: LatestCheckinRow | null = chkRows[0] ?? null;
 

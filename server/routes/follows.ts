@@ -6,7 +6,7 @@ import { Hono } from 'hono';
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { ERROR_CODES } from '../../shared/constants';
 import { computeLevelInfo, resolveUserTitles } from '../../shared/levels';
-import { canAdminCap } from '../../shared/permissions';
+import { PERM, canAdminCap, hasPerm } from '../../shared/permissions';
 import { followTargetSchema, getFollowsQuerySchema } from '../../shared/schemas/post';
 import { loadCustomTitlesForUsers } from '../db/queries/custom-titles';
 import { follows, notifications, users } from '../db/schema';
@@ -109,12 +109,33 @@ export function createFollowRoutes(deps: AppDeps) {
 
     .get('/follows', async (c) => {
       const user = c.get('user');
+      const nowMs = deps.now ? deps.now() : Date.now();
+      const clientIp = c.get('clientIp') || 'unknown';
+      const rl = await checkRouteRateLimit(kv, 'follows_list', user?.id ?? clientIp, 60, 60_000, nowMs);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSec));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '操作过于频繁，请稍后再试', 429);
+      }
+
       const parsed = parseQuery(c, getFollowsQuerySchema);
       if (!parsed.ok) return parsed.response;
 
       const targetUserId = (parsed.data.userId || user?.id || '').trim();
       if (!targetUserId) {
         return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录或指定用户 ID', 401);
+      }
+
+      const targetRows = await db
+        .select({ id: users.id, isBanned: users.isBanned })
+        .from(users)
+        .where(eq(users.id, targetUserId))
+        .limit(1);
+      const targetUser = targetRows[0];
+      const canSeeBanned = Boolean(
+        user && (user.id === targetUserId || hasPerm(user.permissions, PERM.ACCESS_ADMIN))
+      );
+      if (!targetUser || (targetUser.isBanned && !canSeeBanned)) {
+        return fail(c, ERROR_CODES.NOT_FOUND, '用户不存在', 404);
       }
 
       const type = parsed.data.type ?? 'all';

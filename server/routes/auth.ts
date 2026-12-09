@@ -14,6 +14,7 @@ import {
   USERNAME_CHANGE_COOLDOWN_DAYS,
 } from '../../shared/constants';
 import { getUserInviteQuota } from '../../shared/levels';
+import { formatBannedLabel, isEffectivelyBanned } from '../../shared/ban';
 import {
   DEFAULT_USER_PERMISSIONS,
   PERM,
@@ -36,7 +37,6 @@ import {
   buildSessionCookie,
   clearSessionCookie,
   hashSessionToken,
-  makeSessionCookie,
   normalizeAccount,
   serializeAuthUser,
   toPublicAuthUser,
@@ -331,8 +331,22 @@ export function createAuthRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.INVALID_CREDENTIALS, '账号或密码不正确，请核对后重试', 401);
       }
 
+      if (isEffectivelyBanned(row.isBanned, row.bannedUntil, nowMs)) {
+        const banLabel = formatBannedLabel(row.isBanned, row.bannedUntil, nowMs);
+        return fail(
+          c,
+          ERROR_CODES.USER_BANNED,
+          banLabel ? `该账号已被限制登录（${banLabel}）` : '该账号已被限制登录',
+          403,
+        );
+      }
       if (row.isBanned) {
-        return fail(c, ERROR_CODES.USER_BANNED, '该账号已被限制登录', 403);
+        await db
+          .update(users)
+          .set({ isBanned: false, bannedUntil: null, updatedAt: new Date(nowMs) })
+          .where(eq(users.id, row.id));
+        row.isBanned = false;
+        row.bannedUntil = null;
       }
 
       /* 密码验证通过 -> 立刻清空 (account + IP) 锁定计数 */
@@ -954,7 +968,7 @@ export function createAuthRoutes(deps: AppDeps) {
               visibility: mediaAssets.visibility,
             })
             .from(mediaAssets)
-            .where(eq(mediaAssets.id, body.avatarMediaId))
+            .where(and(eq(mediaAssets.id, body.avatarMediaId), eq(mediaAssets.uploaderId, user.id)))
             .limit(1);
 
           if (!asset) {
@@ -1118,12 +1132,26 @@ export function createAuthRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.RATE_LIMITED, '修改密码失败次数过多，请稍后再试', 429);
       }
 
-      const rows = await db
-        .select({ id: users.id, passwordHash: users.passwordHash })
-        .from(users)
-        .where(eq(users.id, user.id))
-        .limit(1);
+      const currentSessionId = c.get('session')?.id;
+      const [rows, curSessRows] = await Promise.all([
+        db
+          .select({ id: users.id, passwordHash: users.passwordHash })
+          .from(users)
+          .where(eq(users.id, user.id))
+          .limit(1),
+        currentSessionId
+          ? db
+              .select({ createdAt: sessions.createdAt, expiresAt: sessions.expiresAt })
+              .from(sessions)
+              .where(eq(sessions.id, currentSessionId))
+              .limit(1)
+          : Promise.resolve([]),
+      ]);
       const row = rows[0];
+      const curSess = curSessRows[0];
+      const remember = curSess
+        ? curSess.expiresAt.getTime() - curSess.createdAt.getTime() > SESSION_SHORT_MAX_AGE_SEC * 1000
+        : true;
 
       if (!row || !(await verifyPassword(oldPassword, row.passwordHash))) {
         const nextLock = await recordAuthFailure(db, kv, 'password', user.id, clientIp, nowMs);
@@ -1140,7 +1168,7 @@ export function createAuthRoutes(deps: AppDeps) {
       const now = new Date(nowMs);
       const nextToken = randomToken();
       const nextTokenHash = hashSessionToken(nextToken);
-      const maxAge = SESSION_REMEMBER_MAX_AGE_SEC;
+      const maxAge = remember ? SESSION_REMEMBER_MAX_AGE_SEC : SESSION_SHORT_MAX_AGE_SEC;
       const expiresAt = new Date(nowMs + maxAge * 1000);
       const userAgent = (c.req.header('user-agent') || '').slice(0, 500);
 
@@ -1173,7 +1201,7 @@ export function createAuthRoutes(deps: AppDeps) {
         );
       });
 
-      c.header('Set-Cookie', makeSessionCookie(nextToken, maxAge, isSecure));
+      c.header('Set-Cookie', buildSessionCookie(nextToken, maxAge, isSecure, remember));
       return ok(c, {
         changed: true,
         updated: true,

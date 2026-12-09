@@ -60,7 +60,9 @@ export interface SessionUser {
   /** 管理员授予的自定义称号（名称 + 颜色） */
   customTitles?: CustomTitleBadge[];
   usernameChangedAt?: string | null;
+  isVerified?: boolean;
   isBanned?: boolean;
+  bannedUntil?: string | null;
   checkedInToday?: boolean;
   lastCheckinDate?: string | null;
   checkinStreak?: number;
@@ -134,6 +136,7 @@ export interface PostItem {
   authorAvatarUrl?: string | null;
   authorSpecialTitle?: string | null;
   authorCustomTitles?: CustomTitleBadge[];
+  authorIsVerified?: boolean;
   isAnonymous?: boolean;
   /** 仅站长（super_admin）下发：匿名帖真实作者昵称 */
   authorRealName?: string | null;
@@ -172,6 +175,7 @@ export interface CommentItem {
   authorAvatarUrl?: string | null;
   authorSpecialTitle?: string | null;
   authorCustomTitles?: CustomTitleBadge[];
+  authorIsVerified?: boolean;
   isAnonymous?: boolean;
   /** 仅站长（super_admin）下发：匿名评论真实作者昵称 */
   authorRealName?: string | null;
@@ -215,6 +219,7 @@ export interface ChatMessageItem {
   authorAvatarUrl?: string | null;
   authorSpecialTitle?: string | null;
   authorCustomTitles?: CustomTitleBadge[];
+  authorIsVerified?: boolean;
   replyToId?: string | null;
   replyPreview?: {
     id: string;
@@ -390,7 +395,9 @@ export interface AdminUserItem {
   specialTitle?: string | null;
   avatarUrl?: string | null;
   customTitles?: CustomTitleBadge[];
+  isVerified?: boolean;
   isBanned: boolean;
+  bannedUntil?: string | null;
   isMuted?: boolean;
   hasAdminAccess?: boolean;
   canEdit?: boolean;
@@ -509,6 +516,56 @@ export function clearApiCache(): void {
   etagCache.clear();
   shortCache.clear();
   inFlightGets.clear();
+}
+
+const MUTATION_INVALIDATION_RULES: Array<[prefix: string, targets: string[]]> = [
+  ['/api/like', ['/api/post', '/api/recommend', '/api/search', '/api/user/profile']],
+  ['/api/bookmark', ['/api/post', '/api/recommend', '/api/user/profile']],
+  ['/api/vote/cast', ['/api/post', '/api/recommend']],
+  ['/api/post', ['/api/post', '/api/recommend', '/api/search', '/api/user/profile', '/api/admin/overview', '/api/admin/review-queue']],
+  ['/api/report', ['/api/post', '/api/recommend', '/api/admin/review-queue']],
+  ['/api/notifications', ['/api/notifications', '/api/messages/unread', '/api/bootstrap']],
+  ['/api/messages', ['/api/messages', '/api/notifications', '/api/bootstrap']],
+  ['/api/chat', ['/api/chat']],
+  ['/api/follow', ['/api/user/profile', '/api/follows']],
+  ['/api/checkin', ['/api/checkin', '/api/bootstrap', '/api/auth/get-session']],
+  ['/api/admin/config', ['/api/config', '/api/bootstrap', '/api/admin/']],
+  ['/api/admin/blocks', ['/api/block', '/api/bootstrap', '/api/admin/']],
+  ['/api/admin/', ['/api/admin/', '/api/post', '/api/recommend', '/api/user/', '/api/block', '/api/config', '/api/bootstrap']],
+  ['/api/toys/', ['/api/toys/']],
+];
+
+function invalidateCachesForMutation(url: string): void {
+  const path = url.split('?')[0] || url;
+  if (path.startsWith('/api/auth/') || path.startsWith('/api/setup/')) {
+    clearApiCache();
+    return;
+  }
+
+  let prefixes: string[] | null = null;
+  for (const [prefix, targets] of MUTATION_INVALIDATION_RULES) {
+    if (path.startsWith(prefix)) {
+      prefixes = targets;
+      break;
+    }
+  }
+
+  if (!prefixes) {
+    etagCache.clear();
+    shortCache.clear();
+    return;
+  }
+
+  for (const key of [...etagCache.keys()]) {
+    if (prefixes.some((p) => key.startsWith(p))) {
+      etagCache.delete(key);
+    }
+  }
+  for (const key of [...shortCache.keys()]) {
+    if (prefixes.some((p) => key.startsWith(p))) {
+      shortCache.delete(key);
+    }
+  }
 }
 
 function getShortCache(url: string): unknown | undefined {
@@ -698,7 +755,7 @@ async function performApiRequest<T>(
         setShortCache(url, cloneCacheData(result), opts.cacheTtlMs!);
       }
     } else {
-      clearApiCache();
+      invalidateCachesForMutation(url);
     }
     return result;
   }
@@ -757,6 +814,89 @@ export async function apiRequest<T>(path: string, opts: RequestOptions = {}): Pr
   }
 
   return performApiRequest<T>(method, url, opts);
+}
+
+function parseFilenameFromDisposition(header: string | null, fallback: string): string {
+  if (!header) return fallback;
+  const utf8Match = header.match(/filename\*=UTF-8''([^;]+)/i);
+  if (utf8Match?.[1]) {
+    try {
+      const decoded = decodeURIComponent(utf8Match[1].trim());
+      if (decoded) return decoded;
+    } catch {
+      // ignore malformed encoding
+    }
+  }
+  const plainMatch = header.match(/filename="?([^";]+)"?/i);
+  if (plainMatch?.[1]?.trim()) {
+    return plainMatch[1].trim();
+  }
+  return fallback;
+}
+
+async function downloadFileRequest(
+  path: string,
+  fallbackFilename: string,
+): Promise<{ blob: Blob; filename: string }> {
+  const url = buildUrl(path);
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: 'GET',
+      credentials: 'include',
+      headers: {
+        Accept: 'application/json',
+      },
+    });
+  } catch {
+    throw new ApiError('网络异常，请检查网络连接', { status: 0, code: 'NETWORK_ERROR' });
+  }
+
+  if (!response.ok) {
+    const retryHeader = response.headers.get('Retry-After');
+    const retryAfterSec = retryHeader && /^\d+$/.test(retryHeader.trim())
+      ? Number(retryHeader.trim())
+      : undefined;
+    const contentType = response.headers.get('Content-Type') || '';
+    if (contentType.toLowerCase().includes('application/json')) {
+      try {
+        const json = (await response.json()) as ApiEnvelope<unknown>;
+        const code = json?.error?.code || (response.status === 401 ? 'UNAUTHORIZED' : 'INTERNAL_ERROR');
+        const message = resolveFriendlyMessage(code, json?.error?.message);
+        if (response.status === 401) {
+          sessionExpiredHandler?.({ path: url, code, message });
+        }
+        throw new ApiError(message, {
+          status: response.status,
+          code,
+          retryAfterSec,
+          details: json?.error?.details,
+        });
+      } catch (err) {
+        if (err instanceof ApiError) throw err;
+      }
+    }
+    if (response.status === 401) {
+      sessionExpiredHandler?.({ path: url, code: 'UNAUTHORIZED' });
+    }
+    throw new ApiError(
+      response.status === 429
+        ? '操作过于频繁，请稍后再试'
+        : `下载失败（HTTP ${response.status}）`,
+      {
+        status: response.status,
+        code: response.status === 429 ? 'RATE_LIMITED' : 'INTERNAL_ERROR',
+        retryAfterSec,
+      },
+    );
+  }
+
+  const filename = parseFilenameFromDisposition(
+    response.headers.get('Content-Disposition'),
+    fallbackFilename,
+  );
+  const blob = await response.blob();
+  return { blob, filename };
 }
 
 /**
@@ -1137,6 +1277,8 @@ export const api = {
 
   // Admin
   adminOverview: () => apiRequest<AdminOverviewData>('/api/admin/overview'),
+  adminDownloadBackup: () =>
+    downloadFileRequest('/api/admin/backup', 'cardien-backup.json'),
   adminCheckUpdate: () => apiRequest<UpdateCheckResult>('/api/admin/update-check', { fresh: true }),
   adminUpdateStatus: () =>
     apiRequest<UpdateStatusResponse>('/api/admin/update-status', { fresh: true }),
@@ -1207,7 +1349,10 @@ export const api = {
     }),
   adminUpdateUser: (payload: {
     userId: string;
+    isVerified?: boolean;
     isBanned?: boolean;
+    banDurationSeconds?: number;
+    bannedUntil?: string | null;
     isMuted?: boolean;
     level?: number;
     exp?: number;
@@ -1335,5 +1480,175 @@ export const api = {
     apiRequest<{ ok: boolean }>('/api/notifications/read', {
       method: 'POST',
       body: id ? { id } : {},
+    }),
+
+  /* ── 玩具板块：机房极速快传 / 默契考验 / 真心话挑战 ── */
+  createTransferText: (payload: { textContent: string; ttlMinutes?: 10 | 60 | 1440 }) =>
+    apiRequest<{ code: string; expiresAt: string; hasText: boolean; hasFile: boolean }>('/api/toys/transfer', {
+      method: 'POST',
+      body: payload,
+    }),
+  uploadTransferFile: async (formData: FormData) => {
+    const res = await fetch('/api/toys/transfer/file', {
+      method: 'POST',
+      credentials: 'include',
+      body: formData,
+    });
+    const json = (await res.json().catch(() => null)) as ApiEnvelope<{
+      code: string;
+      expiresAt: string;
+      hasText: boolean;
+      hasFile: boolean;
+      fileName?: string | null;
+      fileSize?: number | null;
+    }> | null;
+    if (!res.ok || !json || !json.success || !json.data) {
+      throw new ApiError(json?.error?.message || `上传失败 (${res.status})`, {
+        status: res.status,
+        code: json?.error?.code || 'INTERNAL_ERROR',
+      });
+    }
+    return json.data;
+  },
+  getTransfer: (code: string) =>
+    apiRequest<{
+      code: string;
+      textContent: string | null;
+      fileName: string | null;
+      fileMime: string | null;
+      fileSize: number | null;
+      expiresAt: string;
+      createdAt: string;
+    }>('/api/toys/transfer', { query: { code }, fresh: true }),
+
+  listQuizzes: (limit = 20) =>
+    apiRequest<{
+      quizzes: Array<{
+        id: string;
+        code: string;
+        title: string;
+        attemptCount: number;
+        createdAt: string;
+        authorId: string;
+        authorName: string;
+        authorAvatarUrl: string | null;
+      }>;
+      leaderboard: Array<{
+        id: string;
+        takerName: string;
+        score: number;
+        correctCount: number;
+        createdAt: string;
+        quizCode: string;
+        quizTitle: string;
+        authorName: string;
+      }>;
+    }>('/api/toys/quizzes', { query: { limit }, fresh: true }),
+  createQuiz: (payload: {
+    title: string;
+    questions: Array<{ prompt: string; options: string[]; correctIndex: number }>;
+  }) =>
+    apiRequest<{ id: string; code: string; title: string; createdAt: string }>('/api/toys/quiz', {
+      method: 'POST',
+      body: payload,
+    }),
+  getQuiz: (code: string) =>
+    apiRequest<{
+      quiz: {
+        id: string;
+        code: string;
+        title: string;
+        authorId: string;
+        authorName: string;
+        authorAvatarUrl: string | null;
+        attemptCount: number;
+        createdAt: string;
+        questions: Array<{ prompt: string; options: string[] }>;
+      };
+      leaderboard: Array<{
+        id: string;
+        takerName: string;
+        score: number;
+        correctCount: number;
+        createdAt: string;
+      }>;
+    }>('/api/toys/quiz', { query: { code }, fresh: true }),
+  submitQuiz: (payload: { code: string; takerName?: string; answers: number[] }) =>
+    apiRequest<{
+      score: number;
+      correctCount: number;
+      total: number;
+      takerName: string;
+      results: Array<{
+        prompt: string;
+        options: string[];
+        chosenIndex: number;
+        correctIndex: number;
+        isCorrect: boolean;
+      }>;
+    }>('/api/toys/quiz/submit', { method: 'POST', body: payload }),
+
+  listChallenges: (limit = 24) =>
+    apiRequest<{
+      items: Array<{
+        id: string;
+        code: string;
+        theme: string;
+        description: string;
+        questionCount: number;
+        answeredCount: number;
+        createdAt: string;
+        authorId: string;
+        authorName: string;
+        authorAvatarUrl: string | null;
+      }>;
+    }>('/api/toys/amas', { query: { limit }, fresh: true }),
+  createChallenge: (payload: { theme: string; description?: string }) =>
+    apiRequest<{ id: string; code: string; theme: string; description: string; createdAt: string }>(
+      '/api/toys/ama',
+      { method: 'POST', body: payload }
+    ),
+  getChallenge: (code: string) =>
+    apiRequest<{
+      challenge: {
+        id: string;
+        code: string;
+        theme: string;
+        description: string;
+        questionCount: number;
+        answeredCount: number;
+        createdAt: string;
+        authorId: string;
+        authorName: string;
+        authorAvatarUrl: string | null;
+      };
+      isOwner: boolean;
+      answeredQuestions: Array<{
+        id: string;
+        content: string;
+        answer: string | null;
+        answeredAt: string | null;
+        createdAt: string;
+      }>;
+      pendingQuestions: Array<{
+        id: string;
+        content: string;
+        createdAt: string;
+      }>;
+    }>('/api/toys/ama', { query: { code }, fresh: true }),
+  askChallengeQuestion: (payload: { code: string; content: string }) =>
+    apiRequest<{ id: string; createdAt: string }>('/api/toys/ama/ask', {
+      method: 'POST',
+      body: payload,
+    }),
+  answerChallengeQuestion: (payload: { questionId: string; answer: string }) =>
+    apiRequest<{ id: string; answer: string; answeredAt: string }>('/api/toys/ama/answer', {
+      method: 'POST',
+      body: payload,
+    }),
+  deleteChallengeQuestion: (id: string) =>
+    apiRequest<{ deleted: boolean }>('/api/toys/ama/question', {
+      method: 'DELETE',
+      query: { id },
     }),
 };

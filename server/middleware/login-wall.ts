@@ -35,6 +35,12 @@ export const SOFT_WALL_PARAM_WHITELIST: Readonly<Record<string, ReadonlySet<stri
   '/api/block': new Set(['id', 'slug']),
   '/api/chat/rooms': new Set<string>([]),
   '/api/chat/messages': new Set(['room', 'limit']),
+  '/api/toys/transfer': new Set(['code']),
+  '/api/toys/transfer/download': new Set(['code']),
+  '/api/toys/quizzes': new Set(['limit']),
+  '/api/toys/quiz': new Set(['code']),
+  '/api/toys/amas': new Set(['limit']),
+  '/api/toys/ama': new Set(['code']),
 };
 
 export interface EffectiveLoginWall {

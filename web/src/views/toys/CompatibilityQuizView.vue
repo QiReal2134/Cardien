@@ -1,0 +1,594 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, watch } from 'vue';
+import { RouterLink, useRoute, useRouter } from 'vue-router';
+import { api } from '@web/api/client';
+import { useAuthStore } from '@web/stores/auth';
+import { useSiteStore } from '@web/stores/site';
+import { TOY_QUIZ_QUESTION_COUNT } from '@shared/schemas/toys';
+import IconSvg from '@web/components/IconSvg.vue';
+
+const route = useRoute();
+const router = useRouter();
+const auth = useAuthStore();
+const site = useSiteStore();
+
+interface DraftQuestion {
+  prompt: string;
+  options: string[];
+  correctIndex: number;
+}
+
+const SAMPLE_QUESTIONS: DraftQuestion[] = [
+  { prompt: '我平时最常喝的饮品是？', options: ['冰美式', '珍珠奶茶', '柠檬水', '纯牛奶'], correctIndex: 1 },
+  { prompt: '周末我更喜欢怎么度过？', options: ['宅在家里打游戏', '出门逛街看电影', '泡图书馆自习', '约朋友打球'], correctIndex: 0 },
+  { prompt: '我吃火锅必点的菜是？', options: ['肥牛卷', '毛肚', '虾滑', '土豆片'], correctIndex: 2 },
+  { prompt: '遇到难解的题我通常会？', options: ['死磕到底', '立刻问同学', '先放一放再看', '上网搜思路'], correctIndex: 0 },
+  { prompt: '我最喜欢的季节是？', options: ['春天', '夏天', '秋天', '冬天'], correctIndex: 2 },
+  { prompt: '我的手机电量低于多少会开始焦虑？', options: ['50%', '30%', '20%', '10%'], correctIndex: 2 },
+  { prompt: '如果突然多出一天假期，我会选择？', options: ['睡到自然醒', '短途旅行', '看一部电影', '学个新技能'], correctIndex: 0 },
+  { prompt: '我更喜欢哪种类型的音乐？', options: ['华语流行', '欧美摇滚', '纯音乐/轻音乐', '说唱 Hip-Hop'], correctIndex: 0 },
+  { prompt: '和朋友聚餐时，我通常是？', options: ['点菜担当', '气氛组', '安静干饭人', '买单记账员'], correctIndex: 2 },
+  { prompt: '我觉得自己最大的特点是？', options: ['慢热但真诚', '社牛自来熟', '理性冷静派', '天马行空派'], correctIndex: 0 },
+];
+
+function createEmptyQuestions(): DraftQuestion[] {
+  return Array.from({ length: TOY_QUIZ_QUESTION_COUNT }, () => ({
+    prompt: '',
+    options: ['', '', '', ''],
+    correctIndex: 0,
+  }));
+}
+
+// Hub 列表状态
+const hubLoading = ref(false);
+const quizzes = ref<
+  Array<{
+    id: string;
+    code: string;
+    title: string;
+    attemptCount: number;
+    createdAt: string;
+    authorName: string;
+  }>
+>([]);
+const schoolLeaderboard = ref<
+  Array<{
+    id: string;
+    takerName: string;
+    score: number;
+    correctCount: number;
+    quizCode: string;
+    quizTitle: string;
+    authorName: string;
+  }>
+>([]);
+
+// 编制状态
+const createTitle = ref('');
+const draftQuestions = ref<DraftQuestion[]>(createEmptyQuestions());
+const creating = ref(false);
+const createError = ref('');
+
+// 答题状态
+const quizLoading = ref(false);
+const quizError = ref('');
+const currentQuiz = ref<{
+  id: string;
+  code: string;
+  title: string;
+  authorId: string;
+  authorName: string;
+  attemptCount: number;
+  questions: Array<{ prompt: string; options: string[] }>;
+} | null>(null);
+const quizLeaderboard = ref<
+  Array<{ id: string; takerName: string; score: number; correctCount: number; createdAt: string }>
+>([]);
+const takerName = ref('');
+const chosenAnswers = ref<number[]>(Array(TOY_QUIZ_QUESTION_COUNT).fill(-1));
+const submitting = ref(false);
+const submitError = ref('');
+const submitResult = ref<{
+  score: number;
+  correctCount: number;
+  total: number;
+  takerName: string;
+  results: Array<{
+    prompt: string;
+    options: string[];
+    chosenIndex: number;
+    correctIndex: number;
+    isCorrect: boolean;
+  }>;
+} | null>(null);
+
+const routeCode = computed(() => (typeof route.params.code === 'string' ? route.params.code.trim() : ''));
+const isCreateMode = computed(() => !routeCode.value && route.query.create === '1');
+
+const filledCount = computed(
+  () =>
+    draftQuestions.value.filter(
+      (q) => q.prompt.trim() && q.options.filter((o) => o.trim()).length >= 2
+    ).length
+);
+
+function startCreate() {
+  if (!auth.isLoggedIn) {
+    auth.openAuthModal('login');
+    return;
+  }
+  if (!createTitle.value.trim()) {
+    createTitle.value = `${auth.user?.name || '我'}的默契考验`;
+  }
+  router.push('/toys/quiz?create=1');
+}
+
+function fillSampleQuestions() {
+  if (!createTitle.value.trim()) {
+    createTitle.value = `${auth.user?.name || '我'}的默契考验`;
+  }
+  draftQuestions.value = SAMPLE_QUESTIONS.map((q) => ({
+    prompt: q.prompt,
+    options: [...q.options],
+    correctIndex: q.correctIndex,
+  }));
+}
+
+async function submitCreate() {
+  createError.value = '';
+  const title = createTitle.value.trim();
+  if (!title) {
+    createError.value = '请填写考验标题';
+    return;
+  }
+
+  const normalized: DraftQuestion[] = [];
+  for (let i = 0; i < TOY_QUIZ_QUESTION_COUNT; i += 1) {
+    const q = draftQuestions.value[i]!;
+    const prompt = q.prompt.trim();
+    if (!prompt) {
+      createError.value = `请填写第 ${i + 1} 题的题目内容`;
+      return;
+    }
+    const rawOpts = q.options.map((o) => o.trim());
+    const validPairs = rawOpts
+      .map((text, idx) => ({ text, idx }))
+      .filter((item) => item.text.length > 0);
+    if (validPairs.length < 2) {
+      createError.value = `第 ${i + 1} 题至少需要填写 2 个选项`;
+      return;
+    }
+    const mappedCorrect = validPairs.findIndex((item) => item.idx === q.correctIndex);
+    if (mappedCorrect === -1) {
+      createError.value = `第 ${i + 1} 题的正确选项不能为空`;
+      return;
+    }
+    normalized.push({
+      prompt,
+      options: validPairs.map((item) => item.text),
+      correctIndex: mappedCorrect,
+    });
+  }
+
+  creating.value = true;
+  try {
+    const created = await api.createQuiz({ title, questions: normalized });
+    site.notify('默契考验已发布', 'success');
+    draftQuestions.value = createEmptyQuestions();
+    await router.push(`/toys/quiz/${created.code}`);
+  } catch (err) {
+    createError.value = err instanceof Error ? err.message : '发布失败';
+  } finally {
+    creating.value = false;
+  }
+}
+
+async function loadHub() {
+  hubLoading.value = true;
+  try {
+    const res = await api.listQuizzes(24);
+    quizzes.value = res.quizzes;
+    schoolLeaderboard.value = res.leaderboard;
+  } catch {
+    /* ignore */
+  } finally {
+    hubLoading.value = false;
+  }
+}
+
+async function loadQuiz(code: string) {
+  quizLoading.value = true;
+  quizError.value = '';
+  submitResult.value = null;
+  submitError.value = '';
+  chosenAnswers.value = Array(TOY_QUIZ_QUESTION_COUNT).fill(-1);
+  try {
+    const res = await api.getQuiz(code);
+    currentQuiz.value = res.quiz;
+    quizLeaderboard.value = res.leaderboard;
+  } catch (err) {
+    currentQuiz.value = null;
+    quizError.value = err instanceof Error ? err.message : '默契考验不存在';
+  } finally {
+    quizLoading.value = false;
+  }
+}
+
+async function submitAnswers() {
+  if (!currentQuiz.value) return;
+  submitError.value = '';
+  if (!auth.isLoggedIn && !takerName.value.trim()) {
+    submitError.value = '请填写你的昵称';
+    return;
+  }
+  const missingIdx = chosenAnswers.value.findIndex((v) => v < 0);
+  if (missingIdx !== -1) {
+    submitError.value = `请完成第 ${missingIdx + 1} 题`;
+    return;
+  }
+
+  submitting.value = true;
+  try {
+    submitResult.value = await api.submitQuiz({
+      code: currentQuiz.value.code,
+      takerName: auth.isLoggedIn ? undefined : takerName.value.trim(),
+      answers: chosenAnswers.value,
+    });
+    site.notify(`得分 ${submitResult.value.score} 分`, 'success');
+    // 刷新排行榜
+    const refreshed = await api.getQuiz(currentQuiz.value.code);
+    currentQuiz.value = refreshed.quiz;
+    quizLeaderboard.value = refreshed.leaderboard;
+  } catch (err) {
+    submitError.value = err instanceof Error ? err.message : '提交失败';
+  } finally {
+    submitting.value = false;
+  }
+}
+
+async function copyShareLink() {
+  if (!currentQuiz.value) return;
+  const url = `${window.location.origin}/toys/quiz/${currentQuiz.value.code}`;
+  try {
+    await navigator.clipboard.writeText(url);
+    site.notify('专属网页链接已复制', 'success');
+  } catch {
+    site.notify('复制失败', 'error');
+  }
+}
+
+watch(
+  () => [route.params.code, route.query.create],
+  () => {
+    if (routeCode.value) {
+      void loadQuiz(routeCode.value);
+    } else if (isCreateMode.value) {
+      if (!createTitle.value.trim() && auth.user?.name) {
+        createTitle.value = `${auth.user.name}的默契考验`;
+      }
+    } else {
+      void loadHub();
+    }
+  }
+);
+
+onMounted(() => {
+  if (routeCode.value) {
+    void loadQuiz(routeCode.value);
+  } else if (isCreateMode.value) {
+    if (!createTitle.value.trim() && auth.user?.name) {
+      createTitle.value = `${auth.user.name}的默契考验`;
+    }
+  } else {
+    void loadHub();
+  }
+});
+</script>
+
+<template>
+  <div class="max-w-[880px] mx-auto space-y-5">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <RouterLink :to="routeCode || isCreateMode ? '/toys/quiz' : '/toys'" class="ds-btn ds-btn-ghost ds-btn-sm">
+          <IconSvg name="back" :size="16" />
+          <span>{{ routeCode || isCreateMode ? '全部考验' : '玩具' }}</span>
+        </RouterLink>
+        <h1 class="text-[1.25rem] font-semibold text-[var(--ds-color-text-1)] m-0">
+          默契考验
+        </h1>
+      </div>
+      <button v-if="!isCreateMode" type="button" class="ds-btn ds-btn-primary ds-btn-sm" @click="startCreate">
+        <IconSvg name="plus" :size="15" />
+        <span>编制 10 题并发布</span>
+      </button>
+    </div>
+
+    <!-- 模式 1：编制 10 题 -->
+    <div v-if="isCreateMode" class="ds-card p-5 sm:p-6 space-y-5">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="text-[0.875rem] text-[var(--ds-color-text-3)]">
+          已完成 {{ filledCount }} / {{ TOY_QUIZ_QUESTION_COUNT }} 题
+        </div>
+        <button type="button" class="ds-btn ds-btn-secondary ds-btn-sm" @click="fillSampleQuestions">
+          填入示例题库
+        </button>
+      </div>
+
+      <div class="space-y-1.5">
+        <label class="block text-[0.875rem] font-medium text-[var(--ds-color-text-2)]">考验标题</label>
+        <input v-model="createTitle" type="text" maxlength="60" placeholder="例如：张三的默契考验" class="ds-input w-full" />
+      </div>
+
+      <div class="space-y-4">
+        <div
+          v-for="(q, idx) in draftQuestions"
+          :key="idx"
+          class="p-4 rounded-[var(--ds-radius-lg)] bg-[var(--ds-surface-muted)] space-y-3"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[0.875rem] font-semibold text-[var(--ds-color-text-1)]">
+              第 {{ idx + 1 }} 题
+            </span>
+            <span class="text-[0.75rem] text-[var(--ds-color-text-3)]">勾选左侧单选框设为正确答案</span>
+          </div>
+          <input
+            v-model="q.prompt"
+            type="text"
+            maxlength="120"
+            :placeholder="`输入第 ${idx + 1} 题问题`"
+            class="ds-input w-full"
+          />
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <label
+              v-for="(_, oIdx) in q.options"
+              :key="oIdx"
+              class="flex items-center gap-2 p-2 rounded-[var(--ds-radius-md)] bg-[var(--ds-surface-card)] border border-[var(--ds-border-subtle)] cursor-pointer"
+            >
+              <input
+                v-model="q.correctIndex"
+                type="radio"
+                :name="`correct-${idx}`"
+                :value="oIdx"
+                class="accent-[#059669]"
+              />
+              <input
+                v-model="q.options[oIdx]"
+                type="text"
+                maxlength="60"
+                :placeholder="`选项 ${String.fromCharCode(65 + oIdx)}${oIdx >= 2 ? '（可选）' : ''}`"
+                class="w-full bg-transparent outline-none text-[0.875rem] text-[var(--ds-color-text-1)]"
+              />
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <p v-if="createError" class="text-[0.875rem] text-[var(--ds-color-danger)] m-0">
+        {{ createError }}
+      </p>
+
+      <div class="flex justify-end gap-2">
+        <RouterLink to="/toys/quiz" class="ds-btn ds-btn-ghost">取消</RouterLink>
+        <button type="button" class="ds-btn ds-btn-primary" :disabled="creating" @click="submitCreate">
+          {{ creating ? '发布中...' : '发布并生成专属网页' }}
+        </button>
+      </div>
+    </div>
+
+    <!-- 模式 2：专属答题页 & 单题排行榜 -->
+    <template v-else-if="routeCode">
+      <div v-if="quizLoading" class="ds-card p-10 text-center text-[var(--ds-color-text-3)]">
+        加载中...
+      </div>
+      <div v-else-if="quizError" class="ds-card p-10 text-center text-[var(--ds-color-danger)]">
+        {{ quizError }}
+      </div>
+      <div v-else-if="currentQuiz" class="grid grid-cols-1 lg:grid-cols-3 gap-5">
+        <!-- 左侧答题区 -->
+        <div class="lg:col-span-2 ds-card p-5 sm:p-6 space-y-5">
+          <div class="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-[var(--ds-border-subtle)]">
+            <div>
+              <h2 class="text-[1.25rem] font-semibold text-[var(--ds-color-text-1)] m-0">
+                {{ currentQuiz.title }}
+              </h2>
+              <div class="text-[0.8125rem] text-[var(--ds-color-text-3)] mt-1">
+                出题人：{{ currentQuiz.authorName }} · {{ currentQuiz.attemptCount }} 人作答
+              </div>
+            </div>
+            <button type="button" class="ds-btn ds-btn-secondary ds-btn-sm" @click="copyShareLink">
+              <IconSvg name="share" :size="14" />
+              <span>分享专属网页</span>
+            </button>
+          </div>
+
+          <!-- 提交结果 -->
+          <div v-if="submitResult" class="space-y-4">
+            <div class="p-5 rounded-[var(--ds-radius-lg)] bg-[var(--ds-surface-muted)] text-center space-y-1">
+              <div class="text-[0.875rem] text-[var(--ds-color-text-3)]">{{ submitResult.takerName }} 的默契得分</div>
+              <div class="text-[2.5rem] font-bold text-[#059669]">{{ submitResult.score }} 分</div>
+              <div class="text-[0.875rem] text-[var(--ds-color-text-2)]">
+                答对 {{ submitResult.correctCount }} / {{ submitResult.total }} 题
+              </div>
+            </div>
+
+            <div class="space-y-2.5">
+              <div
+                v-for="(item, idx) in submitResult.results"
+                :key="idx"
+                class="p-3.5 rounded-[var(--ds-radius-md)] border"
+                :class="
+                  item.isCorrect
+                    ? 'border-[#10b981]/40 bg-[#10b981]/5'
+                    : 'border-[#ef4444]/40 bg-[#ef4444]/5'
+                "
+              >
+                <div class="text-[0.875rem] font-medium text-[var(--ds-color-text-1)]">
+                  {{ idx + 1 }}. {{ item.prompt }}
+                </div>
+                <div class="text-[0.8125rem] mt-1 text-[var(--ds-color-text-2)]">
+                  你的选择：{{ item.options[item.chosenIndex] || '-' }}
+                  <span v-if="!item.isCorrect" class="ml-2 text-[#059669]">
+                    （正确答案：{{ item.options[item.correctIndex] }}）
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <button type="button" class="ds-btn ds-btn-secondary w-full" @click="loadQuiz(currentQuiz.code)">
+              再测一次
+            </button>
+          </div>
+
+          <!-- 答题表单 -->
+          <form v-else class="space-y-5" @submit.prevent="submitAnswers">
+            <div v-if="!auth.isLoggedIn" class="space-y-1.5">
+              <label class="block text-[0.875rem] font-medium text-[var(--ds-color-text-2)]">你的昵称</label>
+              <input v-model="takerName" type="text" maxlength="30" placeholder="输入昵称参与排行榜" class="ds-input w-full sm:w-64" />
+            </div>
+
+            <div
+              v-for="(q, idx) in currentQuiz.questions"
+              :key="idx"
+              class="p-4 rounded-[var(--ds-radius-lg)] bg-[var(--ds-surface-muted)] space-y-2.5"
+            >
+              <div class="text-[0.9375rem] font-medium text-[var(--ds-color-text-1)]">
+                {{ idx + 1 }}. {{ q.prompt }}
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <label
+                  v-for="(opt, oIdx) in q.options"
+                  :key="oIdx"
+                  class="flex items-center gap-2.5 p-2.5 rounded-[var(--ds-radius-md)] border cursor-pointer transition-colors"
+                  :class="
+                    chosenAnswers[idx] === oIdx
+                      ? 'border-[#059669] bg-[#10b981]/10 text-[var(--ds-color-text-1)]'
+                      : 'border-[var(--ds-border-subtle)] bg-[var(--ds-surface-card)] text-[var(--ds-color-text-2)]'
+                  "
+                >
+                  <input
+                    v-model="chosenAnswers[idx]"
+                    type="radio"
+                    :name="`answer-${idx}`"
+                    :value="oIdx"
+                    class="accent-[#059669]"
+                  />
+                  <span class="text-[0.875rem]">{{ opt }}</span>
+                </label>
+              </div>
+            </div>
+
+            <p v-if="submitError" class="text-[0.875rem] text-[var(--ds-color-danger)] m-0">
+              {{ submitError }}
+            </p>
+
+            <button type="submit" class="ds-btn ds-btn-primary w-full" :disabled="submitting">
+              {{ submitting ? '批改中...' : '提交答卷' }}
+            </button>
+          </form>
+        </div>
+
+        <!-- 右侧本题排行榜 -->
+        <div class="ds-card p-5 space-y-3 h-fit">
+          <h3 class="text-[1rem] font-semibold text-[var(--ds-color-text-1)] m-0 flex items-center gap-2">
+            <IconSvg name="trophy" :size="17" class="text-[#059669]" />
+            <span>本题排行榜</span>
+          </h3>
+          <div v-if="quizLeaderboard.length === 0" class="py-6 text-center text-[0.875rem] text-[var(--ds-color-text-3)]">
+            暂无作答记录
+          </div>
+          <div v-else class="space-y-2">
+            <div
+              v-for="(row, rIdx) in quizLeaderboard"
+              :key="row.id"
+              class="flex items-center justify-between gap-2 p-2.5 rounded-[var(--ds-radius-md)] bg-[var(--ds-surface-muted)]"
+            >
+              <div class="flex items-center gap-2.5 min-w-0">
+                <span
+                  class="w-5 h-5 rounded-full text-[0.75rem] font-bold inline-flex items-center justify-center shrink-0"
+                  :class="
+                    rIdx === 0
+                      ? 'bg-[#f59e0b] text-white'
+                      : rIdx === 1
+                        ? 'bg-[#94a3b8] text-white'
+                        : rIdx === 2
+                          ? 'bg-[#b45309] text-white'
+                          : 'text-[var(--ds-color-text-3)]'
+                  "
+                >
+                  {{ rIdx + 1 }}
+                </span>
+                <span class="text-[0.875rem] font-medium text-[var(--ds-color-text-1)] truncate">
+                  {{ row.takerName }}
+                </span>
+              </div>
+              <span class="text-[0.875rem] font-semibold text-[#059669] shrink-0">
+                {{ row.score }} 分
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </template>
+
+    <!-- 模式 3：全校默契考验广场 & 全校排行榜 -->
+    <div v-else class="grid grid-cols-1 lg:grid-cols-3 gap-5">
+      <div class="lg:col-span-2 ds-card p-5 space-y-3">
+        <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text-1)] m-0">最新默契考验</h2>
+        <div v-if="hubLoading" class="py-8 text-center text-[var(--ds-color-text-3)]">加载中...</div>
+        <div v-else-if="quizzes.length === 0" class="py-8 text-center text-[var(--ds-color-text-3)]">
+          暂无默契考验
+        </div>
+        <div v-else class="space-y-2">
+          <RouterLink
+            v-for="q in quizzes"
+            :key="q.id"
+            :to="`/toys/quiz/${q.code}`"
+            class="flex items-center justify-between gap-3 p-3 rounded-[var(--ds-radius-md)] bg-[var(--ds-surface-muted)] hover:opacity-90 transition-opacity"
+          >
+            <div class="min-w-0">
+              <div class="text-[0.9375rem] font-medium text-[var(--ds-color-text-1)] truncate">
+                {{ q.title }}
+              </div>
+              <div class="text-[0.8125rem] text-[var(--ds-color-text-3)]">
+                {{ q.authorName }}
+              </div>
+            </div>
+            <span class="text-[0.8125rem] text-[var(--ds-color-text-3)] shrink-0">
+              {{ q.attemptCount }} 人作答
+            </span>
+          </RouterLink>
+        </div>
+      </div>
+
+      <div class="ds-card p-5 space-y-3 h-fit">
+        <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text-1)] m-0 flex items-center gap-2">
+          <IconSvg name="trophy" :size="17" class="text-[#059669]" />
+          <span>全校答题排行榜</span>
+        </h2>
+        <div v-if="schoolLeaderboard.length === 0" class="py-8 text-center text-[var(--ds-color-text-3)]">
+          暂无排行记录
+        </div>
+        <div v-else class="space-y-2">
+          <RouterLink
+            v-for="(item, idx) in schoolLeaderboard"
+            :key="item.id"
+            :to="`/toys/quiz/${item.quizCode}`"
+            class="flex items-center justify-between gap-2 p-2.5 rounded-[var(--ds-radius-md)] bg-[var(--ds-surface-muted)]"
+          >
+            <div class="min-w-0">
+              <div class="text-[0.875rem] font-medium text-[var(--ds-color-text-1)] truncate">
+                {{ idx + 1 }}. {{ item.takerName }}
+              </div>
+              <div class="text-[0.75rem] text-[var(--ds-color-text-3)] truncate">
+                {{ item.quizTitle }}
+              </div>
+            </div>
+            <span class="text-[0.875rem] font-semibold text-[#059669] shrink-0">
+              {{ item.score }} 分
+            </span>
+          </RouterLink>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>

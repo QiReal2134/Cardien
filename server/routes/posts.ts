@@ -13,12 +13,14 @@ import {
 import {
   COMMENT_EXP_REWARD,
   POST_EXP_REWARD,
+  computeLevelFromExp,
   computeLevelInfo,
   getShanghaiDateKey,
   getShanghaiYesterdayKey,
   resolveUserTitles,
   type CustomTitleBadge,
 } from '../../shared/levels';
+import { isEffectivelyBanned } from '../../shared/ban';
 import {
   BLOCK_PERM,
   PERM,
@@ -175,6 +177,7 @@ function toFlatPostDto(
     authorAvatarUrl: item.author.avatarUrl,
     authorSpecialTitle: item.author.specialTitle,
     authorCustomTitles: item.author.customTitles,
+    authorIsVerified: item.author.isVerified,
     isAnonymous: item.author.isAnonymous,
     /** 仅站长下发：匿名帖真实作者昵称 */
     authorRealName: item.author.realName ?? null,
@@ -210,6 +213,7 @@ const POST_SELECT_FIELDS = {
   authorLevel: users.level,
   authorRole: users.role,
   authorSpecialTitle: users.specialTitle,
+  authorIsVerified: users.isVerified,
   authorIsBanned: users.isBanned,
   blockName: blocks.name,
   blockSlug: blocks.slug,
@@ -498,6 +502,7 @@ interface CommentQueryRow {
   authorLevel: number | null;
   authorRole: string | null;
   authorSpecialTitle: string | null;
+  authorIsVerified?: boolean | null;
   authorIsBanned: boolean | null;
 }
 
@@ -518,6 +523,7 @@ const COMMENT_SELECT_FIELDS = {
   authorLevel: users.level,
   authorRole: users.role,
   authorSpecialTitle: users.specialTitle,
+  authorIsVerified: users.isVerified,
   authorIsBanned: users.isBanned,
 };
 
@@ -542,6 +548,7 @@ function toCommentDto(
     authorAvatarUrl: author.avatarUrl,
     authorSpecialTitle: author.specialTitle,
     authorCustomTitles: author.customTitles,
+    authorIsVerified: author.isVerified,
     isAnonymous: author.isAnonymous,
     /** 仅站长下发：匿名评论真实作者昵称 */
     authorRealName: author.realName ?? null,
@@ -1168,15 +1175,16 @@ export function createPostRoutes(deps: AppDeps) {
               await bumpUserExp(tx, user.id, POST_EXP_REWARD, { now });
             }
 
-            for (const st of modResult.internalDetail.stages) {
-              await tx.insert(moderationLogs).values({
-                id: randomId('mod'),
-                targetType: 'post',
-                targetId: candidate,
-                stage: st.stage,
-                decision: st.decision,
-                riskTags: st.riskTags,
-                rawSnapshot: postStatus === 'pending' ? `${rawTitle}\n${rawContent}`.slice(0, 2000) : null,
+            if (modResult.internalDetail.stages.length > 0) {
+              await tx.insert(moderationLogs).values(
+                modResult.internalDetail.stages.map((st) => ({
+                  id: randomId('mod'),
+                  targetType: 'post' as const,
+                  targetId: candidate,
+                  stage: st.stage,
+                  decision: st.decision,
+                  riskTags: st.riskTags,
+                  rawSnapshot: postStatus === 'pending' ? `${rawTitle}\n${rawContent}`.slice(0, 2000) : null,
                   detail: {
                     ...st.detail,
                     reasonSummary: modResult.internalDetail.reasonSummary,
@@ -1184,9 +1192,10 @@ export function createPostRoutes(deps: AppDeps) {
                     modeReason: modResult.internalDetail.modeReason,
                     expAwarded: postStatus === 'published',
                   },
-                operatorId: null,
-                createdAt: now,
-              });
+                  operatorId: null,
+                  createdAt: now,
+                }))
+              );
             }
 
             await writeAudit(
@@ -1235,19 +1244,21 @@ export function createPostRoutes(deps: AppDeps) {
         }
       }
 
-      const createdRows = await db
-        .select(POST_SELECT_FIELDS)
-        .from(posts)
-        .leftJoin(users, eq(users.id, posts.authorId))
-        .leftJoin(blocks, eq(blocks.id, posts.blockId))
-        .where(eq(posts.id, pid))
-        .limit(1);
+      const [createdRows, mediaMap] = await Promise.all([
+        db
+          .select(POST_SELECT_FIELDS)
+          .from(posts)
+          .leftJoin(users, eq(users.id, posts.authorId))
+          .leftJoin(blocks, eq(blocks.id, posts.blockId))
+          .where(eq(posts.id, pid))
+          .limit(1),
+        hydrateApprovedMediaMap(db, storage, mediaIds),
+      ]);
 
       const created = createdRows[0];
       if (!created) return fail(c, ERROR_CODES.INTERNAL_ERROR, '帖子创建后读取失败', 500);
 
-      const mediaMap = await hydrateApprovedMediaMap(db, storage, mediaIds);
-      const customTitleMap = await loadCustomTitlesForUsers(db, [created.authorId]);
+      const customTitleMap = new Map([[created.authorId, user.customTitles ?? []]]);
       const serialized = serializePostItem(created, {}, {
         includeReviewReason: false,
         customTitleMap,
@@ -1591,28 +1602,41 @@ export function createPostRoutes(deps: AppDeps) {
           .from(mediaAssets)
           .where(inArray(mediaAssets.id, mediaIds));
 
-        for (const a of assets) {
-          if (
+        const candidateAssets = assets.filter(
+          (a) =>
             a.uploaderId === user.id &&
             a.visibility === 'public' &&
             a.status !== 'blocked' &&
             a.r2Key.startsWith('approved/public/')
-          ) {
-            const otherPublicRefs = await db
-              .select({ id: posts.id })
-              .from(posts)
-              .where(
-                and(
-                  ne(posts.id, id),
-                  isNull(posts.parentId),
-                  eq(posts.isDeleted, false),
-                  eq(posts.isArchived, false),
-                  eq(posts.visibility, 'public'),
-                  sql`${posts.mediaIds} @> CAST(${JSON.stringify([a.id])} AS JSONB)`
+        );
+        if (candidateAssets.length > 0) {
+          const otherPublicRefs = await db
+            .select({ mediaIds: posts.mediaIds })
+            .from(posts)
+            .where(
+              and(
+                ne(posts.id, id),
+                isNull(posts.parentId),
+                eq(posts.isDeleted, false),
+                eq(posts.isArchived, false),
+                eq(posts.visibility, 'public'),
+                or(
+                  ...candidateAssets.map(
+                    (a) => sql`${posts.mediaIds} @> CAST(${JSON.stringify([a.id])} AS JSONB)`
+                  )
                 )
               )
-              .limit(1);
-            if (otherPublicRefs.length === 0) {
+            );
+          const referencedIds = new Set<string>();
+          for (const ref of otherPublicRefs) {
+            if (Array.isArray(ref.mediaIds)) {
+              for (const mid of ref.mediaIds) {
+                if (typeof mid === 'string') referencedIds.add(mid);
+              }
+            }
+          }
+          for (const a of candidateAssets) {
+            if (!referencedIds.has(a.id)) {
               mediaToMove.push({ id: a.id, r2Key: a.r2Key, mimeType: a.mimeType });
             }
           }
@@ -1678,6 +1702,7 @@ export function createPostRoutes(deps: AppDeps) {
           }
         }
 
+        const shouldUnpin = nextVisibility !== 'public' || nextStatus !== 'published';
         const res = await tx
           .update(posts)
           .set({
@@ -1687,6 +1712,7 @@ export function createPostRoutes(deps: AppDeps) {
             visibility: nextVisibility,
             status: nextStatus,
             reviewReason: nextReviewReason,
+            ...(shouldUnpin ? { isPinned: false } : {}),
             updatedAt: now,
           })
           .where(
@@ -1701,6 +1727,12 @@ export function createPostRoutes(deps: AppDeps) {
           .returning({ id: posts.id });
 
         if (res.length === 0) return false;
+
+        if (shouldUnpin) {
+          await tx
+            .delete(pinnedItems)
+            .where(and(eq(pinnedItems.targetType, 'post'), eq(pinnedItems.targetId, id)));
+        }
 
         if (shouldUpdateAllowList) {
           await tx.delete(postVisibilityAllow).where(eq(postVisibilityAllow.postId, id));
@@ -1905,6 +1937,25 @@ export function createPostRoutes(deps: AppDeps) {
           .delete(pinnedItems)
           .where(and(eq(pinnedItems.targetType, 'post'), eq(pinnedItems.targetId, id)));
 
+        if (row.status === 'published') {
+          const uRows = await tx
+            .select({ id: users.id, role: users.role, exp: users.exp })
+            .from(users)
+            .where(eq(users.id, user.id))
+            .for('update')
+            .limit(1);
+          const uRow = uRows[0];
+          if (uRow) {
+            const nextExp = Math.max(0, Number(uRow.exp ?? 0) - POST_EXP_REWARD);
+            const nextLevel = computeLevelFromExp(nextExp);
+            const nextColor = computeNameColor(uRow.role, nextLevel);
+            await tx
+              .update(users)
+              .set({ exp: nextExp, level: nextLevel, nameColor: nextColor, updatedAt: now })
+              .where(eq(users.id, user.id));
+          }
+        }
+
         await writeAudit(
           tx,
           auditActor,
@@ -2012,6 +2063,7 @@ export function createPostRoutes(deps: AppDeps) {
               )
             )
             .orderBy(asc(posts.createdAt), asc(posts.id))
+            .limit(500)
         : [];
 
       const rowById = new Map<string, CommentQueryRow>();
@@ -2389,6 +2441,7 @@ export function createPostRoutes(deps: AppDeps) {
             specialTitle: null,
             titles: [] as string[],
             customTitles: [] as CustomTitleBadge[],
+            isVerified: false,
             isAnonymous: true,
             realName: isSiteOwner(user.role) ? user.name : null,
           }
@@ -2402,6 +2455,7 @@ export function createPostRoutes(deps: AppDeps) {
             levelTitle: titles.levelTitle,
             specialTitle: titles.specialTitle,
             titles: titles.titles,
+            isVerified: Boolean(user.isVerified),
             customTitles: user.customTitles,
             isAnonymous: false,
             realName: null,
@@ -2825,7 +2879,9 @@ export function createPostRoutes(deps: AppDeps) {
           avatarUrl: users.avatarUrl,
           badge: users.badge,
           specialTitle: users.specialTitle,
+          isVerified: users.isVerified,
           isBanned: users.isBanned,
+          bannedUntil: users.bannedUntil,
           checkinStreak: users.checkinStreak,
           totalCheckins: users.totalCheckins,
           lastCheckinDate: users.lastCheckinDate,
@@ -2844,7 +2900,14 @@ export function createPostRoutes(deps: AppDeps) {
       const canSeeUsername = Boolean(
         user && (user.id === u.id || canAdminCap(user.permissions, 'manageUsers', user.role))
       );
-      if (u.isBanned && !canSeeRole) {
+      const effectivelyBanned = isEffectivelyBanned(u.isBanned, u.bannedUntil);
+      const bannedUntilIso =
+        effectivelyBanned && u.bannedUntil
+          ? u.bannedUntil instanceof Date
+            ? u.bannedUntil.toISOString()
+            : String(u.bannedUntil)
+          : null;
+      if (effectivelyBanned && !canSeeRole) {
         return fail(c, ERROR_CODES.NOT_FOUND, '用户不存在', 404);
       }
 
@@ -2912,7 +2975,7 @@ export function createPostRoutes(deps: AppDeps) {
       const titleInfo = resolveUserTitles({
         level: levelInfo.level,
         role: u.role,
-        isBanned: u.isBanned,
+        isBanned: effectivelyBanned,
         specialTitle: u.specialTitle,
         badge: u.badge,
       });
@@ -2939,7 +3002,9 @@ export function createPostRoutes(deps: AppDeps) {
         levelTitle: titleInfo.levelTitle,
         titles: titleInfo.titles,
         customTitles: customTitleMap.get(u.id) ?? [],
-        isBanned: u.isBanned,
+        isVerified: Boolean(u.isVerified),
+        isBanned: effectivelyBanned,
+        bannedUntil: bannedUntilIso,
         checkinStreak: activeStreak,
         totalCheckins: Number(u.totalCheckins || 0),
         lastCheckinDate: u.lastCheckinDate || null,

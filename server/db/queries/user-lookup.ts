@@ -10,6 +10,7 @@
 import { and, asc, eq, inArray, or } from 'drizzle-orm';
 import type { DbClient } from '../client';
 import { users } from '../schema';
+import { chunkIds } from './pinned';
 
 export interface LookupCandidate {
   id: string;
@@ -26,6 +27,7 @@ export interface UserLookupOptions {
 }
 
 const MAX_CANDIDATES = 20;
+const MAX_LOOKUP_IDENTIFIERS = 200;
 
 /**
  * 解析单个标识符为候选用户列表。
@@ -109,31 +111,38 @@ export async function resolveUserIdentifiers(
   options: UserLookupOptions = {}
 ): Promise<Map<string, LookupCandidate[]>> {
   const result = new Map<string, LookupCandidate[]>();
-  const unique = [...new Set(identifiers.map((v) => String(v || '').trim()).filter(Boolean))];
+  const unique = [...new Set(identifiers.map((v) => String(v || '').trim()).filter(Boolean))].slice(
+    0,
+    MAX_LOOKUP_IDENTIFIERS,
+  );
   if (unique.length === 0) return result;
 
   const allowPhone = options.allowPhone === true;
-  const lowered = unique.map((v) => v.toLowerCase());
-  const exactConds = [inArray(users.id, unique), inArray(users.username, lowered)];
-  if (allowPhone) {
-    exactConds.push(inArray(users.phone, unique));
-  }
 
-  /* 1. 先批量查询唯一标识（不受重名昵称 LIMIT 干扰） */
-  const exactRows = await db
-    .select({
-      id: users.id,
-      name: users.name,
-      username: users.username,
-      phone: users.phone,
-    })
-    .from(users)
-    .where(
-      options.excludeBanned === false
-        ? or(...exactConds)
-        : and(eq(users.isBanned, false), or(...exactConds))
-    )
-    .orderBy(asc(users.createdAt), asc(users.id));
+  /* 1. 先批量查询唯一标识（不受重名昵称 LIMIT 干扰），按 chunk 拆分避免超大 IN 子句 */
+  const exactRows: Array<{ id: string; name: string; username: string; phone: string | null }> = [];
+  for (const chunk of chunkIds(unique)) {
+    const loweredChunk = chunk.map((v) => v.toLowerCase());
+    const exactConds = [inArray(users.id, chunk), inArray(users.username, loweredChunk)];
+    if (allowPhone) {
+      exactConds.push(inArray(users.phone, chunk));
+    }
+    const rows = await db
+      .select({
+        id: users.id,
+        name: users.name,
+        username: users.username,
+        phone: users.phone,
+      })
+      .from(users)
+      .where(
+        options.excludeBanned === false
+          ? or(...exactConds)
+          : and(eq(users.isBanned, false), or(...exactConds))
+      )
+      .orderBy(asc(users.createdAt), asc(users.id));
+    exactRows.push(...rows);
+  }
 
   const unresolvedForName: string[] = [];
   for (const key of unique) {
@@ -149,23 +158,27 @@ export async function resolveUserIdentifiers(
     }
   }
 
-  /* 2. 仅对未命中唯一标识的项按昵称查询 */
+  /* 2. 仅对未命中唯一标识的项按昵称分批查询 */
   if (unresolvedForName.length > 0) {
-    const nameRows = await db
-      .select({
-        id: users.id,
-        name: users.name,
-        username: users.username,
-        phone: users.phone,
-      })
-      .from(users)
-      .where(
-        options.excludeBanned === false
-          ? inArray(users.name, unresolvedForName)
-          : and(eq(users.isBanned, false), inArray(users.name, unresolvedForName))
-      )
-      .orderBy(asc(users.createdAt), asc(users.id))
-      .limit(unresolvedForName.length * MAX_CANDIDATES);
+    const nameRows: Array<{ id: string; name: string; username: string; phone: string | null }> = [];
+    for (const chunk of chunkIds(unresolvedForName)) {
+      const rows = await db
+        .select({
+          id: users.id,
+          name: users.name,
+          username: users.username,
+          phone: users.phone,
+        })
+        .from(users)
+        .where(
+          options.excludeBanned === false
+            ? inArray(users.name, chunk)
+            : and(eq(users.isBanned, false), inArray(users.name, chunk))
+        )
+        .orderBy(asc(users.createdAt), asc(users.id))
+        .limit(chunk.length * MAX_CANDIDATES);
+      nameRows.push(...rows);
+    }
 
     for (const key of unresolvedForName) {
       const matches = nameRows.filter((r) => r.name === key).slice(0, MAX_CANDIDATES);

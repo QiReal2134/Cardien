@@ -1,4 +1,4 @@
-# Cardien v2.8（三初校园墙）
+# Cardien v2（三初校园墙）
 
 > 单机部署的校园墙：**Nginx（TLS / 静态资源 / 反代）+ Node.js 22 常驻进程（Hono / Zod / Drizzle ORM）+ 自建 PostgreSQL + Cloudflare R2**，前端为 Vite 6 / Vue 3。架构说明见 [docs/architecture-v2.md](docs/architecture-v2.md)。
 
@@ -13,13 +13,13 @@
 ├── .env.example          # 环境变量模板（复制为 .env 后填写）
 ├── shared/               # 前后端单一数据源（38 位权限、等级/称号、常量、Zod Schema）
 ├── server/               # Hono 后端应用、Drizzle 数据层与四层内容审查服务
-│   ├── app.ts            # 7 层中间件 + 12 组路由挂载
+│   ├── app.ts            # 7 层中间件 + 13 组路由挂载
 │   ├── env.ts            # 环境变量 Zod 启动期校验
 │   ├── prod-server.ts    # 生产常驻入口（systemd 守护，只监听回环）
 │   ├── local-dev.ts      # 本地开发入口（可回退 PGlite）
-│   ├── db/               # client.ts / schema.ts（28 张表）/ queries/
+│   ├── db/               # client.ts / schema.ts（33 张表）/ queries/
 │   ├── middleware/       # security / rate-limit / csrf / auth / login-wall / etag
-│   ├── routes/           # 12 组业务路由模块
+│   ├── routes/           # 13 组业务路由模块
 │   └── services/         # password / storage-r2 / cache-kv / sms / notify / moderation / update-*
 ├── deploy/               # 单机部署产物
 │   ├── nginx.conf                    # TLS、静态资源、/api 反代
@@ -54,10 +54,19 @@ Node 进程只监听 `127.0.0.1`，不直接暴露公网；TLS、静态资源与
 npm install
 cp .env.example .env
 
-# 启动本地后端 API（默认监听 127.0.0.1:8788；未配 DATABASE_URL 时自动启用 PGlite）
-npm run dev:api
+# 一键同时启动后端 API (127.0.0.1:8788) 与前端 Vite (127.0.0.1:5173)
+# 会自动加载 .env.local / .env；未配 DATABASE_URL 时自动启用本地 PGlite
+npm run dev
 
-# 启动前端开发服务器（代理 /api -> 127.0.0.1:8788）
+# 可选：带示例数据启动，或开启 Node --inspect 调试端口
+npm run dev -- --seed
+npm run dev:debug
+```
+
+如需分终端单独启动：
+
+```bash
+npm run dev:api
 npm run dev:web
 ```
 
@@ -203,15 +212,21 @@ sudo bash /var/www/cardien/deploy/install-update-units.sh
 | 命令 | 说明 |
 | :--- | :--- |
 | `npm start` | 启动生产 API 服务（`server/prod-server.ts`） |
+| `npm run dev` | 一键并行启动本地 API 与前端 Vite（支持 `--seed` / `--debug`） |
+| `npm run dev:debug` | 以 Node `--inspect` 调试模式启动全栈服务 |
 | `npm run dev:api` | 启动本地 Hono API 开发服务（`server/local-dev.ts`） |
+| `npm run dev:api:debug` | 以 `--inspect` 模式启动本地 API 服务 |
 | `npm run dev:web` | 启动 Vite 前端开发服务器 |
 | `npm run build` | 构建前端产物至 `web/dist`（**仅本地/CI，服务器禁止执行**） |
 | `npm run typecheck` | 全仓执行 `tsc --noEmit` 类型检查（不含 `.vue`；仅本地） |
 | `npm test` | 运行全部 Vitest 单元与 PGlite 集成测试（仅本地） |
+| `npm run check` | 一键执行 `typecheck` + `test` + `build`（支持 `--quick` 跳过 build） |
 | `npm run db:generate` | 根据 `server/db/schema.ts` 生成 Drizzle 迁移 |
 | `npm run db:migrate` | 本地开发用：按 `drizzle/meta/_journal.json` 顺序执行 `drizzle/*.sql`（需 devDependency 的 drizzle-kit） |
 | `npm run db:migrate-runtime` | 生产用：同效果但不依赖 drizzle-kit，`--omit=dev` 后可用（支持 `--env-file`） |
-| `npm run db:migrate-v1` | 从 v1.x 迁移历史数据至 v2.8 PostgreSQL |
+| `npm run db:migrate-v1` | 从 v1.x 迁移历史数据至 v2 PostgreSQL |
+| `npm run db:seed` | 为本地开发库填充演示数据（幂等） |
+| `npm run db:reset` | 清空本地 `.pglite-data` 并重建 schema（加 `-- --seed` 可同时填充演示数据） |
 
 ## 数据库迁移说明
 
@@ -222,7 +237,7 @@ sudo bash /var/www/cardien/deploy/install-update-units.sh
   生产增量更新使用 `scripts/migrate-runtime.ts`（drizzle-orm 运行时 `migrate()`，按 journal 顺序只应用未迁移项，
   记录哈希到 `drizzle.__drizzle_migrations`，与 `drizzle-kit migrate` 兼容）。
 - 生产环境**不会在启动时自动应用迁移**，必须显式执行 `npm run db:migrate-runtime -- --env-file /etc/cardien/api.env`（`deploy/update.sh` 已内置该步骤）。
-- 新增索引/约束请**追加新的迁移文件**（如 `0009_xxx.sql`）并在 `meta/_journal.json` 追加对应条目，不要修改历史迁移文件内容。
+- 新增索引/约束请**追加新的迁移文件**（如 `0014_xxx.sql`）并在 `meta/_journal.json` 追加对应条目，不要修改历史迁移文件内容。
 
 ## 运行时说明
 

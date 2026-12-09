@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Hono Application Factory · 7 层中间件管线 + 12 组路由链 + Hono RPC AppType
+   Hono Application Factory · 7 层中间件管线 + 13 组路由链 + Hono RPC AppType
    支持完全依赖注入（db / kv / storage / env / moderation），便于 PGlite 隔离集成测试
    ========================================================================== */
 
@@ -41,6 +41,7 @@ import {
   createRecommendRoutes,
   createReportRoutes,
   createSystemRoutes,
+  createToysRoutes,
   createUploadRoutes,
   resolveOwnSiteHostname,
   type AppDeps,
@@ -123,6 +124,7 @@ function buildDefaultStorage(env: AppEnv): StorageService {
   if (!hasR2Config) return new MemoryStorageService();
   return createR2Storage({
     endpoint: env.R2_ENDPOINT || undefined,
+    internalEndpoint: env.R2_INTERNAL_ENDPOINT || undefined,
     bucket: env.R2_BUCKET || undefined,
     accessKeyId: env.R2_ACCESS_KEY_ID || undefined,
     secretAccessKey: env.R2_SECRET_ACCESS_KEY || undefined,
@@ -134,7 +136,7 @@ export function createApp(options: CreateAppOptions) {
   const env: AppEnv = parseEnv(
     (options.env ?? (process.env as RawEnvInput)) as RawEnvInput
   );
-  const kv: KvStore = createKvStore(options.kv ?? null, { now: options.now });
+  const kv: KvStore = createKvStore(options.kv ?? null, { now: options.now }, options.db);
   const storage: StorageService = options.storage ?? buildDefaultStorage(env);
   const smsSender: SmsSender = options.smsSender ?? createSmsSender(env, options.fetchFn);
   const moderation: ModerationService =
@@ -218,7 +220,7 @@ export function createApp(options: CreateAppOptions) {
       return compressMiddleware(c, next);
     })
     .use('/api/*', createEtagMiddleware())
-    /* 挂载全部 12 组业务路由模块（链式调用以完整导出 Hono RPC AppType） */
+    /* 挂载全部 13 组业务路由模块（链式调用以完整导出 Hono RPC AppType） */
     .route('/api', createSystemRoutes(deps))
     .route('/api/auth', createAuthRoutes(deps))
     .route('/api', createBlockRoutes(deps))
@@ -231,6 +233,7 @@ export function createApp(options: CreateAppOptions) {
     .route('/api', createReportRoutes(deps))
     .route('/api', createFeedbackRoutes(deps))
     .route('/api', createMessageRoutes(deps))
+    .route('/api/toys', createToysRoutes(deps))
     .route('/api/admin', createAdminRoutes(deps));
 
   app.notFound((c) => {

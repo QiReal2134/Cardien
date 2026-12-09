@@ -57,7 +57,7 @@ export interface CreatePgliteDbOptions {
   pglite?: PGlite;
   /** Data directory (`memory://` by default). Ignored if `pglite` is provided. */
   dataDir?: string;
-  /** Automatically apply `drizzle/0001_initial_pg.sql` after connecting (default: false). */
+  /** Automatically apply all drizzle/*.sql migrations (via _journal.json) after connecting (default: false). */
   applySchema?: boolean;
 }
 

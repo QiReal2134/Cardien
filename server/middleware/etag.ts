@@ -113,10 +113,45 @@ export function createEtagMiddleware(): MiddlewareHandler {
       return;
     }
 
+    const existingEtag = res.headers.get('etag');
+    if (existingEtag) {
+      const headers = new Headers(res.headers);
+      if (!headers.has('cache-control')) {
+        headers.set('Cache-Control', 'private, no-cache');
+      }
+      appendVaryHeader(headers, 'Accept-Encoding');
+      const effectiveCacheControl = headers.get('cache-control') || '';
+      if (!/\bpublic\b/i.test(effectiveCacheControl)) {
+        appendVaryHeader(headers, 'Cookie');
+      }
+
+      const ifNoneMatch = c.req.header('if-none-match');
+      if (matchesIfNoneMatch(ifNoneMatch, existingEtag)) {
+        const notModifiedHeaders = new Headers();
+        for (const name of PRESERVED_304_HEADERS) {
+          const val = headers.get(name);
+          if (val !== null) notModifiedHeaders.set(name, val);
+        }
+        c.res = new Response(null, { status: 304, headers: notModifiedHeaders });
+        return;
+      }
+
+      c.res = new Response(method === 'HEAD' ? null : res.body, {
+        status: 200,
+        statusText: res.statusText,
+        headers,
+      });
+      return;
+    }
+
+    if (method === 'HEAD') {
+      return;
+    }
+
     const bodyBuf = await res.arrayBuffer();
     const bodyBytes = new Uint8Array(bodyBuf);
     const headers = new Headers(res.headers);
-    const etag = headers.get('etag') || computeWeakEtag(bodyBytes);
+    const etag = computeWeakEtag(bodyBytes);
     headers.set('ETag', etag);
 
     /* 允许浏览器保存非敏感只读接口的 ETag 并在下次请求携带 If-None-Match -> 304 */
@@ -141,7 +176,7 @@ export function createEtagMiddleware(): MiddlewareHandler {
       return;
     }
 
-    c.res = new Response(method === 'HEAD' ? null : bodyBytes, {
+    c.res = new Response(bodyBytes, {
       status: 200,
       statusText: res.statusText,
       headers,

@@ -4,6 +4,7 @@
 
 export * from './permissions';
 export * from './levels';
+export * from './ban';
 export * from './daily-quotes';
 export * from './constants';
 export * from './schemas';

@@ -33,6 +33,7 @@ import {
   parseJsonBody,
   recountParentComments,
   resolveAdminUrl,
+  scheduleBackground,
   writeAudit,
   type AppDeps,
   type AppHonoEnv,
@@ -348,19 +349,27 @@ export function createReportRoutes(deps: AppDeps) {
         await invalidateBlocksCache(kv);
       }
 
-      await moderation.notifyReportAutofold({
-        targetType,
-        targetId,
-        reportCount: distinctCount,
-        reasons: reasonList,
-        adminUrl: resolveAdminUrl(env, '/admin/review'),
-      });
+      scheduleBackground(
+        c,
+        deps,
+        moderation.notifyReportAutofold({
+          targetType,
+          targetId,
+          reportCount: distinctCount,
+          reasons: reasonList,
+          adminUrl: resolveAdminUrl(env, '/admin/review'),
+        })
+      );
 
       if (targetType === 'chat_message' && chatRoomId) {
-        await broadcastChatEvent(deps, chatRoomId, 'recall_message', {
-          id: targetId,
-          roomId: chatRoomId,
-        });
+        scheduleBackground(
+          c,
+          deps,
+          broadcastChatEvent(deps, chatRoomId, 'recall_message', {
+            id: targetId,
+            roomId: chatRoomId,
+          })
+        );
       }
     }
 

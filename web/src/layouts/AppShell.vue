@@ -115,7 +115,7 @@ async function openNotification(n: { id: string; link: string | null; isRead: bo
 const softAllowedRoute = computed(
   () =>
     site.config.loginWall === 'soft' &&
-    (route.path.startsWith('/post/') || route.path === '/chat')
+    (route.path.startsWith('/post/') || route.path.startsWith('/messages') || route.path.startsWith('/toys'))
 );
 
 const shouldBlockByWall = computed(
@@ -143,11 +143,12 @@ interface NavItem {
   match: (path: string) => boolean;
 }
 
-const topLinks: Array<{ label: string; to: string; match: (p: string) => boolean }> = [
+const topLinks: Array<{ id?: string; label: string; to: string; match: (p: string) => boolean }> = [
   { label: '首页', to: '/', match: (p) => p === '/' },
   { label: '文章', to: '/articles', match: (p) => p === '/articles' || p.startsWith('/post/') },
   { label: '板块', to: '/boards', match: (p) => p === '/boards' },
-  { label: '聊天室', to: '/chat', match: (p) => p === '/chat' },
+  { id: 'messages', label: '私信', to: '/messages', match: (p) => p.startsWith('/messages') },
+  { label: '玩具', to: '/toys', match: (p) => p.startsWith('/toys') },
   { label: '鸣谢', to: '/credits', match: (p) => p === '/credits' },
 ];
 
@@ -164,7 +165,7 @@ const mobileTabItems: NavItem[] = [
 
 const moreLinks = computed<NavItem[]>(() => {
   const list: NavItem[] = [
-    { id: 'chat', label: '聊天室', to: '/chat', icon: 'chat', match: (p) => p === '/chat' },
+    { id: 'toys', label: '玩具', to: '/toys', icon: 'sparkles', match: (p) => p.startsWith('/toys') },
     { id: 'saved', label: '收藏', to: '/saved', icon: 'bookmark', match: (p) => p === '/saved' },
     { id: 'credits', label: '鸣谢', to: '/credits', icon: 'award', match: (p) => p === '/credits' },
   ];
@@ -190,7 +191,7 @@ function closeMore() {
 
 /* The FAB would cover the chat / DM send buttons and the reading area, so it only shows on list pages. */
 const showComposeFab = computed(
-  () => !/^\/(compose|chat|messages|post|setup|admin)/.test(route.path)
+  () => !/^\/(compose|chat|messages|post|setup|admin|toys)/.test(route.path)
 );
 
 const themeIcon = computed<IconName>(() => (prefs.themePref === 'dark' ? 'sun' : 'moon'));
@@ -375,6 +376,15 @@ watch(isMobile, () => {
 });
 
 let navResizeObserver: ResizeObserver | null = null;
+let navIndicatorRaf = 0;
+
+function scheduleNavIndicators() {
+  if (navIndicatorRaf) return;
+  navIndicatorRaf = requestAnimationFrame(() => {
+    navIndicatorRaf = 0;
+    updateNavIndicators();
+  });
+}
 
 /* 正在浏览某个会话时不再弹窗打扰 */
 dm.setSuppress(
@@ -398,7 +408,7 @@ onMounted(() => {
   onWindowScroll();
   void nextTick(updateNavIndicators);
   if (typeof ResizeObserver !== 'undefined') {
-    navResizeObserver = new ResizeObserver(() => updateNavIndicators());
+    navResizeObserver = new ResizeObserver(() => scheduleNavIndicators());
     if (railRef.value) navResizeObserver.observe(railRef.value);
     if (topNavRef.value) navResizeObserver.observe(topNavRef.value);
   }
@@ -412,6 +422,10 @@ onUnmounted(() => {
   document.removeEventListener('visibilitychange', dm.onVisibilityChange);
   navResizeObserver?.disconnect();
   navResizeObserver = null;
+  if (navIndicatorRaf) {
+    cancelAnimationFrame(navIndicatorRaf);
+    navIndicatorRaf = 0;
+  }
   dm.setSuppress(null);
   dm.stop();
 });
@@ -451,10 +465,19 @@ onUnmounted(() => {
             v-for="link in topLinks"
             :key="link.to"
             :to="link.to"
-            class="ds-toptab"
+            class="ds-toptab gap-1.5"
             :aria-current="link.match(route.path) ? 'page' : undefined"
+            :aria-label="link.id === 'messages' && unreadMessages > 0 ? `私信（${unreadMessages} 条未读）` : undefined"
           >
-            {{ link.label }}
+            <span>{{ link.label }}</span>
+            <span
+              v-if="link.id === 'messages' && unreadMessages > 0"
+              aria-hidden="true"
+              class="px-1.5 min-w-[18px] h-[18px] rounded-full text-[0.6875rem] font-semibold tabular-nums inline-flex items-center justify-center leading-none"
+              style="background: var(--ds-color-danger-solid); color: #ffffff"
+            >
+              {{ unreadMessages > 99 ? '99+' : unreadMessages }}
+            </span>
           </RouterLink>
         </nav>
       </div>
@@ -508,23 +531,6 @@ onUnmounted(() => {
           aria-label="收藏"
         >
           <IconSvg name="bookmark" :size="18" />
-        </RouterLink>
-
-        <RouterLink
-          to="/messages"
-          class="relative ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0 no-underline !hidden md:!inline-flex"
-          :title="unreadMessages > 0 ? `私信（${unreadMessages} 条未读）` : '私信'"
-          :aria-label="unreadMessages > 0 ? `私信（${unreadMessages} 条未读）` : '私信'"
-        >
-          <IconSvg name="mail" :size="18" />
-          <Transition name="ds-pop">
-            <span
-              v-if="unreadMessages > 0"
-              aria-hidden="true"
-              class="absolute top-1.5 right-1.5 w-2 h-2 rounded-full"
-              style="background: var(--ds-color-danger-solid)"
-            />
-          </Transition>
         </RouterLink>
 
         <div ref="notifRef" class="relative">

@@ -5,7 +5,7 @@
 
 import { serve } from '@hono/node-server';
 import { eq } from 'drizzle-orm';
-import { parseEnv, validateStartupEnv, type RawEnvInput } from './env';
+import { loadLocalEnvFiles, parseEnv, validateStartupEnv, type RawEnvInput } from './env';
 import { createPgDb, createPgliteDb, type DbHandle } from './db/client';
 import { getSiteConfigRow } from './db/queries/config';
 import { users } from './db/schema';
@@ -13,6 +13,10 @@ import { createApp } from './app';
 import { flushIpAccessLogs } from './middleware/rate-limit';
 
 async function startLocalServer(): Promise<void> {
+  const loadedEnvFiles = loadLocalEnvFiles();
+  if (loadedEnvFiles.length > 0) {
+    console.info(`[dev:api] Loaded env from ${loadedEnvFiles.join(', ')}`);
+  }
   const env = parseEnv(process.env as RawEnvInput);
 
   let dbHandle: DbHandle;
@@ -61,18 +65,29 @@ async function startLocalServer(): Promise<void> {
     resolveSocketIp: (req) => socketIpMap.get(req),
   });
 
+  const logRequests = process.env.DEV_LOG_REQUESTS !== 'false';
   const server = serve(
     {
       hostname: env.HOST || '127.0.0.1',
       port: env.PORT,
-      fetch: (request, serverBindings) => {
+      fetch: async (request, serverBindings) => {
         const incoming = (serverBindings as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)
           ?.incoming;
         const remoteIp = incoming?.socket?.remoteAddress;
         if (remoteIp) {
           socketIpMap.set(request, remoteIp);
         }
-        return app.fetch(request);
+        if (!logRequests) {
+          return app.fetch(request);
+        }
+        const startedAt = performance.now();
+        const response = await app.fetch(request);
+        const url = new URL(request.url);
+        if (url.pathname !== '/api/health' || response.status >= 400) {
+          const ms = (performance.now() - startedAt).toFixed(1);
+          console.info(`[api] ${request.method} ${url.pathname}${url.search} -> ${response.status} (${ms}ms)`);
+        }
+        return response;
       },
     },
     (info) => {

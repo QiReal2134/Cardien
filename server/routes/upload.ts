@@ -34,6 +34,7 @@ import {
   loadEnabledForbiddenWords,
   ok,
   parseJsonBody,
+  scheduleBackground,
   type AppDeps,
   type AppHonoEnv,
 } from './context';
@@ -42,7 +43,7 @@ const SHANGHAI_OFFSET_MS = 8 * 3600_000;
 const QUARANTINE_EXPIRE_MS = Math.max(300_000, PRESIGN_UPLOAD_EXPIRES_SEC * 5 * 1000);
 const PROCESSING_STALE_MS = 120_000;
 const IMS_BASE64_THRESHOLD_BYTES = 3 * 1024 * 1024;
-const VERIFIED_BLOCKLIST_PROVIDERS = ['tencent-ims', 'human', 'sha256_blocklist'] as const;
+const VERIFIED_BLOCKLIST_PROVIDERS = ['tencent-ims', 'aliyun-green', 'human', 'sha256_blocklist'] as const;
 
 class UploadQuotaError extends Error {
   constructor(message: string) { super(message); this.name = 'UploadQuotaError'; }
@@ -223,22 +224,27 @@ export function createUploadRoutes(deps: AppDeps) {
       try {
         presign = await db.transaction(async (tx) => {
         // 配额检查与插入必须在同一把跨实例锁内，Serverless 并发请求也不能超额。
-        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`upload-global`}))`);
+        const hasTotalQuota = env.MEDIA_MAX_TOTAL_BYTES > 0;
+        if (hasTotalQuota) {
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`upload-global`}))`);
+        }
         await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`upload-user:${user.id}`}))`);
         const [daily, total] = await Promise.all([
           tx.select({ cnt: sql<number>`COUNT(*)::int` }).from(mediaAssets)
             .where(and(eq(mediaAssets.uploaderId, user.id), gte(mediaAssets.createdAt, todayStart))),
-          tx.select({ bytes: sql<number>`COALESCE(SUM(${mediaAssets.sizeBytes}), 0)::bigint` })
-            .from(mediaAssets)
-            .where(or(
-              inArray(mediaAssets.status, ['approved', 'review']),
-              and(eq(mediaAssets.status, 'quarantine'), gte(mediaAssets.createdAt, quarantineActiveCutoff))
-            )),
+          hasTotalQuota
+            ? tx.select({ bytes: sql<number>`COALESCE(SUM(${mediaAssets.sizeBytes}), 0)::bigint` })
+                .from(mediaAssets)
+                .where(or(
+                  inArray(mediaAssets.status, ['approved', 'review']),
+                  and(eq(mediaAssets.status, 'quarantine'), gte(mediaAssets.createdAt, quarantineActiveCutoff))
+                ))
+            : Promise.resolve([{ bytes: 0 }]),
         ]);
         if (Number(daily[0]?.cnt ?? 0) >= MAX_UPLOADS_PER_DAY) {
           throw new UploadQuotaError(`今日上传次数已达上限（${MAX_UPLOADS_PER_DAY} 张），请明天再试`);
         }
-        if (env.MEDIA_MAX_TOTAL_BYTES > 0 && Number(total[0]?.bytes ?? 0) + sizeBytes > env.MEDIA_MAX_TOTAL_BYTES) {
+        if (hasTotalQuota && Number(total[0]?.bytes ?? 0) + sizeBytes > env.MEDIA_MAX_TOTAL_BYTES) {
           throw new UploadQuotaError('全站图床存储配额已满，请联系管理员清理');
         }
         /* 配额已确认，签发 URL；此时任何失败都不会留下可上传的孤儿 URL */
@@ -302,7 +308,14 @@ export function createUploadRoutes(deps: AppDeps) {
       const { mediaId } = parsed.data;
 
       const rows = await db
-        .select()
+        .select({
+          id: mediaAssets.id,
+          uploaderId: mediaAssets.uploaderId,
+          r2Key: mediaAssets.r2Key,
+          sha256: mediaAssets.sha256,
+          visibility: mediaAssets.visibility,
+          status: mediaAssets.status,
+        })
         .from(mediaAssets)
         .where(eq(mediaAssets.id, mediaId))
         .limit(1);
@@ -510,12 +523,23 @@ export function createUploadRoutes(deps: AppDeps) {
         forbiddenWords: rules,
       });
 
-      const modProvider = imgMod.ims.skipped ? 'magic_bytes' : 'tencent-ims';
+      const hasTencentIms = !imgMod.ims.skipped;
+      const hasAliyunImg = Boolean(imgMod.aliyun && !imgMod.aliyun.skipped);
+      const modProvider = hasTencentIms
+        ? 'tencent-ims'
+        : hasAliyunImg
+          ? 'aliyun-green'
+          : 'magic_bytes';
+      const modStage = hasTencentIms ? 'ims' : hasAliyunImg ? 'aliyun_image' : 'ims';
       const modDetail: Record<string, unknown> = {
         detectedMime: magic.detectedMime,
         imsDecision: imgMod.ims.decision,
         imsLabel: imgMod.ims.label ?? null,
         imsScore: imgMod.ims.score,
+        aliyunDecision: imgMod.aliyun?.decision ?? null,
+        aliyunLabel: imgMod.aliyun?.label ?? null,
+        aliyunScore: imgMod.aliyun?.score ?? null,
+        aliyunError: imgMod.aliyun?.error ?? null,
         riskTags: imgMod.riskTags,
         ocrHitWords: imgMod.ocrAcHits.map((h) => h.word),
         ocrPatternCodes: imgMod.ocrPatternHits.map((p) => p.code),
@@ -539,7 +563,7 @@ export function createUploadRoutes(deps: AppDeps) {
             id: randomId('mod'),
             targetType: 'media',
             targetId: asset.id,
-            stage: 'ims',
+            stage: modStage,
             decision: 'block',
             riskTags: imgMod.riskTags,
             rawSnapshot: null,
@@ -576,7 +600,7 @@ export function createUploadRoutes(deps: AppDeps) {
             id: randomId('mod'),
             targetType: 'media',
             targetId: asset.id,
-            stage: 'ims',
+            stage: modStage,
             decision: 'review',
             riskTags: imgMod.riskTags,
             rawSnapshot: null,
@@ -623,7 +647,7 @@ export function createUploadRoutes(deps: AppDeps) {
             id: randomId('mod'),
             targetType: 'media',
             targetId: asset.id,
-            stage: 'ims',
+            stage: modStage,
             decision: 'pass',
             riskTags: imgMod.riskTags,
             rawSnapshot: null,
@@ -637,7 +661,7 @@ export function createUploadRoutes(deps: AppDeps) {
         throw txErr;
       }
 
-      await storage.deleteObject(asset.r2Key).catch(() => {});
+      scheduleBackground(c, deps, storage.deleteObject(asset.r2Key));
 
       return ok(c, {
         mediaId: asset.id,
@@ -659,7 +683,13 @@ export function createUploadRoutes(deps: AppDeps) {
       const mediaId = paramParsed.data.id;
 
       const rows = await db
-        .select()
+        .select({
+          id: mediaAssets.id,
+          uploaderId: mediaAssets.uploaderId,
+          r2Key: mediaAssets.r2Key,
+          visibility: mediaAssets.visibility,
+          status: mediaAssets.status,
+        })
         .from(mediaAssets)
         .where(eq(mediaAssets.id, mediaId))
         .limit(1);

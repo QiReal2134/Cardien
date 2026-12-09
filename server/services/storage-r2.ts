@@ -49,6 +49,8 @@ export const DEFAULT_READ_EXPIRES_SEC = 300;
 
 export interface R2StorageConfig {
   endpoint: string;
+  /** 可选：后端内部直连 S3 的内网端点（如 http://127.0.0.1:9000），预签名 URL 仍使用公网 `endpoint`。 */
+  internalEndpoint?: string;
   bucket: string;
   accessKeyId: string;
   secretAccessKey: string;
@@ -474,6 +476,7 @@ function buildMovedApprovedKey(approvedKey: string, visibility: MediaVisibility)
  */
 export class R2StorageService implements StorageService {
   private readonly client: S3Client;
+  private readonly presignClient: S3Client;
   private readonly bucket: string;
   private readonly publicCdnOrigin: string | null;
   private readonly maxUploadBytes: number;
@@ -484,7 +487,8 @@ export class R2StorageService implements StorageService {
       ? config.publicCdnOrigin.trim().replace(/\/+$/, '')
       : null;
     this.maxUploadBytes = config.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
-    this.client =
+    const internalEp = config.internalEndpoint?.trim();
+    this.presignClient =
       config.s3Client ??
       new S3Client({
         region: 'auto',
@@ -497,6 +501,21 @@ export class R2StorageService implements StorageService {
         requestChecksumCalculation: 'WHEN_REQUIRED',
         responseChecksumValidation: 'WHEN_REQUIRED',
       });
+    this.client =
+      config.s3Client ??
+      (internalEp && internalEp !== config.endpoint.trim()
+        ? new S3Client({
+            region: 'auto',
+            endpoint: internalEp,
+            credentials: {
+              accessKeyId: config.accessKeyId,
+              secretAccessKey: config.secretAccessKey,
+            },
+            forcePathStyle: true,
+            requestChecksumCalculation: 'WHEN_REQUIRED',
+            responseChecksumValidation: 'WHEN_REQUIRED',
+          })
+        : this.presignClient);
   }
 
   getPublicUrl(key: string): string | null {
@@ -515,7 +534,7 @@ export class R2StorageService implements StorageService {
       ContentLength: validated.contentLength,
     });
 
-    const uploadUrl = await getSignedUrl(this.client, cmd, {
+    const uploadUrl = await getSignedUrl(this.presignClient, cmd, {
       expiresIn: validated.expiresInSec,
       signableHeaders: new Set(['content-type', 'content-length', 'host']),
     });
@@ -717,7 +736,7 @@ export class R2StorageService implements StorageService {
       Bucket: this.bucket,
       Key: key,
     });
-    return getSignedUrl(this.client, cmd, { expiresIn: safeExpires });
+    return getSignedUrl(this.presignClient, cmd, { expiresIn: safeExpires });
   }
 
   async putObjectBytes(key: string, bytes: Uint8Array, contentType: string): Promise<void> {
@@ -943,6 +962,7 @@ export function createR2Storage(config?: Partial<R2StorageConfig> | null): Stora
   }
   return new R2StorageService({
     endpoint: config.endpoint,
+    internalEndpoint: config.internalEndpoint,
     bucket: config.bucket,
     accessKeyId: config.accessKeyId,
     secretAccessKey: config.secretAccessKey,

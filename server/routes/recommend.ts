@@ -51,6 +51,7 @@ function enrichFlatPostFields(
     authorAvatarUrl: item.author.avatarUrl,
     authorSpecialTitle: item.author.specialTitle,
     authorCustomTitles: item.author.customTitles,
+    authorIsVerified: item.author.isVerified,
     isAnonymous: item.author.isAnonymous,
     /** 仅站长下发：匿名帖真实作者昵称 */
     authorRealName: item.author.realName ?? null,

@@ -125,10 +125,16 @@ export function getClientIp(
   env: AppEnv,
   socketIp?: string
 ): string {
+  const validSocket = socketIp ? normalizeValidIp(socketIp) : '';
+
   /* 非生产环境下优先使用底层 TCP socket IP，防止本地联调时被请求头 EO-Connecting-IP 伪造 */
-  if (env.NODE_ENV !== 'production' && socketIp) {
-    const validSocket = normalizeValidIp(socketIp);
-    if (validSocket) return validSocket;
+  if (env.NODE_ENV !== 'production' && validSocket) {
+    return validSocket;
+  }
+
+  /* 生产环境下若已知底层 TCP socket IP 且非本机回环代理，禁止信任可伪造的 EO-Connecting-IP */
+  if (env.NODE_ENV === 'production' && validSocket && !isLoopbackIp(validSocket)) {
+    return validSocket;
   }
 
   const eoRaw = request.headers.get('eo-connecting-ip');
@@ -306,6 +312,10 @@ export function createSecurityMiddleware(
     }
 
     if (WRITE_METHODS.has(c.req.method)) {
+      const effectiveMaxBodyBytes =
+        c.req.method === 'POST' && c.req.path === '/api/toys/transfer/file'
+          ? 10 * 1024 * 1024 + 64 * 1024
+          : maxBodyBytes;
       const rawLen = c.req.header('content-length');
       if (rawLen !== undefined && rawLen.trim() !== '') {
         const trimmed = rawLen.trim();
@@ -321,13 +331,13 @@ export function createSecurityMiddleware(
           applySecurityHeaders(c, isSecure);
           return c.res;
         }
-        if (Number(trimmed) > maxBodyBytes) {
+        if (Number(trimmed) > effectiveMaxBodyBytes) {
           const resp = c.json(
             {
               success: false,
               error: {
                 code: ERROR_CODES.PAYLOAD_TOO_LARGE,
-                message: `请求体超过 ${Math.floor(maxBodyBytes / 1024)} KB 大小限制`,
+                message: `请求体超过 ${Math.floor(effectiveMaxBodyBytes / 1024)} KB 大小限制`,
               },
             },
             413
@@ -339,14 +349,14 @@ export function createSecurityMiddleware(
       }
 
       if (c.req.raw.body !== null) {
-        const readResult = await readBodyWithLimit(c.req.raw, maxBodyBytes);
+        const readResult = await readBodyWithLimit(c.req.raw, effectiveMaxBodyBytes);
         if (readResult.exceeded) {
           const resp = c.json(
             {
               success: false,
               error: {
                 code: ERROR_CODES.PAYLOAD_TOO_LARGE,
-                message: `请求体超过 ${Math.floor(maxBodyBytes / 1024)} KB 大小限制`,
+                message: `请求体超过 ${Math.floor(effectiveMaxBodyBytes / 1024)} KB 大小限制`,
               },
             },
             413

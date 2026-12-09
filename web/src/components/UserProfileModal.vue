@@ -8,7 +8,9 @@ import { useSiteStore } from '@web/stores/site';
 import { useModalA11y } from '@web/composables/useModalA11y';
 import { formatRelativeTime, resolveAdaptiveNameColor } from '@web/utils/format';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
+import { formatBannedLabel } from '@shared/ban';
 import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
+import VerifiedBadges from '@web/components/VerifiedBadges.vue';
 import IconSvg from '@web/components/IconSvg.vue';
 
 const props = defineProps<{
@@ -195,8 +197,12 @@ watch(
                     >
                       {{ profileUser.name }}
                     </span>
-                    <span v-if="userTitles?.specialTitle" class="ds-badge ds-badge--accent">
-                      {{ userTitles.specialTitle }}
+                    <VerifiedBadges :role="profileUser.role" :is-verified="profileUser.isVerified" size="sm" />
+                    <span
+                      v-if="profileUser.isBanned"
+                      class="ds-badge ds-badge--danger !h-[18px] !text-[0.6875rem]"
+                    >
+                      {{ formatBannedLabel(profileUser.isBanned, profileUser.bannedUntil) }}
                     </span>
                     <CustomTitleBadges :titles="profileUser.customTitles" size="sm" />
                   </div>

@@ -72,21 +72,26 @@ function step(title) {
   console.log(`\n=== ${title} ===`);
 }
 
-const USE_SHELL = process.platform === 'win32';
+const IS_WIN = process.platform === 'win32';
+const WIN_SHELL_CMDS = new Set(['npm', 'npx']);
 
-// Windows 下必须走 shell 才能执行 npm.cmd / npx.cmd，但 Node 不会替我们引用参数，
-// 带空格的参数（如 tag 注释、文件路径）会被拆开，导致 git 把 "Cardien v2.9.1" 拆成两个参数。
-function quoteArg(arg) {
+// Windows 下仅 npm/npx 为 .cmd 批处理垫片，需要经由 shell 执行；git/node/tar/gh 均为原生可执行文件，
+// 直接 shell:false 传参可彻底避免 cmd.exe 对双引号与元字符的二次解析风险。
+function quoteCmdArg(arg) {
   const s = String(arg);
-  if (!USE_SHELL) return s;
-  return /[\s"^&|<>()%!]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  if (/["\r\n\0]/.test(s)) {
+    die(`Windows shell 参数包含非法字符（双引号/换行）：${s}`);
+  }
+  return /[\s^&|<>()%!]/.test(s) ? `"${s}"` : s;
 }
 
 function run(cmd, args, { capture = false, allowFail = false, cwd = ROOT } = {}) {
-  const res = spawnSync(cmd, args.map(quoteArg), {
+  const useShell = IS_WIN && WIN_SHELL_CMDS.has(cmd);
+  const finalArgs = useShell ? args.map(quoteCmdArg) : args.map(String);
+  const res = spawnSync(cmd, finalArgs, {
     cwd,
     encoding: 'utf8',
-    shell: USE_SHELL,
+    shell: useShell,
     maxBuffer: 64 * 1024 * 1024,
     stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
   });

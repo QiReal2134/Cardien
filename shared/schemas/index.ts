@@ -9,6 +9,7 @@ export * from './upload';
 export * from './report';
 export * from './feedback';
 export * from './admin';
+export * from './toys';
 
 export interface ApiErrorBody {
   code: string;

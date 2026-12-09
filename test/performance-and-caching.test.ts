@@ -176,6 +176,25 @@ describe('Bandwidth, Compression, ETag & Concurrency Optimizations', () => {
     expect(decoded.data.content).toBeUndefined();
   });
 
+  it('skips gzip compression on BREACH-sensitive endpoints even with Accept-Encoding: gzip', async () => {
+    const cases: Array<{ path: string; cookie: string }> = [
+      { path: '/api/bootstrap', cookie: aliceCookie },
+      { path: '/api/auth/get-session', cookie: aliceCookie },
+      { path: '/api/admin/overview', cookie: adminCookie },
+      { path: '/api/messages/unread', cookie: aliceCookie },
+      { path: `/api/messages/with/${bobId}`, cookie: aliceCookie },
+    ];
+
+    for (const { path, cookie } of cases) {
+      const res = await req(path, {
+        cookie,
+        headers: { 'Accept-Encoding': 'gzip' },
+      });
+      expect(res.status, `unexpected status for ${path}`).toBe(200);
+      expect(res.headers.get('content-encoding'), `expected no gzip on ${path}`).toBeNull();
+    }
+  });
+
   it('sets proper Cache-Control headers: private no-cache for read APIs, public+CDN for config, no-store for sensitive paths', async () => {
     const cfg = await req('/api/config');
     expect(cfg.headers.get('cache-control')).toContain('public');

@@ -37,6 +37,7 @@ import {
   normalizeSpecialTitle,
   resolveUserTitles,
 } from '../../shared/levels';
+import { formatBannedLabel, isEffectivelyBanned } from '../../shared/ban';
 import {
   ADMIN_CAPABILITY_PERMS,
   ADMIN_PERMISSIONS,
@@ -99,7 +100,7 @@ import {
   userCustomTitles,
   users,
 } from '../db/schema';
-import type { AuthUser } from '../middleware/auth';
+import { invalidateUserCustomTitlesCache, type AuthUser } from '../middleware/auth';
 import { invalidateLoginWallCache } from '../middleware/login-wall';
 import { checkRouteRateLimit, flushIpAccessLogs } from '../middleware/rate-limit';
 import { sanitizeTextInput } from '../middleware/security';
@@ -111,6 +112,11 @@ import {
 import { randomId } from '../services/password';
 import { validateNicknameWithRules } from '../services/profile';
 import { checkForUpdate } from '../services/update-check';
+import {
+  exportDatabaseBackup,
+  formatBackupFilename,
+  serializeBackupJson,
+} from '../services/backup';
 import {
   isUpdateDirWritable,
   isValidUpdateTargetTag,
@@ -136,7 +142,7 @@ import {
 } from './context';
 
 const SHANGHAI_OFFSET_MS = 8 * 3600_000;
-const VERIFIED_BLOCKLIST_PROVIDERS = ['tencent-ims', 'human', 'sha256_blocklist'] as const;
+const VERIFIED_BLOCKLIST_PROVIDERS = ['tencent-ims', 'aliyun-green', 'human', 'sha256_blocklist'] as const;
 const SUPER_ADMIN_REQUIRED_SELF_PERMS: bigint =
   PERM.ENTER_SITE |
   PERM.ACCESS_ADMIN |
@@ -303,11 +309,8 @@ export function createAdminRoutes(deps: AppDeps) {
       const baseRootPostConds = [isNull(posts.parentId), eq(posts.isDeleted, false), ...scopeConds];
 
       const [
-        todayPostRows,
-        totalPostRows,
-        newUserRows,
-        totalUserRows,
-        pendingPostRows,
+        postStatRows,
+        userStatRows,
         activeSessionRows,
         activeBlockRows,
         trendHourRows,
@@ -316,31 +319,20 @@ export function createAdminRoutes(deps: AppDeps) {
         ipData,
       ] = await Promise.all([
         db
-          .select({ c: sql<number>`COUNT(*)::int` })
-          .from(posts)
-          .leftJoin(blocks, eq(blocks.id, posts.blockId))
-          .where(and(...baseRootPostConds, gte(posts.createdAt, todayStart))),
-        db
-          .select({ c: sql<number>`COUNT(*)::int` })
+          .select({
+            todayPosts: sql<number>`COALESCE(SUM(CASE WHEN ${posts.createdAt} >= ${todayStart} THEN 1 ELSE 0 END), 0)::int`,
+            totalPosts: sql<number>`COUNT(*)::int`,
+            pendingPosts: sql<number>`COALESCE(SUM(CASE WHEN ${posts.isArchived} = false AND ${posts.status} IN ('pending', 'folded') THEN 1 ELSE 0 END), 0)::int`,
+          })
           .from(posts)
           .leftJoin(blocks, eq(blocks.id, posts.blockId))
           .where(and(...baseRootPostConds)),
         db
-          .select({ c: sql<number>`COUNT(*)::int` })
-          .from(users)
-          .where(gte(users.createdAt, todayStart)),
-        db.select({ c: sql<number>`COUNT(*)::int` }).from(users),
-        db
-          .select({ c: sql<number>`COUNT(*)::int` })
-          .from(posts)
-          .leftJoin(blocks, eq(blocks.id, posts.blockId))
-          .where(
-            and(
-              ...baseRootPostConds,
-              eq(posts.isArchived, false),
-              inArray(posts.status, ['pending', 'folded'])
-            )
-          ),
+          .select({
+            newUsers: sql<number>`COALESCE(SUM(CASE WHEN ${users.createdAt} >= ${todayStart} THEN 1 ELSE 0 END), 0)::int`,
+            totalUsers: sql<number>`COUNT(*)::int`,
+          })
+          .from(users),
         db
           .select({ c: sql<number>`COUNT(*)::int` })
           .from(sessions)
@@ -448,11 +440,11 @@ export function createAdminRoutes(deps: AppDeps) {
       }
 
       const kpis = {
-        todayPosts: Number(todayPostRows[0]?.c ?? 0),
-        totalPosts: Number(totalPostRows[0]?.c ?? 0),
-        newUsers: Number(newUserRows[0]?.c ?? 0),
-        totalUsers: Number(totalUserRows[0]?.c ?? 0),
-        pendingPosts: Number(pendingPostRows[0]?.c ?? 0),
+        todayPosts: Number(postStatRows[0]?.todayPosts ?? 0),
+        totalPosts: Number(postStatRows[0]?.totalPosts ?? 0),
+        newUsers: Number(userStatRows[0]?.newUsers ?? 0),
+        totalUsers: Number(userStatRows[0]?.totalUsers ?? 0),
+        pendingPosts: Number(postStatRows[0]?.pendingPosts ?? 0),
         activeSessions: Number(activeSessionRows[0]?.c ?? 0),
       };
 
@@ -1314,12 +1306,13 @@ export function createAdminRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.INVALID_INPUT, '单次最多添加 100 个违禁词', 400);
       }
 
-      const now = new Date();
+      const nowMs = deps.now ? deps.now() : Date.now();
+  const now = new Date(nowMs);
       await db.transaction(async (tx) => {
-        for (const w of uniqueWords) {
-          await tx
-            .insert(forbiddenWords)
-            .values({
+        await tx
+          .insert(forbiddenWords)
+          .values(
+            uniqueWords.map((w) => ({
               id: randomId('fw'),
               word: w,
               category,
@@ -1328,17 +1321,17 @@ export function createAdminRoutes(deps: AppDeps) {
               createdBy: user.id,
               createdAt: now,
               updatedAt: now,
-            })
-            .onConflictDoUpdate({
-              target: forbiddenWords.word,
-              set: {
-                category,
-                action,
-                isEnabled: true,
-                updatedAt: now,
-              },
-            });
-        }
+            }))
+          )
+          .onConflictDoUpdate({
+            target: forbiddenWords.word,
+            set: {
+              category,
+              action,
+              isEnabled: true,
+              updatedAt: now,
+            },
+          });
 
         await writeAudit(
           tx,
@@ -1380,7 +1373,8 @@ export function createAdminRoutes(deps: AppDeps) {
       const nextEnabled = typeof isEnabled === 'boolean' ? isEnabled : existing.isEnabled;
       const nextCategory = category ?? existing.category;
       const nextAction = action ?? existing.action;
-      const now = new Date();
+      const nowMs = deps.now ? deps.now() : Date.now();
+  const now = new Date(nowMs);
 
       await db.transaction(async (tx) => {
         await tx
@@ -1436,7 +1430,8 @@ export function createAdminRoutes(deps: AppDeps) {
       const nextEnabled = typeof isEnabled === 'boolean' ? isEnabled : existing.isEnabled;
       const nextCategory = category ?? existing.category;
       const nextAction = action ?? existing.action;
-      const now = new Date();
+      const nowMs = deps.now ? deps.now() : Date.now();
+  const now = new Date(nowMs);
 
       await db.transaction(async (tx) => {
         await tx
@@ -1581,7 +1576,9 @@ export function createAdminRoutes(deps: AppDeps) {
             badge: users.badge,
             specialTitle: users.specialTitle,
             permissions: users.permissions,
+            isVerified: users.isVerified,
             isBanned: users.isBanned,
+            bannedUntil: users.bannedUntil,
             invitedBy: users.invitedBy,
             lastCheckinDate: users.lastCheckinDate,
             checkinStreak: users.checkinStreak,
@@ -1641,12 +1638,20 @@ export function createAdminRoutes(deps: AppDeps) {
         if (typeof code === 'string' && code) inviteCodeMap.set(log.targetId, code);
       }
 
+      const nowMs = deps.now ? deps.now() : Date.now();
       const items = rows.map((u) => {
+        const effectivelyBanned = isEffectivelyBanned(u.isBanned, u.bannedUntil, nowMs);
+        const bannedUntilIso =
+          effectivelyBanned && u.bannedUntil
+            ? u.bannedUntil instanceof Date
+              ? u.bannedUntil.toISOString()
+              : String(u.bannedUntil)
+            : null;
         const levelInfo = computeLevelInfo(u.exp, u.level);
         const titleInfo = resolveUserTitles({
           level: levelInfo.level,
           role: u.role,
-          isBanned: u.isBanned,
+          isBanned: effectivelyBanned,
           specialTitle: u.specialTitle,
           badge: u.badge,
         });
@@ -1689,7 +1694,9 @@ export function createAdminRoutes(deps: AppDeps) {
           levelTitle: titleInfo.levelTitle,
           titles: titleInfo.titles,
           customTitles: customTitleMap.get(u.id) ?? [],
-          isBanned: u.isBanned,
+          isVerified: Boolean(u.isVerified),
+          isBanned: effectivelyBanned,
+          bannedUntil: bannedUntilIso,
           isMuted: targetIsMuted,
           lastCheckinDate: u.lastCheckinDate || null,
           checkinStreak: Number(u.checkinStreak || 0),
@@ -1758,7 +1765,8 @@ export function createAdminRoutes(deps: AppDeps) {
       }
 
       const id = randomId('ttl');
-      const now = new Date();
+      const nowMs = deps.now ? deps.now() : Date.now();
+  const now = new Date(nowMs);
       try {
         await db.transaction(async (tx) => {
           await tx.insert(customTitles).values({
@@ -1846,6 +1854,7 @@ export function createAdminRoutes(deps: AppDeps) {
         if (outcome.kind === 'forbidden') {
           return fail(c, ERROR_CODES.FORBIDDEN, '该称号被权限等级不低于你的账号持有，无法修改', 403);
         }
+        invalidateUserCustomTitlesCache(db);
         return ok(c, { id, name: outcome.next.name, color: outcome.next.color, updated: true });
       } catch (err) {
         if (isPgUniqueViolation(err)) {
@@ -1902,6 +1911,7 @@ export function createAdminRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.NOT_FOUND, '称号不存在', 404);
       }
 
+      invalidateUserCustomTitlesCache(db);
       return ok(c, { id, deleted: true });
     })
 
@@ -1936,7 +1946,8 @@ export function createAdminRoutes(deps: AppDeps) {
          改为：事务内先对【每个目标用户】取事务级 advisory 锁，再在锁内重新统计与插入。
          - 锁按用户而非按称号：上限是按人算的，并发授予【不同称号】给同一用户同样会超限；
          - 锁按 id 升序获取：避免两个请求各自持有对方需要的锁而互相等待（死锁）。 */
-      const now = new Date();
+      const nowMs = deps.now ? deps.now() : Date.now();
+  const now = new Date(nowMs);
       const { toGrant, skipped } = await db.transaction(async (tx) => {
         for (const uid of [...uniqueIds].sort()) {
           await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`title-grant-user:${uid}`}))`);
@@ -1996,6 +2007,9 @@ export function createAdminRoutes(deps: AppDeps) {
         };
       });
 
+      for (const uid of toGrant) {
+        invalidateUserCustomTitlesCache(db, uid);
+      }
       return ok(c, { granted: toGrant.length, skipped, titleId });
     })
 
@@ -2022,7 +2036,8 @@ export function createAdminRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.FORBIDDEN, OP_DENIED_MESSAGE, 403);
       }
 
-      const now = new Date();
+      const nowMs = deps.now ? deps.now() : Date.now();
+  const now = new Date(nowMs);
       const revoked = await db.transaction(async (tx) => {
         const removed = await tx
           .delete(userCustomTitles)
@@ -2045,6 +2060,9 @@ export function createAdminRoutes(deps: AppDeps) {
         return removed.length;
       });
 
+      for (const uid of uniqueIds) {
+        invalidateUserCustomTitlesCache(db, uid);
+      }
       return ok(c, { revoked, titleId });
     })
 
@@ -2058,7 +2076,8 @@ export function createAdminRoutes(deps: AppDeps) {
       if (!parsed.ok) return parsed.response;
       const { slug, name, description, isAnonymous, isPrivate, sortOrder } = parsed.data;
       const id = randomId('b');
-      const now = new Date();
+      const nowMs = deps.now ? deps.now() : Date.now();
+  const now = new Date(nowMs);
 
       try {
         await db.transaction(async (tx) => {
@@ -2292,6 +2311,49 @@ export function createAdminRoutes(deps: AppDeps) {
       );
 
       return ok(c, { triggered: true, request: result.request }, 202);
+    })
+
+    /* 一键数据备份：站长（DEV）专属，导出全站脱敏 JSON 备份并触发浏览器下载 */
+    .get('/backup', async (c) => {
+      const gate = requireAdminCap(c, 'manageConfig');
+      if (!gate.ok) return gate.response;
+      const { user } = gate;
+
+      const clientIp = c.get('clientIp') || 'unknown';
+      const nowMs = deps.now ? deps.now() : Date.now();
+      const rl = await checkRouteRateLimit(kv, 'admin-backup', clientIp, 5, 300_000, nowMs);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSec));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '备份下载过于频繁，请稍后再试', 429);
+      }
+
+      const payload = await exportDatabaseBackup(
+        db,
+        { id: user.id, name: user.name },
+        { now: () => nowMs }
+      );
+      const filename = formatBackupFilename(nowMs);
+      const body = serializeBackupJson(payload);
+
+      await writeAudit(
+        db,
+        { id: user.id, name: user.name },
+        'download_backup',
+        'system',
+        'backup',
+        {
+          message: `下载全站数据备份（${filename}）`,
+          filename,
+          counts: payload.counts,
+        },
+        new Date(nowMs)
+      );
+
+      c.header('Content-Type', 'application/json; charset=utf-8');
+      c.header('Content-Disposition', `attachment; filename="${filename}"`);
+      c.header('Cache-Control', 'no-store');
+      c.header('X-Content-Type-Options', 'nosniff');
+      return c.body(body, 200);
     });
 }
 
@@ -2316,7 +2378,8 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
     validatedName = nameCheck.name;
   }
 
-  const now = new Date();
+  const nowMs = deps.now ? deps.now() : Date.now();
+  const now = new Date(nowMs);
   type AdminUserTxOutcome =
     | { kind: 'err'; code: string; message: string; status: 400 | 403 | 404 }
     | {
@@ -2335,7 +2398,9 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
           specialTitle: string | null;
           levelTitle: string | null;
           titles: string[];
+          isVerified: boolean;
           isBanned: boolean;
+          bannedUntil: string | null;
           isMuted: boolean;
         };
       };
@@ -2416,7 +2481,11 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
       nextRole = body.role;
     }
 
-    const nextBanned = typeof body.isBanned === 'boolean' ? body.isBanned : target.isBanned;
+    const nextVerified = typeof body.isVerified === 'boolean' ? body.isVerified : Boolean(target.isVerified);
+
+    const nowMs = now.getTime();
+    const wasBanned = isEffectivelyBanned(target.isBanned, target.bannedUntil, nowMs);
+    const nextBanned = typeof body.isBanned === 'boolean' ? body.isBanned : wasBanned;
     if (target.id === user.id && nextBanned) {
       return {
         kind: 'err',
@@ -2424,6 +2493,30 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
         message: '不能封禁当前登录的管理员账号',
         status: 400,
       };
+    }
+
+    let nextBannedUntil: Date | null = null;
+    if (nextBanned) {
+      if (body.banDurationSeconds !== undefined) {
+        nextBannedUntil = new Date(nowMs + body.banDurationSeconds * 1000);
+      } else if (body.bannedUntil !== undefined) {
+        if (body.bannedUntil === null) {
+          nextBannedUntil = null;
+        } else {
+          const parsedUntil = new Date(body.bannedUntil);
+          if (!Number.isFinite(parsedUntil.getTime()) || parsedUntil.getTime() <= nowMs) {
+            return {
+              kind: 'err',
+              code: ERROR_CODES.INVALID_INPUT,
+              message: '封禁到期时间必须晚于当前时间',
+              status: 400,
+            };
+          }
+          nextBannedUntil = parsedUntil;
+        }
+      } else {
+        nextBannedUntil = target.bannedUntil ?? null;
+      }
     }
 
     let nextPermBig = parsePerm(target.permissions);
@@ -2461,12 +2554,14 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
           status: 400,
         };
       }
-      /* 禁言覆盖评论、根帖与投票三类内容产出；解禁时仅对确实处于禁言状态的账号恢复，防止普通管理员误恢复站长单独剥夺的权限位 */
+      /* 禁言覆盖评论、根帖与投票三类内容产出；解禁时仅站长可恢复完整发帖/投票权限，普通管理员仅恢复评论权限以防越权恢复站长剥夺的权限位 */
       const wasMuted = !hasPerm(target.permissions, PERM.CREATE_COMMENT);
       if (body.isMuted) {
         nextPermBig = nextPermBig & ~MUTE_STRIP_PERMS;
-      } else if (user.role === 'super_admin' || wasMuted) {
+      } else if (user.role === 'super_admin') {
         nextPermBig = nextPermBig | MUTE_STRIP_PERMS;
+      } else if (wasMuted) {
+        nextPermBig = nextPermBig | PERM.CREATE_COMMENT;
       }
     }
 
@@ -2561,7 +2656,9 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
         nameColor: nextColor,
         badge: nextBadge,
         specialTitle: nextSpecialTitle,
+        isVerified: nextVerified,
         isBanned: nextBanned,
+        bannedUntil: nextBannedUntil,
         permissions: nextPermBig,
         updatedAt: now,
       })
@@ -2580,8 +2677,16 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
       badge: nextBadge,
     });
     const statusTags: string[] = [];
-    if (nextBanned) statusTags.push('已封禁');
+    if (nextVerified !== Boolean(target.isVerified)) {
+      statusTags.push(nextVerified ? '已认证同学' : '取消同学认证');
+    }
+    if (nextBanned) {
+      const banLabel = formatBannedLabel(nextBanned, nextBannedUntil, nowMs);
+      statusTags.push(banLabel ? `已封禁(${banLabel})` : '已封禁');
+    }
     if (nextMuted) statusTags.push('已禁言');
+
+    const nextBannedUntilIso = nextBannedUntil ? nextBannedUntil.toISOString() : null;
 
     await writeAudit(
       tx,
@@ -2595,7 +2700,9 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
         nextRole,
         prevPermissions: prevPermBig.toString(),
         nextPermissions: nextPermBig.toString(),
+        isVerified: nextVerified,
         isBanned: nextBanned,
+        bannedUntil: nextBannedUntilIso,
         isMuted: nextMuted,
         level: levelInfo.level,
         exp: levelInfo.exp,
@@ -2619,7 +2726,9 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
         specialTitle: titleInfo.specialTitle,
         levelTitle: titleInfo.levelTitle,
         titles: titleInfo.titles,
+        isVerified: nextVerified,
         isBanned: nextBanned,
+        bannedUntil: nextBannedUntilIso,
         isMuted: nextMuted,
       },
     };

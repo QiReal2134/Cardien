@@ -3,22 +3,28 @@
   "version": "2.12.0",
   "private": true,
   "type": "module",
-  "description": "三初校园墙（Cardien）v2.8 — 单机部署（Nginx + Node/Hono + 自建 PostgreSQL）+ Vue 3 + Drizzle ORM",
+  "description": "三初校园墙（Cardien）v2 — 单机部署（Nginx + Node/Hono + 自建 PostgreSQL）+ Vue 3 + Drizzle ORM",
   "engines": {
     "node": ">=22.9.0"
   },
   "scripts": {
     "start": "tsx server/prod-server.ts",
+    "dev": "node scripts/dev.mjs",
+    "dev:debug": "node scripts/dev.mjs --debug",
     "dev:api": "tsx watch server/local-dev.ts",
+    "dev:api:debug": "tsx watch --inspect server/local-dev.ts",
     "dev:web": "vite --config web/vite.config.ts web",
     "build": "vite build --config web/vite.config.ts web",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
+    "check": "node scripts/check.mjs",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
     "db:migrate-runtime": "tsx scripts/migrate-runtime.ts",
     "db:migrate-v1": "tsx scripts/migrate-from-v1.ts",
+    "db:seed": "tsx scripts/db-dev.ts seed",
+    "db:reset": "tsx scripts/db-dev.ts reset",
     "release": "node scripts/release.mjs"
   },
   "dependencies": {

@@ -12,6 +12,7 @@ import { renderSafeMarkdown } from '@web/utils/markdown';
 import { formatRelativeTime, formatShanghaiFull, isValidPostId, resolveAdaptiveNameColor, displayAuthorName } from '@web/utils/format';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
 import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
+import VerifiedBadges from '@web/components/VerifiedBadges.vue';
 import IconSvg from '@web/components/IconSvg.vue';
 
 const ReportModal = defineAsyncComponent(() => import('@web/components/ReportModal.vue'));
@@ -754,9 +755,14 @@ watch(
   { immediate: true }
 );
 
+let wasAuthInitialized = auth.initialized;
+
 watch(
   () => auth.isLoggedIn,
   () => {
+    const initializedBefore = wasAuthInitialized;
+    wasAuthInitialized = auth.initialized;
+    if (!initializedBefore) return;
     resolvedMediaUrls.value = {};
     void loadPostAndComments();
   }
@@ -934,9 +940,12 @@ onUnmounted(() => {
                     {{ displayAuthorName(post) }}
                   </span>
                   <span v-if="post.isAnonymous" class="ds-badge">匿名</span>
-                  <span v-if="authorTitles?.specialTitle" class="ds-badge ds-badge--accent">
-                    {{ authorTitles.specialTitle }}
-                  </span>
+                  <VerifiedBadges
+                    v-if="!post.isAnonymous"
+                    :role="post.authorRole"
+                    :is-verified="post.authorIsVerified"
+                    size="sm"
+                  />
                   <CustomTitleBadges v-if="!post.isAnonymous" :titles="post.authorCustomTitles" />
                 </div>
                 <div class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
@@ -1259,6 +1268,12 @@ onUnmounted(() => {
                         >
                           {{ commentDisplayName(c) }}
                         </span>
+                        <VerifiedBadges
+                          v-if="!c.isAnonymous"
+                          :role="c.authorRole"
+                          :is-verified="c.authorIsVerified"
+                          size="xs"
+                        />
                         <CustomTitleBadges v-if="!c.isAnonymous" :titles="c.authorCustomTitles" size="sm" />
                         <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
                           {{ formatRelativeTime(c.createdAt) }}
@@ -1312,6 +1327,12 @@ onUnmounted(() => {
                           <span v-if="r.replyToName" class="text-[0.75rem] text-[var(--ds-color-text-3)]">
                             回复 @{{ r.replyToName }}
                           </span>
+                          <VerifiedBadges
+                            v-if="!r.isAnonymous"
+                            :role="r.authorRole"
+                            :is-verified="r.authorIsVerified"
+                            size="xs"
+                          />
                           <CustomTitleBadges v-if="!r.isAnonymous" :titles="r.authorCustomTitles" size="sm" />
                           <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
                             {{ formatRelativeTime(r.createdAt) }}

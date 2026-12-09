@@ -1,4 +1,4 @@
-# 三初校园墙（Cardien）v2.0 架构说明
+# 三初校园墙（Cardien）v2 架构说明
 
 > **文档状态**：实现现状说明（以当前代码为准，非设计蓝图）
 > **部署栈**：单机部署 — Nginx（TLS / 静态资源 / `/api` 反代）+ Node.js 22 常驻进程（Hono）+ 自建 PostgreSQL + Cloudflare R2；前端 Vite 6 / Vue 3，ORM 为 Drizzle
@@ -16,7 +16,7 @@ flowchart TB
         Nginx["Nginx：TLS 终止 / 静态资源 / 安全响应头 / /api 反代"]
         Node["Node.js 22 常驻进程：Hono API（127.0.0.1:8788，systemd 守护）"]
         MemKV["进程内内存 KV（配置 / 词库 / 限流计数，单实例）"]
-        PG["自建 PostgreSQL（26 张业务表）"]
+        PG["自建 PostgreSQL（33 张业务表）"]
     end
 
     subgraph External["外部服务"]
@@ -67,18 +67,18 @@ flowchart TB
 │   └── schemas/                     # Zod 入参 Schema（auth / post / chat / upload / admin / …）
 │
 ├── server/
-│   ├── app.ts                       # 7 层中间件 + 12 组路由挂载 + notFound / onError
+│   ├── app.ts                       # 7 层中间件 + 13 组路由挂载 + notFound / onError
 │   ├── env.ts                       # 环境变量 Zod 校验、resolveTrustedOrigins、启动校验
 │   ├── local-dev.ts                 # 本地 Node 开发服务器（可回退 PGlite）
 │   ├── prod-server.ts               # 生产常驻入口（强制 DATABASE_URL、严格启动校验、优雅关闭）
 │   ├── db/
 │   │   ├── client.ts                # postgres.js / PGlite 双驱动 Drizzle 客户端、迁移 SQL 读取与幂等应用
-│   │   ├── schema.ts                # 26 张表定义（含 CHECK 约束与索引声明）
+│   │   ├── schema.ts                # 33 张表定义（含 CHECK 约束与索引声明）
 │   │   ├── escape.ts                # LIKE/ILIKE 单源转义（拒绝 % _ ' \ 作转义符）
 │   │   ├── seed.ts                  # 开发态演示数据（生产禁用）
 │   │   └── queries/                 # config / exp / pinned / recommend 事务封装
 │   ├── middleware/                  # security / rate-limit / csrf / auth / login-wall / etag
-│   ├── routes/                      # 12 组业务路由模块（见 §4）
+│   ├── routes/                      # 13 组业务路由模块（见 §4）
 │   └── services/
 │       ├── password.ts              # scrypt 新哈希 + pbkdf2 旧哈希兼容与升级
 │       ├── storage-r2.ts            # R2 预签名直传、隔离区转正、私密图读取
@@ -90,16 +90,16 @@ flowchart TB
 ├── deploy/                           # 单机部署产物
 │   ├── nginx.conf                   # TLS、静态资源、安全响应头、/api 反代与 EO-Connecting-IP 覆写
 │   ├── cardien-api.service          # systemd 服务单元（含安全加固与资源限制）
-│   └── update.sh                    # 一键更新：拉取代码 → 装依赖 → 编译前端 → 幂等迁移 → 重启
+│   └── update.sh                    # 一键更新：拉取代码 → --omit=dev 装依赖 → 下载预编译前端 → 运行时迁移 → 重启
 ├── drizzle/                          # 版本化幂等迁移 SQL + meta/_journal.json
-├── scripts/migrate-from-v1.ts        # v1.x 数据迁移脚本
+├── scripts/                         # migrate-runtime.ts / migrate-from-v1.ts / release.mjs / verify-article.ts
 ├── web/                              # Vite 6 + Vue 3 前端
 │   └── src/
 │       ├── api/client.ts             # 手写 fetch 客户端
 │       ├── stores/                   # auth / prefs / site（Pinia）
 │       ├── utils/                    # markdown / text / format / image-compress / device-perf
 │       ├── composables/              # useConfirm / useModalA11y
-│       ├── components/               # PostCard / ImageLightbox / 弹窗等 13 个组件
+│       ├── components/               # ImageLightbox / PosterCarousel / 弹窗等 16 个组件
 │       ├── layouts/AppShell.vue
 │       └── views/                    # feed / post / compose / chat / messages / articles / setup / admin
 └── test/                             # Vitest：单元 + PGlite 全栈集成 + 安全回归
@@ -132,13 +132,14 @@ flowchart TB
 | 6 | `createLoginWallMiddleware` | 三档登录墙（`none` / `soft` / `hard`，默认 `hard` fail-closed） |
 | 7 | `compress()` + `createEtagMiddleware` | gzip/deflate 压缩、弱 ETag 与 `If-None-Match` → 304 |
 
-### 4.2 12 组路由模块
+### 4.2 13 组路由模块
 
 | 模块 | 挂载前缀 | 主要接口 |
 | :--- | :--- | :--- |
 | `system` | `/api` | `health`、`setup/status`、`setup/initialize`、`config`、`permissions/me`、`bootstrap` |
 | `auth` | `/api/auth` | `login`、`register`、`sms/send`、`password`、`logout`、`get-session`、`invites` |
 | `blocks` | `/api` | `block/list`、`block` |
+| `follows` | `/api` | 关注/取消关注、粉丝与关注列表 |
 | `recommend` | `/api/recommend` | 推荐流 `GET /`、`pin`、`DELETE /pin` |
 | `posts` | `/api` | `post`、`post/pin`、`post/comments`、`like`、`bookmark`、`vote/cast`、`search`、`user/profile` |
 | `chat` | `/api/chat` | `rooms`、`messages`（GET/POST/DELETE 撤回） |
@@ -155,9 +156,9 @@ flowchart TB
 
 ## 5. 数据库（PostgreSQL + Drizzle ORM）
 
-### 5.1 26 张表
+### 5.1 33 张表
 
-`site_config`、`users`、`sessions`、`auth_lockout`、`phone_verification_codes`、`blocks`、`block_members`、`posts`、`post_visibility_allow`、`post_likes`、`bookmarks`、`follows`、`votes`、`vote_records`、`pinned_items`、`chat_messages`、`user_checkins`、`forbidden_words`、`ip_access_logs`、`audit_logs`、`media_assets`、`content_reports`、`moderation_logs`、`direct_messages`、`notifications`、`invite_codes`。
+`site_config`、`users`、`sessions`、`auth_lockout`、`phone_verification_codes`、`blocks`、`block_members`、`posts`、`post_visibility_allow`、`post_likes`、`bookmarks`、`follows`、`votes`、`vote_records`、`pinned_items`、`chat_messages`、`user_checkins`、`forbidden_words`、`ip_access_logs`、`audit_logs`、`media_assets`、`content_reports`、`moderation_logs`、`direct_messages`、`notifications`、`invite_codes`、`custom_titles`、`user_custom_titles`、`toy_transfers`、`toy_quizzes`、`toy_quiz_attempts`、`toy_challenges`、`toy_challenge_questions`。
 
 要点：
 
@@ -169,10 +170,10 @@ flowchart TB
 
 ### 5.2 迁移机制
 
-- `drizzle/*.sql` 全部幂等；`drizzle/meta/_journal.json` 声明执行顺序（`0001_initial_pg` → `0002_phone_verification` → `0003_owner_only_caps` → `0004_perf_indexes` → `0004_review_hardening`）。
-- `npm run db:migrate` 由 `drizzle-kit` 读取 journal 逐个执行并把哈希写入 `drizzle.__drizzle_migrations`。
-- 应用/测试侧由 `server/db/client.ts` 的 `readAllMigrationSql()` 按文件名排序拼接，`applyInitialSchemaToPglite()` 在单事务中执行（失败 `ROLLBACK`），`applyInitialSchemaToPg()` 通过 `postgres.js` 事务执行。
-- 新增索引/约束：追加新的 `000N_*.sql` 并在 journal 追加条目，**不要修改历史迁移文件**。
+- `drizzle/*.sql` 全部幂等；`drizzle/meta/_journal.json` 声明唯一权威的执行顺序（当前已至 `0013_user_avatar`）。
+- 本地开发与测试由 `server/db/client.ts` 的 `readAllMigrationSql()` 按 `_journal.json` 的 `entries[].idx` 顺序拼接，`applyInitialSchemaToPglite()` / `applyInitialSchemaToPg()` 在单事务中执行（失败 `ROLLBACK`）。
+- 生产增量更新使用 `scripts/migrate-runtime.ts`（`npm run db:migrate-runtime`，不依赖 `drizzle-kit`），自动校准基线并记录哈希到 `drizzle.__drizzle_migrations`；本地开发亦可使用 `npm run db:migrate`。
+- 新增索引/约束：追加新的 `0014_*.sql` 并在 journal 追加条目，**不要修改历史迁移文件**。
 
 ---
 
@@ -195,7 +196,7 @@ flowchart TB
 ## 7. 四层内容审查
 
 1. **第 1 层 · 本地同步（毫秒级）**：`forbidden_words` 编译为 AC 自动机；归一化（NFKC/繁简/同形字/零宽字符）+ 隐私号码、身份证、引流/刷单正则；命中 `block` 直接拦截，命中 `review` 转人工，命中 `replace` 写回脱敏文本。
-2. **第 2 层 · AI 机审**：腾讯云 TMS（文本）与 IMS（图片 + OCR），以及轻量 LLM 结构化复核（`bullying` / `doxxing` / `self_harm` / `spam`）；未配置凭据时自动跳过该层。
+2. **第 2 层 · AI 机审**：阿里云绿网（`aliyun-green.ts`）、腾讯云 TMS/IMS（`tencent-cms.ts`）以及轻量 LLM 结构化复核（`bullying` / `doxxing` / `self_harm` / `spam`）；未配置凭据时自动跳过对应引擎。
 3. **第 3 层 · 站点 4 档策略**（后台可切换）：`normal`、`strict_anon`（默认）、`night_guard`、`lockdown`。**夜间托管仅作用于匿名帖与敏感板块（匿名板块 / `confession`）的帖子与评论**（`nightGuardOnlyAnonAndSensitive: true`）；聊天室不参与档位（`targetType === 'chat'` 直接跳过），仅做第 1 层同步拦截。
 4. **第 4 层 · 社区共治**：`POST /api/report` 去重计数，达到阈值自动折叠并推送管理员 Webhook。
 
@@ -300,7 +301,7 @@ Node 进程只监听 `127.0.0.1`，公网无法直连；`systemd` 负责守护�
 | :--- | :--- |
 | `deploy/nginx.conf` | TLS 1.2/1.3、HTTP→HTTPS 跳转、安全响应头与 CSP、`/assets` immutable 缓存、`index.html` 协商缓存、`/api` 反代与 `EO-Connecting-IP` 覆写 |
 | `deploy/cardien-api.service` | systemd 单元：`NoNewPrivileges`、`ProtectSystem=strict`、系统调用白名单、1G 内存上限、优雅关闭（`SIGTERM` 30s） |
-| `deploy/update.sh` | 一键更新：拉取代码 → `npm ci` → `npm run build` → `npm run db:migrate` → 重启服务 |
+| `deploy/update.sh` | 一键更新：拉取代码 → `npm ci --omit=dev` → 下载并校验预编译前端产物 → `scripts/migrate-runtime.ts` → 重启服务 |
 
 ### 10.3 关键安全约束
 
@@ -313,7 +314,7 @@ Node 进程只监听 `127.0.0.1`，公网无法直连；`systemd` 负责守护�
 
 ### 10.4 更新与数据安全
 
-- `deploy/update.sh` 只做「拉代码 → 装依赖 → 编译 → 幂等迁移 → 重启」，**不触碰任何业务数据**：
+- `deploy/update.sh` 只做「拉代码 → 装运行时依赖 → 替换预编译前端 → 运行时迁移 → 重启」，**不触碰任何业务数据**：
   - `drizzle/*.sql` 全部幂等（`IF NOT EXISTS` / `ON CONFLICT` / `DO $$ … EXCEPTION`），只新增结构与索引，不删除或截断既有表；
   - 站点自定义内容（板块、聊天室名、举报理由、反馈分类、违禁词、轮播图）存于 `site_config`，更新过程不覆盖；
   - 图片对象在 R2，更新过程不触碰；

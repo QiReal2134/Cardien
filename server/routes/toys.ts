@@ -1,0 +1,940 @@
+/* ==========================================================================
+   Toys Routes · 玩具板块（机房极速快传 / 默契考验 / 真心话挑战）
+   ========================================================================== */
+
+import { randomInt } from 'node:crypto';
+import { Hono } from 'hono';
+import { and, desc, eq, gt, isNotNull, isNull, lt, sql } from 'drizzle-orm';
+import { z } from 'zod';
+import { ERROR_CODES } from '../../shared/constants';
+import {
+  answerChallengeQuestionSchema,
+  createChallengeQuestionSchema,
+  createChallengeSchema,
+  createQuizSchema,
+  createTransferTextSchema,
+  submitQuizSchema,
+  TOY_TRANSFER_MAX_FILE_BYTES,
+  TOY_TRANSFER_MAX_TEXT_LEN,
+} from '../../shared/schemas/toys';
+import {
+  toyChallengeQuestions,
+  toyChallenges,
+  toyQuizAttempts,
+  toyQuizzes,
+  toyTransfers,
+  users,
+} from '../db/schema';
+import { isPgUniqueViolation } from '../db/client';
+import { checkRouteRateLimit } from '../middleware/rate-limit';
+import { sanitizeTextInput } from '../middleware/security';
+import { evaluateForbiddenWords } from '../services/moderation';
+import { randomId } from '../services/password';
+import {
+  fail,
+  loadEnabledForbiddenWords,
+  ok,
+  parseJsonBody,
+  type AppDeps,
+  type AppHonoEnv,
+} from './context';
+
+const SHORT_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function generateNumericCode(length = 6): string {
+  let out = '';
+  for (let i = 0; i < length; i += 1) {
+    out += String(randomInt(0, 10));
+  }
+  return out;
+}
+
+function generateShortCode(length = 8): string {
+  let out = '';
+  for (let i = 0; i < length; i += 1) {
+    out += SHORT_CODE_ALPHABET[randomInt(0, SHORT_CODE_ALPHABET.length)];
+  }
+  return out;
+}
+
+function sanitizeFileName(raw: string): string {
+  const base = raw.split(/[/\\]/).pop() || 'file';
+  const cleaned = base.replace(/[\x00-\x1F\x7F<>:"|?*]/g, '_').trim();
+  return (cleaned || 'file').slice(0, 180);
+}
+
+async function checkTextAllowed(
+  deps: AppDeps,
+  text: string
+): Promise<{ allowed: boolean; reason?: string }> {
+  const rules = await loadEnabledForbiddenWords(deps.db, deps.kv);
+  if (rules.length === 0) return { allowed: true };
+  const cleaned = sanitizeTextInput(text);
+  const result = evaluateForbiddenWords(rules, { content: cleaned });
+  if (result.decision === 'block') {
+    return { allowed: false, reason: '内容包含违禁词，请修改后重试' };
+  }
+  return { allowed: true };
+}
+
+const quizSubmitBodySchema = submitQuizSchema.extend({
+  code: z.string().trim().min(1, '缺少考验码').max(24),
+});
+
+const amaAskBodySchema = createChallengeQuestionSchema.extend({
+  code: z.string().trim().min(1, '缺少挑战码').max(24),
+});
+
+const amaAnswerBodySchema = answerChallengeQuestionSchema.extend({
+  questionId: z.string().trim().min(1, '缺少问题 ID').max(64),
+});
+
+export function createToysRoutes(deps: AppDeps) {
+  const { db, kv } = deps;
+
+  const getNowMs = () => (deps.now ? deps.now() : Date.now());
+
+  async function purgeExpiredTransfers(nowDate: Date): Promise<void> {
+    try {
+      await db.delete(toyTransfers).where(lt(toyTransfers.expiresAt, nowDate));
+    } catch {
+      /* ignore cleanup errors */
+    }
+  }
+
+  async function allocateTransferCode(nowDate: Date): Promise<string> {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const code = generateNumericCode(6);
+      const existing = await db
+        .select({ id: toyTransfers.id })
+        .from(toyTransfers)
+        .where(and(eq(toyTransfers.code, code), gt(toyTransfers.expiresAt, nowDate)))
+        .limit(1);
+      if (existing.length === 0) {
+        await db.delete(toyTransfers).where(and(eq(toyTransfers.code, code), lt(toyTransfers.expiresAt, nowDate)));
+        return code;
+      }
+    }
+    throw new Error('无法生成取件码，请稍后再试');
+  }
+
+  return (
+    new Hono<AppHonoEnv>()
+      /* --------------------------------------------------------------------
+         1. 机房极速快传 (免登录 6 位取件码)
+         -------------------------------------------------------------------- */
+      .post('/transfer', async (c) => {
+        const nowMs = getNowMs();
+        const clientIp = c.get('clientIp') || 'unknown';
+        const rl = await checkRouteRateLimit(kv, 'toy_transfer_create', clientIp, 20, 60_000, nowMs);
+        if (!rl.allowed) {
+          c.header('Retry-After', String(rl.retryAfterSec));
+          return fail(c, ERROR_CODES.RATE_LIMITED, '发送过于频繁，请稍后再试', 429);
+        }
+
+        const parsed = await parseJsonBody(c, createTransferTextSchema);
+        if (!parsed.ok) return parsed.response;
+
+        const nowDate = new Date(nowMs);
+        await purgeExpiredTransfers(nowDate);
+
+        const expiresAt = new Date(nowMs + parsed.data.ttlMinutes * 60_000);
+        const user = c.get('user');
+        let code = '';
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          code = await allocateTransferCode(nowDate);
+          try {
+            await db.insert(toyTransfers).values({
+              id: randomId(),
+              code,
+              creatorId: user?.id ?? null,
+              textContent: parsed.data.textContent,
+              expiresAt,
+              createdAt: nowDate,
+            });
+            break;
+          } catch (err) {
+            if (!isPgUniqueViolation(err) || attempt === 4) throw err;
+          }
+        }
+
+        return ok(
+          c,
+          {
+            code,
+            expiresAt: expiresAt.toISOString(),
+            hasText: true,
+            hasFile: false,
+          },
+          201
+        );
+      })
+
+      .post('/transfer/file', async (c) => {
+        const nowMs = getNowMs();
+        const clientIp = c.get('clientIp') || 'unknown';
+        const rl = await checkRouteRateLimit(kv, 'toy_transfer_create', clientIp, 20, 60_000, nowMs);
+        if (!rl.allowed) {
+          c.header('Retry-After', String(rl.retryAfterSec));
+          return fail(c, ERROR_CODES.RATE_LIMITED, '上传过于频繁，请稍后再试', 429);
+        }
+
+        let body: Record<string, string | File | (string | File)[]>;
+        try {
+          body = await c.req.parseBody();
+        } catch {
+          return fail(c, ERROR_CODES.INVALID_INPUT, '文件表单解析失败', 400);
+        }
+
+        const rawFile = body.file;
+        const file = Array.isArray(rawFile) ? rawFile[0] : rawFile;
+        const rawText = typeof body.textContent === 'string' ? body.textContent.trim() : '';
+        let ttlMinutes: 10 | 60 | 1440 = 1440;
+        if (body.ttlMinutes !== undefined && body.ttlMinutes !== '') {
+          const parsedTtl = typeof body.ttlMinutes === 'string' ? Number(body.ttlMinutes) : Number.NaN;
+          if (parsedTtl !== 10 && parsedTtl !== 60 && parsedTtl !== 1440) {
+            return fail(c, ERROR_CODES.VALIDATION_ERROR, '有效期无效', 400);
+          }
+          ttlMinutes = parsedTtl;
+        }
+
+        if (!(file instanceof File) && !rawText) {
+          return fail(c, ERROR_CODES.INVALID_INPUT, '请至少上传一个文件或输入文字内容', 400);
+        }
+
+        if (rawText.length > TOY_TRANSFER_MAX_TEXT_LEN) {
+          return fail(c, ERROR_CODES.INVALID_INPUT, '文本内容不能超过 200,000 字', 400);
+        }
+
+        let fileName: string | null = null;
+        let fileMime: string | null = null;
+        let fileSize: number | null = null;
+        let fileData: Buffer | null = null;
+
+        if (file instanceof File) {
+          if (file.size <= 0) {
+            return fail(c, ERROR_CODES.INVALID_INPUT, '不能上传空文件', 400);
+          }
+          if (file.size > TOY_TRANSFER_MAX_FILE_BYTES) {
+            return fail(c, ERROR_CODES.PAYLOAD_TOO_LARGE, '文件大小不能超过 10 MB', 413);
+          }
+          fileName = sanitizeFileName(file.name);
+          fileMime = (file.type || 'application/octet-stream').slice(0, 128);
+          fileSize = file.size;
+          fileData = Buffer.from(await file.arrayBuffer());
+        }
+
+        const nowDate = new Date(nowMs);
+        await purgeExpiredTransfers(nowDate);
+
+        const expiresAt = new Date(nowMs + ttlMinutes * 60_000);
+        const user = c.get('user');
+        let code = '';
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          code = await allocateTransferCode(nowDate);
+          try {
+            await db.insert(toyTransfers).values({
+              id: randomId(),
+              code,
+              creatorId: user?.id ?? null,
+              textContent: rawText || null,
+              fileName,
+              fileMime,
+              fileSize,
+              fileData,
+              expiresAt,
+              createdAt: nowDate,
+            });
+            break;
+          } catch (err) {
+            if (!isPgUniqueViolation(err) || attempt === 4) throw err;
+          }
+        }
+
+        return ok(
+          c,
+          {
+            code,
+            expiresAt: expiresAt.toISOString(),
+            hasText: Boolean(rawText),
+            hasFile: Boolean(fileData),
+            fileName,
+            fileSize,
+          },
+          201
+        );
+      })
+
+      .get('/transfer', async (c) => {
+        const nowMs = getNowMs();
+        const clientIp = c.get('clientIp') || 'unknown';
+        const rl = await checkRouteRateLimit(kv, 'toy_transfer_read', clientIp, 60, 60_000, nowMs);
+        if (!rl.allowed) {
+          c.header('Retry-After', String(rl.retryAfterSec));
+          return fail(c, ERROR_CODES.RATE_LIMITED, '查询过于频繁，请稍后再试', 429);
+        }
+
+        const code = (c.req.query('code') || '').trim();
+        if (!/^\d{6}$/.test(code)) {
+          return fail(c, ERROR_CODES.INVALID_INPUT, '请输入 6 位数字取件码', 400);
+        }
+
+        const nowDate = new Date(nowMs);
+        const rows = await db
+          .select({
+            code: toyTransfers.code,
+            textContent: toyTransfers.textContent,
+            fileName: toyTransfers.fileName,
+            fileMime: toyTransfers.fileMime,
+            fileSize: toyTransfers.fileSize,
+            expiresAt: toyTransfers.expiresAt,
+            createdAt: toyTransfers.createdAt,
+          })
+          .from(toyTransfers)
+          .where(and(eq(toyTransfers.code, code), gt(toyTransfers.expiresAt, nowDate)))
+          .limit(1);
+
+        const row = rows[0];
+        if (!row) {
+          return fail(c, ERROR_CODES.NOT_FOUND, '取件码不存在或已过期', 404);
+        }
+
+        return ok(c, {
+          code: row.code,
+          textContent: row.textContent,
+          fileName: row.fileName,
+          fileMime: row.fileMime,
+          fileSize: row.fileSize,
+          expiresAt: row.expiresAt.toISOString(),
+          createdAt: row.createdAt.toISOString(),
+        });
+      })
+
+      .get('/transfer/download', async (c) => {
+        const nowMs = getNowMs();
+        const clientIp = c.get('clientIp') || 'unknown';
+        const rl = await checkRouteRateLimit(kv, 'toy_transfer_download', clientIp, 30, 60_000, nowMs);
+        if (!rl.allowed) {
+          c.header('Retry-After', String(rl.retryAfterSec));
+          return fail(c, ERROR_CODES.RATE_LIMITED, '下载过于频繁，请稍后再试', 429);
+        }
+
+        const code = (c.req.query('code') || '').trim();
+        if (!/^\d{6}$/.test(code)) {
+          return fail(c, ERROR_CODES.INVALID_INPUT, '请输入 6 位数字取件码', 400);
+        }
+
+        const nowDate = new Date(nowMs);
+        const rows = await db
+          .select({
+            fileName: toyTransfers.fileName,
+            fileData: toyTransfers.fileData,
+          })
+          .from(toyTransfers)
+          .where(and(eq(toyTransfers.code, code), gt(toyTransfers.expiresAt, nowDate)))
+          .limit(1);
+
+        const row = rows[0];
+        if (!row || !row.fileData || !row.fileName) {
+          return fail(c, ERROR_CODES.NOT_FOUND, '文件不存在或已过期', 404);
+        }
+
+        const encodedName = encodeURIComponent(row.fileName);
+        return new Response(new Uint8Array(row.fileData), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'Content-Disposition': `attachment; filename*=UTF-8''${encodedName}`,
+            'Content-Length': String(row.fileData.byteLength),
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'private, no-store',
+          },
+        });
+      })
+
+      /* --------------------------------------------------------------------
+         2. 发起默契考验 (自拟 10 题 + 专属网页 + 全校排行榜)
+         -------------------------------------------------------------------- */
+      .get('/quizzes', async (c) => {
+        const rawLimit = Number(c.req.query('limit') || 20);
+        const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 50) : 20;
+
+        const quizRows = await db
+          .select({
+            id: toyQuizzes.id,
+            code: toyQuizzes.code,
+            title: toyQuizzes.title,
+            attemptCount: toyQuizzes.attemptCount,
+            createdAt: toyQuizzes.createdAt,
+            authorId: users.id,
+            authorName: users.name,
+            authorAvatarUrl: users.avatarUrl,
+          })
+          .from(toyQuizzes)
+          .innerJoin(users, eq(toyQuizzes.authorId, users.id))
+          .where(eq(users.isBanned, false))
+          .orderBy(desc(toyQuizzes.createdAt))
+          .limit(limit);
+
+        const topAttempts = await db
+          .select({
+            id: toyQuizAttempts.id,
+            takerName: toyQuizAttempts.takerName,
+            score: toyQuizAttempts.score,
+            correctCount: toyQuizAttempts.correctCount,
+            createdAt: toyQuizAttempts.createdAt,
+            quizCode: toyQuizzes.code,
+            quizTitle: toyQuizzes.title,
+            authorName: users.name,
+          })
+          .from(toyQuizAttempts)
+          .innerJoin(toyQuizzes, eq(toyQuizAttempts.quizId, toyQuizzes.id))
+          .innerJoin(users, eq(toyQuizzes.authorId, users.id))
+          .where(eq(users.isBanned, false))
+          .orderBy(desc(toyQuizAttempts.score), desc(toyQuizAttempts.createdAt))
+          .limit(20);
+
+        return ok(c, {
+          quizzes: quizRows.map((q) => ({
+            ...q,
+            createdAt: q.createdAt.toISOString(),
+          })),
+          leaderboard: topAttempts.map((a) => ({
+            ...a,
+            createdAt: a.createdAt.toISOString(),
+          })),
+        });
+      })
+
+      .post('/quiz', async (c) => {
+        const user = c.get('user');
+        if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录后再创建默契考验', 401);
+
+        const nowMs = getNowMs();
+        const rl = await checkRouteRateLimit(kv, 'toy_quiz_create', user.id, 10, 60_000, nowMs);
+        if (!rl.allowed) {
+          c.header('Retry-After', String(rl.retryAfterSec));
+          return fail(c, ERROR_CODES.RATE_LIMITED, '创建过于频繁，请稍后再试', 429);
+        }
+
+        const parsed = await parseJsonBody(c, createQuizSchema);
+        if (!parsed.ok) return parsed.response;
+
+        const combinedText = [
+          parsed.data.title,
+          ...parsed.data.questions.flatMap((q) => [q.prompt, ...q.options]),
+        ].join('\n');
+        const mod = await checkTextAllowed(deps, combinedText);
+        if (!mod.allowed) {
+          return fail(c, ERROR_CODES.INVALID_INPUT, mod.reason || '内容包含违禁词', 400);
+        }
+
+        const id = randomId();
+        const code = generateShortCode(8);
+        const nowDate = new Date(nowMs);
+
+        await db.insert(toyQuizzes).values({
+          id,
+          code,
+          authorId: user.id,
+          title: parsed.data.title,
+          questionsJson: parsed.data.questions,
+          attemptCount: 0,
+          createdAt: nowDate,
+        });
+
+        return ok(
+          c,
+          {
+            id,
+            code,
+            title: parsed.data.title,
+            createdAt: nowDate.toISOString(),
+          },
+          201
+        );
+      })
+
+      .get('/quiz', async (c) => {
+        const code = (c.req.query('code') || '').trim().toUpperCase();
+        if (!code) {
+          return fail(c, ERROR_CODES.INVALID_INPUT, '缺少考验码', 400);
+        }
+
+        const rows = await db
+          .select({
+            id: toyQuizzes.id,
+            code: toyQuizzes.code,
+            title: toyQuizzes.title,
+            questionsJson: toyQuizzes.questionsJson,
+            attemptCount: toyQuizzes.attemptCount,
+            createdAt: toyQuizzes.createdAt,
+            authorId: users.id,
+            authorName: users.name,
+            authorAvatarUrl: users.avatarUrl,
+          })
+          .from(toyQuizzes)
+          .innerJoin(users, eq(toyQuizzes.authorId, users.id))
+          .where(and(eq(toyQuizzes.code, code), eq(users.isBanned, false)))
+          .limit(1);
+
+        const quiz = rows[0];
+        if (!quiz) {
+          return fail(c, ERROR_CODES.NOT_FOUND, '默契考验不存在', 404);
+        }
+
+        const leaderboard = await db
+          .select({
+            id: toyQuizAttempts.id,
+            takerName: toyQuizAttempts.takerName,
+            score: toyQuizAttempts.score,
+            correctCount: toyQuizAttempts.correctCount,
+            createdAt: toyQuizAttempts.createdAt,
+          })
+          .from(toyQuizAttempts)
+          .where(eq(toyQuizAttempts.quizId, quiz.id))
+          .orderBy(desc(toyQuizAttempts.score), toyQuizAttempts.createdAt)
+          .limit(50);
+
+        return ok(c, {
+          quiz: {
+            id: quiz.id,
+            code: quiz.code,
+            title: quiz.title,
+            authorId: quiz.authorId,
+            authorName: quiz.authorName,
+            authorAvatarUrl: quiz.authorAvatarUrl,
+            attemptCount: quiz.attemptCount,
+            createdAt: quiz.createdAt.toISOString(),
+            questions: quiz.questionsJson.map((q) => ({
+              prompt: q.prompt,
+              options: q.options,
+            })),
+          },
+          leaderboard: leaderboard.map((item) => ({
+            ...item,
+            createdAt: item.createdAt.toISOString(),
+          })),
+        });
+      })
+
+      .post('/quiz/submit', async (c) => {
+        const nowMs = getNowMs();
+        const clientIp = c.get('clientIp') || 'unknown';
+        const rl = await checkRouteRateLimit(kv, 'toy_quiz_submit', clientIp, 30, 60_000, nowMs);
+        if (!rl.allowed) {
+          c.header('Retry-After', String(rl.retryAfterSec));
+          return fail(c, ERROR_CODES.RATE_LIMITED, '提交过于频繁，请稍后再试', 429);
+        }
+
+        const parsed = await parseJsonBody(c, quizSubmitBodySchema);
+        if (!parsed.ok) return parsed.response;
+
+        const code = parsed.data.code.toUpperCase();
+        const rows = await db
+          .select()
+          .from(toyQuizzes)
+          .where(eq(toyQuizzes.code, code))
+          .limit(1);
+
+        const quiz = rows[0];
+        if (!quiz) {
+          return fail(c, ERROR_CODES.NOT_FOUND, '默契考验不存在', 404);
+        }
+
+        const user = c.get('user');
+        const takerName = (user?.name || parsed.data.takerName || '').trim();
+        if (!takerName) {
+          return fail(c, ERROR_CODES.INVALID_INPUT, '请填写你的昵称', 400);
+        }
+
+        const mod = await checkTextAllowed(deps, takerName);
+        if (!mod.allowed) {
+          return fail(c, ERROR_CODES.INVALID_INPUT, mod.reason || '昵称包含违禁词', 400);
+        }
+
+        let correctCount = 0;
+        const results = quiz.questionsJson.map((q, idx) => {
+          const chosenIndex = parsed.data.answers[idx] ?? -1;
+          const isCorrect = chosenIndex === q.correctIndex;
+          if (isCorrect) correctCount += 1;
+          return {
+            prompt: q.prompt,
+            options: q.options,
+            chosenIndex,
+            correctIndex: q.correctIndex,
+            isCorrect,
+          };
+        });
+
+        const score = correctCount * 10;
+        const nowDate = new Date(nowMs);
+
+        await db.insert(toyQuizAttempts).values({
+          id: randomId(),
+          quizId: quiz.id,
+          userId: user?.id ?? null,
+          takerName,
+          answersJson: parsed.data.answers,
+          correctCount,
+          score,
+          createdAt: nowDate,
+        });
+
+        await db
+          .update(toyQuizzes)
+          .set({ attemptCount: sql`${toyQuizzes.attemptCount} + 1` })
+          .where(eq(toyQuizzes.id, quiz.id));
+
+        return ok(c, {
+          score,
+          correctCount,
+          total: quiz.questionsJson.length,
+          takerName,
+          results,
+        });
+      })
+
+      /* --------------------------------------------------------------------
+         3. 发起真心话挑战 (专属挑战专页 + 匿名发问 + 敢问你就敢答)
+         -------------------------------------------------------------------- */
+      .get('/amas', async (c) => {
+        const rawLimit = Number(c.req.query('limit') || 24);
+        const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 50) : 24;
+
+        const rows = await db
+          .select({
+            id: toyChallenges.id,
+            code: toyChallenges.code,
+            theme: toyChallenges.theme,
+            description: toyChallenges.description,
+            questionCount: toyChallenges.questionCount,
+            answeredCount: toyChallenges.answeredCount,
+            createdAt: toyChallenges.createdAt,
+            authorId: users.id,
+            authorName: users.name,
+            authorAvatarUrl: users.avatarUrl,
+          })
+          .from(toyChallenges)
+          .innerJoin(users, eq(toyChallenges.authorId, users.id))
+          .where(eq(users.isBanned, false))
+          .orderBy(desc(toyChallenges.createdAt))
+          .limit(limit);
+
+        return ok(c, {
+          items: rows.map((item) => ({
+            ...item,
+            createdAt: item.createdAt.toISOString(),
+          })),
+        });
+      })
+
+      .post('/ama', async (c) => {
+        const user = c.get('user');
+        if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录后再设立真心话挑战专页', 401);
+
+        const nowMs = getNowMs();
+        const rl = await checkRouteRateLimit(kv, 'toy_ama_create', user.id, 10, 60_000, nowMs);
+        if (!rl.allowed) {
+          c.header('Retry-After', String(rl.retryAfterSec));
+          return fail(c, ERROR_CODES.RATE_LIMITED, '创建过于频繁，请稍后再试', 429);
+        }
+
+        const parsed = await parseJsonBody(c, createChallengeSchema);
+        if (!parsed.ok) return parsed.response;
+
+        const mod = await checkTextAllowed(deps, `${parsed.data.theme}\n${parsed.data.description}`);
+        if (!mod.allowed) {
+          return fail(c, ERROR_CODES.INVALID_INPUT, mod.reason || '内容包含违禁词', 400);
+        }
+
+        const id = randomId();
+        const code = generateShortCode(8);
+        const nowDate = new Date(nowMs);
+
+        await db.insert(toyChallenges).values({
+          id,
+          code,
+          authorId: user.id,
+          theme: parsed.data.theme,
+          description: parsed.data.description,
+          questionCount: 0,
+          answeredCount: 0,
+          createdAt: nowDate,
+        });
+
+        return ok(
+          c,
+          {
+            id,
+            code,
+            theme: parsed.data.theme,
+            description: parsed.data.description,
+            createdAt: nowDate.toISOString(),
+          },
+          201
+        );
+      })
+
+      .get('/ama', async (c) => {
+        const code = (c.req.query('code') || '').trim().toUpperCase();
+        if (!code) {
+          return fail(c, ERROR_CODES.INVALID_INPUT, '缺少挑战码', 400);
+        }
+
+        const rows = await db
+          .select({
+            id: toyChallenges.id,
+            code: toyChallenges.code,
+            theme: toyChallenges.theme,
+            description: toyChallenges.description,
+            questionCount: toyChallenges.questionCount,
+            answeredCount: toyChallenges.answeredCount,
+            createdAt: toyChallenges.createdAt,
+            authorId: users.id,
+            authorName: users.name,
+            authorAvatarUrl: users.avatarUrl,
+          })
+          .from(toyChallenges)
+          .innerJoin(users, eq(toyChallenges.authorId, users.id))
+          .where(and(eq(toyChallenges.code, code), eq(users.isBanned, false)))
+          .limit(1);
+
+        const challenge = rows[0];
+        if (!challenge) {
+          return fail(c, ERROR_CODES.NOT_FOUND, '真心话挑战专页不存在', 404);
+        }
+
+        const user = c.get('user');
+        const isOwner = Boolean(user && user.id === challenge.authorId);
+
+        const answeredRows = await db
+          .select()
+          .from(toyChallengeQuestions)
+          .where(
+            and(
+              eq(toyChallengeQuestions.challengeId, challenge.id),
+              isNotNull(toyChallengeQuestions.answer)
+            )
+          )
+          .orderBy(desc(toyChallengeQuestions.answeredAt), desc(toyChallengeQuestions.createdAt))
+          .limit(100);
+
+        const pendingRows = isOwner
+          ? await db
+              .select()
+              .from(toyChallengeQuestions)
+              .where(
+                and(
+                  eq(toyChallengeQuestions.challengeId, challenge.id),
+                  isNull(toyChallengeQuestions.answer)
+                )
+              )
+              .orderBy(desc(toyChallengeQuestions.createdAt))
+              .limit(100)
+          : [];
+
+        return ok(c, {
+          challenge: {
+            ...challenge,
+            createdAt: challenge.createdAt.toISOString(),
+          },
+          isOwner,
+          answeredQuestions: answeredRows.map((q) => ({
+            id: q.id,
+            content: q.content,
+            answer: q.answer,
+            answeredAt: q.answeredAt?.toISOString() ?? null,
+            createdAt: q.createdAt.toISOString(),
+          })),
+          pendingQuestions: pendingRows.map((q) => ({
+            id: q.id,
+            content: q.content,
+            createdAt: q.createdAt.toISOString(),
+          })),
+        });
+      })
+
+      .post('/ama/ask', async (c) => {
+        const nowMs = getNowMs();
+        const clientIp = c.get('clientIp') || 'unknown';
+        const rl = await checkRouteRateLimit(kv, 'toy_ama_ask', clientIp, 30, 60_000, nowMs);
+        if (!rl.allowed) {
+          c.header('Retry-After', String(rl.retryAfterSec));
+          return fail(c, ERROR_CODES.RATE_LIMITED, '提问过于频繁，请稍后再试', 429);
+        }
+
+        const parsed = await parseJsonBody(c, amaAskBodySchema);
+        if (!parsed.ok) return parsed.response;
+
+        const code = parsed.data.code.toUpperCase();
+        const challengeRows = await db
+          .select({ id: toyChallenges.id })
+          .from(toyChallenges)
+          .where(eq(toyChallenges.code, code))
+          .limit(1);
+
+        const challenge = challengeRows[0];
+        if (!challenge) {
+          return fail(c, ERROR_CODES.NOT_FOUND, '真心话挑战专页不存在', 404);
+        }
+
+        const mod = await checkTextAllowed(deps, parsed.data.content);
+        if (!mod.allowed) {
+          return fail(c, ERROR_CODES.INVALID_INPUT, mod.reason || '提问包含违禁词', 400);
+        }
+
+        const id = randomId();
+        const nowDate = new Date(nowMs);
+
+        await db.insert(toyChallengeQuestions).values({
+          id,
+          challengeId: challenge.id,
+          content: parsed.data.content,
+          createdAt: nowDate,
+        });
+
+        await db
+          .update(toyChallenges)
+          .set({ questionCount: sql`${toyChallenges.questionCount} + 1` })
+          .where(eq(toyChallenges.id, challenge.id));
+
+        return ok(c, { id, createdAt: nowDate.toISOString() }, 201);
+      })
+
+      .post('/ama/answer', async (c) => {
+        const user = c.get('user');
+        if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
+
+        const nowMs = getNowMs();
+        const rl = await checkRouteRateLimit(kv, 'toy_ama_answer', user.id, 30, 60_000, nowMs);
+        if (!rl.allowed) {
+          c.header('Retry-After', String(rl.retryAfterSec));
+          return fail(c, ERROR_CODES.RATE_LIMITED, '操作过于频繁，请稍后再试', 429);
+        }
+
+        const parsed = await parseJsonBody(c, amaAnswerBodySchema);
+        if (!parsed.ok) return parsed.response;
+
+        const mod = await checkTextAllowed(deps, parsed.data.answer);
+        if (!mod.allowed) {
+          return fail(c, ERROR_CODES.INVALID_INPUT, mod.reason || '回答包含违禁词', 400);
+        }
+
+        const nowDate = new Date(nowMs);
+        const outcome = await db.transaction(async (tx) => {
+          const rows = await tx
+            .select({
+              id: toyChallengeQuestions.id,
+              challengeId: toyChallengeQuestions.challengeId,
+              answer: toyChallengeQuestions.answer,
+              authorId: toyChallenges.authorId,
+            })
+            .from(toyChallengeQuestions)
+            .innerJoin(toyChallenges, eq(toyChallengeQuestions.challengeId, toyChallenges.id))
+            .where(eq(toyChallengeQuestions.id, parsed.data.questionId))
+            .for('update', { of: toyChallengeQuestions })
+            .limit(1);
+
+          const q = rows[0];
+          if (!q) return { kind: 'not_found' as const };
+          if (q.authorId !== user.id) return { kind: 'forbidden' as const };
+
+          const wasUnanswered = q.answer === null;
+          await tx
+            .update(toyChallengeQuestions)
+            .set({
+              answer: parsed.data.answer,
+              answeredAt: nowDate,
+            })
+            .where(eq(toyChallengeQuestions.id, q.id));
+
+          if (wasUnanswered) {
+            await tx
+              .update(toyChallenges)
+              .set({ answeredCount: sql`${toyChallenges.answeredCount} + 1` })
+              .where(eq(toyChallenges.id, q.challengeId));
+          }
+
+          return { kind: 'ok' as const, id: q.id };
+        });
+
+        if (outcome.kind === 'not_found') {
+          return fail(c, ERROR_CODES.NOT_FOUND, '提问不存在', 404);
+        }
+        if (outcome.kind === 'forbidden') {
+          return fail(c, ERROR_CODES.FORBIDDEN, '只有挑战发起人可以回答', 403);
+        }
+
+        return ok(c, {
+          id: outcome.id,
+          answer: parsed.data.answer,
+          answeredAt: nowDate.toISOString(),
+        });
+      })
+
+      .delete('/ama/question', async (c) => {
+        const user = c.get('user');
+        if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
+
+        const nowMs = getNowMs();
+        const rl = await checkRouteRateLimit(kv, 'toy_ama_delete', user.id, 30, 60_000, nowMs);
+        if (!rl.allowed) {
+          c.header('Retry-After', String(rl.retryAfterSec));
+          return fail(c, ERROR_CODES.RATE_LIMITED, '操作过于频繁，请稍后再试', 429);
+        }
+
+        const questionId = (c.req.query('id') || '').trim();
+        if (!questionId) {
+          return fail(c, ERROR_CODES.INVALID_INPUT, '缺少问题 ID', 400);
+        }
+
+        const outcome = await db.transaction(async (tx) => {
+          const rows = await tx
+            .select({
+              id: toyChallengeQuestions.id,
+              challengeId: toyChallengeQuestions.challengeId,
+              answer: toyChallengeQuestions.answer,
+              authorId: toyChallenges.authorId,
+            })
+            .from(toyChallengeQuestions)
+            .innerJoin(toyChallenges, eq(toyChallengeQuestions.challengeId, toyChallenges.id))
+            .where(eq(toyChallengeQuestions.id, questionId))
+            .for('update', { of: toyChallengeQuestions })
+            .limit(1);
+
+          const q = rows[0];
+          if (!q) return { kind: 'not_found' as const };
+          if (q.authorId !== user.id) return { kind: 'forbidden' as const };
+
+          const deleted = await tx
+            .delete(toyChallengeQuestions)
+            .where(eq(toyChallengeQuestions.id, q.id))
+            .returning({ id: toyChallengeQuestions.id });
+
+          if (deleted.length === 0) return { kind: 'not_found' as const };
+
+          await tx
+            .update(toyChallenges)
+            .set({
+              questionCount: sql`GREATEST(0, ${toyChallenges.questionCount} - 1)`,
+              ...(q.answer !== null
+                ? { answeredCount: sql`GREATEST(0, ${toyChallenges.answeredCount} - 1)` }
+                : {}),
+            })
+            .where(eq(toyChallenges.id, q.challengeId));
+
+          return { kind: 'ok' as const };
+        });
+
+        if (outcome.kind === 'not_found') {
+          return fail(c, ERROR_CODES.NOT_FOUND, '提问不存在', 404);
+        }
+        if (outcome.kind === 'forbidden') {
+          return fail(c, ERROR_CODES.FORBIDDEN, '只有挑战发起人可以删除', 403);
+        }
+
+        return ok(c, { deleted: true });
+      })
+  );
+}

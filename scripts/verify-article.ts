@@ -1,6 +1,6 @@
 /**
  * 临时验证脚本：用真实检测器校验 test/fixtures/moderation-test-article.md 的命中情况。
- * 运行：npx tsx test/fixtures/verify-article.ts
+ * 运行：npx tsx scripts/verify-article.ts
  */
 import {
   compileForbiddenWords,
@@ -9,7 +9,7 @@ import {
   normalizeText,
   isValidChinaIdCard,
   type ForbiddenWordRule,
-} from '../../server/services/moderation/ac-filter.js';
+} from '../server/services/moderation/ac-filter.js';
 
 const RULES: ForbiddenWordRule[] = [
   { word: '代考', category: 'spam', action: 'block' },

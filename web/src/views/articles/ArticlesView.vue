@@ -316,11 +316,22 @@ async function loadArticles(reset = true) {
   }
 }
 
+let wasAuthInitialized = auth.initialized;
+
 watch(
   () => [activeBlock.value, searchQuery.value, sortBy.value, auth.isLoggedIn] as const,
   (next, prev) => {
-    if (prev && next[1] && next[0] === prev[0] && next[1] === prev[1] && next[3] === prev[3]) {
-      return;
+    const initializedBefore = wasAuthInitialized;
+    wasAuthInitialized = auth.initialized;
+    if (prev) {
+      const onlyAuthChanged =
+        next[0] === prev[0] && next[1] === prev[1] && next[2] === prev[2] && next[3] !== prev[3];
+      if (onlyAuthChanged && !initializedBefore) {
+        return;
+      }
+      if (next[1] && next[0] === prev[0] && next[1] === prev[1] && next[3] === prev[3]) {
+        return;
+      }
     }
     void loadArticles(true);
   },

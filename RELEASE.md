@@ -81,7 +81,7 @@ gh release create v<版本号> \
   cardien-web-dist-v<版本号>.tar.gz.sha256
 ```
 
-版本号取自 `package.json` 的 `version` 字段（当前 `2.8.0`，对应 tag `v2.8.0`）。
+版本号取自 `package.json` 的 `version` 字段（例如 `2.12.0` 对应 tag `v2.12.0`）。
 
 ### 推荐：改用一键发布脚本
 

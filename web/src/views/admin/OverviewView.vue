@@ -51,6 +51,39 @@ let consecutivePollErrors = 0;
 let isUnmounted = false;
 const MAX_POLL_ERRORS = 30;
 
+/* 数据备份：仅站长（DEV）可见 */
+const backupDownloading = ref(false);
+const backupError = ref('');
+const lastBackupAt = ref('');
+const lastBackupFilename = ref('');
+
+async function downloadBackup() {
+  if (!canCheckUpdate.value || backupDownloading.value || isUnmounted) return;
+  backupDownloading.value = true;
+  backupError.value = '';
+  try {
+    const { blob, filename } = await api.adminDownloadBackup();
+    if (isUnmounted) return;
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = objectUrl;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    lastBackupAt.value = new Date().toISOString();
+    lastBackupFilename.value = filename;
+    site.notify('备份已下载', 'success');
+  } catch (err) {
+    if (!isUnmounted) {
+      backupError.value = err instanceof ApiError ? err.message : '备份下载失败';
+    }
+  } finally {
+    if (!isUnmounted) backupDownloading.value = false;
+  }
+}
+
 const updateInProgress = computed(() => {
   const state = updateStatus.value?.state;
   return updateApplying.value || state === 'queued' || state === 'running';
@@ -375,6 +408,42 @@ onUnmounted(() => {
 
       <Transition name="ds-expand">
         <t-alert v-if="updateError" theme="error" :message="updateError" class="mt-3" />
+      </Transition>
+    </t-card>
+
+    <!-- 数据备份（站长专属） -->
+    <t-card v-if="canCheckUpdate" title="数据备份" :bordered="true">
+      <template #actions>
+        <t-button
+          size="small"
+          theme="primary"
+          :loading="backupDownloading"
+          @click="downloadBackup"
+        >
+          一键下载
+        </t-button>
+      </template>
+
+      <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-[0.8125rem]">
+        <span class="text-[var(--ds-color-text-3)]">
+          格式
+          <span class="text-[var(--ds-color-text)] font-semibold">JSON</span>
+        </span>
+        <template v-if="lastBackupAt">
+          <span class="text-[var(--ds-color-text-3)]">
+            最近下载
+            <span class="text-[var(--ds-color-text)] tabular-nums">
+              {{ formatShanghaiFull(lastBackupAt) }}
+            </span>
+          </span>
+          <span v-if="lastBackupFilename" class="text-[0.75rem] text-[var(--ds-color-text-3)]">
+            {{ lastBackupFilename }}
+          </span>
+        </template>
+      </div>
+
+      <Transition name="ds-expand">
+        <t-alert v-if="backupError" theme="error" :message="backupError" class="mt-3" />
       </Transition>
     </t-card>
 

@@ -290,11 +290,36 @@ async function runChunkedAliyunText(
   let aggregate: AliyunTextResult | null = null;
   const wordSet = new Set<string>();
   const tagSet = new Set<ModerationRiskTag>();
+  const resultsByIdx = new Array<AliyunTextResult | undefined>(chunks.length);
+  let nextIdx = 0;
+  let stopEarly = false;
 
-  for (const chunk of chunks) {
-    const res = await moderateTextWithAliyun(config, { content: chunk, userId, isChat });
+  const worker = async (): Promise<void> => {
+    while (true) {
+      if (stopEarly) return;
+      const idx = nextIdx;
+      if (idx >= chunks.length) return;
+      nextIdx += 1;
+
+      const res = await moderateTextWithAliyun(config, {
+        content: chunks[idx]!,
+        userId,
+        isChat,
+      });
+      resultsByIdx[idx] = res;
+      if (res.quotaExceeded || (!res.skipped && res.decision === 'block')) {
+        stopEarly = true;
+        return;
+      }
+    }
+  };
+
+  const concurrency = Math.min(2, chunks.length);
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+  for (const res of resultsByIdx) {
+    if (!res) continue;
     if (res.skipped) {
-      // Quota guard or missing credentials: stop immediately, never keep spending.
       if (res.quotaExceeded) break;
       continue;
     }
@@ -320,7 +345,12 @@ async function runChunkedAliyunText(
       };
     }
     if (aggregate.decision === 'block' || res.quotaExceeded) {
-      return { result: aggregate, hasUninspectedTail: Boolean(res.quotaExceeded) };
+      const uninspected = Boolean(res.quotaExceeded);
+      const finalResult =
+        uninspected && aggregate.decision === 'pass'
+          ? { ...aggregate, decision: 'review' as const }
+          : aggregate;
+      return { result: finalResult, hasUninspectedTail: uninspected };
     }
   }
 
@@ -358,10 +388,31 @@ async function runChunkedTms(
   let aggregate: TencentTmsResult | null = null;
   const keywordSet = new Set<string>();
   const tagSet = new Set<ModerationRiskTag>();
+  const resultsByIdx = new Array<TencentTmsResult | undefined>(chunks.length);
+  let nextIdx = 0;
+  let stopEarly = false;
 
-  for (const chunk of chunks) {
-    const res = await moderateTextWithTencent(config, { content: chunk, userId });
-    if (res.skipped) continue;
+  const worker = async (): Promise<void> => {
+    while (true) {
+      if (stopEarly) return;
+      const idx = nextIdx;
+      if (idx >= chunks.length) return;
+      nextIdx += 1;
+
+      const res = await moderateTextWithTencent(config, { content: chunks[idx]!, userId });
+      resultsByIdx[idx] = res;
+      if (!res.skipped && res.decision === 'block') {
+        stopEarly = true;
+        return;
+      }
+    }
+  };
+
+  const concurrency = Math.min(3, chunks.length);
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+  for (const res of resultsByIdx) {
+    if (!res || res.skipped) continue;
     for (const kw of res.keywords) keywordSet.add(kw);
     for (const tag of res.riskTags) tagSet.add(tag);
 
@@ -428,14 +479,35 @@ async function runChunkedLlm(
   );
   let aggregate: LlmJudgeResult | null = null;
   const tagSet = new Set<LlmJudgeResult['tags'][number]>();
+  const resultsByIdx = new Array<LlmJudgeResult | undefined>(chunks.length);
+  let nextIdx = 0;
+  let stopEarly = false;
 
-  for (const chunk of chunks) {
-    const res = await judgeContentWithLlm(config, {
-      content: chunk,
-      isAnonymous: input.isAnonymous,
-      contextHint: input.contextHint,
-    });
-    if (res.skipped) continue;
+  const worker = async (): Promise<void> => {
+    while (true) {
+      if (stopEarly) return;
+      const idx = nextIdx;
+      if (idx >= chunks.length) return;
+      nextIdx += 1;
+
+      const res = await judgeContentWithLlm(config, {
+        content: chunks[idx]!,
+        isAnonymous: input.isAnonymous,
+        contextHint: input.contextHint,
+      });
+      resultsByIdx[idx] = res;
+      if (!res.skipped && res.decision === 'block') {
+        stopEarly = true;
+        return;
+      }
+    }
+  };
+
+  const concurrency = Math.min(3, chunks.length);
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+  for (const res of resultsByIdx) {
+    if (!res || res.skipped) continue;
     for (const tag of res.tags) {
       if (tag !== 'none') tagSet.add(tag);
     }
@@ -734,9 +806,141 @@ export async function runModerationPipeline(
 
   // Short-circuit AI calls when Layer 1 already blocked (0 external cost)
   if (decision !== 'block' && !input.skipLayer2) {
-    // 2A. Tencent Cloud TMS (text — uses original unmasked text with overlapping windowing)
-    if (input.tencent?.secretId && input.tencent?.secretKey && combinedOrig.trim()) {
-      const tmsRun = await runChunkedTms(input.tencent, combinedOrig, input.userId);
+    const hasTencent = Boolean(input.tencent?.secretId && input.tencent?.secretKey);
+    const hasAliyun = Boolean(input.aliyun?.accessKeyId && input.aliyun?.accessKeySecret);
+    const hasText = Boolean(combinedOrig.trim());
+    const hasImages = Boolean(Array.isArray(input.images) && input.images.length > 0);
+
+    const tmsTask =
+      hasTencent && hasText
+        ? runChunkedTms(input.tencent!, combinedOrig, input.userId)
+        : Promise.resolve(null);
+
+    const imsTask =
+      hasTencent && hasImages
+        ? (async () => {
+            const tencentCfg = input.tencent!;
+            const images = input.images!;
+            const perCallTimeout = Math.max(500, Math.min(30_000, Math.floor(tencentCfg.timeoutMs ?? 5_000)));
+            const deadlineAt = Date.now() + Math.max(8_000, perCallTimeout * 3);
+            let nextIdx = 0;
+            let blockedEarly = false;
+            const collected: TencentImsResult[] = [];
+
+            const worker = async (): Promise<void> => {
+              while (true) {
+                if (blockedEarly) return;
+                const idx = nextIdx;
+                if (idx >= images.length) return;
+                nextIdx += 1;
+
+                const remainingMs = deadlineAt - Date.now();
+                let ims: TencentImsResult;
+                if (remainingMs < 500) {
+                  ims = {
+                    skipped: false,
+                    failed: true,
+                    provider: 'tencent-ims',
+                    decision: tencentCfg.failPolicy ?? 'review',
+                    score: 0,
+                    ocrTexts: [],
+                    ocrHits: [],
+                    riskTags: [],
+                    error: 'Tencent IMS total deadline budget exceeded',
+                  };
+                } else {
+                  ims = await moderateImageWithTencent(
+                    { ...tencentCfg, timeoutMs: Math.min(perCallTimeout, remainingMs) },
+                    images[idx],
+                  );
+                }
+
+                collected.push(ims);
+                if (!ims.skipped && ims.decision === 'block') {
+                  blockedEarly = true;
+                  return;
+                }
+              }
+            };
+
+            const concurrency = Math.min(IMS_CONCURRENCY, images.length);
+            await Promise.all(Array.from({ length: concurrency }, () => worker()));
+            return collected;
+          })()
+        : Promise.resolve([] as TencentImsResult[]);
+
+    const aliyunTextTask =
+      hasAliyun && hasText
+        ? runChunkedAliyunText(
+            input.aliyun!,
+            combinedOrig,
+            input.userId,
+            targetType === 'chat',
+          )
+        : Promise.resolve(null);
+
+    const aliyunImageTask =
+      hasAliyun && hasImages
+        ? (async () => {
+            const aliyunCfg = input.aliyun!;
+            const imageInputs: AliyunImageInput[] = input.images!.map((img) => ({
+              imageUrl: img.fileUrl,
+              imageContentBase64: img.fileUrl
+                ? undefined
+                : (img.fileContentBase64 ??
+                  (img.fileBytes ? Buffer.from(img.fileBytes).toString('base64') : undefined)),
+              dataId: img.dataId,
+            }));
+            const deadlineAt = Date.now() + 10_000;
+            let nextIdx = 0;
+            let blockedEarly = false;
+            const collected: AliyunImageResult[] = [];
+
+            const worker = async (): Promise<void> => {
+              while (true) {
+                if (blockedEarly) return;
+                const idx = nextIdx;
+                if (idx >= imageInputs.length) return;
+                nextIdx += 1;
+
+                let res: AliyunImageResult;
+                if (deadlineAt - Date.now() < 500) {
+                  res = {
+                    skipped: false,
+                    failed: true,
+                    provider: 'aliyun-green-image',
+                    decision: aliyunCfg.failPolicy ?? 'review',
+                    score: 0,
+                    riskTags: [],
+                    error: 'Aliyun image moderation total deadline budget exceeded',
+                  };
+                } else {
+                  res = await moderateImageWithAliyun(aliyunCfg, imageInputs[idx]);
+                }
+                collected.push(res);
+                if (res.skipped) {
+                  if (res.quotaExceeded) blockedEarly = true;
+                  continue;
+                }
+                if (res.decision === 'block' || res.quotaExceeded) {
+                  blockedEarly = true;
+                  return;
+                }
+              }
+            };
+
+            const concurrency = Math.min(ALIYUN_IMAGE_CONCURRENCY, imageInputs.length);
+            await Promise.all(Array.from({ length: concurrency }, () => worker()));
+            return collected;
+          })()
+        : Promise.resolve([] as AliyunImageResult[]);
+
+    const [tmsSettled, imsSettled, aliyunTextSettled, aliyunImageSettled] =
+      await Promise.allSettled([tmsTask, imsTask, aliyunTextTask, aliyunImageTask]);
+
+    // 2A. Tencent Cloud TMS
+    if (tmsSettled.status === 'fulfilled' && tmsSettled.value) {
+      const tmsRun = tmsSettled.value;
       tmsResult = tmsRun.result;
       if (!tmsResult.skipped) {
         decision = upgradeDecision(decision, tmsResult.decision);
@@ -758,111 +962,51 @@ export async function runModerationPipeline(
       }
     }
 
-    // 2B. Tencent Cloud IMS (bounded concurrency = 3 with total deadline budget + OCR->AC)
-    if (
-      decision !== 'block' &&
-      input.tencent?.secretId &&
-      input.tencent?.secretKey &&
-      Array.isArray(input.images) &&
-      input.images.length > 0
-    ) {
-      const tencentCfg = input.tencent;
-      const images = input.images;
-      const perCallTimeout = Math.max(500, Math.min(30_000, Math.floor(tencentCfg.timeoutMs ?? 5_000)));
-      const deadlineAt = Date.now() + Math.max(8_000, perCallTimeout * 3);
-      let nextIdx = 0;
-      let blockedEarly = false;
+    // 2B. Tencent Cloud IMS
+    if (imsSettled.status === 'fulfilled') {
+      for (const ims of imsSettled.value) {
+        imsResults.push(ims);
+        if (!ims.skipped) {
+          decision = upgradeDecision(decision, ims.decision);
+          for (const tag of ims.riskTags) riskTagSet.add(tag);
 
-      const worker = async (): Promise<void> => {
-        while (true) {
-          if (blockedEarly) return;
-          const idx = nextIdx;
-          if (idx >= images.length) return;
-          nextIdx += 1;
-
-          const remainingMs = deadlineAt - Date.now();
-          let ims: TencentImsResult;
-          if (remainingMs < 500) {
-            ims = {
-              skipped: false,
-              failed: true,
-              provider: 'tencent-ims',
-              decision: tencentCfg.failPolicy ?? 'review',
-              score: 0,
-              ocrTexts: [],
-              ocrHits: [],
-              riskTags: [],
-              error: 'Tencent IMS total deadline budget exceeded',
-            };
-          } else {
-            ims = await moderateImageWithTencent(
-              { ...tencentCfg, timeoutMs: Math.min(perCallTimeout, remainingMs) },
-              images[idx],
-            );
-          }
-
-          imsResults.push(ims);
-          if (!ims.skipped) {
-            decision = upgradeDecision(decision, ims.decision);
-            for (const tag of ims.riskTags) riskTagSet.add(tag);
-
-            // Feed OCR text back into local AC + campus regex detectors
-            if (ims.ocrTexts.length > 0) {
-              const ocrCombined = ims.ocrTexts.join('\n');
-              const ocrAc = automaton.scan(ocrCombined, 'content', { collapseNewlines: true });
-              if (ocrAc.hits.length > 0) {
-                acHits.push(...ocrAc.hits);
-                addAcCategoryToRiskTags(ocrAc.hits, riskTagSet);
-                // Text inside raster images cannot be masked with '***', so upgrade 'replace' -> 'review'
-                const effectiveOcrDecision: ModerationDecision =
-                  ocrAc.decision === 'replace' ? 'review' : ocrAc.decision;
-                decision = upgradeDecision(decision, effectiveOcrDecision);
-              }
-              const ocrPatterns = detectCampusPatterns(ocrCombined);
-              if (ocrPatterns.length > 0) {
-                patternHits.push(...ocrPatterns);
-                addPatternHitsToRiskTags(ocrPatterns, riskTagSet);
-                decision = upgradeDecision(decision, 'review');
-              }
+          if (ims.ocrTexts.length > 0) {
+            const ocrCombined = ims.ocrTexts.join('\n');
+            const ocrAc = automaton.scan(ocrCombined, 'content', { collapseNewlines: true });
+            if (ocrAc.hits.length > 0) {
+              acHits.push(...ocrAc.hits);
+              addAcCategoryToRiskTags(ocrAc.hits, riskTagSet);
+              const effectiveOcrDecision: ModerationDecision =
+                ocrAc.decision === 'replace' ? 'review' : ocrAc.decision;
+              decision = upgradeDecision(decision, effectiveOcrDecision);
             }
-
-            stages.push({
-              stage: 'ims',
-              decision: ims.decision,
-              riskTags: ims.riskTags.length > 0 ? ims.riskTags : ['none'],
-              detail: {
-                label: ims.label ?? null,
-                score: ims.score,
-                ocrCount: ims.ocrTexts.length,
-                failed: ims.failed ?? false,
-                error: ims.error ?? null,
-              },
-            });
-            if (decision === 'block') {
-              blockedEarly = true;
-              return;
+            const ocrPatterns = detectCampusPatterns(ocrCombined);
+            if (ocrPatterns.length > 0) {
+              patternHits.push(...ocrPatterns);
+              addPatternHitsToRiskTags(ocrPatterns, riskTagSet);
+              decision = upgradeDecision(decision, 'review');
             }
           }
+
+          stages.push({
+            stage: 'ims',
+            decision: ims.decision,
+            riskTags: ims.riskTags.length > 0 ? ims.riskTags : ['none'],
+            detail: {
+              label: ims.label ?? null,
+              score: ims.score,
+              ocrCount: ims.ocrTexts.length,
+              failed: ims.failed ?? false,
+              error: ims.error ?? null,
+            },
+          });
         }
-      };
-
-      const concurrency = Math.min(IMS_CONCURRENCY, images.length);
-      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      }
     }
 
-    // 2C. Alibaba Cloud Green TextModeration (enhanced edition, 600-char windows)
-    if (
-      decision !== 'block' &&
-      input.aliyun?.accessKeyId &&
-      input.aliyun?.accessKeySecret &&
-      combinedOrig.trim()
-    ) {
-      const aliyunRun = await runChunkedAliyunText(
-        input.aliyun,
-        combinedOrig,
-        input.userId,
-        targetType === 'chat',
-      );
+    // 2C. Alibaba Cloud Green TextModeration
+    if (aliyunTextSettled.status === 'fulfilled' && aliyunTextSettled.value) {
+      const aliyunRun = aliyunTextSettled.value;
       aliyunTextResult = aliyunRun.result;
       if (!aliyunTextResult.skipped) {
         decision = upgradeDecision(decision, aliyunTextResult.decision);
@@ -885,76 +1029,26 @@ export async function runModerationPipeline(
       }
     }
 
-    // 2D. Alibaba Cloud Green ImageModeration (synchronous, bounded concurrency)
-    if (
-      decision !== 'block' &&
-      input.aliyun?.accessKeyId &&
-      input.aliyun?.accessKeySecret &&
-      Array.isArray(input.images) &&
-      input.images.length > 0
-    ) {
-      const aliyunCfg = input.aliyun;
-      const imageInputs: AliyunImageInput[] = input.images.map((img) => ({
-        imageUrl: img.fileUrl,
-        imageContentBase64: img.fileUrl
-          ? undefined
-          : (img.fileContentBase64 ??
-            (img.fileBytes ? Buffer.from(img.fileBytes).toString('base64') : undefined)),
-        dataId: img.dataId,
-      }));
-      const deadlineAt = Date.now() + 10_000;
-      let nextIdx = 0;
-      let blockedEarly = false;
-
-      const worker = async (): Promise<void> => {
-        while (true) {
-          if (blockedEarly) return;
-          const idx = nextIdx;
-          if (idx >= imageInputs.length) return;
-          nextIdx += 1;
-
-          let res: AliyunImageResult;
-          if (deadlineAt - Date.now() < 500) {
-            res = {
-              skipped: false,
-              failed: true,
-              provider: 'aliyun-green-image',
-              decision: aliyunCfg.failPolicy ?? 'review',
-              score: 0,
-              riskTags: [],
-              error: 'Aliyun image moderation total deadline budget exceeded',
-            };
-          } else {
-            res = await moderateImageWithAliyun(aliyunCfg, imageInputs[idx]);
-          }
-          aliyunImageResults.push(res);
-          if (res.skipped) {
-            if (res.quotaExceeded) blockedEarly = true;
-            continue;
-          }
-          decision = upgradeDecision(decision, res.decision);
-          for (const tag of res.riskTags) riskTagSet.add(tag);
-          stages.push({
-            stage: 'aliyun_image',
-            decision: res.decision,
-            riskTags: res.riskTags.length > 0 ? res.riskTags : ['none'],
-            detail: {
-              label: res.label ?? null,
-              score: res.score,
-              failed: res.failed ?? false,
-              error: res.error ?? null,
-              quotaExceeded: res.quotaExceeded ?? false,
-            },
-          });
-          if (decision === 'block' || res.quotaExceeded) {
-            blockedEarly = true;
-            return;
-          }
-        }
-      };
-
-      const concurrency = Math.min(ALIYUN_IMAGE_CONCURRENCY, imageInputs.length);
-      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    // 2D. Alibaba Cloud Green ImageModeration
+    if (aliyunImageSettled.status === 'fulfilled') {
+      for (const res of aliyunImageSettled.value) {
+        aliyunImageResults.push(res);
+        if (res.skipped) continue;
+        decision = upgradeDecision(decision, res.decision);
+        for (const tag of res.riskTags) riskTagSet.add(tag);
+        stages.push({
+          stage: 'aliyun_image',
+          decision: res.decision,
+          riskTags: res.riskTags.length > 0 ? res.riskTags : ['none'],
+          detail: {
+            label: res.label ?? null,
+            score: res.score,
+            failed: res.failed ?? false,
+            error: res.error ?? null,
+            quotaExceeded: res.quotaExceeded ?? false,
+          },
+        });
+      }
     }
 
     // 2E. Lightweight LLM semantic judge (uses original unmasked text with overlapping windowing)

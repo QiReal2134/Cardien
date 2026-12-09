@@ -24,24 +24,39 @@ import { randomId } from '../services/password';
 import { fail, ok, writeAudit, type AppDeps, type AppHonoEnv } from './context';
 
 async function buildCheckinPayload(db: DbExecutor, userId: string, nowMs: number) {
-  const userRows = await db
-    .select({
-      id: users.id,
-      name: users.name,
-      role: users.role,
-      level: users.level,
-      exp: users.exp,
-      nameColor: users.nameColor,
-      badge: users.badge,
-      specialTitle: users.specialTitle,
-      isBanned: users.isBanned,
-      lastCheckinDate: users.lastCheckinDate,
-      checkinStreak: users.checkinStreak,
-      totalCheckins: users.totalCheckins,
-    })
-    .from(users)
-    .where(eq(users.id, userId))
-    .limit(1);
+  const [userRows, historyRows] = await Promise.all([
+    db
+      .select({
+        id: users.id,
+        name: users.name,
+        role: users.role,
+        level: users.level,
+        exp: users.exp,
+        nameColor: users.nameColor,
+        badge: users.badge,
+        specialTitle: users.specialTitle,
+        isBanned: users.isBanned,
+        lastCheckinDate: users.lastCheckinDate,
+        checkinStreak: users.checkinStreak,
+        totalCheckins: users.totalCheckins,
+      })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1),
+    db
+      .select({
+        checkinDate: userCheckins.checkinDate,
+        streak: userCheckins.streak,
+        expGained: userCheckins.expGained,
+        luckValue: userCheckins.luckValue,
+        dailyQuote: userCheckins.dailyQuote,
+        createdAt: userCheckins.createdAt,
+      })
+      .from(userCheckins)
+      .where(eq(userCheckins.userId, userId))
+      .orderBy(desc(userCheckins.checkinDate))
+      .limit(14),
+  ]);
 
   const row = userRows[0];
   if (!row) return null;
@@ -64,20 +79,6 @@ async function buildCheckinPayload(db: DbExecutor, userId: string, nowMs: number
     specialTitle: row.specialTitle,
     badge: row.badge,
   });
-
-  const historyRows = await db
-    .select({
-      checkinDate: userCheckins.checkinDate,
-      streak: userCheckins.streak,
-      expGained: userCheckins.expGained,
-      luckValue: userCheckins.luckValue,
-      dailyQuote: userCheckins.dailyQuote,
-      createdAt: userCheckins.createdAt,
-    })
-    .from(userCheckins)
-    .where(eq(userCheckins.userId, userId))
-    .orderBy(desc(userCheckins.checkinDate))
-    .limit(14);
 
   const latestRow = historyRows[0] ?? null;
   const lastCheckinAt = latestRow?.createdAt

@@ -43,6 +43,8 @@ TimeoutStopSec=30
 
 # ---- 安全加固 ---------------------------------------------------------------
 NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
 PrivateTmp=true
 PrivateDevices=true
 ProtectSystem=strict
@@ -68,6 +70,7 @@ StateDirectory=cardien
 # ---- 资源限制 ---------------------------------------------------------------
 LimitNOFILE=65535
 MemoryMax=1G
+Environment=NODE_OPTIONS=--max-old-space-size=768
 
 StandardOutput=journal
 StandardError=journal
