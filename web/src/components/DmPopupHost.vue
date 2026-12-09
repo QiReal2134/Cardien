@@ -50,7 +50,7 @@ function open(item: DmPopupItem) {
               <span class="text-[0.8125rem] font-semibold text-[var(--ds-color-text)] truncate">
                 {{ p.peerName }} 发来私信
               </span>
-              <span class="text-[0.6875rem] text-[var(--ds-color-text-3)] tabular-nums shrink-0">
+              <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums shrink-0">
                 {{ formatRelativeTime(p.createdAt) }}
               </span>
             </div>
@@ -64,7 +64,7 @@ function open(item: DmPopupItem) {
 
           <button
             type="button"
-            class="w-6 h-6 rounded-full inline-flex items-center justify-center border-0 bg-transparent text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-soft)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors shrink-0"
+            class="w-7 h-7 rounded-full inline-flex items-center justify-center border-0 bg-transparent text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-soft)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors shrink-0"
             aria-label="关闭"
             @click="dm.dismiss(p.id)"
           >

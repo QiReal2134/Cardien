@@ -804,12 +804,32 @@ export function createAdminRoutes(deps: AppDeps) {
                 and(
                   eq(moderationLogs.targetType, 'post'),
                   eq(moderationLogs.targetId, id),
-                  eq(moderationLogs.stage, 'human'),
-                  inArray(moderationLogs.decision, ['approve', 'review'])
+                  or(
+                    and(
+                      eq(moderationLogs.stage, 'human'),
+                      inArray(moderationLogs.decision, ['approve', 'review'])
+                    ),
+                    sql`${moderationLogs.detail}->>'expAwarded' = 'true'`
+                  )
                 )
               )
               .limit(1);
-            const isFirstApproval = priorHumanReview.length === 0;
+            const priorAutoPublishAudit =
+              priorHumanReview.length === 0
+                ? await tx
+                    .select({ id: auditLogs.id })
+                    .from(auditLogs)
+                    .where(
+                      and(
+                        eq(auditLogs.targetType, 'post'),
+                        eq(auditLogs.targetId, id),
+                        eq(auditLogs.action, 'create_post')
+                      )
+                    )
+                    .limit(1)
+                : [];
+            const isFirstApproval =
+              priorHumanReview.length === 0 && priorAutoPublishAudit.length === 0;
 
             const upd = await tx
               .update(posts)
@@ -1557,6 +1577,7 @@ export function createAdminRoutes(deps: AppDeps) {
             level: users.level,
             exp: users.exp,
             nameColor: users.nameColor,
+            avatarUrl: users.avatarUrl,
             badge: users.badge,
             specialTitle: users.specialTitle,
             permissions: users.permissions,
@@ -1662,6 +1683,7 @@ export function createAdminRoutes(deps: AppDeps) {
           exp: levelInfo.exp,
           levelInfo,
           nameColor: u.nameColor,
+          avatarUrl: u.avatarUrl ?? null,
           badge: u.badge,
           specialTitle: titleInfo.specialTitle,
           levelTitle: titleInfo.levelTitle,
@@ -1776,20 +1798,6 @@ export function createAdminRoutes(deps: AppDeps) {
       if (!parsed.ok) return parsed.response;
       const { id, name, color } = parsed.data;
 
-      const existingRows = await db.select().from(customTitles).where(eq(customTitles.id, id)).limit(1);
-      const existing = existingRows[0];
-      if (!existing) return fail(c, ERROR_CODES.NOT_FOUND, '称号不存在', 404);
-
-      /* 称号改动会影响全部持有者：只要有持有者 op 不低于自己即拒绝 */
-      const holders = await db
-        .select({ id: users.id, role: users.role, permissions: users.permissions })
-        .from(userCustomTitles)
-        .innerJoin(users, eq(users.id, userCustomTitles.userId))
-        .where(eq(userCustomTitles.titleId, id));
-      if (holders.some((h) => !canOperateOnRow(user, h))) {
-        return fail(c, ERROR_CODES.FORBIDDEN, '该称号被权限等级不低于你的账号持有，无法修改', 403);
-      }
-
       if (name !== undefined) {
         const rules = await loadEnabledForbiddenWords(db, deps.kv);
         const nameMod = evaluateForbiddenWords(rules, { content: name });
@@ -1798,14 +1806,28 @@ export function createAdminRoutes(deps: AppDeps) {
         }
       }
 
-      const next = {
-        name: name ?? existing.name,
-        color: (color ?? existing.color).toUpperCase(),
-        updatedAt: new Date(),
-      };
-
       try {
-        await db.transaction(async (tx) => {
+        const outcome = await db.transaction(async (tx) => {
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`custom-title:${id}`}))`);
+          const existingRows = await tx.select().from(customTitles).where(eq(customTitles.id, id)).limit(1);
+          const existing = existingRows[0];
+          if (!existing) return { kind: 'not_found' as const };
+
+          /* 称号改动会影响全部持有者：只要有持有者 op 不低于自己即拒绝 */
+          const holders = await tx
+            .select({ id: users.id, role: users.role, permissions: users.permissions })
+            .from(userCustomTitles)
+            .innerJoin(users, eq(users.id, userCustomTitles.userId))
+            .where(eq(userCustomTitles.titleId, id));
+          if (holders.some((h) => !canOperateOnRow(user, h))) {
+            return { kind: 'forbidden' as const };
+          }
+
+          const next = {
+            name: name ?? existing.name,
+            color: (color ?? existing.color).toUpperCase(),
+            updatedAt: new Date(),
+          };
           await tx.update(customTitles).set(next).where(eq(customTitles.id, id));
           await writeAudit(
             tx,
@@ -1816,15 +1838,21 @@ export function createAdminRoutes(deps: AppDeps) {
             { message: `更新称号「${next.name}」(${next.color})` },
             next.updatedAt,
           );
+          return { kind: 'ok' as const, next };
         });
+        if (outcome.kind === 'not_found') {
+          return fail(c, ERROR_CODES.NOT_FOUND, '称号不存在', 404);
+        }
+        if (outcome.kind === 'forbidden') {
+          return fail(c, ERROR_CODES.FORBIDDEN, '该称号被权限等级不低于你的账号持有，无法修改', 403);
+        }
+        return ok(c, { id, name: outcome.next.name, color: outcome.next.color, updated: true });
       } catch (err) {
         if (isPgUniqueViolation(err)) {
           return fail(c, ERROR_CODES.CONFLICT, '已存在同名称号，请换一个名称', 409);
         }
         throw err;
       }
-
-      return ok(c, { id, name: next.name, color: next.color, updated: true });
     })
 
     .delete('/titles', async (c) => {
@@ -1836,32 +1864,43 @@ export function createAdminRoutes(deps: AppDeps) {
       if (!parsed.ok) return parsed.response;
       const { id } = parsed.data;
 
-      /* 删除会连带剥夺全部持有者：只要有持有者 op 不低于自己即拒绝 */
-      const holders = await db
-        .select({ id: users.id, role: users.role, permissions: users.permissions })
-        .from(userCustomTitles)
-        .innerJoin(users, eq(users.id, userCustomTitles.userId))
-        .where(eq(userCustomTitles.titleId, id));
-      if (holders.some((h) => !canOperateOnRow(user, h))) {
+      const outcome = await db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`custom-title:${id}`}))`);
+        /* 删除会连带剥夺全部持有者：只要有持有者 op 不低于自己即拒绝 */
+        const holders = await tx
+          .select({ id: users.id, role: users.role, permissions: users.permissions })
+          .from(userCustomTitles)
+          .innerJoin(users, eq(users.id, userCustomTitles.userId))
+          .where(eq(userCustomTitles.titleId, id));
+        if (holders.some((h) => !canOperateOnRow(user, h))) {
+          return { kind: 'forbidden' as const };
+        }
+
+        const [deleted] = await tx
+          .delete(customTitles)
+          .where(eq(customTitles.id, id))
+          .returning({ id: customTitles.id, name: customTitles.name });
+
+        if (!deleted) return { kind: 'not_found' as const };
+
+        await writeAudit(
+          tx,
+          { id: user.id, name: user.name },
+          'delete_title',
+          'custom_title',
+          id,
+          { message: `删除称号「${deleted.name}」及其全部授予记录` },
+          new Date(),
+        );
+        return { kind: 'ok' as const };
+      });
+
+      if (outcome.kind === 'forbidden') {
         return fail(c, ERROR_CODES.FORBIDDEN, '该称号被权限等级不低于你的账号持有，无法删除', 403);
       }
-
-      const [deleted] = await db
-        .delete(customTitles)
-        .where(eq(customTitles.id, id))
-        .returning({ id: customTitles.id, name: customTitles.name });
-
-      if (!deleted) return fail(c, ERROR_CODES.NOT_FOUND, '称号不存在', 404);
-
-      await writeAudit(
-        db,
-        { id: user.id, name: user.name },
-        'delete_title',
-        'custom_title',
-        id,
-        { message: `删除称号「${deleted.name}」及其全部授予记录` },
-        new Date(),
-      );
+      if (outcome.kind === 'not_found') {
+        return fail(c, ERROR_CODES.NOT_FOUND, '称号不存在', 404);
+      }
 
       return ok(c, { id, deleted: true });
     })
@@ -2267,160 +2306,229 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
   const body = parsed.data;
   const targetId = (body.id || body.userId || '').trim();
 
-  const targetRows = await db.select().from(users).where(eq(users.id, targetId)).limit(1);
-  const target = targetRows[0];
-  if (!target) return fail(c, ERROR_CODES.NOT_FOUND, '用户不存在', 404);
-
-  /* op 校验：只能改动 op 严格低于自己的账号；同级与更高一律拒绝。
-     角色 / 权限掩码 / 管理称号等提权项另有 super_admin 专属校验（见下方）。 */
-  if (!canOperateOnRow(user, { id: target.id, role: target.role, permissions: target.permissions })) {
-    return fail(c, ERROR_CODES.FORBIDDEN, OP_DENIED_MESSAGE, 403);
-  }
-
-  let nextName = target.name;
+  let validatedName: string | undefined;
   if (body.name !== undefined) {
     const rules = await loadEnabledForbiddenWords(db, deps.kv);
     const nameCheck = validateNicknameWithRules(body.name, rules);
     if (!nameCheck.ok) {
       return fail(c, ERROR_CODES[nameCheck.code as keyof typeof ERROR_CODES] ?? nameCheck.code, nameCheck.message, 400);
     }
-    nextName = nameCheck.name;
+    validatedName = nameCheck.name;
   }
 
-  let nextSpecialTitle = target.specialTitle;
-  if (body.specialTitle !== undefined) {
-    if (body.specialTitle === null || body.specialTitle === '') {
-      const normalizedTarget = normalizeSpecialTitle(target.specialTitle);
-      if (
-        (normalizedTarget === 'dev' || normalizedTarget === 'Admin') &&
-        user.role !== 'super_admin'
-      ) {
-        return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可变更管理称号', 403);
-      }
-      nextSpecialTitle = null;
-    } else {
-      const normalized = normalizeSpecialTitle(body.specialTitle);
-      if (!normalized) {
-        return fail(c, ERROR_CODES.INVALID_INPUT, '称号仅支持 Admin、dev 或清空', 400);
-      }
-      if ((normalized === 'dev' || normalized === 'Admin') && user.role !== 'super_admin') {
-        return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可授予管理称号', 403);
-      }
-      nextSpecialTitle = normalized;
-    }
-  }
-
-  let nextRole: UserRole = target.role;
-  if (body.role !== undefined && body.role !== target.role) {
-    if (user.role !== 'super_admin') {
-      return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可调整用户角色', 403);
-    }
-    if (target.id === user.id && body.role !== 'super_admin') {
-      return fail(c, ERROR_CODES.INVALID_OPERATION, '不能降级当前登录的超级管理员账号', 400);
-    }
-    nextRole = body.role;
-  }
-
-  const nextBanned = typeof body.isBanned === 'boolean' ? body.isBanned : target.isBanned;
-  if (target.id === user.id && nextBanned) {
-    return fail(c, ERROR_CODES.INVALID_OPERATION, '不能封禁当前登录的管理员账号', 400);
-  }
-
-  let nextPermBig = parsePerm(target.permissions);
-  const prevPermBig = nextPermBig;
-  if (body.permissions !== undefined) {
-    if (user.role !== 'super_admin') {
-      return fail(c, ERROR_CODES.FORBIDDEN, '仅超级管理员可直接编辑权限掩码', 403);
-    }
-    nextPermBig = parsePerm(body.permissions);
-    /* 禁止站长把自己锁死在站点或后台之外：自身权限掩码必须保留核心管理位 */
-    if (
-      target.id === user.id &&
-      user.role === 'super_admin' &&
-      !hasPerm(nextPermBig, SUPER_ADMIN_REQUIRED_SELF_PERMS)
-    ) {
-      return fail(
-        c,
-        ERROR_CODES.INVALID_OPERATION,
-        '不能移除当前超级管理员账号的核心访问或管理权限',
-        400
-      );
-    }
-  }
-  if (typeof body.isMuted === 'boolean') {
-    if (target.id === user.id && body.isMuted) {
-      return fail(c, ERROR_CODES.INVALID_OPERATION, '不能禁言当前登录的管理员账号', 400);
-    }
-    /* 禁言覆盖评论、根帖与投票三类内容产出；解禁时仅对确实处于禁言状态的账号恢复，防止普通管理员误恢复站长单独剥夺的权限位 */
-    const wasMuted = !hasPerm(target.permissions, PERM.CREATE_COMMENT);
-    if (body.isMuted) {
-      nextPermBig = nextPermBig & ~MUTE_STRIP_PERMS;
-    } else if (user.role === 'super_admin' || wasMuted) {
-      nextPermBig = nextPermBig | MUTE_STRIP_PERMS;
-    }
-  }
-
-  /* 角色升降级同步权限与特殊称号（根治 AUD-008）：
-     - 降级为普通用户时无条件回收全部后台能力位（含 PIN_POST），并在未显式指定称号时清除 Admin/dev 称号与管理徽章；
-     - 普通用户升为管理员且未显式传 permissions 时授予标准 ADMIN_PERMISSIONS；
-     - 升为超级管理员且未显式传 permissions 时授予 ALL_PERMISSIONS。 */
-  let nextBadge = target.badge;
-  if (nextRole === 'user' && target.role !== 'user') {
-    nextPermBig = nextPermBig & ~ADMIN_CAPABILITY_PERMS;
-    if (body.specialTitle === undefined) {
-      const curSpecial = normalizeSpecialTitle(nextSpecialTitle);
-      if (curSpecial === 'dev' || curSpecial === 'Admin') {
-        nextSpecialTitle = null;
-      }
-    }
-    if (nextBadge === '站长' || normalizeSpecialTitle(nextBadge)) {
-      nextBadge = null;
-    }
-  } else if (nextRole === 'admin' && target.role === 'user' && body.permissions === undefined) {
-    nextPermBig = nextPermBig | ADMIN_PERMISSIONS;
-  } else if (nextRole === 'super_admin' && target.role !== 'super_admin' && body.permissions === undefined) {
-    nextPermBig = ALL_PERMISSIONS;
-  }
-
-  const nextMuted = !hasPerm(nextPermBig, PERM.CREATE_COMMENT);
-
-  const prevExp = Math.max(0, Number(target.exp || 0));
-  let nextExp = prevExp;
-  const hasExp = body.exp !== undefined;
-  if (hasExp) {
-    nextExp = Math.max(0, Math.floor(body.exp!));
-  }
-
-  let nextLevel = clampLevel(target.level || 1);
-  if (body.level !== undefined) {
-    const parsedLevel = clampLevel(body.level);
-    nextLevel = parsedLevel;
-    const floorExp = LEVEL_THRESHOLDS[nextLevel - 1] ?? 0;
-    const nextThreshold = LEVEL_THRESHOLDS[nextLevel];
-    const ceilingExp = nextThreshold !== undefined ? nextThreshold - 1 : Number.MAX_SAFE_INTEGER;
-    const expEffectivelyUnchanged = !hasExp || nextExp === prevExp;
-    if (expEffectivelyUnchanged) {
-      if (nextExp < floorExp || nextExp > ceilingExp) {
-        nextExp = floorExp;
-      }
-    } else if (nextExp < floorExp) {
-      nextExp = floorExp;
-    } else if (nextExp > ceilingExp) {
-      nextExp = ceilingExp;
-    }
-  } else if (hasExp) {
-    nextLevel = computeLevelFromExp(nextExp);
-  }
-
-  const nextColor = computeNameColor(nextRole, nextLevel);
   const now = new Date();
-  const removesSuperAdminPower =
-    target.role === 'super_admin' &&
-    (nextRole !== 'super_admin' ||
-      nextBanned ||
-      !hasPerm(nextPermBig, SUPER_ADMIN_REQUIRED_SELF_PERMS));
+  type AdminUserTxOutcome =
+    | { kind: 'err'; code: string; message: string; status: 400 | 403 | 404 }
+    | {
+        kind: 'ok';
+        updatedDto: {
+          id: string;
+          username: string;
+          phone: string | null;
+          name: string;
+          role: UserRole;
+          permissions: string;
+          level: number;
+          exp: number;
+          levelInfo: ReturnType<typeof computeLevelInfo>;
+          nameColor: string;
+          specialTitle: string | null;
+          levelTitle: string | null;
+          titles: string[];
+          isBanned: boolean;
+          isMuted: boolean;
+        };
+      };
 
-  const txOutcome = await db.transaction(async (tx) => {
+  const txOutcome: AdminUserTxOutcome = await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`admin-user:${targetId}`}))`);
+
+    const targetRows = await tx.select().from(users).where(eq(users.id, targetId)).limit(1);
+    const target = targetRows[0];
+    if (!target) {
+      return { kind: 'err', code: ERROR_CODES.NOT_FOUND, message: '用户不存在', status: 404 };
+    }
+
+    /* op 校验：只能改动 op 严格低于自己的账号；同级与更高一律拒绝。
+       角色 / 权限掩码 / 管理称号等提权项另有 super_admin 专属校验（见下方）。 */
+    if (!canOperateOnRow(user, { id: target.id, role: target.role, permissions: target.permissions })) {
+      return { kind: 'err', code: ERROR_CODES.FORBIDDEN, message: OP_DENIED_MESSAGE, status: 403 };
+    }
+
+    const nextName = validatedName !== undefined ? validatedName : target.name;
+
+    let nextSpecialTitle = target.specialTitle;
+    if (body.specialTitle !== undefined) {
+      if (body.specialTitle === null || body.specialTitle === '') {
+        const normalizedTarget = normalizeSpecialTitle(target.specialTitle);
+        if (
+          (normalizedTarget === 'dev' || normalizedTarget === 'Admin') &&
+          user.role !== 'super_admin'
+        ) {
+          return {
+            kind: 'err',
+            code: ERROR_CODES.FORBIDDEN,
+            message: '仅超级管理员可变更管理称号',
+            status: 403,
+          };
+        }
+        nextSpecialTitle = null;
+      } else {
+        const normalized = normalizeSpecialTitle(body.specialTitle);
+        if (!normalized) {
+          return {
+            kind: 'err',
+            code: ERROR_CODES.INVALID_INPUT,
+            message: '称号仅支持 Admin、dev 或清空',
+            status: 400,
+          };
+        }
+        if ((normalized === 'dev' || normalized === 'Admin') && user.role !== 'super_admin') {
+          return {
+            kind: 'err',
+            code: ERROR_CODES.FORBIDDEN,
+            message: '仅超级管理员可授予管理称号',
+            status: 403,
+          };
+        }
+        nextSpecialTitle = normalized;
+      }
+    }
+
+    let nextRole: UserRole = target.role;
+    if (body.role !== undefined && body.role !== target.role) {
+      if (user.role !== 'super_admin') {
+        return {
+          kind: 'err',
+          code: ERROR_CODES.FORBIDDEN,
+          message: '仅超级管理员可调整用户角色',
+          status: 403,
+        };
+      }
+      if (target.id === user.id && body.role !== 'super_admin') {
+        return {
+          kind: 'err',
+          code: ERROR_CODES.INVALID_OPERATION,
+          message: '不能降级当前登录的超级管理员账号',
+          status: 400,
+        };
+      }
+      nextRole = body.role;
+    }
+
+    const nextBanned = typeof body.isBanned === 'boolean' ? body.isBanned : target.isBanned;
+    if (target.id === user.id && nextBanned) {
+      return {
+        kind: 'err',
+        code: ERROR_CODES.INVALID_OPERATION,
+        message: '不能封禁当前登录的管理员账号',
+        status: 400,
+      };
+    }
+
+    let nextPermBig = parsePerm(target.permissions);
+    const prevPermBig = nextPermBig;
+    if (body.permissions !== undefined) {
+      if (user.role !== 'super_admin') {
+        return {
+          kind: 'err',
+          code: ERROR_CODES.FORBIDDEN,
+          message: '仅超级管理员可直接编辑权限掩码',
+          status: 403,
+        };
+      }
+      nextPermBig = parsePerm(body.permissions);
+      /* 禁止站长把自己锁死在站点或后台之外：自身权限掩码必须保留核心管理位 */
+      if (
+        target.id === user.id &&
+        user.role === 'super_admin' &&
+        !hasPerm(nextPermBig, SUPER_ADMIN_REQUIRED_SELF_PERMS)
+      ) {
+        return {
+          kind: 'err',
+          code: ERROR_CODES.INVALID_OPERATION,
+          message: '不能移除当前超级管理员账号的核心访问或管理权限',
+          status: 400,
+        };
+      }
+    }
+    if (typeof body.isMuted === 'boolean') {
+      if (target.id === user.id && body.isMuted) {
+        return {
+          kind: 'err',
+          code: ERROR_CODES.INVALID_OPERATION,
+          message: '不能禁言当前登录的管理员账号',
+          status: 400,
+        };
+      }
+      /* 禁言覆盖评论、根帖与投票三类内容产出；解禁时仅对确实处于禁言状态的账号恢复，防止普通管理员误恢复站长单独剥夺的权限位 */
+      const wasMuted = !hasPerm(target.permissions, PERM.CREATE_COMMENT);
+      if (body.isMuted) {
+        nextPermBig = nextPermBig & ~MUTE_STRIP_PERMS;
+      } else if (user.role === 'super_admin' || wasMuted) {
+        nextPermBig = nextPermBig | MUTE_STRIP_PERMS;
+      }
+    }
+
+    /* 角色升降级同步权限与特殊称号（根治 AUD-008）：
+       - 降级为普通用户时无条件回收全部后台能力位（含 PIN_POST），并在未显式指定称号时清除 Admin/dev 称号与管理徽章；
+       - 普通用户升为管理员且未显式传 permissions 时授予标准 ADMIN_PERMISSIONS；
+       - 升为超级管理员且未显式传 permissions 时授予 ALL_PERMISSIONS。 */
+    let nextBadge = target.badge;
+    if (nextRole === 'user' && target.role !== 'user') {
+      nextPermBig = nextPermBig & ~ADMIN_CAPABILITY_PERMS;
+      if (body.specialTitle === undefined) {
+        const curSpecial = normalizeSpecialTitle(nextSpecialTitle);
+        if (curSpecial === 'dev' || curSpecial === 'Admin') {
+          nextSpecialTitle = null;
+        }
+      }
+      if (nextBadge === '站长' || normalizeSpecialTitle(nextBadge)) {
+        nextBadge = null;
+      }
+    } else if (nextRole === 'admin' && target.role === 'user' && body.permissions === undefined) {
+      nextPermBig = nextPermBig | ADMIN_PERMISSIONS;
+    } else if (nextRole === 'super_admin' && target.role !== 'super_admin' && body.permissions === undefined) {
+      nextPermBig = ALL_PERMISSIONS;
+    }
+
+    const nextMuted = !hasPerm(nextPermBig, PERM.CREATE_COMMENT);
+
+    const prevExp = Math.max(0, Number(target.exp || 0));
+    let nextExp = prevExp;
+    const hasExp = body.exp !== undefined;
+    if (hasExp) {
+      nextExp = Math.max(0, Math.floor(body.exp!));
+    }
+
+    let nextLevel = clampLevel(target.level || 1);
+    if (body.level !== undefined) {
+      const parsedLevel = clampLevel(body.level);
+      nextLevel = parsedLevel;
+      const floorExp = LEVEL_THRESHOLDS[nextLevel - 1] ?? 0;
+      const nextThreshold = LEVEL_THRESHOLDS[nextLevel];
+      const ceilingExp = nextThreshold !== undefined ? nextThreshold - 1 : Number.MAX_SAFE_INTEGER;
+      const expEffectivelyUnchanged = !hasExp || nextExp === prevExp;
+      if (expEffectivelyUnchanged) {
+        if (nextExp < floorExp || nextExp > ceilingExp) {
+          nextExp = floorExp;
+        }
+      } else if (nextExp < floorExp) {
+        nextExp = floorExp;
+      } else if (nextExp > ceilingExp) {
+        nextExp = ceilingExp;
+      }
+    } else if (hasExp) {
+      nextLevel = computeLevelFromExp(nextExp);
+    }
+
+    const nextColor = computeNameColor(nextRole, nextLevel);
+    const removesSuperAdminPower =
+      target.role === 'super_admin' &&
+      (nextRole !== 'super_admin' ||
+        nextBanned ||
+        !hasPerm(nextPermBig, SUPER_ADMIN_REQUIRED_SELF_PERMS));
+
     if (removesSuperAdminPower) {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('super-admin-guard'))`);
       const otherOwners = await tx
@@ -2434,7 +2542,12 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
           )
         );
       if (Number(otherOwners[0]?.c ?? 0) === 0) {
-        return { kind: 'last_super_admin' as const };
+        return {
+          kind: 'err',
+          code: ERROR_CODES.INVALID_OPERATION,
+          message: '不能降级、封禁或剥夺最后一个超级管理员的核心权限',
+          status: 400,
+        };
       }
     }
 
@@ -2490,44 +2603,38 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
       now
     );
 
-    return { kind: 'ok' as const };
+    return {
+      kind: 'ok',
+      updatedDto: {
+        id: target.id,
+        username: target.username,
+        phone: user.role === 'super_admin' ? target.phone : null,
+        name: nextName,
+        role: nextRole,
+        permissions: nextPermBig.toString(),
+        level: levelInfo.level,
+        exp: levelInfo.exp,
+        levelInfo,
+        nameColor: nextColor,
+        specialTitle: titleInfo.specialTitle,
+        levelTitle: titleInfo.levelTitle,
+        titles: titleInfo.titles,
+        isBanned: nextBanned,
+        isMuted: nextMuted,
+      },
+    };
   });
 
-  if (txOutcome.kind === 'last_super_admin') {
-    return fail(
-      c,
-      ERROR_CODES.INVALID_OPERATION,
-      '不能降级、封禁或剥夺最后一个超级管理员的核心权限',
-      400
-    );
+  if (txOutcome.kind === 'err') {
+    return fail(c, txOutcome.code, txOutcome.message, txOutcome.status);
   }
 
-  const levelInfo = computeLevelInfo(nextExp, nextLevel);
-  const titleInfo = resolveUserTitles({
-    level: levelInfo.level,
-    role: nextRole,
-    isBanned: nextBanned,
-    specialTitle: nextSpecialTitle,
-    badge: nextBadge,
-  });
-
+  const customTitlesForTarget = await loadCustomTitlesForUsers(db, [targetId]).then(
+    (m) => m.get(targetId) ?? []
+  );
   const updatedDto = {
-    id: target.id,
-    username: target.username,
-    phone: user.role === 'super_admin' ? target.phone : null,
-    name: nextName,
-    role: nextRole,
-    permissions: nextPermBig.toString(),
-    level: levelInfo.level,
-    exp: levelInfo.exp,
-    levelInfo,
-    nameColor: nextColor,
-    specialTitle: titleInfo.specialTitle,
-    levelTitle: titleInfo.levelTitle,
-    titles: titleInfo.titles,
-    customTitles: await loadCustomTitlesForUsers(db, [targetId]).then((m) => m.get(targetId) ?? []),
-    isBanned: nextBanned,
-    isMuted: nextMuted,
+    ...txOutcome.updatedDto,
+    customTitles: customTitlesForTarget,
   };
 
   return ok(c, {

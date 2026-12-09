@@ -65,12 +65,32 @@ export const createPostSchema = z
       .array(z.string().trim().min(1, '投票选项不能为空').max(MAX_POLL_OPTION_LENGTH, `投票选项最多 ${MAX_POLL_OPTION_LENGTH} 字`))
       .max(MAX_POLL_OPTIONS, `投票最多支持 ${MAX_POLL_OPTIONS} 个选项`)
       .optional(),
+    pollMultiple: z.boolean().optional(),
+    pollExpiresAt: z
+      .string()
+      .datetime({ offset: true, message: '投票截止时间需为合法 ISO 时间' })
+      .nullable()
+      .optional(),
   })
   .refine(
     (data) => !data.pollOptions || data.pollOptions.length === 0 || data.pollOptions.length >= MIN_POLL_OPTIONS,
     {
       message: `投票至少需要 ${MIN_POLL_OPTIONS} 个有效选项`,
       path: ['pollOptions'],
+    },
+  )
+  .refine(
+    (data) => data.visibility !== 'selected' || (Array.isArray(data.allowedUserIds) && data.allowedUserIds.length > 0),
+    {
+      message: '指定可见范围时请至少选择 1 位可见用户',
+      path: ['allowedUserIds'],
+    },
+  )
+  .refine(
+    (data) => data.visibility === 'selected' || data.allowedUserIds === undefined,
+    {
+      message: '仅指定可见范围支持设置可见白名单',
+      path: ['allowedUserIds'],
     },
   );
 
@@ -102,11 +122,74 @@ export const createCommentSchema = z.object({
   replyToId: commentIdSchema.optional(),
 });
 
-export const updatePostVisibilitySchema = z.object({
-  id: postIdSchema,
-  visibility: z.enum(POST_VISIBILITIES),
-  allowedUserIds: z.array(resourceIdSchema).max(100, '可见白名单最多 100 人').optional(),
-});
+export const updatePostVisibilitySchema = z
+  .object({
+    id: postIdSchema,
+    visibility: z.enum(POST_VISIBILITIES),
+    allowedUserIds: z.array(resourceIdSchema).max(100, '可见白名单最多 100 人').optional(),
+  })
+  .refine(
+    (data) => data.visibility !== 'selected' || (Array.isArray(data.allowedUserIds) && data.allowedUserIds.length > 0),
+    {
+      message: '指定可见范围时请至少选择 1 位可见用户',
+      path: ['allowedUserIds'],
+    },
+  )
+  .refine(
+    (data) => data.visibility === 'selected' || data.allowedUserIds === undefined,
+    {
+      message: '仅指定可见范围支持设置可见白名单',
+      path: ['allowedUserIds'],
+    },
+  );
+
+export const updatePostSchema = z
+  .object({
+    id: postIdSchema,
+    title: z
+      .string()
+      .trim()
+      .min(1, '标题不能为空')
+      .max(MAX_POST_TITLE_LENGTH, `标题最多 ${MAX_POST_TITLE_LENGTH} 个字符`)
+      .optional(),
+    content: z
+      .string()
+      .trim()
+      .min(1, '正文不能为空')
+      .max(MAX_POST_CONTENT_LENGTH, `正文最多 ${MAX_POST_CONTENT_LENGTH} 个字符`)
+      .optional(),
+    mediaIds: z
+      .array(resourceIdSchema)
+      .max(MAX_IMAGES_PER_POST, `最多附加 ${MAX_IMAGES_PER_POST} 张图片`)
+      .optional(),
+    visibility: z.enum(POST_VISIBILITIES).optional(),
+    allowedUserIds: z.array(resourceIdSchema).max(100, '可见白名单最多 100 人').optional(),
+  })
+  .refine(
+    (data) =>
+      data.title !== undefined ||
+      data.content !== undefined ||
+      data.mediaIds !== undefined ||
+      data.visibility !== undefined,
+    {
+      message: '请至少提交一项需要修改的内容',
+      path: ['title'],
+    },
+  )
+  .refine(
+    (data) => data.visibility !== 'selected' || (Array.isArray(data.allowedUserIds) && data.allowedUserIds.length > 0),
+    {
+      message: '指定可见范围时请至少选择 1 位可见用户',
+      path: ['allowedUserIds'],
+    },
+  )
+  .refine(
+    (data) => data.visibility === 'selected' || data.allowedUserIds === undefined,
+    {
+      message: '仅指定可见范围支持设置可见白名单',
+      path: ['allowedUserIds'],
+    },
+  );
 
 export const deletePostSchema = z.object({
   id: postIdSchema,
@@ -132,14 +215,39 @@ export const toggleBookmarkSchema = z
     path: ['id'],
   });
 
-export const castVoteSchema = z.object({
-  postId: postIdSchema,
-  optionIndex: z.coerce
-    .number()
-    .int('选项索引必须为整数')
-    .min(0, '选项索引不能为负')
-    .max(MAX_POLL_OPTIONS - 1, '选项索引超出上限'),
-});
+export const castVoteSchema = z
+  .object({
+    postId: postIdSchema,
+    optionIndex: z.coerce
+      .number()
+      .int('选项索引必须为整数')
+      .min(0, '选项索引不能为负')
+      .max(MAX_POLL_OPTIONS - 1, '选项索引超出上限')
+      .optional(),
+    optionIndices: z
+      .array(
+        z.coerce
+          .number()
+          .int('选项索引必须为整数')
+          .min(0, '选项索引不能为负')
+          .max(MAX_POLL_OPTIONS - 1, '选项索引超出上限'),
+      )
+      .min(1, '请至少选择一个选项')
+      .max(MAX_POLL_OPTIONS, `最多选择 ${MAX_POLL_OPTIONS} 个选项`)
+      .optional(),
+  })
+  .refine((data) => data.optionIndex !== undefined || (data.optionIndices && data.optionIndices.length > 0), {
+    message: '请选择投票选项',
+    path: ['optionIndex'],
+  })
+  .refine((data) => !(data.optionIndex !== undefined && data.optionIndices !== undefined), {
+    message: '不能同时提交 optionIndex 和 optionIndices',
+    path: ['optionIndices'],
+  })
+  .refine((data) => !data.optionIndices || new Set(data.optionIndices).size === data.optionIndices.length, {
+    message: '投票选项不能重复',
+    path: ['optionIndices'],
+  });
 
 export const searchPostsQuerySchema = z.object({
   q: z.string().trim().max(100, '搜索关键词最多 100 字').default(''),
@@ -185,12 +293,24 @@ export const getUserProfileQuerySchema = z.object({
   userId: resourceIdSchema.optional(),
 });
 
+export const followTargetSchema = z.object({
+  targetId: resourceIdSchema,
+});
+
+export const getFollowsQuerySchema = z.object({
+  userId: resourceIdSchema.optional(),
+  type: z.enum(['all', 'followers', 'following']).default('all'),
+  limit: optionalIntParam(1, 50),
+  offset: optionalIntParam(0, 2000),
+});
+
 export type GetPostQuery = z.infer<typeof getPostQuerySchema>;
 export type CreatePostInput = z.infer<typeof createPostSchema>;
 export type PinPostInput = z.infer<typeof pinPostSchema>;
 export type GetCommentsQuery = z.infer<typeof getCommentsQuerySchema>;
 export type CreateCommentInput = z.infer<typeof createCommentSchema>;
 export type UpdatePostVisibilityInput = z.infer<typeof updatePostVisibilitySchema>;
+export type UpdatePostInput = z.infer<typeof updatePostSchema>;
 export type DeletePostInput = z.infer<typeof deletePostSchema>;
 export type ToggleLikeInput = z.infer<typeof toggleLikeSchema>;
 export type ToggleBookmarkInput = z.infer<typeof toggleBookmarkSchema>;
@@ -201,3 +321,5 @@ export type RecommendPinInput = z.infer<typeof recommendPinSchema>;
 export type RecommendUnpinInput = z.infer<typeof recommendUnpinSchema>;
 export type GetBlockQuery = z.infer<typeof getBlockQuerySchema>;
 export type GetUserProfileQuery = z.infer<typeof getUserProfileQuerySchema>;
+export type FollowTargetInput = z.infer<typeof followTargetSchema>;
+export type GetFollowsQuery = z.infer<typeof getFollowsQuerySchema>;

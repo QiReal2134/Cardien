@@ -122,6 +122,7 @@ export function createMessageRoutes(deps: AppDeps) {
               role: users.role,
               level: users.level,
               nameColor: users.nameColor,
+              avatarUrl: users.avatarUrl,
             })
             .from(users)
             .where(and(inArray(users.id, peerIds), eq(users.isBanned, false)))
@@ -143,6 +144,7 @@ export function createMessageRoutes(deps: AppDeps) {
             ...(canSeeRole || conv.peer_id === user.id ? { peerRole: peer.role || 'user' } : {}),
             peerLevel: peer.level || 1,
             peerNameColor: peer.nameColor || null,
+            peerAvatarUrl: peer.avatarUrl || null,
             lastMessage: conv.content,
             lastAt: lastAtIso,
             unreadCount: unreadBySender.get(conv.peer_id) ?? 0,
@@ -174,6 +176,7 @@ export function createMessageRoutes(deps: AppDeps) {
           role: users.role,
           level: users.level,
           nameColor: users.nameColor,
+          avatarUrl: users.avatarUrl,
         })
         .from(users)
         .where(and(eq(users.id, peerId), eq(users.isBanned, false)))
@@ -190,6 +193,7 @@ export function createMessageRoutes(deps: AppDeps) {
         ...(canSeeRole || peerRow.id === user.id ? { role: peerRow.role } : {}),
         level: peerRow.level,
         nameColor: peerRow.nameColor,
+        avatarUrl: peerRow.avatarUrl || null,
       };
 
       const afterRaw = (c.req.query('after') || '').trim();

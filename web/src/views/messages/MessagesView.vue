@@ -177,7 +177,9 @@ async function sendNewMessage(forcedUserId?: string) {
     newPeerAccount.value = '';
     if (res.peerId) {
       if (res.peerId === activePeerId.value && res.message) {
-        messages.value.push(res.message);
+        if (!messages.value.some((m) => m.id === res.message.id)) {
+          messages.value.push(res.message);
+        }
         await nextTick();
         if (threadEl.value) threadEl.value.scrollTop = threadEl.value.scrollHeight;
       } else {
@@ -435,7 +437,7 @@ onUnmounted(() => {
                 "
                 @click="selectPeer(c.peerId)"
               >
-                <AvatarBadge :name="c.peerName" :role="c.peerRole" :level="c.peerLevel" :name-color="c.peerNameColor" size="sm" />
+                <AvatarBadge :name="c.peerName" :avatar-url="c.peerAvatarUrl" :role="c.peerRole" :level="c.peerLevel" :name-color="c.peerNameColor" size="sm" />
                 <div class="min-w-0 flex-1">
                   <div class="flex items-center justify-between gap-2">
                     <span
@@ -444,7 +446,7 @@ onUnmounted(() => {
                     >
                       {{ c.peerName }}
                     </span>
-                    <span class="text-[0.6875rem] text-[var(--ds-color-text-3)] tabular-nums shrink-0">
+                    <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums shrink-0">
                       {{ formatRelativeTime(c.lastAt) }}
                     </span>
                   </div>
@@ -486,7 +488,7 @@ onUnmounted(() => {
           </Transition>
           <Transition name="ds-fade" mode="out-in">
             <div v-if="activePeer" :key="activePeer.id" class="flex items-center gap-2.5 min-w-0">
-              <AvatarBadge :name="activePeer.name" :role="activePeer.role" :level="activePeer.level" :name-color="activePeer.nameColor" size="sm" />
+              <AvatarBadge :name="activePeer.name" :avatar-url="activePeer.avatarUrl" :role="activePeer.role" :level="activePeer.level" :name-color="activePeer.nameColor" size="sm" />
               <span
                 class="text-[0.875rem] font-semibold truncate"
                 :style="{ color: resolveAdaptiveNameColor(activePeer.nameColor, activePeer.role, activePeer.level) }"
@@ -534,7 +536,7 @@ onUnmounted(() => {
                 >
                   {{ m.content }}
                 </div>
-                <span class="text-[0.6875rem] text-[var(--ds-color-text-3)] mt-1 tabular-nums">
+                <span class="text-[0.75rem] text-[var(--ds-color-text-3)] mt-1 tabular-nums">
                   {{ formatShanghaiTime(m.createdAt) }}
                 </span>
               </div>

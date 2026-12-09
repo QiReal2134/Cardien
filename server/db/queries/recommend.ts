@@ -213,6 +213,7 @@ export async function listRecommendations(
       updatedAt: posts.updatedAt,
       authorName: users.name,
       authorColor: users.nameColor,
+      authorAvatarUrl: users.avatarUrl,
       authorBadge: users.badge,
       authorLevel: users.level,
       authorRole: users.role,
@@ -287,28 +288,30 @@ export async function listRecommendations(
     }
   }
 
-  /* 3. Batch-fetch follow state for scoring candidates (defer like/bookmark to final page items only!) */
+  /* 3. Batch-fetch follow state & visibility context in parallel (defer like/bookmark/customTitles to final page items) */
   const followedSet = new Set<string>();
   const likedSet = new Set<string>();
   const bookmarkedSet = new Set<string>();
 
-  if (user && w.follow > 0) {
-    const candidateAuthorIds = postRows.filter((r) => !r.isAnonymous && r.authorId).map((r) => r.authorId);
-    for (const chunk of chunkIds(candidateAuthorIds)) {
-      const rows = await db
-        .select({ followingId: follows.followingId })
-        .from(follows)
-        .where(and(eq(follows.followerId, user.id), inArray(follows.followingId, chunk)));
-      for (const r of rows) followedSet.add(r.followingId);
-    }
-  }
+  const followPromise =
+    user && w.follow > 0
+      ? (async () => {
+          const candidateAuthorIds = postRows.filter((r) => !r.isAnonymous && r.authorId).map((r) => r.authorId);
+          for (const chunk of chunkIds(candidateAuthorIds)) {
+            const rows = await db
+              .select({ followingId: follows.followingId })
+              .from(follows)
+              .where(and(eq(follows.followerId, user.id), inArray(follows.followingId, chunk)));
+            for (const r of rows) followedSet.add(r.followingId);
+          }
+        })()
+      : Promise.resolve();
 
   /* 4. Score & sort candidates */
-  const visCtx = await preloadVisibilityContext(db, postRows, user, myBlockSet);
-  const customTitleMap = await loadCustomTitlesForUsers(
-    db,
-    postRows.map((r) => r.authorId),
-  );
+  const [visCtx] = await Promise.all([
+    preloadVisibilityContext(db, postRows, user, myBlockSet),
+    followPromise,
+  ]);
   const scored: SerializedPostItem[] = [];
 
   for (const row of postRows) {
@@ -345,7 +348,7 @@ export async function listRecommendations(
         liked: likedSet.has(row.id),
         bookmarked: bookmarkedSet.has(row.id),
       },
-      { excerptLimit: 600, customTitleMap, revealAnonymousAuthor },
+      { excerptLimit: 600, revealAnonymousAuthor },
     );
     item.score = score;
     scored.push(item);
@@ -400,67 +403,85 @@ export async function listRecommendations(
       : `${nowMs}:${last.score ?? 0}:${last.id}`;
   }
 
-  /* 6. Batch-fetch like & bookmark flags ONLY for the final returned page + pinned posts (saves ~15x DB work) */
+  /* 6. Batch-fetch custom titles & user flags ONLY for the final returned page + pinned posts (saves ~15x DB work) */
+  const pageAuthorIds = pageItems
+    .filter((it) => !it.author.isAnonymous && it.author.id)
+    .map((it) => it.author.id!);
+  const customTitlePromise = loadCustomTitlesForUsers(db, pageAuthorIds);
+
   if (user) {
     const finalPostIds = [
       ...pageItems.map((it) => it.id),
       ...pinned.filter((p): p is SerializedPostItem => p.type === 'post').map((p) => p.id),
     ];
-    if (finalPostIds.length > 0) {
-      const pollVoteMap = new Map<string, number>();
-      await Promise.all([
-        (async () => {
-          for (const chunk of chunkIds(finalPostIds)) {
-            const rows = await db
-              .select({ targetId: postLikes.targetId })
-              .from(postLikes)
-              .where(
-                and(
-                  eq(postLikes.userId, user.id),
-                  eq(postLikes.targetType, 'post'),
-                  inArray(postLikes.targetId, chunk),
-                ),
+    const pollVoteMap = new Map<string, number>();
+    const [customTitleMap] = await Promise.all([
+      customTitlePromise,
+      finalPostIds.length > 0
+        ? Promise.all([
+            (async () => {
+              for (const chunk of chunkIds(finalPostIds)) {
+                const rows = await db
+                  .select({ targetId: postLikes.targetId })
+                  .from(postLikes)
+                  .where(
+                    and(
+                      eq(postLikes.userId, user.id),
+                      eq(postLikes.targetType, 'post'),
+                      inArray(postLikes.targetId, chunk),
+                    ),
+                  );
+                for (const r of rows) likedSet.add(r.targetId);
+              }
+            })(),
+            (async () => {
+              for (const chunk of chunkIds(finalPostIds)) {
+                const rows = await db
+                  .select({ postId: bookmarks.postId })
+                  .from(bookmarks)
+                  .where(and(eq(bookmarks.userId, user.id), inArray(bookmarks.postId, chunk)));
+                for (const r of rows) bookmarkedSet.add(r.postId);
+              }
+            })(),
+            (async () => {
+              const voted = await preloadUserPollVotes(
+                db,
+                [
+                  ...pageItems.map((it) => ({ id: it.id, pollJson: it.poll })),
+                  ...pinned
+                    .filter((p): p is SerializedPostItem => p.type === 'post')
+                    .map((p) => ({ id: p.id, pollJson: p.poll })),
+                ],
+                user.id,
               );
-            for (const r of rows) likedSet.add(r.targetId);
-          }
-        })(),
-        (async () => {
-          for (const chunk of chunkIds(finalPostIds)) {
-            const rows = await db
-              .select({ postId: bookmarks.postId })
-              .from(bookmarks)
-              .where(and(eq(bookmarks.userId, user.id), inArray(bookmarks.postId, chunk)));
-            for (const r of rows) bookmarkedSet.add(r.postId);
-          }
-        })(),
-        (async () => {
-          const voted = await preloadUserPollVotes(
-            db,
-            [
-              ...pageItems.map((it) => ({ id: it.id, pollJson: it.poll })),
-              ...pinned
-                .filter((p): p is SerializedPostItem => p.type === 'post')
-                .map((p) => ({ id: p.id, pollJson: p.poll })),
-            ],
-            user.id,
-          );
-          for (const [postId, optionIndex] of voted) pollVoteMap.set(postId, optionIndex);
-        })(),
-      ]);
+              for (const [postId, optionIndex] of voted) pollVoteMap.set(postId, optionIndex);
+            })(),
+          ])
+        : Promise.resolve(),
+    ]);
 
-      for (const it of pageItems) {
-        it.liked = likedSet.has(it.id);
-        it.bookmarked = bookmarkedSet.has(it.id);
-        it.votedIndex = pollVoteMap.get(it.id) ?? null;
-        it.hasVoted = it.votedIndex !== null;
+    for (const it of pageItems) {
+      if (!it.author.isAnonymous && it.author.id) {
+        it.author.customTitles = customTitleMap.get(it.author.id) ?? [];
       }
-      for (const p of pinned) {
-        if (p.type === 'post') {
-          p.liked = likedSet.has(p.id);
-          p.bookmarked = bookmarkedSet.has(p.id);
-          p.votedIndex = pollVoteMap.get(p.id) ?? null;
-          p.hasVoted = p.votedIndex !== null;
-        }
+      it.liked = likedSet.has(it.id);
+      it.bookmarked = bookmarkedSet.has(it.id);
+      it.votedIndex = pollVoteMap.get(it.id) ?? null;
+      it.hasVoted = it.votedIndex !== null;
+    }
+    for (const p of pinned) {
+      if (p.type === 'post') {
+        p.liked = likedSet.has(p.id);
+        p.bookmarked = bookmarkedSet.has(p.id);
+        p.votedIndex = pollVoteMap.get(p.id) ?? null;
+        p.hasVoted = p.votedIndex !== null;
+      }
+    }
+  } else {
+    const customTitleMap = await customTitlePromise;
+    for (const it of pageItems) {
+      if (!it.author.isAnonymous && it.author.id) {
+        it.author.customTitles = customTitleMap.get(it.author.id) ?? [];
       }
     }
   }

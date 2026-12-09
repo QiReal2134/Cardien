@@ -299,7 +299,7 @@
   --ds-color-text: var(--td-text-color-primary);
   --ds-color-text-2: var(--td-gray-color-10);
   --ds-color-text-3: var(--td-text-color-secondary);
-  --ds-color-muted: var(--td-gray-color-7);
+  --ds-color-muted: var(--td-gray-color-8);
 
   --ds-color-success: var(--td-success-color-6);
   --ds-color-success-soft: var(--td-success-color-1);

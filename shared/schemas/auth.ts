@@ -39,6 +39,16 @@ export const phoneSchema = z
 
 export const sendPhoneCodeSchema = z.object({
   phone: phoneSchema,
+  purpose: z.enum(['register', 'reset']).default('register'),
+});
+
+export const resetPasswordSchema = z.object({
+  phone: phoneSchema,
+  code: z.string().trim().regex(/^\d{6}$/, '请输入 6 位短信验证码'),
+  newPassword: z
+    .string()
+    .min(MIN_PASSWORD_LENGTH, `新密码长度需为 ${MIN_PASSWORD_LENGTH}–${MAX_PASSWORD_LENGTH} 位`)
+    .max(MAX_PASSWORD_LENGTH, `新密码长度需为 ${MIN_PASSWORD_LENGTH}–${MAX_PASSWORD_LENGTH} 位`),
 });
 
 export const registerSchema = z
@@ -68,11 +78,21 @@ export const updateProfileSchema = z
     nickname: z.string().trim().min(1, '昵称不能为空').max(24, '昵称最多 24 个字符').optional(),
     name: z.string().trim().min(1, '昵称不能为空').max(24, '昵称最多 24 个字符').optional(),
     username: usernameSchema.optional(),
+    avatarMediaId: z
+      .string()
+      .trim()
+      .min(1, '无效的头像资源 ID')
+      .max(64, '无效的头像资源 ID')
+      .nullable()
+      .optional(),
   })
-  .refine((data) => Boolean(data.nickname || data.name || data.username), {
-    message: '请至少提交一项需要修改的内容',
-    path: ['nickname'],
-  });
+  .refine(
+    (data) => Boolean(data.nickname || data.name || data.username || data.avatarMediaId !== undefined),
+    {
+      message: '请至少提交一项需要修改的内容',
+      path: ['nickname'],
+    },
+  );
 
 export const changePasswordSchema = z
   .object({
@@ -119,5 +139,6 @@ export type LoginInput = z.infer<typeof loginSchema>;
 export type RegisterInput = z.infer<typeof registerSchema>;
 export type UpdateProfileInput = z.infer<typeof updateProfileSchema>;
 export type ChangePasswordInput = z.infer<typeof changePasswordSchema>;
+export type ResetPasswordInput = z.infer<typeof resetPasswordSchema>;
 export type SetupInitializeInput = z.infer<typeof setupInitializeSchema>;
 export type CreateInviteCodeInput = z.infer<typeof createInviteCodeSchema>;

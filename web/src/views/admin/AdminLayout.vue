@@ -156,7 +156,7 @@ watch(
         <img src="/logo.svg" alt="" width="30" height="30" class="rounded-[6px]" />
         <div class="min-w-0">
           <div class="text-[0.875rem] font-semibold truncate">{{ site.config.siteName }}</div>
-          <div class="text-[0.6875rem] text-[var(--ds-color-text-3)]">管理后台</div>
+          <div class="text-[0.75rem] text-[var(--ds-color-text-3)]">管理后台</div>
         </div>
       </RouterLink>
 
@@ -181,10 +181,10 @@ watch(
 
       <div class="pt-3 border-t border-[var(--ds-color-border)] flex flex-col gap-2">
         <div v-if="auth.user" class="flex items-center gap-2 px-1">
-          <AvatarBadge :name="auth.user.name" :role="auth.user.role" :level="auth.user.level" size="sm" />
+          <AvatarBadge :name="auth.user.name" :avatar-url="auth.user.avatarUrl" :role="auth.user.role" :level="auth.user.level" size="sm" />
           <div class="min-w-0 flex-1">
             <div class="text-[0.8125rem] font-semibold truncate">{{ auth.user.name }}</div>
-            <div class="text-[0.6875rem] text-[var(--ds-color-text-3)]">{{ roleLabel }}</div>
+            <div class="text-[0.75rem] text-[var(--ds-color-text-3)]">{{ roleLabel }}</div>
           </div>
         </div>
         <t-button variant="outline" block size="small" @click="router.push('/')">

@@ -11,7 +11,7 @@ import { api, clearApiCache, registerSessionExpiredHandler, type SessionUser } f
 import { usePrefsStore } from './prefs';
 import { useSiteStore } from './site';
 
-export type AuthModalTab = 'login' | 'register';
+export type AuthModalTab = 'login' | 'register' | 'reset';
 
 export const useAuthStore = defineStore('auth', () => {
   const user = ref<SessionUser | null>(null);
@@ -135,13 +135,33 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
-  async function sendPhoneCode(phone: string): Promise<{
+  async function sendPhoneCode(
+    phone: string,
+    purpose?: 'register' | 'reset'
+  ): Promise<{
     sent: boolean;
     expiresIn: number;
     resendAfter: number;
     devCode?: string;
   }> {
-    return api.sendPhoneCode(phone.trim());
+    return api.sendPhoneCode(phone.trim(), purpose);
+  }
+
+  async function resetPassword(payload: {
+    phone: string;
+    code: string;
+    newPassword: string;
+  }): Promise<{ reset?: boolean; updated?: boolean }> {
+    loading.value = true;
+    try {
+      return await api.resetPassword({
+        phone: payload.phone.trim(),
+        code: payload.code.trim(),
+        newPassword: payload.newPassword,
+      });
+    } finally {
+      loading.value = false;
+    }
   }
 
   async function register(payload: {
@@ -170,10 +190,11 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
-  /** 自助修改昵称 / @handle（@handle 每 30 天一次，由服务端判定） */
+  /** 自助修改昵称 / @handle / 头像 */
   async function updateProfile(payload: {
     nickname?: string;
     username?: string;
+    avatarMediaId?: string | null;
   }): Promise<SessionUser> {
     const res = await api.updateProfile(payload);
     applySessionUser(res.user);
@@ -262,6 +283,7 @@ export const useAuthStore = defineStore('auth', () => {
     fetchSession,
     login,
     sendPhoneCode,
+    resetPassword,
     register,
     updateProfile,
     explicitLogout,

@@ -25,12 +25,13 @@ import {
   createInviteCodeSchema,
   loginSchema,
   registerSchema,
+  resetPasswordSchema,
   sendPhoneCodeSchema,
   updateProfileSchema,
 } from '../../shared/schemas/auth';
 import { isPgUniqueViolation, type DbTransaction } from '../db/client';
 import { getCachedSiteConfigRow } from '../db/queries/config';
-import { inviteCodes, phoneVerificationCodes, sessions, userCheckins, users } from '../db/schema';
+import { inviteCodes, mediaAssets, phoneVerificationCodes, sessions, userCheckins, users } from '../db/schema';
 import {
   buildSessionCookie,
   clearSessionCookie,
@@ -433,7 +434,7 @@ export function createAuthRoutes(deps: AppDeps) {
 
       const parsed = await parseJsonBody(c, sendPhoneCodeSchema);
       if (!parsed.ok) return parsed.response;
-      const { phone } = parsed.data;
+      const { phone, purpose } = parsed.data;
 
       const { initialized } = await getCachedSiteConfigRow(db, kv);
       if (!initialized) {
@@ -465,12 +466,71 @@ export function createAuthRoutes(deps: AppDeps) {
       }
 
       const existing = await db
-        .select({ id: users.id })
+        .select({ id: users.id, isBanned: users.isBanned })
         .from(users)
         .where(eq(users.phone, phone))
         .limit(1);
-      if (existing.length > 0) {
+      if (purpose === 'register' && existing.length > 0) {
         return fail(c, ERROR_CODES.PHONE_ALREADY_REGISTERED, '该手机号已注册，请直接登录', 409);
+      }
+      if (purpose === 'reset') {
+        if (existing.length === 0 || existing[0]!.isBanned) {
+          /* 找回密码不暴露手机号是否已注册或封禁状态 */
+          return ok(c, {
+            sent: true,
+            expiresIn: env.SMS_CODE_TTL_SEC,
+            resendAfter: cooldownSec,
+          });
+        }
+
+        const code = randomInt(0, 1_000_000).toString().padStart(6, '0');
+        const now = new Date(nowMs);
+        const expiresAt = new Date(nowMs + env.SMS_CODE_TTL_SEC * 1000);
+        await db
+          .insert(phoneVerificationCodes)
+          .values({
+            phone,
+            codeHash: phoneCodeHash(phone, code),
+            attempts: 0,
+            expiresAt,
+            consumedAt: null,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .onConflictDoUpdate({
+            target: phoneVerificationCodes.phone,
+            set: {
+              codeHash: phoneCodeHash(phone, code),
+              attempts: 0,
+              expiresAt,
+              consumedAt: null,
+              updatedAt: now,
+            },
+          });
+
+        /* 异步派发重置密码短信，消除外部 Webhook/DNS 耗时与 503 状态码差异导致的手机号枚举侧信道 */
+        const sendTask = deps.smsSender.send({ phone, code }).catch((err) => {
+          void kv.delete(cooldownKey).catch(() => {});
+          console.error(
+            '[sms][reset] async delivery failed:',
+            err instanceof Error ? err.message : String(err),
+          );
+        });
+        if (deps.waitUntil) {
+          deps.waitUntil(sendTask);
+        } else {
+          try {
+            c.executionCtx?.waitUntil?.(sendTask);
+          } catch {
+            /* 非 Workers 运行时安全忽略 */
+          }
+        }
+
+        return ok(c, {
+          sent: true,
+          expiresIn: env.SMS_CODE_TTL_SEC,
+          resendAfter: cooldownSec,
+        });
       }
 
       const code = randomInt(0, 1_000_000).toString().padStart(6, '0');
@@ -881,6 +941,42 @@ export function createAuthRoutes(deps: AppDeps) {
         validatedHandle = handleCheck.username;
       }
 
+      let nextAvatarUrl: string | null | undefined;
+      if (body.avatarMediaId !== undefined) {
+        if (body.avatarMediaId === null) {
+          nextAvatarUrl = null;
+        } else {
+          const [asset] = await db
+            .select({
+              id: mediaAssets.id,
+              r2Key: mediaAssets.r2Key,
+              status: mediaAssets.status,
+              visibility: mediaAssets.visibility,
+            })
+            .from(mediaAssets)
+            .where(eq(mediaAssets.id, body.avatarMediaId))
+            .limit(1);
+
+          if (!asset) {
+            return fail(c, ERROR_CODES.MEDIA_NOT_READY, '未找到该头像图片，请重新上传', 400);
+          }
+          if (asset.status === 'blocked') {
+            return fail(c, ERROR_CODES.CONTENT_BLOCKED, '头像图片未通过内容安全审核', 400);
+          }
+          if (asset.status !== 'approved') {
+            return fail(c, ERROR_CODES.MEDIA_NOT_READY, '头像图片尚未通过审核，请稍后再试', 400);
+          }
+          if (asset.visibility !== 'public') {
+            return fail(c, ERROR_CODES.VALIDATION_ERROR, '头像仅支持使用公开图片', 400);
+          }
+          const publicUrl = deps.storage.getPublicUrl(asset.r2Key);
+          if (!publicUrl) {
+            return fail(c, ERROR_CODES.INTERNAL_ERROR, '图床公开域名未配置，暂无法设置头像', 500);
+          }
+          nextAvatarUrl = publicUrl;
+        }
+      }
+
       type ProfileOutcome =
         | { kind: 'noop' }
         | { kind: 'cooldown'; remainDays: number }
@@ -930,6 +1026,11 @@ export function createAuthRoutes(deps: AppDeps) {
             patch.username = validatedHandle;
             patch.usernameChangedAt = new Date(nowMs);
             changes.push(`@ 名称「@${fresh.username}」→「@${validatedHandle}」`);
+          }
+
+          if (nextAvatarUrl !== undefined && nextAvatarUrl !== (fresh.avatarUrl ?? null)) {
+            patch.avatarUrl = nextAvatarUrl;
+            changes.push(nextAvatarUrl ? '更新头像' : '恢复默认头像');
           }
 
           if (changes.length === 0) return { kind: 'noop' };
@@ -1078,6 +1179,107 @@ export function createAuthRoutes(deps: AppDeps) {
         updated: true,
         expiresAt: expiresAt.toISOString(),
       });
+    })
+
+    .post('/reset-password', async (c) => {
+      const clientIp = c.get('clientIp') || 'unknown';
+      const nowMs = deps.now ? deps.now() : Date.now();
+
+      const parsed = await parseJsonBody(c, resetPasswordSchema);
+      if (!parsed.ok) return parsed.response;
+      const { phone, code, newPassword } = parsed.data;
+      const phoneKey = sha256Hex(phone);
+
+      const [rlIp, rlPhone] = await Promise.all([
+        checkRouteRateLimit(kv, 'auth_reset_ip', clientIp, 20, 60_000, nowMs),
+        checkRouteRateLimit(kv, 'auth_reset_phone', phoneKey, 10, 60_000, nowMs),
+      ]);
+      if (!rlIp.allowed || !rlPhone.allowed) {
+        const retry = Math.max(rlIp.retryAfterSec, rlPhone.retryAfterSec, 1);
+        c.header('Retry-After', String(retry));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '重置密码请求过于频繁，请稍后再试', 429);
+      }
+
+      const lockState = await getAuthLockoutState(db, kv, 'reset_password', phoneKey, clientIp, nowMs);
+      if (lockState.locked) {
+        c.header('Retry-After', String(Math.max(1, lockState.retryAfterSec)));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '重置密码失败次数过多，请稍后再试', 429);
+      }
+
+      let verifiedCodeHash: string;
+      try {
+        verifiedCodeHash = await verifyAndClaimPhoneCodeAttempt(db, phone, code, nowMs);
+      } catch (err) {
+        if (err instanceof PhoneVerificationError) {
+          const nextLock = await recordAuthFailure(db, kv, 'reset_password', phoneKey, clientIp, nowMs);
+          if (nextLock.locked) {
+            c.header('Retry-After', String(Math.max(1, nextLock.retryAfterSec)));
+            return fail(c, ERROR_CODES.RATE_LIMITED, '重置密码失败次数过多，请稍后再试', 429);
+          }
+          return fail(c, err.code, err.message, err.status);
+        }
+        throw err;
+      }
+
+      const userRows = await db
+        .select({ id: users.id, name: users.name, isBanned: users.isBanned })
+        .from(users)
+        .where(eq(users.phone, phone))
+        .limit(1);
+      const targetUser = userRows[0];
+      if (!targetUser || targetUser.isBanned) {
+        const nextLock = await recordAuthFailure(db, kv, 'reset_password', phoneKey, clientIp, nowMs);
+        if (nextLock.locked) {
+          c.header('Retry-After', String(Math.max(1, nextLock.retryAfterSec)));
+          return fail(c, ERROR_CODES.RATE_LIMITED, '重置密码失败次数过多，请稍后再试', 429);
+        }
+        return fail(c, ERROR_CODES.INVALID_PHONE_CODE, '手机号未注册或验证码无效', 400);
+      }
+
+      const nextHash = await hashPassword(newPassword);
+      const now = new Date(nowMs);
+      const outcome = await db.transaction(async (tx) => {
+        const consumed = await tx
+          .update(phoneVerificationCodes)
+          .set({ consumedAt: now, updatedAt: now })
+          .where(
+            and(
+              eq(phoneVerificationCodes.phone, phone),
+              eq(phoneVerificationCodes.codeHash, verifiedCodeHash),
+              isNull(phoneVerificationCodes.consumedAt),
+            ),
+          )
+          .returning({ phone: phoneVerificationCodes.phone });
+
+        if (consumed.length === 0) {
+          return 'code_used' as const;
+        }
+
+        await tx
+          .update(users)
+          .set({ passwordHash: nextHash, updatedAt: now })
+          .where(eq(users.id, targetUser.id));
+
+        await tx.delete(sessions).where(eq(sessions.userId, targetUser.id));
+
+        await writeAudit(
+          tx,
+          { id: targetUser.id, name: targetUser.name },
+          'reset_password',
+          'user',
+          targetUser.id,
+          { message: '用户通过短信验证码重置登录密码并清除全部会话' },
+          now,
+        );
+        return 'ok' as const;
+      });
+
+      if (outcome !== 'ok') {
+        return fail(c, ERROR_CODES.INVALID_PHONE_CODE, '短信验证码已失效，请重新获取', 400);
+      }
+
+      await clearAuthLockout(db, kv, 'reset_password', phoneKey, clientIp);
+      return ok(c, { reset: true });
     })
 
     .post('/logout', async (c) => {

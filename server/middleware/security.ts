@@ -133,8 +133,10 @@ export function getClientIp(
 
   const eoRaw = request.headers.get('eo-connecting-ip');
   if (eoRaw) {
-    const first = eoRaw.split(',')[0]?.trim() ?? '';
-    const validEo = normalizeValidIp(first);
+    /* 若上游代理追加而非覆写该头，取最右侧值（最近可信代理写入），防止左侧客户端伪造 */
+    const parts = eoRaw.split(',');
+    const last = parts[parts.length - 1]?.trim() ?? '';
+    const validEo = normalizeValidIp(last);
     if (validEo) return validEo;
   }
 

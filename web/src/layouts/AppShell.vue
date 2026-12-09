@@ -53,6 +53,7 @@ function openFeedback() {
 }
 const notifOpen = ref(false);
 const notifRef = ref<HTMLElement | null>(null);
+const notifBtnRef = ref<HTMLButtonElement | null>(null);
 const notifLoading = ref(false);
 const notifError = ref('');
 const notifItems = ref<Array<{ id: string; title: string; body: string; link: string | null; isRead: boolean; createdAt: string }>>([]);
@@ -150,32 +151,6 @@ const topLinks: Array<{ label: string; to: string; match: (p: string) => boolean
   { label: '鸣谢', to: '/credits', match: (p) => p === '/credits' },
 ];
 
-const primaryRailItems: NavItem[] = [
-  { id: 'feed', label: '首页', to: '/', icon: 'home', match: (p) => p === '/' },
-  { id: 'articles', label: '文章', to: '/articles', icon: 'article', match: (p) => p === '/articles' || p.startsWith('/post/') },
-  { id: 'boards', label: '板块', to: '/boards', icon: 'grid', match: (p) => p === '/boards' },
-  { id: 'saved', label: '收藏', to: '/saved', icon: 'bookmark', match: (p) => p === '/saved' },
-  { id: 'me', label: '我的', to: '/me', icon: 'user', match: (p) => p === '/me' },
-];
-
-const secondaryRailItems = computed<NavItem[]>(() => {
-  const list: NavItem[] = [
-    { id: 'chat', label: '聊天室', to: '/chat', icon: 'chat', match: (p) => p === '/chat' },
-    { id: 'credits', label: '鸣谢', to: '/credits', icon: 'award', match: (p) => p === '/credits' },
-    { id: 'messages', label: '私信', to: '/messages', icon: 'mail', match: (p) => p.startsWith('/messages') },
-  ];
-  if (auth.canAdmin('overview')) {
-    list.push({
-      id: 'admin',
-      label: '后台',
-      to: '/admin',
-      icon: 'shield',
-      match: (p) => p.startsWith('/admin'),
-    });
-  }
-  return list;
-});
-
 /* Phone layout: bottom tab bar is capped at 5 destinations; everything else lives in the topbar "more" sheet. */
 const isMobile = useMediaQuery('(max-width: 767px)');
 
@@ -207,6 +182,7 @@ const moreLinks = computed<NavItem[]>(() => {
 
 const moreOpen = ref(false);
 const moreRef = ref<HTMLElement | null>(null);
+const moreBtnRef = ref<HTMLButtonElement | null>(null);
 
 function closeMore() {
   moreOpen.value = false;
@@ -282,8 +258,10 @@ function clearSearch() {
 
 function onGlobalKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape' && (notifOpen.value || moreOpen.value)) {
+    const returnTo = notifOpen.value ? notifBtnRef.value : moreBtnRef.value;
     notifOpen.value = false;
     moreOpen.value = false;
+    void nextTick(() => returnTo?.focus());
     return;
   }
   if (document.querySelector('[aria-modal="true"]')) {
@@ -503,7 +481,7 @@ onUnmounted(() => {
             />
             <button
               type="button"
-              class="w-6 h-6 rounded-full inline-flex items-center justify-center border-0 bg-transparent text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-soft)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
+              class="w-7 h-7 rounded-full inline-flex items-center justify-center border-0 bg-transparent text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-soft)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
               aria-label="关闭搜索"
               @click="clearSearch"
             >
@@ -524,6 +502,15 @@ onUnmounted(() => {
         </Transition>
 
         <RouterLink
+          to="/saved"
+          class="ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0 no-underline !hidden md:!inline-flex"
+          title="收藏"
+          aria-label="收藏"
+        >
+          <IconSvg name="bookmark" :size="18" />
+        </RouterLink>
+
+        <RouterLink
           to="/messages"
           class="relative ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0 no-underline !hidden md:!inline-flex"
           :title="unreadMessages > 0 ? `私信（${unreadMessages} 条未读）` : '私信'"
@@ -542,11 +529,14 @@ onUnmounted(() => {
 
         <div ref="notifRef" class="relative">
           <button
+            ref="notifBtnRef"
             type="button"
             class="relative ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0"
             :title="unreadNotifications > 0 ? `通知（${unreadNotifications} 条未读）` : '通知'"
             :aria-label="unreadNotifications > 0 ? `通知（${unreadNotifications} 条未读）` : '通知'"
             :aria-expanded="notifOpen"
+            aria-haspopup="menu"
+            aria-controls="topbar-notif-menu"
             @click="toggleNotifications"
           >
             <IconSvg name="bell" :size="18" />
@@ -563,6 +553,9 @@ onUnmounted(() => {
           <Transition name="ds-pop">
             <div
               v-if="notifOpen"
+              id="topbar-notif-menu"
+              role="menu"
+              aria-label="通知"
               class="ds-popover absolute right-0 mt-2 w-[310px] max-w-[calc(100vw-24px)] rounded-[var(--ds-radius-lg)] overflow-hidden z-50 max-sm:fixed max-sm:inset-x-3 max-sm:top-14 max-sm:mt-0 max-sm:w-auto max-sm:max-w-none"
             >
             <div class="px-3.5 py-2.5 border-b border-[var(--ds-color-border)] flex items-center justify-between">
@@ -599,7 +592,7 @@ onUnmounted(() => {
                   >
                     <div class="flex items-center justify-between gap-2">
                       <span class="text-[0.8125rem] font-semibold text-[var(--ds-color-text)] truncate">{{ n.title }}</span>
-                      <span class="text-[0.6875rem] text-[var(--ds-color-text-3)] tabular-nums shrink-0">{{ formatRelativeTime(n.createdAt) }}</span>
+                      <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums shrink-0">{{ formatRelativeTime(n.createdAt) }}</span>
                     </div>
                     <span v-if="n.body" class="text-[0.75rem] text-[var(--ds-color-text-3)] line-clamp-2">{{ n.body }}</span>
                   </button>
@@ -656,11 +649,14 @@ onUnmounted(() => {
         <!-- Mobile-only "more" sheet: everything that used to crowd the phone topbar / tab bar -->
         <div ref="moreRef" class="relative md:!hidden">
           <button
+            ref="moreBtnRef"
             type="button"
             class="ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0"
             title="更多"
             aria-label="更多"
             :aria-expanded="moreOpen"
+            aria-haspopup="menu"
+            aria-controls="topbar-more-menu"
             @click="moreOpen = !moreOpen"
           >
             <IconSvg name="more" :size="18" />
@@ -669,12 +665,16 @@ onUnmounted(() => {
           <Transition name="ds-pop">
             <div
               v-if="moreOpen"
+              id="topbar-more-menu"
+              role="menu"
+              aria-label="更多"
               class="ds-popover absolute right-0 mt-2 w-[216px] max-w-[calc(100vw-24px)] rounded-[var(--ds-radius-lg)] overflow-hidden z-50 py-1"
             >
               <RouterLink
                 v-for="item in moreLinks"
                 :key="item.id"
                 :to="item.to"
+                role="menuitem"
                 class="flex items-center gap-2.5 px-3.5 py-2.5 text-[0.875rem] no-underline text-[var(--ds-color-text)] hover:bg-[var(--ds-color-surface-soft)] transition-colors"
                 :aria-current="item.match(route.path) ? 'page' : undefined"
                 @click="closeMore"
@@ -687,6 +687,7 @@ onUnmounted(() => {
 
               <button
                 type="button"
+                role="menuitem"
                 class="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-[0.875rem] border-0 bg-transparent text-left text-[var(--ds-color-text)] hover:bg-[var(--ds-color-surface-soft)] cursor-pointer transition-colors"
                 @click="closeMore(); prefs.cycleTheme($event)"
               >
@@ -695,6 +696,7 @@ onUnmounted(() => {
               </button>
               <button
                 type="button"
+                role="menuitem"
                 class="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-[0.875rem] border-0 bg-transparent text-left text-[var(--ds-color-text)] hover:bg-[var(--ds-color-surface-soft)] cursor-pointer transition-colors"
                 @click="closeMore(); openFeedback()"
               >
@@ -716,6 +718,7 @@ onUnmounted(() => {
           >
             <AvatarBadge
               :name="auth.user.name"
+              :avatar-url="auth.user.avatarUrl"
               :role="auth.user.role"
               :level="auth.user.level"
               :name-color="auth.user.nameColor"
@@ -736,8 +739,8 @@ onUnmounted(() => {
       </div>
     </header>
 
-    <!-- Slim Fixed Left Icon Rail (Desktop 56px below topbar) / Mobile Bottom TabBar (5 tabs max) -->
-    <aside ref="railRef" class="rail" aria-label="主导航">
+    <!-- Mobile Bottom TabBar (5 tabs max; desktop uses single Topbar nav) -->
+    <aside v-if="isMobile" ref="railRef" class="rail" aria-label="主导航">
       <div
         class="rail-indicator"
         aria-hidden="true"
@@ -749,7 +752,7 @@ onUnmounted(() => {
         }"
       />
 
-      <nav v-if="isMobile" class="rail-nav" aria-label="主要导航">
+      <nav class="rail-nav" aria-label="主要导航">
         <RouterLink
           v-for="item in mobileTabItems"
           :key="item.id"
@@ -769,46 +772,6 @@ onUnmounted(() => {
           />
         </RouterLink>
       </nav>
-
-      <template v-else>
-        <nav class="rail-nav" aria-label="主要导航">
-          <RouterLink
-            v-for="item in primaryRailItems"
-            :key="item.id"
-            :to="item.to"
-            class="rail-btn"
-            :title="item.label"
-            :aria-label="item.label"
-            :aria-current="item.match(route.path) ? 'page' : undefined"
-          >
-            <IconSvg :name="item.icon" :size="20" />
-            <span class="rail-label">{{ item.label }}</span>
-          </RouterLink>
-        </nav>
-
-        <div class="rail-divider" aria-hidden="true" />
-
-        <nav class="rail-nav" aria-label="互动与管理导航">
-          <RouterLink
-            v-for="item in secondaryRailItems"
-            :key="item.id"
-            :to="item.to"
-            class="rail-btn"
-            :title="item.label"
-            :aria-label="item.label"
-            :aria-current="item.match(route.path) ? 'page' : undefined"
-          >
-            <IconSvg :name="item.icon" :size="20" />
-            <span class="rail-label">{{ item.label }}</span>
-            <span
-              v-if="item.id === 'messages' && unreadMessages > 0"
-              aria-hidden="true"
-              class="absolute top-1.5 left-1/2 ml-[6px] w-2 h-2 rounded-full"
-              style="background: var(--ds-color-danger-solid)"
-            />
-          </RouterLink>
-        </nav>
-      </template>
     </aside>
 
     <!-- Main Workspace -->

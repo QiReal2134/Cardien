@@ -30,6 +30,10 @@ STEPS_STATE="${STEPS_STATE:-}"
 STEPS_APPLIED_COUNT="${STEPS_APPLIED_COUNT:-0}"
 STEPS_MANUAL_COUNT="${STEPS_MANUAL_COUNT:-0}"
 
+STEPS_STATE_SNAPSHOT="${STEPS_STATE_SNAPSHOT:-}"
+STEPS_STATE_EXISTED="${STEPS_STATE_EXISTED:-0}"
+STEPS_STATE_SNAPSHOT_ACTIVE="${STEPS_STATE_SNAPSHOT_ACTIVE:-0}"
+
 resolve_steps_paths() {
   STEPS_PATH="${STEPS_FILE:-$APP_DIR/deploy/update-steps.json}"
   if [ -n "$STEPS_STATE_FILE" ]; then
@@ -42,6 +46,54 @@ resolve_steps_paths() {
   else
     STEPS_STATE="$APP_DIR/.update-steps-applied.json"
   fi
+}
+
+steps_discard_snapshot() {
+  if [ -n "${STEPS_STATE_SNAPSHOT:-}" ] && [ -f "$STEPS_STATE_SNAPSHOT" ]; then
+    rm -f "$STEPS_STATE_SNAPSHOT" 2>/dev/null || true
+  fi
+  STEPS_STATE_SNAPSHOT=""
+  STEPS_STATE_EXISTED=0
+  STEPS_STATE_SNAPSHOT_ACTIVE=0
+}
+
+steps_snapshot_state() {
+  [ -n "$STEPS_STATE" ] || return 0
+  steps_discard_snapshot
+  if [ -f "$STEPS_STATE" ]; then
+    local snap
+    snap="$(mktemp)" || return 1
+    if cp -p "$STEPS_STATE" "$snap" 2>/dev/null || cp "$STEPS_STATE" "$snap"; then
+      STEPS_STATE_SNAPSHOT="$snap"
+      STEPS_STATE_EXISTED=1
+      STEPS_STATE_SNAPSHOT_ACTIVE=1
+    else
+      rm -f "$snap"
+      return 1
+    fi
+  elif [ ! -e "$STEPS_STATE" ]; then
+    STEPS_STATE_SNAPSHOT=""
+    STEPS_STATE_EXISTED=0
+    STEPS_STATE_SNAPSHOT_ACTIVE=1
+  fi
+}
+
+steps_restore_state() {
+  [ "${STEPS_STATE_SNAPSHOT_ACTIVE:-0}" -eq 1 ] || return 0
+  [ -n "$STEPS_STATE" ] || return 0
+  if [ "${STEPS_STATE_EXISTED:-0}" -eq 1 ] && [ -n "$STEPS_STATE_SNAPSHOT" ] && [ -f "$STEPS_STATE_SNAPSHOT" ]; then
+    local tmp
+    tmp="${STEPS_STATE}.restore.$$"
+    if cp -p "$STEPS_STATE_SNAPSHOT" "$tmp" 2>/dev/null || cp "$STEPS_STATE_SNAPSHOT" "$tmp"; then
+      mv -f "$tmp" "$STEPS_STATE" || rm -f "$tmp"
+    else
+      steps_discard_snapshot
+      return 1
+    fi
+  elif [ "${STEPS_STATE_EXISTED:-0}" -eq 0 ]; then
+    rm -f "$STEPS_STATE"
+  fi
+  steps_discard_snapshot
 }
 
 read_pkg_version() {

@@ -35,6 +35,7 @@ import {
   createChatRoutes,
   createCheckinRoutes,
   createFeedbackRoutes,
+  createFollowRoutes,
   createMessageRoutes,
   createPostRoutes,
   createRecommendRoutes,
@@ -221,6 +222,7 @@ export function createApp(options: CreateAppOptions) {
     .route('/api', createSystemRoutes(deps))
     .route('/api/auth', createAuthRoutes(deps))
     .route('/api', createBlockRoutes(deps))
+    .route('/api', createFollowRoutes(deps))
     .route('/api/recommend', createRecommendRoutes(deps))
     .route('/api', createPostRoutes(deps))
     .route('/api/chat', createChatRoutes(deps))

@@ -77,6 +77,12 @@ describe('trusted client IP (P1-5)', () => {
     ).toBe('198.51.100.2');
   });
 
+  it('uses rightmost IP when EO-Connecting-IP has comma-separated values', () => {
+    expect(
+      getClientIp(req({ 'EO-Connecting-IP': '127.0.0.1, 198.51.100.9' }), prod),
+    ).toBe('198.51.100.9');
+  });
+
   it('never falls back to 127.0.0.1 in production, even with loopback socket', () => {
     expect(getClientIp(req(), prod, '127.0.0.1')).toBe('unknown');
     expect(isLoopbackIp('unknown')).toBe(false);

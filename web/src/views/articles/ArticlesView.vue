@@ -13,6 +13,7 @@ import IconSvg from '@web/components/IconSvg.vue';
 
 const ReportModal = defineAsyncComponent(() => import('@web/components/ReportModal.vue'));
 const ImageLightbox = defineAsyncComponent(() => import('@web/components/ImageLightbox.vue'));
+const UserProfileModal = defineAsyncComponent(() => import('@web/components/UserProfileModal.vue'));
 
 const route = useRoute();
 const router = useRouter();
@@ -33,6 +34,14 @@ const reportOpen = ref(false);
 const reportMounted = ref(false);
 const lightboxSrc = ref<string | null>(null);
 const lightboxMounted = ref(false);
+const profileUserId = ref<string | null>(null);
+const profileMounted = ref(false);
+
+function openUserProfile(uid: string | null | undefined, isAnonymous?: boolean) {
+  if (!uid || isAnonymous) return;
+  profileMounted.value = true;
+  profileUserId.value = uid;
+}
 
 function openLightbox(url: string | null | undefined) {
   if (!url) return;
@@ -438,6 +447,7 @@ onUnmounted(() => {
           <button
             type="button"
             :data-active="!activeBlock ? 'true' : 'false'"
+            :aria-pressed="!activeBlock"
             class="relative py-3.5 px-0.5 text-[0.875rem] border-0 bg-transparent cursor-pointer whitespace-nowrap transition-all duration-200"
             :class="!activeBlock ? 'font-semibold text-[var(--ds-color-text)]' : 'font-normal text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)]'"
             @click="selectBlock('')"
@@ -449,6 +459,7 @@ onUnmounted(() => {
             :key="b.id"
             type="button"
             :data-active="activeBlock === b.slug ? 'true' : 'false'"
+            :aria-pressed="activeBlock === b.slug"
             class="relative py-3.5 px-0.5 text-[0.875rem] border-0 bg-transparent cursor-pointer whitespace-nowrap inline-flex items-center gap-1 transition-all duration-200"
             :class="activeBlock === b.slug ? 'font-semibold text-[var(--ds-color-text)]' : 'font-normal text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)]'"
             @click="selectBlock(b.slug)"
@@ -474,13 +485,13 @@ onUnmounted(() => {
         <Transition name="ds-pop">
           <div v-if="searchQuery" class="flex items-center gap-2 py-2">
             <div
-              class="inline-flex items-center gap-1 pl-3 pr-1 h-7 rounded-full text-[0.75rem]"
+              class="inline-flex items-center gap-1 pl-3 pr-1 h-8 rounded-full text-[0.75rem]"
               style="background: var(--ds-color-surface-soft); border: 1px solid var(--ds-color-border)"
             >
               <span>“{{ searchQuery }}” · {{ displayItems.length }} 篇</span>
               <button
                 type="button"
-                class="w-5 h-5 rounded-full inline-flex items-center justify-center border-0 bg-transparent p-0 text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
+                class="w-7 h-7 rounded-full inline-flex items-center justify-center border-0 bg-transparent p-0 text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
                 aria-label="清除搜索"
                 @click="clearSearch"
               >
@@ -570,20 +581,44 @@ onUnmounted(() => {
 
             <div class="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-3 text-[0.8125rem] text-[var(--ds-color-muted)]">
               <div class="flex items-center gap-1.5 flex-wrap min-w-0">
-                <AvatarBadge
-                  :name="post.isAnonymous ? '匿名同学' : post.authorName"
-                  :role="post.authorRole"
-                  :level="post.authorLevel"
-                  :name-color="post.authorNameColor"
-                  :anonymous="Boolean(post.isAnonymous)"
-                  size="xs"
-                />
-                <span
-                  class="font-medium truncate max-w-[9em] sm:max-w-none text-[var(--ds-color-text-2)]"
-                  :style="!post.isAnonymous && post.authorNameColor ? { color: resolveAdaptiveNameColor(post.authorNameColor, post.authorRole, post.authorLevel) } : undefined"
+                <button
+                  v-if="!post.isAnonymous && post.authorId"
+                  type="button"
+                  class="inline-flex items-center gap-1.5 min-w-0 border-0 bg-transparent p-0 cursor-pointer text-left group/author"
+                  @click="openUserProfile(post.authorId, post.isAnonymous)"
                 >
-                  {{ displayAuthorName(post) }}
-                </span>
+                  <AvatarBadge
+                    :name="post.authorName"
+                    :avatar-url="post.authorAvatarUrl"
+                    :role="post.authorRole"
+                    :level="post.authorLevel"
+                    :name-color="post.authorNameColor"
+                    size="xs"
+                  />
+                  <span
+                    class="font-medium truncate max-w-[9em] sm:max-w-none text-[var(--ds-color-text-2)] group-hover/author:underline"
+                    :style="post.authorNameColor ? { color: resolveAdaptiveNameColor(post.authorNameColor, post.authorRole, post.authorLevel) } : undefined"
+                  >
+                    {{ displayAuthorName(post) }}
+                  </span>
+                </button>
+                <template v-else>
+                  <AvatarBadge
+                    :name="post.isAnonymous ? '匿名同学' : post.authorName"
+                    :avatar-url="post.isAnonymous ? null : post.authorAvatarUrl"
+                    :role="post.authorRole"
+                    :level="post.authorLevel"
+                    :name-color="post.authorNameColor"
+                    :anonymous="Boolean(post.isAnonymous)"
+                    size="xs"
+                  />
+                  <span
+                    class="font-medium truncate max-w-[9em] sm:max-w-none text-[var(--ds-color-text-2)]"
+                    :style="!post.isAnonymous && post.authorNameColor ? { color: resolveAdaptiveNameColor(post.authorNameColor, post.authorRole, post.authorLevel) } : undefined"
+                  >
+                    {{ displayAuthorName(post) }}
+                  </span>
+                </template>
                 <span v-if="!post.isAnonymous && post.authorLevel" class="hidden sm:inline text-[0.75rem] opacity-75 tabular-nums">
                   Lv{{ post.authorLevel }}
                 </span>
@@ -701,7 +736,7 @@ onUnmounted(() => {
             >
               {{ loadingMore ? '加载中…' : '加载更多' }}
             </button>
-            <span v-else key="articles-end" class="text-[0.8125rem] text-[var(--ds-color-muted)] opacity-75">· 已显示全部 ·</span>
+            <span v-else key="articles-end" class="text-[0.8125rem] text-[var(--ds-color-muted)]">· 已显示全部 ·</span>
           </Transition>
         </div>
       </Transition>
@@ -716,5 +751,11 @@ onUnmounted(() => {
       @submitted="loadArticles(true)"
     />
     <ImageLightbox v-if="lightboxMounted" :src="lightboxSrc" @close="lightboxSrc = null" />
+    <UserProfileModal
+      v-if="profileMounted"
+      :open="Boolean(profileUserId)"
+      :user-id="profileUserId"
+      @close="profileUserId = null"
+    />
   </div>
 </template>

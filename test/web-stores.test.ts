@@ -313,7 +313,11 @@ describe('deploy/nginx.conf security headers & SPA fallback', () => {
 
     /* SPA 回退与 API 反代 */
     expect(spaBlock).toContain('try_files $uri $uri/ /index.html');
-    expect(apiBlock).toMatch(/proxy_pass\s+http:\/\/127\.0\.0\.1:8788/);
+    expect(
+      /proxy_pass\s+http:\/\/127\.0\.0\.1:8788/.test(apiBlock) ||
+        (/proxy_pass\s+http:\/\/cardien_api/.test(apiBlock) &&
+          /upstream\s+cardien_api\s*\{[^}]*server\s+127\.0\.0\.1:8788/.test(conf))
+    ).toBe(true);
 
     /* 关键安全项：强制覆写 EO-Connecting-IP、X-Forwarded-For、X-Real-IP，收紧请求体上限 */
     expect(apiBlock).toContain('proxy_set_header EO-Connecting-IP $remote_addr');

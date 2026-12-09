@@ -857,9 +857,18 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
       expect(pubDone.body.data?.url).toMatch(/^https:\/\/img\.school\.test\/approved\/public\//);
       expect(h.storage.hasObject(pubQuarKey)).toBe(false);
 
-      // Bob uploads identical public WebP -> instant SHA-256 deduplication!
-      const dedup = await h.json<{ deduplicated: boolean; mediaId: string; url: string }>('/api/upload/presign', {
+      // Bob uploads identical public WebP -> must NOT cross-user deduplicate (prevents hash oracle & 403 ownership mismatch)
+      const crossDedup = await h.json<{ deduplicated: boolean; mediaId: string; url: string | null }>('/api/upload/presign', {
         cookie: bobCookie,
+        body: { sha256: webpSha, mimeType: 'image/webp', sizeBytes: WEBP_BYTES.length, visibility: 'public' },
+      });
+      expect(crossDedup.status).toBe(200);
+      expect(crossDedup.body.data?.deduplicated).toBe(false);
+      expect(crossDedup.body.data?.mediaId).not.toBe(pubPre.body.data!.mediaId);
+
+      // Alice re-uploads her own identical public WebP -> instant same-user SHA-256 deduplication!
+      const dedup = await h.json<{ deduplicated: boolean; mediaId: string; url: string }>('/api/upload/presign', {
+        cookie: aliceCookie,
         body: { sha256: webpSha, mimeType: 'image/webp', sizeBytes: WEBP_BYTES.length, visibility: 'public' },
       });
       expect(dedup.status).toBe(200);

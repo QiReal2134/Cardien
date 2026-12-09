@@ -116,7 +116,10 @@ async function sendSmsCode() {
 
   smsSending.value = true;
   try {
-    const result = await auth.sendPhoneCode(normalizedPhone);
+    const result = await auth.sendPhoneCode(
+      normalizedPhone,
+      auth.authModalTab === 'reset' ? 'reset' : 'register'
+    );
     startSmsCooldown(result.resendAfter);
     if (result.devCode) smsCode.value = result.devCode;
     site.notify('验证码已发送', 'success');
@@ -150,9 +153,33 @@ async function submit() {
       }
       await auth.login(account.value, password.value, remember.value);
       site.notify('欢迎回来！', 'success');
+    } else if (auth.authModalTab === 'reset') {
+      if (!/^1[3-9]\d{9}$/.test(phone.value.trim())) {
+        errorMsg.value = '请输入有效的 11 位手机号';
+        return;
+      }
+      if (!/^\d{6}$/.test(smsCode.value.trim())) {
+        errorMsg.value = '请输入 6 位短信验证码';
+        return;
+      }
+      if (password.value.length < 8 || password.value.length > 128) {
+        errorMsg.value = '请输入 8–128 位新密码';
+        return;
+      }
+      await auth.resetPassword({
+        phone: phone.value.trim(),
+        code: smsCode.value.trim(),
+        newPassword: password.value,
+      });
+      site.notify('密码已重置，请登录', 'success');
+      smsCode.value = '';
+      password.value = '';
+      showPassword.value = false;
+      auth.authModalTab = 'login';
+      return;
     } else {
-      if (!nickname.value.trim() || password.value.length < 8 || password.value.length > 12) {
-        errorMsg.value = '请填写昵称与 8–12 位密码';
+      if (!nickname.value.trim() || password.value.length < 8 || password.value.length > 128) {
+        errorMsg.value = '请填写昵称与 8–128 位密码';
         return;
       }
       if (inviteRequired.value && !inviteCode.value.trim()) {
@@ -208,12 +235,12 @@ async function submit() {
           <div class="flex items-center gap-2.5">
             <img src="/logo.svg" alt="" width="28" height="28" class="rounded-[6px]" />
             <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)] leading-tight">
-              {{ auth.authModalTab === 'login' ? '登录' : '注册' }}
+              {{ auth.authModalTab === 'login' ? '登录' : auth.authModalTab === 'reset' ? '重置密码' : '注册' }}
             </h2>
           </div>
           <button
             type="button"
-            class="ds-btn ds-btn--ghost ds-btn--sm !px-1.5"
+            class="ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0"
             aria-label="关闭弹窗"
             @click="auth.closeAuthModal()"
           >
@@ -232,6 +259,7 @@ async function submit() {
         </Transition>
 
         <div
+          v-if="auth.authModalTab !== 'reset'"
           role="tablist"
           aria-label="登录或注册"
           class="relative grid grid-cols-2 gap-1 p-1 rounded-[var(--ds-radius-md)] mb-4"
@@ -308,7 +336,7 @@ async function submit() {
           </Transition>
 
           <Transition name="ds-expand">
-            <div v-if="auth.authModalTab === 'register'" class="flex flex-col gap-1.5">
+            <div v-if="auth.authModalTab === 'register' || auth.authModalTab === 'reset'" class="flex flex-col gap-1.5">
               <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-phone">手机号</label>
               <input
                 id="auth-phone"
@@ -325,7 +353,7 @@ async function submit() {
           </Transition>
 
           <Transition name="ds-expand">
-            <div v-if="auth.authModalTab === 'register'" class="flex flex-col gap-1.5">
+            <div v-if="auth.authModalTab === 'register' || auth.authModalTab === 'reset'" class="flex flex-col gap-1.5">
               <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-sms-code">短信验证码</label>
               <div class="flex items-center gap-2">
                 <input
@@ -341,7 +369,7 @@ async function submit() {
                 />
                 <button
                   type="button"
-                  class="ds-btn ds-btn--accent ds-btn--sm shrink-0"
+                  class="ds-btn ds-btn--sm shrink-0"
                   :disabled="smsSending || smsCooldown > 0"
                   @click="sendSmsCode"
                 >
@@ -352,16 +380,18 @@ async function submit() {
           </Transition>
 
           <div class="flex flex-col gap-1.5">
-            <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-password">密码</label>
+            <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-password">
+              {{ auth.authModalTab === 'reset' ? '新密码' : '密码' }}
+            </label>
             <div class="relative flex items-center">
               <input
                 id="auth-password"
                 v-model="password"
                 :type="showPassword ? 'text' : 'password'"
-                :maxlength="auth.authModalTab === 'login' ? 128 : 12"
+                :maxlength="128"
                 :autocomplete="auth.authModalTab === 'login' ? 'current-password' : 'new-password'"
                 class="ds-input !pr-10"
-                :placeholder="auth.authModalTab === 'login' ? '登录密码' : '8–12 位密码'"
+                :placeholder="auth.authModalTab === 'login' ? '登录密码' : '8–128 位密码'"
                 required
               />
               <button
@@ -395,10 +425,19 @@ async function submit() {
           </Transition>
 
           <Transition name="ds-fade">
-            <label v-if="auth.authModalTab === 'login'" class="inline-flex items-center gap-2 text-[0.8125rem] text-[var(--ds-color-text-3)] cursor-pointer select-none">
-              <input v-model="remember" type="checkbox" class="accent-[var(--ds-color-brand)]" />
-              保持登录
-            </label>
+            <div v-if="auth.authModalTab === 'login'" class="flex items-center justify-between gap-2">
+              <label class="inline-flex items-center gap-2 text-[0.8125rem] text-[var(--ds-color-text-3)] cursor-pointer select-none">
+                <input v-model="remember" type="checkbox" class="accent-[var(--ds-color-brand)]" />
+                保持登录
+              </label>
+              <button
+                type="button"
+                class="legal-link text-[0.8125rem]"
+                @click="auth.authModalTab = 'reset'; errorMsg = ''; password = ''; smsCode = ''"
+              >
+                忘记密码
+              </button>
+            </div>
           </Transition>
 
           <Transition name="ds-expand">
@@ -439,7 +478,16 @@ async function submit() {
           </Transition>
 
           <button type="submit" class="ds-btn ds-btn--primary ds-btn--lg w-full mt-1" :disabled="auth.loading">
-            {{ auth.loading ? '提交中…' : auth.authModalTab === 'login' ? '登录' : '注册' }}
+            {{ auth.loading ? '提交中…' : auth.authModalTab === 'login' ? '登录' : auth.authModalTab === 'reset' ? '重置密码' : '注册' }}
+          </button>
+
+          <button
+            v-if="auth.authModalTab === 'reset'"
+            type="button"
+            class="ds-btn ds-btn--ghost ds-btn--sm w-full"
+            @click="auth.authModalTab = 'login'; errorMsg = ''; password = ''"
+          >
+            返回登录
           </button>
         </form>
       </div>

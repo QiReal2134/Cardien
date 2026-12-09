@@ -51,6 +51,7 @@ interface ChatRowWithAuthor {
   authorName: string | null;
   authorUsername: string | null;
   authorColor: string | null;
+  authorAvatarUrl: string | null;
   authorBadge: string | null;
   authorRole: string | null;
   authorLevel: number | null;
@@ -103,6 +104,7 @@ function serializeChatMessage(
     authorId: row.authorId,
     authorName: row.authorName || '同学',
     authorNameColor: color,
+    authorAvatarUrl: row.authorAvatarUrl ?? null,
     authorBadge: row.authorBadge || null,
     authorRole: row.authorRole || 'user',
     authorLevel: titleInfo.level,
@@ -277,6 +279,7 @@ export function createChatRoutes(deps: AppDeps) {
           authorName: users.name,
           authorUsername: users.username,
           authorColor: users.nameColor,
+          authorAvatarUrl: users.avatarUrl,
           authorBadge: users.badge,
           authorRole: users.role,
           authorLevel: users.level,
@@ -510,6 +513,7 @@ export function createChatRoutes(deps: AppDeps) {
           authorName: users.name,
           authorUsername: users.username,
           authorColor: users.nameColor,
+          authorAvatarUrl: users.avatarUrl,
           authorBadge: users.badge,
           authorRole: users.role,
           authorLevel: users.level,

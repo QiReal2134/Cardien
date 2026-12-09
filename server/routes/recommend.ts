@@ -48,6 +48,7 @@ function enrichFlatPostFields(
     authorRole: item.authorRole ?? null,
     authorLevel: item.author.level,
     authorNameColor: item.author.nameColor,
+    authorAvatarUrl: item.author.avatarUrl,
     authorSpecialTitle: item.author.specialTitle,
     authorCustomTitles: item.author.customTitles,
     isAnonymous: item.author.isAnonymous,

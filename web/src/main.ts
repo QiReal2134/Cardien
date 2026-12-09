@@ -3,8 +3,12 @@ import { createPinia } from 'pinia';
 import '@web/styles/base.css';
 import App from '@web/App.vue';
 import router from '@web/router';
+import { useSiteStore } from '@web/stores/site';
 
 const app = createApp(App);
-app.use(createPinia());
+const pinia = createPinia();
+app.use(pinia);
+// Start /api/bootstrap immediately in parallel with route resolution & view chunk loading
+void useSiteStore(pinia).loadBootstrap();
 app.use(router);
 app.mount('#app');

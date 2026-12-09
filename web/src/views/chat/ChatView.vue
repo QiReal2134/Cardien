@@ -12,6 +12,7 @@ import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
 import IconSvg from '@web/components/IconSvg.vue';
 
 const ReportModal = defineAsyncComponent(() => import('@web/components/ReportModal.vue'));
+const UserProfileModal = defineAsyncComponent(() => import('@web/components/UserProfileModal.vue'));
 
 const PUBLIC_ROOM_ID = DEFAULT_CHAT_ROOM_ID;
 const MAX_BUFFER_MESSAGES = 300;
@@ -31,6 +32,14 @@ const draftText = ref('');
 const replyTarget = ref<ChatMessageItem | null>(null);
 const reportMsgId = ref<string | null>(null);
 const reportMounted = ref(false);
+const profileUserId = ref<string | null>(null);
+const profileMounted = ref(false);
+
+function openUserProfile(uid: string | null | undefined) {
+  if (!uid) return;
+  profileMounted.value = true;
+  profileUserId.value = uid;
+}
 const streamEl = ref<HTMLElement | null>(null);
 const chatInputEl = ref<HTMLInputElement | null>(null);
 const showJumpBottom = ref(false);
@@ -535,8 +544,27 @@ onUnmounted(() => {
             v-memo="[msg.id, msg.isDeleted, msg.content]"
             class="group flex items-start gap-2.5"
           >
+            <button
+              v-if="msg.authorId"
+              type="button"
+              class="border-0 bg-transparent p-0 cursor-pointer shrink-0"
+              aria-label="查看用户资料"
+              @click="openUserProfile(msg.authorId)"
+            >
+              <AvatarBadge
+                :name="msg.authorName"
+                :avatar-url="msg.authorAvatarUrl"
+                :role="msg.authorRole"
+                :level="msg.authorLevel"
+                :name-color="msg.authorNameColor"
+                size="sm"
+                show-level
+              />
+            </button>
             <AvatarBadge
+              v-else
               :name="msg.authorName"
+              :avatar-url="msg.authorAvatarUrl"
               :role="msg.authorRole"
               :level="msg.authorLevel"
               :name-color="msg.authorNameColor"
@@ -546,21 +574,31 @@ onUnmounted(() => {
 
             <div class="flex-1 min-w-0">
               <div class="flex items-center gap-2 flex-wrap">
+                <button
+                  v-if="msg.authorId"
+                  type="button"
+                  class="text-[0.8125rem] font-semibold border-0 bg-transparent p-0 cursor-pointer hover:underline"
+                  :style="msg.authorNameColor ? { color: resolveAdaptiveNameColor(msg.authorNameColor, msg.authorRole, msg.authorLevel) } : undefined"
+                  @click="openUserProfile(msg.authorId)"
+                >
+                  {{ msg.authorName || '同学' }}
+                </button>
                 <span
+                  v-else
                   class="text-[0.8125rem] font-semibold"
                   :style="msg.authorNameColor ? { color: resolveAdaptiveNameColor(msg.authorNameColor, msg.authorRole, msg.authorLevel) } : undefined"
                 >
                   {{ msg.authorName || '同学' }}
                 </span>
                 <CustomTitleBadges :titles="msg.authorCustomTitles" size="sm" />
-                <span class="text-[0.6875rem] text-[var(--ds-color-text-3)] tabular-nums">
+                <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
                   {{ formatShanghaiTime(msg.createdAt) }}
                 </span>
 
                 <div v-if="!msg.isDeleted" class="opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100 flex items-center gap-1 w-full sm:w-auto justify-end sm:justify-start sm:ml-auto transition-opacity">
                   <button
                     type="button"
-                    class="text-[0.6875rem] px-1.5 py-0.5 rounded border-0 bg-transparent text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-brand-text)] cursor-pointer inline-flex items-center gap-0.5"
+                    class="text-[0.75rem] min-h-[28px] px-2 py-1 rounded border-0 bg-transparent text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-brand-text)] cursor-pointer inline-flex items-center gap-1"
                     @click="setReplyTarget(msg)"
                   >
                     <IconSvg name="reply" :size="12" /> 引用
@@ -568,7 +606,7 @@ onUnmounted(() => {
                   <button
                     v-if="canRecall(msg)"
                     type="button"
-                    class="text-[0.6875rem] px-1.5 py-0.5 rounded border-0 bg-transparent text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] cursor-pointer"
+                    class="text-[0.75rem] min-h-[28px] px-2 py-1 rounded border-0 bg-transparent text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] cursor-pointer inline-flex items-center"
                     @click="recallMessage(msg)"
                   >
                     撤回
@@ -576,7 +614,7 @@ onUnmounted(() => {
                   <button
                     v-else
                     type="button"
-                    class="text-[0.6875rem] px-1.5 py-0.5 rounded border-0 bg-transparent text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] cursor-pointer"
+                    class="text-[0.75rem] min-h-[28px] px-2 py-1 rounded border-0 bg-transparent text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] cursor-pointer inline-flex items-center"
                     @click="openReport(msg.id)"
                   >
                     举报
@@ -629,7 +667,7 @@ onUnmounted(() => {
             </span>
             <button
               type="button"
-              class="w-6 h-6 rounded-full inline-flex items-center justify-center border-0 bg-transparent cursor-pointer text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-soft)] hover:text-[var(--ds-color-text)] transition-colors"
+              class="w-7 h-7 rounded-full inline-flex items-center justify-center border-0 bg-transparent cursor-pointer text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-soft)] hover:text-[var(--ds-color-text)] transition-colors"
               aria-label="取消引用"
               @click="replyTarget = null"
             >
@@ -677,6 +715,12 @@ onUnmounted(() => {
       target-type="chat_message"
       :target-id="reportMsgId || ''"
       @close="reportMsgId = null"
+    />
+    <UserProfileModal
+      v-if="profileMounted"
+      :open="Boolean(profileUserId)"
+      :user-id="profileUserId"
+      @close="profileUserId = null"
     />
   </div>
 </template>

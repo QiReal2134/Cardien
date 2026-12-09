@@ -15,3 +15,4 @@ export * from './report';
 export * from './feedback';
 export * from './admin';
 export * from './messages';
+export * from './follows';

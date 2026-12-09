@@ -452,7 +452,7 @@ onMounted(loadConfig);
             <div class="flex sm:flex-col items-center justify-between sm:justify-start gap-2 shrink-0">
               <div class="w-20 h-20 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] overflow-hidden flex items-center justify-center" style="background: var(--ds-color-surface-soft)">
                 <img
-                  v-if="credit.avatarUrl"
+                  v-if="credit.avatarUrl && isSafePosterUrl(credit.avatarUrl)"
                   :src="credit.avatarUrl"
                   alt=""
                   width="80"

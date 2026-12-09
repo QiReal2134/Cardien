@@ -156,6 +156,8 @@ async function isKnownMigrationApplied(db: DbClient, tag: string): Promise<boole
       );
       return extractRows(res).length === 0;
     }
+    case '0013_user_avatar':
+      return columnExists(db, 'users', 'avatar_url');
     default:
       return false;
   }

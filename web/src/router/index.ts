@@ -151,17 +151,22 @@ export const router = createRouter({
 router.beforeEach(async (to) => {
   const site = useSiteStore();
   const auth = useAuthStore();
+  const requiredCap = to.meta.adminCap;
 
   if (!site.bootstrapped) {
-    await site.loadBootstrap();
+    if (requiredCap) {
+      await site.loadBootstrap();
+    } else {
+      // Do not block foreground route chunks & data fetches on /api/bootstrap
+      void site.loadBootstrap();
+    }
   }
 
   // Unified capability guard using `@shared/permissions` `canAdminCap` (fixes P1-8)
-  const requiredCap = to.meta.adminCap;
   if (requiredCap) {
     if (!auth.isLoggedIn) {
       auth.openAuthModal('login', '请先登录管理员账号');
-      return true;
+      return '/';
     }
     if (!auth.canAdmin(requiredCap)) {
       if (requiredCap !== 'overview' && auth.canAdmin('overview')) {

@@ -365,7 +365,7 @@ onMounted(() => {
         >
           <template #user="{ row }">
             <div class="flex items-center gap-2">
-              <AvatarBadge :name="row.name" :role="row.role" :level="row.level" size="sm" />
+              <AvatarBadge :name="row.name" :avatar-url="row.avatarUrl" :role="row.role" :level="row.level" size="sm" />
               <span class="font-semibold truncate">{{ row.name }}</span>
             </div>
           </template>

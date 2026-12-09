@@ -59,6 +59,7 @@ export interface FeedPostQueryRow extends PostVisibilityRow {
   updatedAt: Date;
   authorName: string | null;
   authorColor: string | null;
+  authorAvatarUrl?: string | null;
   authorBadge: string | null;
   authorLevel: number | null;
   authorRole: string | null;
@@ -72,6 +73,7 @@ export interface SerializedAuthor {
   id: string | null;
   name: string;
   nameColor: string | null;
+  avatarUrl: string | null;
   badge: string | null;
   level: number | null;
   levelTitle: string | null;
@@ -203,6 +205,7 @@ export function formatPostAuthor(
     authorId: string;
     authorName?: string | null;
     authorColor?: string | null;
+    authorAvatarUrl?: string | null;
     authorBadge?: string | null;
     authorLevel?: number | null;
     authorRole?: string | null;
@@ -217,6 +220,7 @@ export function formatPostAuthor(
       id: null,
       name: '匿名同学',
       nameColor: null,
+      avatarUrl: null,
       badge: null,
       level: null,
       levelTitle: null,
@@ -238,6 +242,7 @@ export function formatPostAuthor(
     id: row.authorId,
     name: row.authorName || '校园用户',
     nameColor: row.authorColor || '#5E5E5E',
+    avatarUrl: row.authorAvatarUrl ?? null,
     badge: row.authorBadge || null,
     level: titleInfo.level,
     levelTitle: titleInfo.levelTitle,
@@ -476,6 +481,7 @@ export async function listActivePinned(
       updatedAt: posts.updatedAt,
       authorName: users.name,
       authorColor: users.nameColor,
+      authorAvatarUrl: users.avatarUrl,
       authorBadge: users.badge,
       authorLevel: users.level,
       authorRole: users.role,

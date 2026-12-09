@@ -85,7 +85,7 @@ export function isValidPostId(raw: unknown): boolean {
 
 export const SESSION_COOKIE_NAME = 'cardien_session';
 export const MIN_PASSWORD_LENGTH = 8;
-export const MAX_PASSWORD_LENGTH = 12;
+export const MAX_PASSWORD_LENGTH = 128;
 /** 登录与「当前密码」校验的宽松上限：兼容历史长密码，仅用于防滥用 */
 export const MAX_PASSWORD_INPUT_LENGTH = 128;
 export const MAX_SESSIONS_PER_USER = 5;

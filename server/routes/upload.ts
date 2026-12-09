@@ -176,15 +176,13 @@ export function createUploadRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.QUOTA_EXCEEDED, '全站图床存储配额已满，请联系管理员清理', 429);
       }
 
-      /* 2. SHA-256 审核去重：公开图全站复用已通过资源，私密图仅复用本人已通过资源防止跨用户探测 */
+      /* 2. SHA-256 审核去重：仅复用本人已通过资源，防止跨用户探测与跨用户 mediaId 引用冲突 */
       const dedupConds = [
         eq(mediaAssets.sha256, sha256),
         eq(mediaAssets.status, 'approved'),
         eq(mediaAssets.visibility, visibility),
+        eq(mediaAssets.uploaderId, user.id),
       ];
-      if (visibility === 'private') {
-        dedupConds.push(eq(mediaAssets.uploaderId, user.id));
-      }
 
       const dedupRows = await db
         .select({

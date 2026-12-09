@@ -238,6 +238,7 @@ function optionPct(votes: number): number {
       <div class="flex items-center gap-2 min-w-0">
         <AvatarBadge
           :name="displayName"
+          :avatar-url="post.isAnonymous ? null : post.authorAvatarUrl"
           :role="post.authorRole"
           :level="post.authorLevel"
           :name-color="post.authorNameColor"

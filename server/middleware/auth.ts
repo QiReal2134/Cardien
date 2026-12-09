@@ -36,6 +36,7 @@ export interface AuthUser {
   exp: number;
   levelInfo: LevelInfo;
   nameColor: string;
+  avatarUrl: string | null;
   badge: string | null;
   specialTitle: SpecialTitle | null;
   levelTitle: string;
@@ -168,6 +169,7 @@ export interface AuthUserSourceRow {
   level: number;
   exp: number;
   nameColor: string;
+  avatarUrl?: string | null;
   badge: string | null;
   specialTitle: string | null;
   permissions: bigint | string;
@@ -243,6 +245,7 @@ export function serializeAuthUser(
     exp: levelInfo.exp,
     levelInfo,
     nameColor: row.nameColor,
+    avatarUrl: row.avatarUrl ?? null,
     badge: row.badge,
     specialTitle: titleInfo.specialTitle,
     levelTitle: titleInfo.levelTitle,
@@ -318,6 +321,7 @@ export async function resolveSession(
       level: users.level,
       exp: users.exp,
       nameColor: users.nameColor,
+      avatarUrl: users.avatarUrl,
       badge: users.badge,
       specialTitle: users.specialTitle,
       permissions: users.permissions,

@@ -13,6 +13,7 @@
  *   --clean-build     在临时 git worktree（HEAD 的干净检出）里装依赖、类型检查、测试、构建，
  *                     保证产物与 tag 指向的提交完全一致，不受工作区未提交改动影响。
  *   --no-publish      跳过 gh release create。
+ *   --keep-artifacts  发布后保留根目录临时产物（.tar.gz 与 .sha256），默认自动清理。
  *   --skip-tests      跳过 vitest（不推荐）。
  *   --allow-dirty     允许工作区有未提交改动（仅在配合 --clean-build 时安全）。
  *   --notes <file>    自定义 Release 说明文件；省略则按 git log 自动生成。
@@ -40,6 +41,7 @@ function parseArgs(argv) {
     dryRun: false,
     cleanBuild: false,
     publish: true,
+    keepArtifacts: false,
     skipTests: false,
     allowDirty: false,
     notes: null,
@@ -51,6 +53,7 @@ function parseArgs(argv) {
     else if (arg === '--dry-run') opts.dryRun = true;
     else if (arg === '--clean-build') opts.cleanBuild = true;
     else if (arg === '--no-publish') opts.publish = false;
+    else if (arg === '--keep-artifacts') opts.keepArtifacts = true;
     else if (arg === '--skip-tests') opts.skipTests = true;
     else if (arg === '--allow-dirty') opts.allowDirty = true;
     else if (arg === '--notes') opts.notes = argv[++i] ?? null;
@@ -300,6 +303,8 @@ function main() {
   }
 
   const buildRoot = opts.cleanBuild ? createCleanWorktree() : ROOT;
+  let tarPath = null;
+  let shaPath = null;
   try {
     if (opts.cleanBuild) {
       step('2. 干净 worktree 装依赖（npm ci）');
@@ -324,8 +329,8 @@ function main() {
 
     step(`${opts.cleanBuild ? '6' : '5'}. 打包产物 + SHA-256`);
     const assetName = ASSET_TEMPLATE(target.version);
-    const tarPath = join(ROOT, assetName);
-    const shaPath = `${tarPath}.sha256`;
+    tarPath = join(ROOT, assetName);
+    shaPath = `${tarPath}.sha256`;
     // 注意：tar 参数一律用相对路径 + cwd。
     // Windows 下 GNU tar 会把 `C:\...` 当成 `host:file` 远程路径而报
     // "Cannot connect to C: resolve failed"。
@@ -394,9 +399,18 @@ function main() {
       if (!assetNames.includes(expected)) die(`Release 缺少资产：${expected}`);
     }
     console.log(`  ${info.tagName} 资产：${assetNames.join(', ')}`);
+    if (!opts.keepArtifacts) {
+      rmSync(tarPath, { force: true });
+      rmSync(shaPath, { force: true });
+      console.log(`  已清理临时产物：${assetName}、${assetName}.sha256`);
+    }
     console.log(`\n[release] 发布完成：${target.tag}`);
     console.log(`[release] https://github.com/${opts.repo}/releases/tag/${target.tag}`);
   } finally {
+    if (!opts.dryRun && opts.publish && !opts.keepArtifacts) {
+      if (tarPath) rmSync(tarPath, { force: true });
+      if (shaPath) rmSync(shaPath, { force: true });
+    }
     if (opts.cleanBuild) removeCleanWorktree(buildRoot);
   }
 }

@@ -55,6 +55,7 @@ export interface SessionUser {
   exp: number;
   level: number;
   nameColor?: string | null;
+  avatarUrl?: string | null;
   specialTitle?: string | null;
   /** 管理员授予的自定义称号（名称 + 颜色） */
   customTitles?: CustomTitleBadge[];
@@ -102,6 +103,8 @@ export interface PollData {
   /** Server-side vote state (top-level on post payloads, mirrored here when present) */
   hasVoted?: boolean;
   votedIndex?: number | null;
+  votedIndices?: number[] | null;
+  multiple?: boolean;
   expiresAt?: string | null;
   expired?: boolean;
 }
@@ -128,12 +131,14 @@ export interface PostItem {
   authorRole?: UserRole | null;
   authorLevel?: number | null;
   authorNameColor?: string | null;
+  authorAvatarUrl?: string | null;
   authorSpecialTitle?: string | null;
   authorCustomTitles?: CustomTitleBadge[];
   isAnonymous?: boolean;
   /** 仅站长（super_admin）下发：匿名帖真实作者昵称 */
   authorRealName?: string | null;
   visibility?: PostVisibility;
+  allowedUserIds?: string[];
   status?: PostStatus;
   isPinned?: boolean;
   likeCount?: number;
@@ -147,6 +152,7 @@ export interface PostItem {
   /** Vote state is returned top-level by the server, never inside `poll` */
   hasVoted?: boolean;
   votedIndex?: number | null;
+  votedIndices?: number[] | null;
   canPin?: boolean;
   reviewReason?: string | null;
   reportCount?: number;
@@ -163,6 +169,7 @@ export interface CommentItem {
   authorRole?: UserRole | null;
   authorLevel?: number | null;
   authorNameColor?: string | null;
+  authorAvatarUrl?: string | null;
   authorSpecialTitle?: string | null;
   authorCustomTitles?: CustomTitleBadge[];
   isAnonymous?: boolean;
@@ -205,6 +212,7 @@ export interface ChatMessageItem {
   authorRole?: UserRole | null;
   authorLevel?: number | null;
   authorNameColor?: string | null;
+  authorAvatarUrl?: string | null;
   authorSpecialTitle?: string | null;
   authorCustomTitles?: CustomTitleBadge[];
   replyToId?: string | null;
@@ -380,6 +388,7 @@ export interface AdminUserItem {
   exp: number;
   level: number;
   specialTitle?: string | null;
+  avatarUrl?: string | null;
   customTitles?: CustomTitleBadge[];
   isBanned: boolean;
   isMuted?: boolean;
@@ -821,15 +830,21 @@ export const api = {
       body: payload,
       silentAuth: true,
     }),
-  sendPhoneCode: (phone: string) =>
+  sendPhoneCode: (phone: string, purpose?: 'register' | 'reset') =>
     apiRequest<{ sent: boolean; expiresIn: number; resendAfter: number; devCode?: string }>(
       '/api/auth/sms/send',
       {
         method: 'POST',
-        body: { phone },
+        body: { phone, ...(purpose ? { purpose } : {}) },
         silentAuth: true,
       },
     ),
+  resetPassword: (payload: { phone: string; code: string; newPassword: string }) =>
+    apiRequest<{ reset?: boolean; updated?: boolean }>('/api/auth/reset-password', {
+      method: 'POST',
+      body: payload,
+      silentAuth: true,
+    }),
   register: (payload: {
     name: string;
     username?: string;
@@ -853,7 +868,7 @@ export const api = {
       },
       silentAuth: true,
     }),
-  updateProfile: (payload: { nickname?: string; username?: string }) =>
+  updateProfile: (payload: { nickname?: string; username?: string; avatarMediaId?: string | null }) =>
     apiRequest<{ updated: boolean; user: SessionUser }>('/api/auth/profile', {
       method: 'POST',
       body: payload,
@@ -913,15 +928,15 @@ export const api = {
   getRecommend: (params: { cursor?: string; limit?: number; block?: string; includePinned?: 0 | 1 } = {}) =>
     apiRequest<{ items: PostItem[]; nextCursor?: string | null; hasMore?: boolean; pinned?: PinnedItem[] }>(
       '/api/recommend',
-      { query: params }
+      { query: params, cacheTtlMs: 10_000 }
     ),
   listPosts: (params: { block?: string; saved?: number; mine?: number; liked?: number; offset?: number; limit?: number } = {}) =>
     apiRequest<{ items: PostItem[]; posts?: PostItem[]; nextOffset?: number | null; hasMore?: boolean }>(
       '/api/post',
-      { query: params }
+      { query: params, cacheTtlMs: 10_000 }
     ),
   getPost: (id: string) =>
-    apiRequest<{ post: PostItem; canPin?: boolean; hasVoted?: boolean; votedIndex?: number | null; isOwner?: boolean }>('/api/post', { query: { id }, cacheTtlMs: 5_000 }),
+    apiRequest<{ post: PostItem; canPin?: boolean; hasVoted?: boolean; votedIndex?: number | null; votedIndices?: number[] | null; isOwner?: boolean }>('/api/post', { query: { id }, cacheTtlMs: 5_000 }),
   createPost: (payload: {
     blockId?: string;
     block?: string;
@@ -932,6 +947,8 @@ export const api = {
     allowedUserIds?: string[];
     mediaIds?: string[];
     pollOptions?: string[];
+    pollMultiple?: boolean;
+    pollExpiresAt?: string | null;
   }) =>
     apiRequest<{
       post: PostItem;
@@ -940,12 +957,26 @@ export const api = {
       careNotice?: string | null;
       expAwarded?: number;
     }>('/api/post', { method: 'POST', body: payload }),
+  updatePost: (payload: {
+    id: string;
+    title: string;
+    content: string;
+    mediaIds?: string[];
+    visibility?: PostVisibility;
+    allowedUserIds?: string[];
+  }) =>
+    apiRequest<{
+      post: PostItem;
+      status?: PostStatus;
+      message?: string;
+      updated?: boolean;
+    }>('/api/post', { method: 'PATCH', body: payload }),
   togglePinPost: (payload: { postId: string }) =>
     apiRequest<{ pinned: boolean }>('/api/post/pin', { method: 'POST', body: { id: payload.postId } }),
   getComments: (postId: string, params: { limit?: number; offset?: number } = {}) =>
     apiRequest<{ items: CommentItem[]; comments?: CommentItem[]; total?: number; hasMore?: boolean; nextOffset?: number | null }>(
       '/api/post/comments',
-      { query: { postId, id: postId, ...params } }
+      { query: { postId, id: postId, ...params }, cacheTtlMs: 10_000 }
     ),
   createComment: (payload: { postId: string; content: string; isAnonymous?: boolean; replyToId?: string }) =>
     apiRequest<{ comment: CommentItem; status?: PostStatus; message?: string; expAwarded?: number }>('/api/post/comments', {
@@ -976,15 +1007,49 @@ export const api = {
       method: 'POST',
       body: { id: postId, postId },
     }),
-  castVote: (payload: { postId: string; optionIndex: number }) =>
-    apiRequest<{ poll: PollData; votedIndex?: number }>('/api/vote/cast', { method: 'POST', body: payload }),
+  castVote: (payload: { postId: string; optionIndex?: number; optionIndices?: number[] }) =>
+    apiRequest<{ poll: PollData; votedIndex?: number; votedIndices?: number[] }>('/api/vote/cast', {
+      method: 'POST',
+      body: payload,
+    }),
   search: (params: { q: string; block?: string; limit?: number }) =>
     apiRequest<{ items: PostItem[]; posts?: PostItem[]; total?: number }>('/api/search', { query: params }),
   getUserProfile: (userId: string) =>
-    apiRequest<{ user: SessionUser; stats?: { posts: number; likes: number } }>('/api/user/profile', {
+    apiRequest<{
+      user: SessionUser & { bio?: string | null };
+      stats?: {
+        posts: number;
+        likes: number;
+        followerCount?: number;
+        followingCount?: number;
+      };
+      followerCount?: number;
+      followingCount?: number;
+      isFollowing?: boolean;
+      recentPosts?: PostItem[];
+      posts?: PostItem[];
+    }>('/api/user/profile', {
       query: { id: userId },
       cacheTtlMs: 10_000,
     }),
+  followUser: (targetId: string) =>
+    apiRequest<{ following: boolean; followerCount?: number }>('/api/follow', {
+      method: 'POST',
+      body: { targetId },
+    }),
+  unfollowUser: (targetId: string) =>
+    apiRequest<{ following: boolean; followerCount?: number }>('/api/follow', {
+      method: 'DELETE',
+      query: { targetId },
+      body: { targetId },
+    }),
+  getFollows: (userId?: string) =>
+    apiRequest<{
+      following: Array<{ id: string; name: string; username?: string | null; level?: number; nameColor?: string | null; avatarUrl?: string | null; role?: UserRole | null }>;
+      followers: Array<{ id: string; name: string; username?: string | null; level?: number; nameColor?: string | null; avatarUrl?: string | null; role?: UserRole | null }>;
+      followingCount: number;
+      followerCount: number;
+    }>('/api/follows', { query: userId ? { userId } : undefined }),
 
   // Upload (R2 presign + complete + private read)
   presignUpload: (payload: {
@@ -1098,7 +1163,7 @@ export const api = {
     reason?: string;
     banAuthor?: boolean;
   }) =>
-    apiRequest<{ updated: boolean; status?: PostStatus }>('/api/admin/post-status', {
+    apiRequest<{ updated: boolean; status?: PostStatus; bannedAuthor?: boolean }>('/api/admin/post-status', {
       method: 'POST',
       body: {
         id: payload.postId,
@@ -1216,6 +1281,7 @@ export const api = {
         peerRole?: UserRole | null;
         peerLevel: number;
         peerNameColor: string | null;
+        peerAvatarUrl?: string | null;
         lastMessage: string;
         lastAt: string;
         unreadCount: number;
@@ -1230,6 +1296,7 @@ export const api = {
         role?: UserRole | null;
         level: number;
         nameColor: string | null;
+        avatarUrl?: string | null;
       };
       items: Array<{
         id: string;

@@ -130,6 +130,10 @@ on_exit() {
       rm -rf "$APP_DIR/web/dist" 2>/dev/null || true
       mv "$OLD_DIR" "$APP_DIR/web/dist" 2>/dev/null || true
     fi
+    if [ "${STEPS_STATE_SNAPSHOT_ACTIVE:-0}" -eq 1 ]; then
+      log "检测到失败，回滚更新步骤状态 $STEPS_STATE …"
+      steps_restore_state || log "[WARN] 更新步骤状态回滚失败：$STEPS_STATE"
+    fi
     if [ "$GIT_UPDATED" -eq 1 ] && [ -n "$PREV_SHA" ]; then
       log "检测到失败，回滚代码至 $PREV_SHA …"
       git -C "$APP_DIR" reset --hard "$PREV_SHA" >/dev/null 2>&1 || true
@@ -141,6 +145,7 @@ on_exit() {
     fi
     status_step "failed" "更新失败（退出码 $code，已尝试回滚）" "failed"
   fi
+  steps_discard_snapshot
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR" || true
   fi
@@ -209,6 +214,7 @@ if [ -f "$STEPS_PATH" ]; then
   fi
   log "更新步骤清单：$STEPS_PATH（状态文件 $STEPS_STATE）"
 fi
+steps_snapshot_state || fail "无法快照更新步骤状态：$STEPS_STATE"
 run_update_steps "pre"
 
 # ---- 2. 安装运行时依赖（跳过 devDependencies）-------------------------------
@@ -338,6 +344,7 @@ if [ -n "$OLD_DIR" ] && [ -d "$OLD_DIR" ]; then
 fi
 DIST_SWAPPED=0
 GIT_UPDATED=0
+steps_discard_snapshot
 rm -f "$INCOMPLETE_MARKER"
 
 # ---- 4.5 声明式更新步骤：post 阶段（迁移成功后、重启前）--------------------

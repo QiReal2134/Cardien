@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { clampLevel } from '@shared/levels';
 import { resolveAdaptiveNameColor } from '@web/utils/format';
 
 const props = withDefaults(
   defineProps<{
     name?: string | null;
+    avatarUrl?: string | null;
     role?: string | null;
     level?: number | null;
     nameColor?: string | null;
@@ -16,6 +17,7 @@ const props = withDefaults(
   }>(),
   {
     name: '',
+    avatarUrl: null,
     role: 'user',
     level: 1,
     nameColor: null,
@@ -24,6 +26,18 @@ const props = withDefaults(
     size: 'md',
     showLevel: false,
   }
+);
+
+const imgError = ref(false);
+watch(
+  () => props.avatarUrl,
+  () => {
+    imgError.value = false;
+  }
+);
+
+const showImage = computed(
+  () => !props.ghost && !props.anonymous && Boolean(props.avatarUrl) && !imgError.value
 );
 
 const safeLevel = computed(() => clampLevel(props.level));
@@ -50,11 +64,20 @@ const toneColor = computed(() => {
         `av--${size}`,
         { 'av--anon': anonymous && !ghost, 'av--ghost': ghost },
       ]"
-      :data-tone="toneColor ? '1' : undefined"
-      :style="toneColor ? { '--av-color': toneColor } : undefined"
+      :data-tone="!showImage && toneColor ? '1' : undefined"
+      :style="!showImage && toneColor ? { '--av-color': toneColor } : undefined"
       aria-hidden="true"
     >
-      {{ initialChar }}
+      <img
+        v-if="showImage"
+        :src="avatarUrl!"
+        alt=""
+        class="av-img"
+        loading="lazy"
+        decoding="async"
+        @error="imgError = true"
+      />
+      <template v-else>{{ initialChar }}</template>
     </span>
     <span
       v-if="showLevel && !anonymous && !ghost"

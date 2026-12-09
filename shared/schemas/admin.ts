@@ -26,7 +26,7 @@ const optionalIntParam = (min: number, max: number) =>
     z.coerce.number().int().min(min).max(max).optional(),
   );
 
-function isSafeHttpOrRelativeUrl(raw: string, allowEmpty = false): boolean {
+export function isSafeHttpOrRelativeUrl(raw: string, allowEmpty = false): boolean {
   if (!raw) return allowEmpty;
   if (raw.startsWith('/')) return !raw.startsWith('//');
   try {
@@ -116,8 +116,18 @@ export const adminUpdateConfigSchema = z.object({
   perPage: z.coerce.number().int().refine((v) => [10, 20, 30, 50].includes(v), '每页条数仅支持 10/20/30/50').optional(),
   posterEnabled: z.boolean().optional(),
   posterSlides: z.array(posterSlideSchema).max(10).optional(),
-  posterUrl: z.string().trim().max(500).optional(),
-  posterLink: z.string().trim().max(500).optional(),
+  posterUrl: z
+    .string()
+    .trim()
+    .max(500)
+    .refine((v) => isSafeHttpOrRelativeUrl(v, true), '图片地址仅支持 http(s):// 或站内相对路径')
+    .optional(),
+  posterLink: z
+    .string()
+    .trim()
+    .max(500)
+    .refine((v) => isSafeHttpOrRelativeUrl(v, true), '跳转链接仅支持 http(s):// 或站内相对路径')
+    .optional(),
   archiveDays: z.coerce.number().int().min(7).max(3650).optional(),
   moderationMode: z.enum(MODERATION_MODES).optional(),
   nightGuardWindow: nightGuardWindowSchema.optional(),

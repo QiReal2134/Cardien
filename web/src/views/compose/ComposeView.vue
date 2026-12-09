@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
-import { RouterLink, useRouter } from 'vue-router';
+import { RouterLink, useRoute, useRouter } from 'vue-router';
 import {
   MAX_IMAGES_PER_POST,
   MAX_POLL_OPTIONS,
@@ -30,10 +30,17 @@ interface UploadedImageEntry {
   errorText?: string;
 }
 
+const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
 const prefs = usePrefsStore();
 const site = useSiteStore();
+
+const editPostId = computed(() =>
+  typeof route.query.edit === 'string' ? route.query.edit.trim() : ''
+);
+const isEditMode = computed(() => Boolean(editPostId.value));
+const loadingEdit = ref(false);
 
 const blockId = ref('');
 const title = ref('');
@@ -43,6 +50,8 @@ const visibility = ref<PostVisibility>('public');
 const allowedUserIdsText = ref('');
 
 const pollEnabled = ref(false);
+const pollMultiple = ref(false);
+const pollExpireHours = ref('');
 const pollOptions = ref<string[]>(['', '']);
 let nextPollKey = 2;
 const pollOptionKeys = ref<number[]>([0, 1]);
@@ -130,7 +139,7 @@ function hasDraftContent(): boolean {
 
 function saveDraftNow(targetUid?: string | null) {
   cancelDraftSave();
-  if (submittedSuccess) return;
+  if (submittedSuccess || isEditMode.value) return;
   // Save using explicit targetUid if provided, otherwise currentUid (or lastKnownUid while sessionExpired so accidental 401 keeps edits safe!)
   const ownerUid =
     targetUid !== undefined
@@ -156,6 +165,7 @@ function saveDraftNow(targetUid?: string | null) {
 }
 
 function scheduleDraftSave() {
+  if (isEditMode.value) return;
   if (pendingSubmittedWithCare.value && hasDraftContent()) {
     submittedSuccess = false;
     pendingSubmittedWithCare.value = false;
@@ -180,6 +190,8 @@ function resetComposeFields() {
   visibility.value = 'public';
   allowedUserIdsText.value = '';
   pollEnabled.value = false;
+  pollMultiple.value = false;
+  pollExpireHours.value = '';
   pollOptions.value = ['', ''];
   pollOptionKeys.value = [++nextPollKey, ++nextPollKey];
   draftSavedAt.value = null;
@@ -208,6 +220,8 @@ async function discardDraft() {
   visibility.value = 'public';
   allowedUserIdsText.value = '';
   pollEnabled.value = false;
+  pollMultiple.value = false;
+  pollExpireHours.value = '';
   pollOptions.value = ['', ''];
   pollOptionKeys.value = [++nextPollKey, ++nextPollKey];
   draftSavedAt.value = null;
@@ -421,7 +435,8 @@ async function submitPost() {
   }
 
   let validPollOptions: string[] | undefined;
-  if (pollEnabled.value) {
+  let pollExpiresAt: string | null | undefined;
+  if (!isEditMode.value && pollEnabled.value) {
     validPollOptions = pollOptions.value.map((o) => o.trim()).filter(Boolean);
     if (validPollOptions.length < MIN_POLL_OPTIONS) {
       submitError.value = `投票至少需要 ${MIN_POLL_OPTIONS} 个非空选项`;
@@ -430,6 +445,14 @@ async function submitPost() {
     if (validPollOptions.length > MAX_POLL_OPTIONS) {
       submitError.value = `投票最多支持 ${MAX_POLL_OPTIONS} 个选项`;
       return;
+    }
+    if (pollExpireHours.value) {
+      const hours = Number(pollExpireHours.value);
+      if (Number.isFinite(hours) && hours > 0) {
+        pollExpiresAt = new Date(Date.now() + hours * 3600_000).toISOString();
+      }
+    } else {
+      pollExpiresAt = null;
     }
   }
 
@@ -448,6 +471,21 @@ async function submitPost() {
 
   submitting.value = true;
   try {
+    if (isEditMode.value) {
+      const res = await api.updatePost({
+        id: editPostId.value,
+        title: trimmedTitle,
+        content: trimmedContent,
+        mediaIds: readyMediaIds.value,
+        visibility: visibility.value,
+        allowedUserIds,
+      });
+      submittedSuccess = true;
+      site.notify(res.status === 'pending' ? '修改已提交，等待审核' : '已保存修改', 'success');
+      router.push(`/post/${encodeURIComponent(editPostId.value)}`);
+      return;
+    }
+
     const blk = selectedBlock.value;
     const res = await api.createPost({
       blockId: blk?.id || blockId.value || undefined,
@@ -459,6 +497,7 @@ async function submitPost() {
       allowedUserIds,
       mediaIds: readyMediaIds.value.length ? readyMediaIds.value : undefined,
       pollOptions: validPollOptions,
+      ...(validPollOptions ? { pollMultiple: pollMultiple.value, pollExpiresAt } : {}),
     });
 
     submittedSuccess = true;
@@ -536,8 +575,48 @@ function onEditorKeydown(e: KeyboardEvent) {
   }
 }
 
+async function loadEditPost() {
+  if (!editPostId.value) return;
+  loadingEdit.value = true;
+  submitError.value = '';
+  try {
+    const res = await api.getPost(editPostId.value);
+    const p = res.post;
+    if (!p) {
+      submitError.value = '帖子不存在';
+      return;
+    }
+    if (p.blockId) blockId.value = p.blockId;
+    title.value = p.title || '';
+    content.value = p.content || '';
+    isAnonymous.value = Boolean(p.isAnonymous);
+    visibility.value = (p.visibility || 'public') as PostVisibility;
+    allowedUserIdsText.value =
+      p.visibility === 'selected' && Array.isArray(p.allowedUserIds)
+        ? p.allowedUserIds.join(', ')
+        : '';
+    images.value = (p.media || []).map((m, i) => ({
+      localId: `existing-${m.id}-${i}`,
+      mediaId: m.id,
+      previewUrl: m.url || '',
+      visibility: (m.visibility || 'public') as MediaVisibility,
+      status: m.status === 'review' ? 'review' : 'approved',
+      progress: 100,
+      sizeText: '',
+    }));
+  } catch (err) {
+    submitError.value = err instanceof ApiError ? err.message : '加载帖子失败';
+  } finally {
+    loadingEdit.value = false;
+  }
+}
+
 onMounted(() => {
-  loadDraftForCurrentUser();
+  if (isEditMode.value) {
+    void loadEditPost();
+  } else {
+    loadDraftForCurrentUser();
+  }
 });
 
 onUnmounted(() => {
@@ -563,10 +642,12 @@ onUnmounted(() => {
           >
             <IconSvg name="back" :size="16" />
           </button>
-          <h1 class="text-[1.25rem] font-semibold tracking-[-0.02em]">写文章</h1>
+          <h1 class="text-[1.25rem] font-semibold tracking-[-0.02em]">
+            {{ isEditMode ? '编辑帖子' : '写文章' }}
+          </h1>
         </div>
 
-        <div class="flex items-center gap-2">
+        <div v-if="!isEditMode" class="flex items-center gap-2">
           <Transition name="ds-fade">
             <span
               v-if="draftSavedAt"
@@ -624,7 +705,7 @@ onUnmounted(() => {
       <div class="grid grid-cols-1 sm:grid-cols-[200px_minmax(0,1fr)] gap-3.5">
         <div class="flex flex-col gap-1.5">
           <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="compose-block">选择板块</label>
-          <select id="compose-block" v-model="blockId" class="ds-select">
+          <select id="compose-block" v-model="blockId" class="ds-select" :disabled="isEditMode">
             <option v-if="!postableBlocks.length" value="" disabled>暂无可用板块</option>
             <option v-for="b in postableBlocks" :key="b.id" :value="b.id">
               {{ b.name }}{{ b.isPrivate ? '（私密）' : '' }}
@@ -808,7 +889,7 @@ onUnmounted(() => {
             </Transition>
             <button
               type="button"
-              class="absolute top-1 right-1 w-6 h-6 rounded-full bg-black/65 text-white border-0 flex items-center justify-center cursor-pointer transition-transform hover:scale-105 active:scale-95"
+              class="absolute top-1 right-1 w-7 h-7 rounded-full bg-black/65 text-white border-0 flex items-center justify-center cursor-pointer transition-transform hover:scale-105 active:scale-95"
               aria-label="移除图片"
               @click="removeImage(img.localId)"
             >
@@ -830,11 +911,26 @@ onUnmounted(() => {
       </div>
 
       <!-- Poll Builder -->
-      <div class="p-4 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] flex flex-col gap-3" style="background: var(--ds-color-surface-soft)">
-        <label class="inline-flex items-center gap-2 text-[0.8125rem] font-semibold cursor-pointer select-none">
-          <input v-model="pollEnabled" type="checkbox" class="accent-[var(--ds-color-brand)]" />
-          <IconSvg name="poll" :size="15" /> 添加投票
-        </label>
+      <div v-if="!isEditMode" class="p-4 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] flex flex-col gap-3" style="background: var(--ds-color-surface-soft)">
+        <div class="flex items-center justify-between gap-3 flex-wrap">
+          <label class="inline-flex items-center gap-2 text-[0.8125rem] font-semibold cursor-pointer select-none">
+            <input v-model="pollEnabled" type="checkbox" class="accent-[var(--ds-color-brand)]" />
+            <IconSvg name="poll" :size="15" /> 添加投票
+          </label>
+          <div v-if="pollEnabled" class="flex items-center gap-3 flex-wrap">
+            <label class="inline-flex items-center gap-1.5 text-[0.8125rem] text-[var(--ds-color-text-2)] cursor-pointer select-none">
+              <input v-model="pollMultiple" type="checkbox" class="accent-[var(--ds-color-brand)]" />
+              多选
+            </label>
+            <select v-model="pollExpireHours" class="ds-select !w-auto !py-1 !text-[0.8125rem]" aria-label="投票有效期">
+              <option value="">不限期</option>
+              <option value="24">24 小时</option>
+              <option value="72">3 天</option>
+              <option value="168">7 天</option>
+              <option value="720">30 天</option>
+            </select>
+          </div>
+        </div>
 
         <Transition name="ds-expand">
           <div v-if="pollEnabled" class="flex flex-col gap-2">
@@ -892,10 +988,10 @@ onUnmounted(() => {
         <button
           type="button"
           class="ds-btn ds-btn--primary ds-btn--lg"
-          :disabled="submitting || hasUploadingImage"
+          :disabled="submitting || hasUploadingImage || loadingEdit"
           @click="submitPost"
         >
-          {{ submitting ? '发布中…' : '发布' }}
+          {{ submitting ? (isEditMode ? '保存中…' : '发布中…') : isEditMode ? '保存' : '发布' }}
         </button>
       </div>
     </div>

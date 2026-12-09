@@ -48,6 +48,7 @@ const updateRestarting = ref(false);
 const showUpdateLog = ref(false);
 let updatePollTimer: ReturnType<typeof setInterval> | null = null;
 let consecutivePollErrors = 0;
+let isUnmounted = false;
 const MAX_POLL_ERRORS = 30;
 
 const updateInProgress = computed(() => {
@@ -73,29 +74,34 @@ const applyStateTag = computed(() => {
 });
 
 async function checkUpdate() {
-  if (!canCheckUpdate.value || updateChecking.value) return;
+  if (!canCheckUpdate.value || updateChecking.value || isUnmounted) return;
   updateChecking.value = true;
   updateError.value = '';
   try {
-    updateResult.value = await api.adminCheckUpdate();
+    const result = await api.adminCheckUpdate();
+    if (isUnmounted) return;
+    updateResult.value = result;
   } catch (err) {
+    if (isUnmounted) return;
     updateResult.value = null;
     updateError.value = err instanceof ApiError ? err.message : '检查更新失败';
   } finally {
-    updateChecking.value = false;
+    if (!isUnmounted) updateChecking.value = false;
   }
 }
 
 async function loadUpdateStatus(fromPolling = false) {
-  if (!canCheckUpdate.value) return null;
+  if (!canCheckUpdate.value || isUnmounted) return null;
   try {
     const res = await api.adminUpdateStatus();
+    if (isUnmounted) return null;
     consecutivePollErrors = 0;
     updateConfigured.value = res.configured;
     updateStatus.value = res.status;
     updateRestarting.value = false;
     return res.status.state;
   } catch (err) {
+    if (isUnmounted) return null;
     if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
       stopUpdatePolling();
       updateRestarting.value = false;
@@ -128,10 +134,19 @@ function stopUpdatePolling() {
 
 function startUpdatePolling() {
   stopUpdatePolling();
+  if (isUnmounted) return;
   consecutivePollErrors = 0;
   updatePollTimer = setInterval(() => {
     void (async () => {
+      if (isUnmounted) {
+        stopUpdatePolling();
+        return;
+      }
       const state = await loadUpdateStatus(true);
+      if (isUnmounted) {
+        stopUpdatePolling();
+        return;
+      }
       if (state === 'success' || state === 'failed') {
         stopUpdatePolling();
         if (state === 'success') {
@@ -153,12 +168,13 @@ async function applyUpdate() {
     confirmText: '更新',
     danger: true,
   });
-  if (!confirmed) return;
+  if (!confirmed || isUnmounted) return;
 
   updateApplying.value = true;
   updateError.value = '';
   try {
     await api.adminApplyUpdate(latest ? { targetTag: `v${latest}` } : {});
+    if (isUnmounted) return;
     updateStatus.value = {
       state: 'queued',
       step: 'queued',
@@ -174,9 +190,11 @@ async function applyUpdate() {
     };
     startUpdatePolling();
   } catch (err) {
-    updateError.value = err instanceof ApiError ? err.message : '触发更新失败';
+    if (!isUnmounted) {
+      updateError.value = err instanceof ApiError ? err.message : '触发更新失败';
+    }
   } finally {
-    updateApplying.value = false;
+    if (!isUnmounted) updateApplying.value = false;
   }
 }
 
@@ -197,25 +215,30 @@ const overviewError = ref('');
 const ipError = ref('');
 
 async function refreshIpLogs() {
-  if (!canViewIpLogs.value) return;
+  if (!canViewIpLogs.value || isUnmounted) return;
   ipLoading.value = true;
   ipError.value = '';
   try {
     const res = await api.adminIpLogs({ limit: 50 });
+    if (isUnmounted) return;
     ipLogs.value = (res.items || res.logs || []) as IpLogRow[];
   } catch (err) {
-    ipError.value = err instanceof ApiError ? err.message : '加载 IP 日志失败';
+    if (!isUnmounted) {
+      ipError.value = err instanceof ApiError ? err.message : '加载 IP 日志失败';
+    }
   } finally {
-    ipLoading.value = false;
+    if (!isUnmounted) ipLoading.value = false;
   }
 }
 
 async function loadData() {
+  if (isUnmounted) return;
   loading.value = true;
   overviewError.value = '';
   ipError.value = '';
   try {
     const res = (await api.adminOverview()) as OverviewResponse;
+    if (isUnmounted) return;
     overview.value = res;
     if (canViewIpLogs.value) {
       if (Array.isArray(res.ipLogs)) {
@@ -225,11 +248,12 @@ async function loadData() {
       }
     }
   } catch (err) {
+    if (isUnmounted) return;
     const msg = err instanceof ApiError ? err.message : '加载后台概览失败';
     overviewError.value = msg;
     site.notify(msg, 'error');
   } finally {
-    loading.value = false;
+    if (!isUnmounted) loading.value = false;
   }
 }
 
@@ -238,11 +262,14 @@ onMounted(() => {
   /* 若上次更新被中断（如刷新页面），恢复进度轮询 */
   void (async () => {
     const state = await loadUpdateStatus();
-    if (state === 'queued' || state === 'running') startUpdatePolling();
+    if (!isUnmounted && (state === 'queued' || state === 'running')) startUpdatePolling();
   })();
 });
 
-onUnmounted(stopUpdatePolling);
+onUnmounted(() => {
+  isUnmounted = true;
+  stopUpdatePolling();
+});
 </script>
 
 <template>
@@ -399,13 +426,13 @@ onUnmounted(stopUpdatePolling);
               :key="bar.date"
               class="flex-1 h-full flex flex-col justify-end items-center gap-1.5"
             >
-              <span class="text-[0.6875rem] tabular-nums text-[var(--ds-color-text-3)]">{{ bar.count }}</span>
+              <span class="text-[0.75rem] tabular-nums text-[var(--ds-color-text-3)]">{{ bar.count }}</span>
               <div
                 class="w-full max-w-[30px] rounded-t-[3px] transition-[height] duration-300 ease-out"
                 style="background: var(--ds-color-brand)"
                 :style="{ height: `${Math.max(4, Math.round((bar.count / trendMax) * 100))}%` }"
               />
-              <span class="text-[0.6875rem] tabular-nums text-[var(--ds-color-text-3)]">{{ bar.date.slice(5) }}</span>
+              <span class="text-[0.75rem] tabular-nums text-[var(--ds-color-text-3)]">{{ bar.date.slice(5) }}</span>
             </div>
           </div>
           <div v-else key="trend-empty" class="py-10 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">暂无趋势统计</div>

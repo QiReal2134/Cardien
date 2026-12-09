@@ -188,7 +188,11 @@ onMounted(loadTitles);
       </div>
 
       <Transition name="ds-expand">
-        <t-alert v-if="loadError" theme="error" :message="loadError" class="mb-3" />
+        <t-alert v-if="loadError" theme="error" :message="loadError" class="mb-3">
+          <template #operation>
+            <t-button size="small" variant="outline" @click="loadTitles">重试</t-button>
+          </template>
+        </t-alert>
       </Transition>
 
       <div class="overflow-x-auto">

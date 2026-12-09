@@ -149,6 +149,16 @@ export function writeIsolatedComposeDraft(
   const curUid = normalizeUid(curUidRaw);
   if (!curUid || !storage) return null;
 
+  // Never persist anonymous or non-public drafts in plaintext localStorage
+  if (draft.isAnonymous || draft.visibility !== 'public') {
+    try {
+      storage.removeItem(composeDraftKeyForUid(curUid));
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
   const payload: ComposeDraftData = {
     ...draft,
     uid: curUid,

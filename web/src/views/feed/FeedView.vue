@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
-import { api, ApiError, type PostItem } from '@web/api/client';
+import { api, ApiError, uploadFileToPresignedUrl, type PostItem } from '@web/api/client';
+import { compressImageForUpload } from '@web/utils/image-compress';
 import { useAuthStore } from '@web/stores/auth';
 import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
@@ -17,6 +18,7 @@ import IconSvg from '@web/components/IconSvg.vue';
 const ReportModal = defineAsyncComponent(() => import('@web/components/ReportModal.vue'));
 const ImageLightbox = defineAsyncComponent(() => import('@web/components/ImageLightbox.vue'));
 const InviteCodesPanel = defineAsyncComponent(() => import('@web/components/InviteCodesPanel.vue'));
+const UserProfileModal = defineAsyncComponent(() => import('@web/components/UserProfileModal.vue'));
 
 const props = withDefaults(
   defineProps<{
@@ -54,6 +56,14 @@ const reportOpen = ref(false);
 const reportMounted = ref(false);
 const lightboxSrc = ref<string | null>(null);
 const lightboxMounted = ref(false);
+const profileUserId = ref<string | null>(null);
+const profileMounted = ref(false);
+
+function openUserProfile(uid: string | null | undefined, isAnonymous?: boolean) {
+  if (!uid || isAnonymous) return;
+  profileMounted.value = true;
+  profileUserId.value = uid;
+}
 const meTab = ref<'mine' | 'saved' | 'liked'>('mine');
 const ME_TABS = ['mine', 'saved', 'liked'] as const;
 
@@ -133,6 +143,76 @@ async function handleSaveProfile() {
     profileError.value = err instanceof ApiError ? err.message : '保存失败';
   } finally {
     profileSubmitting.value = false;
+  }
+}
+
+const avatarUploading = ref(false);
+const avatarInputRef = ref<HTMLInputElement | null>(null);
+
+async function handleAvatarFileChange(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file || !auth.user || avatarUploading.value) return;
+
+  profileError.value = '';
+  avatarUploading.value = true;
+  try {
+    const compressed = await compressImageForUpload(file, {
+      targetMaxBytes: 120 * 1024,
+      maxDimension: 512,
+    });
+    const presign = await api.presignUpload({
+      sha256: compressed.sha256,
+      sizeBytes: compressed.sizeBytes,
+      mimeType: compressed.mimeType,
+      visibility: 'public',
+      filename: `${compressed.sha256.slice(0, 12)}.${compressed.extension}`,
+    });
+
+    if (!presign.deduplicated) {
+      if (!presign.uploadUrl) throw new Error('服务端未返回上传地址');
+      await uploadFileToPresignedUrl(
+        presign.uploadUrl,
+        compressed.blob,
+        compressed.mimeType,
+        undefined,
+        presign.requiredHeaders
+      );
+      const done = await api.completeUpload({ mediaId: presign.mediaId });
+      if (done.status === 'blocked') {
+        profileError.value = done.message || '图片未通过安全审核';
+        return;
+      }
+      if (done.status !== 'approved') {
+        site.notify(done.message || '图片已提交审核，通过后请重新上传', 'warning');
+        return;
+      }
+    } else if (presign.status !== 'approved') {
+      site.notify('图片尚未通过审核，请稍后重试', 'warning');
+      return;
+    }
+
+    await auth.updateProfile({ avatarMediaId: presign.mediaId });
+    site.notify('头像已更新', 'success');
+  } catch (err) {
+    profileError.value = err instanceof Error ? err.message : '头像上传失败';
+  } finally {
+    avatarUploading.value = false;
+  }
+}
+
+async function handleResetAvatar() {
+  if (!auth.user || !auth.user.avatarUrl || avatarUploading.value) return;
+  profileError.value = '';
+  avatarUploading.value = true;
+  try {
+    await auth.updateProfile({ avatarMediaId: null });
+    site.notify('已恢复默认头像', 'success');
+  } catch (err) {
+    profileError.value = err instanceof ApiError ? err.message : '操作失败';
+  } finally {
+    avatarUploading.value = false;
   }
 }
 
@@ -447,8 +527,8 @@ const pwdError = ref('');
 
 async function handleChangePassword() {
   pwdError.value = '';
-  if (newPassword.value.length < 8 || newPassword.value.length > 12) {
-    pwdError.value = '新密码需为 8–12 位';
+  if (newPassword.value.length < 8 || newPassword.value.length > 128) {
+    pwdError.value = '新密码需为 8–128 位';
     return;
   }
   pwdSubmitting.value = true;
@@ -596,6 +676,7 @@ onUnmounted(() => {
                 <div class="flex items-center gap-3.5 min-w-0">
                   <AvatarBadge
                     :name="auth.user.name"
+                    :avatar-url="auth.user.avatarUrl"
                     :role="auth.user.role"
                     :level="auth.user.level"
                     :name-color="auth.user.nameColor"
@@ -659,6 +740,40 @@ onUnmounted(() => {
                   class="pt-4 border-t border-[var(--ds-color-border)] grid grid-cols-1 sm:grid-cols-2 gap-3"
                   @submit.prevent="handleSaveProfile"
                 >
+                  <div class="sm:col-span-2 flex items-center gap-3 flex-wrap">
+                    <AvatarBadge
+                      :name="auth.user.name"
+                      :avatar-url="auth.user.avatarUrl"
+                      :role="auth.user.role"
+                      :level="auth.user.level"
+                      :name-color="auth.user.nameColor"
+                      size="lg"
+                    />
+                    <input
+                      ref="avatarInputRef"
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      class="sr-only"
+                      @change="handleAvatarFileChange"
+                    />
+                    <button
+                      type="button"
+                      class="ds-btn ds-btn--sm"
+                      :disabled="avatarUploading"
+                      @click="avatarInputRef?.click()"
+                    >
+                      {{ avatarUploading ? '上传中…' : (auth.user.avatarUrl ? '更换头像' : '上传头像') }}
+                    </button>
+                    <button
+                      v-if="auth.user.avatarUrl"
+                      type="button"
+                      class="ds-btn ds-btn--sm"
+                      :disabled="avatarUploading"
+                      @click="handleResetAvatar"
+                    >
+                      恢复默认
+                    </button>
+                  </div>
                   <input
                     v-model="profileNickname"
                     type="text"
@@ -715,9 +830,9 @@ onUnmounted(() => {
                     type="password"
                     autocomplete="new-password"
                     minlength="8"
-                    maxlength="12"
+                    maxlength="128"
                     class="ds-input"
-                    placeholder="新密码（8–12 位）"
+                    placeholder="新密码（8–128 位）"
                     aria-label="新密码"
                     required
                   />
@@ -844,7 +959,7 @@ onUnmounted(() => {
               <span>“{{ searchQuery }}” {{ visibleItems.length }}</span>
               <button
                 type="button"
-                class="w-6 h-6 rounded-full inline-flex items-center justify-center border-0 bg-transparent p-0 text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-sink)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
+                class="w-7 h-7 rounded-full inline-flex items-center justify-center border-0 bg-transparent p-0 text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-sink)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
                 aria-label="清除搜索"
                 @click="clearSearch"
               >
@@ -944,20 +1059,44 @@ onUnmounted(() => {
             <!-- Quiet Author + Board Meta + Compact Actions -->
             <div class="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-3 text-[0.8125rem] text-[var(--ds-color-muted)]">
               <div class="flex items-center gap-1.5 flex-wrap min-w-0">
-                <AvatarBadge
-                  :name="post.isAnonymous ? '匿名同学' : post.authorName"
-                  :role="post.authorRole"
-                  :level="post.authorLevel"
-                  :name-color="post.authorNameColor"
-                  :anonymous="Boolean(post.isAnonymous)"
-                  size="xs"
-                />
-                <span
-                  class="font-medium truncate max-w-[9em] sm:max-w-none text-[var(--ds-color-text-2)]"
-                  :style="!post.isAnonymous && post.authorNameColor ? { color: resolveAdaptiveNameColor(post.authorNameColor, post.authorRole, post.authorLevel) } : undefined"
+                <button
+                  v-if="!post.isAnonymous && post.authorId"
+                  type="button"
+                  class="inline-flex items-center gap-1.5 min-w-0 border-0 bg-transparent p-0 cursor-pointer text-left group/author"
+                  @click="openUserProfile(post.authorId, post.isAnonymous)"
                 >
-                  {{ displayAuthorName(post) }}
-                </span>
+                  <AvatarBadge
+                    :name="post.authorName"
+                    :avatar-url="post.authorAvatarUrl"
+                    :role="post.authorRole"
+                    :level="post.authorLevel"
+                    :name-color="post.authorNameColor"
+                    size="xs"
+                  />
+                  <span
+                    class="font-medium truncate max-w-[9em] sm:max-w-none text-[var(--ds-color-text-2)] group-hover/author:underline"
+                    :style="post.authorNameColor ? { color: resolveAdaptiveNameColor(post.authorNameColor, post.authorRole, post.authorLevel) } : undefined"
+                  >
+                    {{ displayAuthorName(post) }}
+                  </span>
+                </button>
+                <template v-else>
+                  <AvatarBadge
+                    :name="post.isAnonymous ? '匿名同学' : post.authorName"
+                    :avatar-url="post.isAnonymous ? null : post.authorAvatarUrl"
+                    :role="post.authorRole"
+                    :level="post.authorLevel"
+                    :name-color="post.authorNameColor"
+                    :anonymous="Boolean(post.isAnonymous)"
+                    size="xs"
+                  />
+                  <span
+                    class="font-medium truncate max-w-[9em] sm:max-w-none text-[var(--ds-color-text-2)]"
+                    :style="!post.isAnonymous && post.authorNameColor ? { color: resolveAdaptiveNameColor(post.authorNameColor, post.authorRole, post.authorLevel) } : undefined"
+                  >
+                    {{ displayAuthorName(post) }}
+                  </span>
+                </template>
                 <span v-if="!post.isAnonymous && post.authorLevel" class="hidden sm:inline text-[0.75rem] opacity-75 tabular-nums">
                   Lv{{ post.authorLevel }}
                 </span>
@@ -1092,7 +1231,7 @@ onUnmounted(() => {
             >
               {{ loadingMore ? '加载中…' : '加载更多' }}
             </button>
-            <span v-else key="footer-end" class="text-[0.8125rem] text-[var(--ds-color-muted)] opacity-75">· 已显示全部 ·</span>
+            <span v-else key="footer-end" class="text-[0.8125rem] text-[var(--ds-color-muted)]">· 已显示全部 ·</span>
           </Transition>
         </div>
       </Transition>
@@ -1109,5 +1248,11 @@ onUnmounted(() => {
       @submitted="loadFeed(true)"
     />
     <ImageLightbox v-if="lightboxMounted" :src="lightboxSrc" @close="lightboxSrc = null" />
+    <UserProfileModal
+      v-if="profileMounted"
+      :open="Boolean(profileUserId)"
+      :user-id="profileUserId"
+      @close="profileUserId = null"
+    />
   </div>
 </template>

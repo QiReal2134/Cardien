@@ -4,6 +4,7 @@
 
 import { z } from 'zod';
 import { FEEDBACK_CATEGORIES, FEEDBACK_LIMITS } from '../constants';
+import { isSafeHttpOrRelativeUrl } from './admin';
 
 export const createFeedbackSchema = z.object({
   category: z.enum(FEEDBACK_CATEGORIES, {
@@ -23,6 +24,7 @@ export const createFeedbackSchema = z.object({
     .string()
     .trim()
     .max(FEEDBACK_LIMITS.PAGE_URL_MAX, `页面路径最多 ${FEEDBACK_LIMITS.PAGE_URL_MAX} 个字符`)
+    .refine((v) => isSafeHttpOrRelativeUrl(v, true), '页面路径仅支持 http(s):// 或站内相对路径')
     .optional(),
   contact: z
     .string()

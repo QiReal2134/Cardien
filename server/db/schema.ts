@@ -85,6 +85,7 @@ export const users = pgTable(
     level: smallint('level').notNull().default(1),
     exp: integer('exp').notNull().default(0),
     nameColor: varchar('name_color', { length: 32 }).notNull().default('#5E5E5E'),
+    avatarUrl: text('avatar_url'),
     badge: varchar('badge', { length: 64 }),
     specialTitle: varchar('special_title', { length: 64 }),
     permissions: bigint('permissions', { mode: 'bigint' }).notNull().default(31n),
