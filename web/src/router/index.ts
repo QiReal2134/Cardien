@@ -42,8 +42,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/me',
     name: 'me',
-    component: () => import('@web/views/feed/FeedView.vue'),
-    props: { mode: 'me' },
+    component: () => import('@web/views/me/MeView.vue'),
     meta: { layout: 'app', title: '我的' },
   },
   {
