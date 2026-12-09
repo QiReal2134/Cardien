@@ -320,7 +320,7 @@ export function createAdminRoutes(deps: AppDeps) {
       ] = await Promise.all([
         db
           .select({
-            todayPosts: sql<number>`COALESCE(SUM(CASE WHEN ${posts.createdAt} >= ${todayStart} THEN 1 ELSE 0 END), 0)::int`,
+            todayPosts: sql<number>`COALESCE(SUM(CASE WHEN ${posts.createdAt} >= ${todayStart.toISOString()}::timestamptz THEN 1 ELSE 0 END), 0)::int`,
             totalPosts: sql<number>`COUNT(*)::int`,
             pendingPosts: sql<number>`COALESCE(SUM(CASE WHEN ${posts.isArchived} = false AND ${posts.status} IN ('pending', 'folded') THEN 1 ELSE 0 END), 0)::int`,
           })
@@ -329,7 +329,7 @@ export function createAdminRoutes(deps: AppDeps) {
           .where(and(...baseRootPostConds)),
         db
           .select({
-            newUsers: sql<number>`COALESCE(SUM(CASE WHEN ${users.createdAt} >= ${todayStart} THEN 1 ELSE 0 END), 0)::int`,
+            newUsers: sql<number>`COALESCE(SUM(CASE WHEN ${users.createdAt} >= ${todayStart.toISOString()}::timestamptz THEN 1 ELSE 0 END), 0)::int`,
             totalUsers: sql<number>`COUNT(*)::int`,
           })
           .from(users),

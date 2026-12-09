@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue';
 import { api, ApiError } from '@web/api/client';
 import { confirmAction } from '@web/composables/useConfirm';
 import { useSiteStore } from '@web/stores/site';
+import { formatUnicodeUrl } from '@web/utils/punycode';
 
 interface InviteItem {
   id: string;
@@ -129,12 +130,27 @@ async function handleRevoke(item: InviteItem) {
   }
 }
 
+function buildInviteLink(code: string): string {
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  return formatUnicodeUrl(`${origin}/?invite=${encodeURIComponent(code)}`);
+}
+
 async function copyCode(code: string) {
   try {
     await navigator.clipboard.writeText(code);
     site.notify(`已复制邀请码 ${code}`, 'success');
   } catch {
     site.notify(`邀请码：${code}`, 'info');
+  }
+}
+
+async function copyInviteLink(code: string) {
+  const link = buildInviteLink(code);
+  try {
+    await navigator.clipboard.writeText(link);
+    site.notify('已复制邀请链接', 'success');
+  } catch {
+    site.notify(link, 'info');
   }
 }
 
@@ -262,6 +278,14 @@ onMounted(() => {
               @click="copyCode(item.code)"
             >
               复制
+            </button>
+            <button
+              type="button"
+              class="ds-btn ds-btn--sm"
+              :disabled="statusLabel(item).tone !== 'ok'"
+              @click="copyInviteLink(item.code)"
+            >
+              复制链接
             </button>
             <Transition name="ds-fade">
               <button

@@ -203,19 +203,28 @@ describe('Toys Section Integration Suite (Quick Transfer / Quiz / Truth Challeng
     expect(submitEnv.data!.correctCount).toBe(8);
     expect(submitEnv.data!.score).toBe(80);
 
-    // 全校排行榜包含该记录
+    // 游客请求 /api/toys/quizzes：不返回他人考验列表，全校排行榜不泄露 quizCode
     const listRes = await h.req('/api/toys/quizzes');
     expect(listRes.status).toBe(200);
     const listEnv = (await listRes.json()) as Envelope<{
       quizzes: Array<{ code: string; attemptCount: number }>;
-      leaderboard: Array<{ takerName: string; score: number; quizCode: string }>;
+      leaderboard: Array<{ takerName: string; score: number; quizCode?: string }>;
     }>;
-    expect(listEnv.data!.quizzes[0]!.attemptCount).toBe(1);
+    expect(listEnv.data!.quizzes).toEqual([]);
     expect(listEnv.data!.leaderboard[0]).toMatchObject({
       takerName: '小明',
       score: 80,
-      quizCode: code,
     });
+    expect(listEnv.data!.leaderboard[0]!.quizCode).toBeUndefined();
+
+    // 创建者本人请求 /api/toys/quizzes：可管理自己创建的考验
+    const ownerListRes = await h.req('/api/toys/quizzes', { cookie: adminCookie });
+    expect(ownerListRes.status).toBe(200);
+    const ownerListEnv = (await ownerListRes.json()) as Envelope<{
+      quizzes: Array<{ code: string; attemptCount: number }>;
+    }>;
+    expect(ownerListEnv.data!.quizzes[0]!.code).toBe(code);
+    expect(ownerListEnv.data!.quizzes[0]!.attemptCount).toBe(1);
   });
 
   it('3. 发起真心话挑战：设立专页、全校匿名发问、仅发起人可见待答并回复公开', async () => {

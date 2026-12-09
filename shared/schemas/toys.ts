@@ -39,6 +39,10 @@ export const createQuizSchema = z.object({
     .length(TOY_QUIZ_QUESTION_COUNT, `必须编制正好 ${TOY_QUIZ_QUESTION_COUNT} 道题目`),
 });
 
+export const updateQuizTitleSchema = z.object({
+  title: z.string().trim().min(1, '请填写考验标题').max(60, '标题最多 60 字'),
+});
+
 export const submitQuizSchema = z.object({
   takerName: z.string().trim().max(30, '昵称最多 30 字').optional(),
   answers: z

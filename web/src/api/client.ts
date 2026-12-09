@@ -1539,7 +1539,6 @@ export const api = {
         score: number;
         correctCount: number;
         createdAt: string;
-        quizCode: string;
         quizTitle: string;
         authorName: string;
       }>;
@@ -1552,8 +1551,14 @@ export const api = {
       method: 'POST',
       body: payload,
     }),
+  updateQuizTitle: (id: string, title: string) =>
+    apiRequest<{ id: string; code: string; title: string }>(`/api/toys/quiz/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: { title },
+    }),
   getQuiz: (code: string) =>
     apiRequest<{
+      isOwner?: boolean;
       quiz: {
         id: string;
         code: string;

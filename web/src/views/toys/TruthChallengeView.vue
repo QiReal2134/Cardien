@@ -4,6 +4,7 @@ import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { api } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
+import { formatUnicodeUrl } from '@web/utils/punycode';
 import { formatRelativeTime } from '@web/utils/format';
 import IconSvg from '@web/components/IconSvg.vue';
 
@@ -181,7 +182,7 @@ async function removeQuestion(questionId: string) {
 
 async function copyShareLink() {
   if (!challenge.value) return;
-  const url = `${window.location.origin}/toys/ama/${challenge.value.code}`;
+  const url = formatUnicodeUrl(`${window.location.origin}/toys/ama/${challenge.value.code}`);
   try {
     await navigator.clipboard.writeText(url);
     site.notify('挑战专页链接已复制', 'success');

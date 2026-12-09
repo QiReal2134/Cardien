@@ -413,4 +413,113 @@ describe('v2.9+ new features integration', () => {
     expect(visEdit.status).toBe(200);
     expect(visEdit.body.data?.visibility).toBe('private');
   });
+
+  it('requires invite code for quiz access and allows owner to edit quiz title', async () => {
+    const alice = await h.registerUser('13800138008', 'alice_quiz', 'Alice');
+    const bob = await h.registerUser('13800138009', 'bob_quiz', 'Bob');
+
+    const questions = Array.from({ length: 10 }, (_, i) => ({
+      prompt: `Question ${i + 1}`,
+      options: ['A', 'B'],
+      correctIndex: 0,
+    }));
+
+    const created = await h.json<{ id: string; code: string; title: string }>('/api/toys/quiz', {
+      cookie: alice.cookie,
+      body: { title: 'Alice Original Quiz', questions },
+    });
+    expect(created.status).toBe(201);
+    const quizId = created.body.data!.id;
+    const quizCode = created.body.data!.code;
+
+    // Owner sees own quiz in /api/toys/quizzes; non-owner & unauthenticated do not
+    const ownerList = await h.json<{ quizzes: Array<{ id: string; code: string }> }>('/api/toys/quizzes', {
+      cookie: alice.cookie,
+    });
+    expect(ownerList.status).toBe(200);
+    expect(ownerList.body.data?.quizzes.some((q) => q.id === quizId && q.code === quizCode)).toBe(true);
+
+    const bobList = await h.json<{ quizzes: Array<{ id: string }> }>('/api/toys/quizzes', {
+      cookie: bob.cookie,
+    });
+    expect(bobList.status).toBe(200);
+    expect(bobList.body.data?.quizzes.some((q) => q.id === quizId)).toBe(false);
+
+    const anonList = await h.json<{ quizzes: Array<{ id: string }> }>('/api/toys/quizzes');
+    expect(anonList.status).toBe(200);
+    expect(anonList.body.data?.quizzes).toEqual([]);
+
+    // Submitting via invite code updates leaderboard without leaking quizCode in /api/toys/quizzes
+    const submitRes = await h.json<{ score: number }>('/api/toys/quiz/submit', {
+      cookie: bob.cookie,
+      body: { code: quizCode, answers: Array(10).fill(0) },
+    });
+    expect(submitRes.status).toBe(200);
+    expect(submitRes.body.data?.score).toBe(100);
+
+    const lbList = await h.json<{ leaderboard: Array<Record<string, unknown>> }>('/api/toys/quizzes', {
+      cookie: bob.cookie,
+    });
+    expect(lbList.status).toBe(200);
+    expect(lbList.body.data?.leaderboard.length).toBeGreaterThan(0);
+    expect(lbList.body.data?.leaderboard.every((row) => row.quizCode === undefined)).toBe(true);
+
+    // GET /api/toys/quiz?code=... returns isOwner accurately
+    const ownerGet = await h.json<{ isOwner: boolean; quiz: { title: string } }>(
+      `/api/toys/quiz?code=${quizCode}`,
+      { cookie: alice.cookie },
+    );
+    expect(ownerGet.status).toBe(200);
+    expect(ownerGet.body.data?.isOwner).toBe(true);
+
+    const bobGet = await h.json<{ isOwner: boolean }>(`/api/toys/quiz?code=${quizCode}`, {
+      cookie: bob.cookie,
+    });
+    expect(bobGet.status).toBe(200);
+    expect(bobGet.body.data?.isOwner).toBe(false);
+
+    // PATCH /api/toys/quiz/:id requires auth & ownership, checks forbidden words, and updates title
+    const unauthPatch = await h.json(`/api/toys/quiz/${quizId}`, {
+      method: 'PATCH',
+      body: { title: 'Unauth' },
+    });
+    expect(unauthPatch.status).toBe(401);
+
+    const bobPatch = await h.json(`/api/toys/quiz/${quizId}`, {
+      method: 'PATCH',
+      cookie: bob.cookie,
+      body: { title: 'Hijacked Title' },
+    });
+    expect(bobPatch.status).toBe(403);
+
+    const fwRes = await h.json('/api/admin/forbidden-words', {
+      cookie: h.adminCookie,
+      body: { word: '违禁词测试', category: 'abuse', action: 'block' },
+    });
+    expect(fwRes.status).toBe(200);
+
+    const blockedPatch = await h.json(`/api/toys/quiz/${quizId}`, {
+      method: 'PATCH',
+      cookie: alice.cookie,
+      body: { title: '包含违禁词测试的标题' },
+    });
+    expect(blockedPatch.status).toBe(400);
+
+    const okPatch = await h.json<{ id: string; code: string; title: string }>(
+      `/api/toys/quiz/${quizId}`,
+      {
+        method: 'PATCH',
+        cookie: alice.cookie,
+        body: { title: 'Alice Updated Quiz Title' },
+      },
+    );
+    expect(okPatch.status).toBe(200);
+    expect(okPatch.body.data?.title).toBe('Alice Updated Quiz Title');
+
+    const afterGet = await h.json<{ quiz: { title: string } }>(`/api/toys/quiz?code=${quizCode}`, {
+      cookie: bob.cookie,
+    });
+    expect(afterGet.status).toBe(200);
+    expect(afterGet.body.data?.quiz.title).toBe('Alice Updated Quiz Title');
+  });
 });

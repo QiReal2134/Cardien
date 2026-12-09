@@ -9,6 +9,7 @@ const router = useRouter();
 const auth = useAuthStore();
 
 const quickCode = ref('');
+const quizInviteCode = ref('');
 const recentQuizzes = ref<
   Array<{ id: string; code: string; title: string; authorName: string; attemptCount: number }>
 >([]);
@@ -20,6 +21,12 @@ function goQuickLookup() {
   const code = quickCode.value.trim();
   if (!/^\d{6}$/.test(code)) return;
   router.push(`/toys/transfer/${code}`);
+}
+
+function goQuizInvite() {
+  const code = quizInviteCode.value.trim();
+  if (!code) return;
+  router.push(`/toys/quiz/${encodeURIComponent(code)}`);
 }
 
 function goQuizCreate() {
@@ -131,14 +138,26 @@ onMounted(async () => {
         <div class="flex items-center justify-between">
           <h3 class="text-[1rem] font-semibold text-[var(--ds-color-text-1)] flex items-center gap-2">
             <IconSvg name="trophy" :size="17" class="text-[#059669]" />
-            <span>全校默契考验</span>
+            <span>我的默契考验</span>
           </h3>
           <RouterLink to="/toys/quiz" class="text-[0.8125rem] text-[var(--ds-color-link)] hover:underline">
-            查看排行榜
+            邀请码进入
           </RouterLink>
         </div>
-        <div v-if="recentQuizzes.length === 0" class="py-6 text-center text-[0.875rem] text-[var(--ds-color-text-3)]">
-          暂无默契考验
+        <form class="flex items-center gap-2" @submit.prevent="goQuizInvite">
+          <input
+            v-model="quizInviteCode"
+            type="text"
+            maxlength="32"
+            placeholder="输入邀请码"
+            class="ds-input w-full font-mono"
+          />
+          <button type="submit" class="ds-btn ds-btn-primary shrink-0" :disabled="!quizInviteCode.trim()">
+            进入
+          </button>
+        </form>
+        <div v-if="recentQuizzes.length === 0" class="py-4 text-center text-[0.875rem] text-[var(--ds-color-text-3)]">
+          暂无我创建的默契考验
         </div>
         <div v-else class="space-y-2">
           <RouterLink

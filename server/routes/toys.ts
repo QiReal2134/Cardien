@@ -14,6 +14,7 @@ import {
   createQuizSchema,
   createTransferTextSchema,
   submitQuizSchema,
+  updateQuizTitleSchema,
   TOY_TRANSFER_MAX_FILE_BYTES,
   TOY_TRANSFER_MAX_TEXT_LEN,
 } from '../../shared/schemas/toys';
@@ -353,28 +354,32 @@ export function createToysRoutes(deps: AppDeps) {
       })
 
       /* --------------------------------------------------------------------
-         2. 发起默契考验 (自拟 10 题 + 专属网页 + 全校排行榜)
+         2. 发起默契考验 (自拟 10 题 + 专属网页 + 全校排行榜；仅支持邀请码进入)
          -------------------------------------------------------------------- */
       .get('/quizzes', async (c) => {
+        const user = c.get('user');
         const rawLimit = Number(c.req.query('limit') || 20);
         const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 50) : 20;
 
-        const quizRows = await db
-          .select({
-            id: toyQuizzes.id,
-            code: toyQuizzes.code,
-            title: toyQuizzes.title,
-            attemptCount: toyQuizzes.attemptCount,
-            createdAt: toyQuizzes.createdAt,
-            authorId: users.id,
-            authorName: users.name,
-            authorAvatarUrl: users.avatarUrl,
-          })
-          .from(toyQuizzes)
-          .innerJoin(users, eq(toyQuizzes.authorId, users.id))
-          .where(eq(users.isBanned, false))
-          .orderBy(desc(toyQuizzes.createdAt))
-          .limit(limit);
+        /* 仅向创建者本人返回其创建的考验列表（含邀请码），防止未受邀用户从列表绕过邀请码 */
+        const quizRows = user
+          ? await db
+              .select({
+                id: toyQuizzes.id,
+                code: toyQuizzes.code,
+                title: toyQuizzes.title,
+                attemptCount: toyQuizzes.attemptCount,
+                createdAt: toyQuizzes.createdAt,
+                authorId: users.id,
+                authorName: users.name,
+                authorAvatarUrl: users.avatarUrl,
+              })
+              .from(toyQuizzes)
+              .innerJoin(users, eq(toyQuizzes.authorId, users.id))
+              .where(and(eq(toyQuizzes.authorId, user.id), eq(users.isBanned, false)))
+              .orderBy(desc(toyQuizzes.createdAt))
+              .limit(limit)
+          : [];
 
         const topAttempts = await db
           .select({
@@ -383,7 +388,6 @@ export function createToysRoutes(deps: AppDeps) {
             score: toyQuizAttempts.score,
             correctCount: toyQuizAttempts.correctCount,
             createdAt: toyQuizAttempts.createdAt,
-            quizCode: toyQuizzes.code,
             quizTitle: toyQuizzes.title,
             authorName: users.name,
           })
@@ -496,6 +500,9 @@ export function createToysRoutes(deps: AppDeps) {
           .orderBy(desc(toyQuizAttempts.score), toyQuizAttempts.createdAt)
           .limit(50);
 
+        const user = c.get('user');
+        const isOwner = Boolean(user && user.id === quiz.authorId);
+
         return ok(c, {
           quiz: {
             id: quiz.id,
@@ -511,10 +518,66 @@ export function createToysRoutes(deps: AppDeps) {
               options: q.options,
             })),
           },
+          isOwner,
           leaderboard: leaderboard.map((item) => ({
             ...item,
             createdAt: item.createdAt.toISOString(),
           })),
+        });
+      })
+
+      .patch('/quiz/:id', async (c) => {
+        const user = c.get('user');
+        if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
+
+        const nowMs = getNowMs();
+        const rl = await checkRouteRateLimit(kv, 'toy_quiz_update', user.id, 20, 60_000, nowMs);
+        if (!rl.allowed) {
+          c.header('Retry-After', String(rl.retryAfterSec));
+          return fail(c, ERROR_CODES.RATE_LIMITED, '操作过于频繁，请稍后再试', 429);
+        }
+
+        const quizId = (c.req.param('id') || '').trim();
+        if (!quizId || quizId.length > 64) {
+          return fail(c, ERROR_CODES.INVALID_ID, '无效的考验 ID', 400);
+        }
+
+        const parsed = await parseJsonBody(c, updateQuizTitleSchema);
+        if (!parsed.ok) return parsed.response;
+
+        const cleanTitle = sanitizeTextInput(parsed.data.title, { singleLine: true }).slice(0, 60);
+        if (!cleanTitle) {
+          return fail(c, ERROR_CODES.INVALID_INPUT, '请填写考验标题', 400);
+        }
+
+        const mod = await checkTextAllowed(deps, cleanTitle);
+        if (!mod.allowed) {
+          return fail(c, ERROR_CODES.INVALID_INPUT, mod.reason || '标题包含违禁词', 400);
+        }
+
+        const rows = await db
+          .select({ id: toyQuizzes.id, code: toyQuizzes.code, authorId: toyQuizzes.authorId })
+          .from(toyQuizzes)
+          .where(eq(toyQuizzes.id, quizId))
+          .limit(1);
+
+        const existing = rows[0];
+        if (!existing) {
+          return fail(c, ERROR_CODES.NOT_FOUND, '默契考验不存在', 404);
+        }
+        if (existing.authorId !== user.id) {
+          return fail(c, ERROR_CODES.FORBIDDEN, '只有考验创建者可以修改标题', 403);
+        }
+
+        await db
+          .update(toyQuizzes)
+          .set({ title: cleanTitle })
+          .where(and(eq(toyQuizzes.id, quizId), eq(toyQuizzes.authorId, user.id)));
+
+        return ok(c, {
+          id: existing.id,
+          code: existing.code,
+          title: cleanTitle,
         });
       })
 

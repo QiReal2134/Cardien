@@ -4,6 +4,7 @@ import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { api } from '@web/api/client';
 import { useSiteStore } from '@web/stores/site';
 import { TOY_TRANSFER_MAX_FILE_BYTES } from '@shared/schemas/toys';
+import { formatUnicodeUrl } from '@web/utils/punycode';
 import IconSvg from '@web/components/IconSvg.vue';
 
 const route = useRoute();
@@ -150,7 +151,7 @@ async function copyText(val: string, label = '已复制') {
 
 const createdShareUrl = computed(() => {
   if (!createdResult.value) return '';
-  return `${window.location.origin}/toys/transfer/${createdResult.value.code}`;
+  return formatUnicodeUrl(`${window.location.origin}/toys/transfer/${createdResult.value.code}`);
 });
 
 const downloadUrl = computed(() => {

@@ -5,6 +5,7 @@ import { api } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { TOY_QUIZ_QUESTION_COUNT } from '@shared/schemas/toys';
+import { formatUnicodeUrl } from '@web/utils/punycode';
 import IconSvg from '@web/components/IconSvg.vue';
 
 const route = useRoute();
@@ -57,11 +58,11 @@ const schoolLeaderboard = ref<
     takerName: string;
     score: number;
     correctCount: number;
-    quizCode: string;
     quizTitle: string;
     authorName: string;
   }>
 >([]);
+const inviteCodeInput = ref('');
 
 // 编制状态
 const createTitle = ref('');
@@ -81,6 +82,11 @@ const currentQuiz = ref<{
   attemptCount: number;
   questions: Array<{ prompt: string; options: string[] }>;
 } | null>(null);
+const isQuizOwner = ref(false);
+const editingTitle = ref(false);
+const titleDraft = ref('');
+const savingTitle = ref(false);
+const titleError = ref('');
 const quizLeaderboard = ref<
   Array<{ id: string; takerName: string; score: number; correctCount: number; createdAt: string }>
 >([]);
@@ -201,17 +207,55 @@ async function loadQuiz(code: string) {
   quizError.value = '';
   submitResult.value = null;
   submitError.value = '';
+  editingTitle.value = false;
+  titleError.value = '';
   chosenAnswers.value = Array(TOY_QUIZ_QUESTION_COUNT).fill(-1);
   try {
     const res = await api.getQuiz(code);
     currentQuiz.value = res.quiz;
+    isQuizOwner.value = Boolean(res.isOwner ?? (auth.isLoggedIn && res.quiz.authorId === auth.currentUid));
     quizLeaderboard.value = res.leaderboard;
   } catch (err) {
     currentQuiz.value = null;
+    isQuizOwner.value = false;
     quizError.value = err instanceof Error ? err.message : '默契考验不存在';
   } finally {
     quizLoading.value = false;
   }
+}
+
+function startEditTitle() {
+  if (!currentQuiz.value || !isQuizOwner.value) return;
+  titleDraft.value = currentQuiz.value.title;
+  titleError.value = '';
+  editingTitle.value = true;
+}
+
+async function saveTitle() {
+  if (!currentQuiz.value || !isQuizOwner.value || savingTitle.value) return;
+  const nextTitle = titleDraft.value.trim();
+  if (!nextTitle) {
+    titleError.value = '请输入标题';
+    return;
+  }
+  savingTitle.value = true;
+  titleError.value = '';
+  try {
+    const updated = await api.updateQuizTitle(currentQuiz.value.id, nextTitle);
+    currentQuiz.value = { ...currentQuiz.value, title: updated.title };
+    editingTitle.value = false;
+    site.notify('标题已更新', 'success');
+  } catch (err) {
+    titleError.value = err instanceof Error ? err.message : '修改失败';
+  } finally {
+    savingTitle.value = false;
+  }
+}
+
+function goByInviteCode() {
+  const code = inviteCodeInput.value.trim();
+  if (!code) return;
+  void router.push(`/toys/quiz/${encodeURIComponent(code)}`);
 }
 
 async function submitAnswers() {
@@ -248,7 +292,7 @@ async function submitAnswers() {
 
 async function copyShareLink() {
   if (!currentQuiz.value) return;
-  const url = `${window.location.origin}/toys/quiz/${currentQuiz.value.code}`;
+  const url = formatUnicodeUrl(`${window.location.origin}/toys/quiz/${currentQuiz.value.code}`);
   try {
     await navigator.clipboard.writeText(url);
     site.notify('专属网页链接已复制', 'success');
@@ -387,18 +431,52 @@ onMounted(() => {
         <!-- 左侧答题区 -->
         <div class="lg:col-span-2 ds-card p-5 sm:p-6 space-y-5">
           <div class="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-[var(--ds-border-subtle)]">
-            <div>
-              <h2 class="text-[1.25rem] font-semibold text-[var(--ds-color-text-1)] m-0">
+            <div class="min-w-0 flex-1">
+              <form v-if="editingTitle" class="flex flex-wrap items-center gap-2" @submit.prevent="saveTitle">
+                <input
+                  v-model="titleDraft"
+                  type="text"
+                  maxlength="60"
+                  placeholder="考验标题"
+                  class="ds-input flex-1 min-w-[180px]"
+                  :disabled="savingTitle"
+                />
+                <button type="submit" class="ds-btn ds-btn-primary ds-btn-sm" :disabled="savingTitle">
+                  {{ savingTitle ? '保存中…' : '保存' }}
+                </button>
+                <button
+                  type="button"
+                  class="ds-btn ds-btn-ghost ds-btn-sm"
+                  :disabled="savingTitle"
+                  @click="editingTitle = false"
+                >
+                  取消
+                </button>
+              </form>
+              <h2 v-else class="text-[1.25rem] font-semibold text-[var(--ds-color-text-1)] m-0 break-words">
                 {{ currentQuiz.title }}
               </h2>
+              <p v-if="titleError" class="text-[0.75rem] text-[var(--ds-color-danger)] mt-1 mb-0">
+                {{ titleError }}
+              </p>
               <div class="text-[0.8125rem] text-[var(--ds-color-text-3)] mt-1">
                 出题人：{{ currentQuiz.authorName }} · {{ currentQuiz.attemptCount }} 人作答
               </div>
             </div>
-            <button type="button" class="ds-btn ds-btn-secondary ds-btn-sm" @click="copyShareLink">
-              <IconSvg name="share" :size="14" />
-              <span>分享专属网页</span>
-            </button>
+            <div class="flex items-center gap-2 shrink-0">
+              <button
+                v-if="isQuizOwner && !editingTitle"
+                type="button"
+                class="ds-btn ds-btn-ghost ds-btn-sm"
+                @click="startEditTitle"
+              >
+                编辑标题
+              </button>
+              <button type="button" class="ds-btn ds-btn-secondary ds-btn-sm" @click="copyShareLink">
+                <IconSvg name="share" :size="14" />
+                <span>分享专属网页</span>
+              </button>
+            </div>
           </div>
 
           <!-- 提交结果 -->
@@ -530,33 +608,51 @@ onMounted(() => {
       </div>
     </template>
 
-    <!-- 模式 3：全校默契考验广场 & 全校排行榜 -->
+    <!-- 模式 3：邀请码入口、我的默契考验 & 全校排行榜 -->
     <div v-else class="grid grid-cols-1 lg:grid-cols-3 gap-5">
-      <div class="lg:col-span-2 ds-card p-5 space-y-3">
-        <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text-1)] m-0">最新默契考验</h2>
-        <div v-if="hubLoading" class="py-8 text-center text-[var(--ds-color-text-3)]">加载中...</div>
-        <div v-else-if="quizzes.length === 0" class="py-8 text-center text-[var(--ds-color-text-3)]">
-          暂无默契考验
+      <div class="lg:col-span-2 space-y-5">
+        <div class="ds-card p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <span class="text-[0.9375rem] font-semibold text-[var(--ds-color-text-1)]">凭邀请码进入</span>
+          <form class="flex items-center gap-2 w-full sm:w-auto" @submit.prevent="goByInviteCode">
+            <input
+              v-model="inviteCodeInput"
+              type="text"
+              maxlength="32"
+              placeholder="输入邀请码"
+              class="ds-input w-full sm:w-48 font-mono"
+            />
+            <button type="submit" class="ds-btn ds-btn-primary shrink-0" :disabled="!inviteCodeInput.trim()">
+              进入
+            </button>
+          </form>
         </div>
-        <div v-else class="space-y-2">
-          <RouterLink
-            v-for="q in quizzes"
-            :key="q.id"
-            :to="`/toys/quiz/${q.code}`"
-            class="flex items-center justify-between gap-3 p-3 rounded-[var(--ds-radius-md)] bg-[var(--ds-surface-muted)] hover:opacity-90 transition-opacity"
-          >
-            <div class="min-w-0">
-              <div class="text-[0.9375rem] font-medium text-[var(--ds-color-text-1)] truncate">
-                {{ q.title }}
+
+        <div class="ds-card p-5 space-y-3">
+          <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text-1)] m-0">我创建的默契考验</h2>
+          <div v-if="hubLoading" class="py-8 text-center text-[var(--ds-color-text-3)]">加载中...</div>
+          <div v-else-if="quizzes.length === 0" class="py-8 text-center text-[var(--ds-color-text-3)]">
+            暂无我创建的默契考验
+          </div>
+          <div v-else class="space-y-2">
+            <RouterLink
+              v-for="q in quizzes"
+              :key="q.id"
+              :to="`/toys/quiz/${q.code}`"
+              class="flex items-center justify-between gap-3 p-3 rounded-[var(--ds-radius-md)] bg-[var(--ds-surface-muted)] hover:opacity-90 transition-opacity"
+            >
+              <div class="min-w-0">
+                <div class="text-[0.9375rem] font-medium text-[var(--ds-color-text-1)] truncate">
+                  {{ q.title }}
+                </div>
+                <div class="text-[0.8125rem] text-[var(--ds-color-text-3)]">
+                  {{ q.authorName }}
+                </div>
               </div>
-              <div class="text-[0.8125rem] text-[var(--ds-color-text-3)]">
-                {{ q.authorName }}
-              </div>
-            </div>
-            <span class="text-[0.8125rem] text-[var(--ds-color-text-3)] shrink-0">
-              {{ q.attemptCount }} 人作答
-            </span>
-          </RouterLink>
+              <span class="text-[0.8125rem] text-[var(--ds-color-text-3)] shrink-0">
+                {{ q.attemptCount }} 人作答
+              </span>
+            </RouterLink>
+          </div>
         </div>
       </div>
 
@@ -569,10 +665,9 @@ onMounted(() => {
           暂无排行记录
         </div>
         <div v-else class="space-y-2">
-          <RouterLink
+          <div
             v-for="(item, idx) in schoolLeaderboard"
             :key="item.id"
-            :to="`/toys/quiz/${item.quizCode}`"
             class="flex items-center justify-between gap-2 p-2.5 rounded-[var(--ds-radius-md)] bg-[var(--ds-surface-muted)]"
           >
             <div class="min-w-0">
@@ -586,7 +681,7 @@ onMounted(() => {
             <span class="text-[0.875rem] font-semibold text-[#059669] shrink-0">
               {{ item.score }} 分
             </span>
-          </RouterLink>
+          </div>
         </div>
       </div>
     </div>

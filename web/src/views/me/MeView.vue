@@ -476,16 +476,8 @@ onUnmounted(() => {
       <section class="ds-card overflow-hidden">
         <!-- Hero Banner -->
         <div
-          class="relative min-h-[148px] sm:min-h-[176px] px-4 sm:px-6 py-4 sm:py-5 flex flex-col justify-end overflow-hidden"
-          style="background: linear-gradient(135deg, color-mix(in srgb, var(--ds-color-brand) 68%, #0f172a) 0%, #162032 62%, #0f172a 100%);"
+          class="relative min-h-[148px] sm:min-h-[176px] px-4 sm:px-6 py-4 sm:py-5 flex flex-col justify-end overflow-hidden bg-[var(--ds-color-surface-sink)] border-b border-[var(--ds-color-border)]"
         >
-          <!-- Subtle atmospheric glow & scrim -->
-          <div
-            aria-hidden="true"
-            class="pointer-events-none absolute inset-0"
-            style="background: radial-gradient(circle at 84% 20%, color-mix(in srgb, var(--ds-color-brand) 28%, transparent) 0%, transparent 48%), linear-gradient(to top, rgba(15, 23, 42, 0.56) 0%, rgba(15, 23, 42, 0.12) 60%, transparent 100%);"
-          />
-
           <div class="relative z-10 flex items-end justify-between gap-4 flex-wrap">
             <!-- Left: Avatar + Identity -->
             <div class="flex items-center gap-3.5 sm:gap-4 min-w-0">
@@ -505,14 +497,13 @@ onUnmounted(() => {
                 />
               </button>
 
-              <div class="min-w-0 text-white">
+              <div class="min-w-0 text-[var(--ds-color-text)]">
                 <div class="flex items-center gap-2 flex-wrap">
-                  <h1 class="text-[1.1875rem] sm:text-[1.375rem] font-semibold tracking-[-0.02em] truncate text-white drop-shadow-sm">
+                  <h1 class="text-[1.1875rem] sm:text-[1.375rem] font-semibold tracking-[-0.02em] truncate text-[var(--ds-color-text)]">
                     {{ auth.user.name }}
                   </h1>
                   <span
-                    class="inline-flex items-center px-2 py-0.5 rounded-[var(--ds-radius-sm)] text-[0.75rem] font-semibold leading-none tracking-wide"
-                    style="background: rgba(15, 23, 42, 0.56); color: var(--td-font-white-1); border: 1px solid rgba(255, 255, 255, 0.24)"
+                    class="inline-flex items-center px-2 py-0.5 rounded-[var(--ds-radius-sm)] text-[0.75rem] font-semibold leading-none tracking-wide bg-[var(--ds-color-surface)] text-[var(--ds-color-text-2)] border border-[var(--ds-color-border)]"
                   >
                     Lv{{ auth.user.level ?? 1 }}
                   </span>
@@ -520,13 +511,13 @@ onUnmounted(() => {
                   <CustomTitleBadges :titles="auth.user.customTitles" />
                 </div>
 
-                <p class="mt-1 text-[0.8125rem] text-white/85 flex items-center gap-x-2.5 gap-y-0.5 flex-wrap">
+                <p class="mt-1 text-[0.8125rem] text-[var(--ds-color-text-2)] flex items-center gap-x-2.5 gap-y-0.5 flex-wrap">
                   <span>@{{ auth.user.username || '—' }}</span>
                   <span v-if="userBio" class="truncate max-w-[360px]">· {{ userBio }}</span>
                   <button
                     v-else-if="!visitorPreview"
                     type="button"
-                    class="border border-white/25 bg-white/15 hover:bg-white/25 py-1 px-2.5 rounded-full text-[0.8125rem] text-white cursor-pointer transition-colors"
+                    class="border border-[var(--ds-color-border)] bg-[var(--ds-color-surface)] hover:bg-[var(--ds-color-surface-soft)] py-1 px-2.5 rounded-full text-[0.8125rem] text-[var(--ds-color-text)] cursor-pointer transition-colors"
                     @click="selectTab('settings')"
                   >
                     编辑资料
@@ -539,7 +530,7 @@ onUnmounted(() => {
             <div class="flex items-center gap-2 ml-auto">
               <button
                 type="button"
-                class="ds-glass-clear h-9 sm:h-8 px-3 rounded-[var(--ds-radius-md)] text-[0.8125rem] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                class="h-9 sm:h-8 px-3 rounded-[var(--ds-radius-md)] text-[0.8125rem] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors border border-[var(--ds-color-border)] bg-[var(--ds-color-surface)] hover:bg-[var(--ds-color-surface-soft)] text-[var(--ds-color-text)]"
                 @click="toggleVisitorPreview"
               >
                 <IconSvg :name="visitorPreview ? 'eye' : 'user'" :size="14" />
