@@ -504,7 +504,7 @@ onUnmounted(() => {
             />
             <button
               type="button"
-              class="w-7 h-7 rounded-full inline-flex items-center justify-center border-0 bg-transparent text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-soft)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
+              class="w-8 h-8 rounded-full inline-flex items-center justify-center border-0 bg-transparent text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-soft)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
               aria-label="关闭搜索"
               @click="clearSearch"
             >
@@ -866,10 +866,7 @@ onUnmounted(() => {
         aria-label="回到顶部"
         @click="scrollToTop"
       >
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M12 19V5" />
-          <path d="m5 12 7-7 7 7" />
-        </svg>
+        <IconSvg name="arrow-up" :size="18" />
       </button>
     </Transition>
 

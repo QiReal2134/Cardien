@@ -27,7 +27,7 @@ const site = useSiteStore();
         <span class="flex-1 leading-snug">{{ t.message }}</span>
         <button
           type="button"
-          class="w-7 h-7 rounded-full inline-flex items-center justify-center opacity-75 hover:opacity-100 cursor-pointer bg-transparent border-0 transition-opacity"
+          class="w-8 h-8 rounded-full inline-flex items-center justify-center opacity-75 hover:opacity-100 cursor-pointer bg-transparent border-0 transition-opacity"
           aria-label="关闭提示"
           @click="site.dismissToast(t.id)"
         >

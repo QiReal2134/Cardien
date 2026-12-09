@@ -64,7 +64,7 @@ function open(item: DmPopupItem) {
 
           <button
             type="button"
-            class="w-7 h-7 rounded-full inline-flex items-center justify-center border-0 bg-transparent text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-soft)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors shrink-0"
+            class="w-8 h-8 rounded-full inline-flex items-center justify-center border-0 bg-transparent text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-soft)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors shrink-0"
             aria-label="关闭"
             @click="dm.dismiss(p.id)"
           >

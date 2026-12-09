@@ -229,7 +229,16 @@ export const usePrefsStore = defineStore('prefs', () => {
     }
   }
   const hasExplicitTheme = ref<boolean>(savedTheme === 'light' || savedTheme === 'dark');
-  const themePref = ref<ThemePreference>(savedTheme === 'dark' ? 'dark' : 'light');
+  const osPrefersDark =
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches);
+  const themePref = ref<ThemePreference>(
+    savedTheme === 'dark' || savedTheme === 'light'
+      ? savedTheme
+      : osPrefersDark
+        ? 'dark'
+        : 'light'
+  );
   const siteDefaultTheme = ref<SiteTheme>('light');
   const reduceMotion = ref<boolean>(storage?.getItem(MOTION_STORAGE_KEY) === 'reduce');
   const osReducedMotion = ref<boolean>(prefersReducedMotionMedia());
@@ -368,7 +377,10 @@ export const usePrefsStore = defineStore('prefs', () => {
       const prevPref = themePref.value;
       siteDefaultTheme.value = theme;
       if (!hasExplicitTheme.value) {
-        themePref.value = theme;
+        const osDark =
+          typeof window !== 'undefined' &&
+          Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches);
+        themePref.value = osDark ? 'dark' : theme;
       }
       if (prevSiteTheme !== theme || prevPref !== themePref.value) {
         applyDomTheme();
@@ -415,6 +427,20 @@ export const usePrefsStore = defineStore('prefs', () => {
     applyDomTheme();
     if (listenerInitialized || typeof window === 'undefined') return;
     listenerInitialized = true;
+
+    const syncOsColorScheme = () => {
+      if (!hasExplicitTheme.value) {
+        const osDark = Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches);
+        themePref.value = osDark ? 'dark' : siteDefaultTheme.value;
+        applyDomTheme();
+      }
+    };
+    try {
+      const colorMq = window.matchMedia('(prefers-color-scheme: dark)');
+      colorMq.addEventListener?.('change', syncOsColorScheme);
+    } catch {
+      // ignore unsupported media query
+    }
 
     const syncOsMediaPrefs = () => {
       osReducedMotion.value = prefersReducedMotionMedia();

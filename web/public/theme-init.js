@@ -1,7 +1,11 @@
 (function () {
   try {
     var raw = localStorage.getItem('cardien.theme.v2') || localStorage.getItem('cardien.theme.v1');
-    var resolved = raw === 'dark' ? 'dark' : 'light';
+    var osDark =
+      typeof window !== 'undefined' &&
+      window.matchMedia &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches;
+    var resolved = raw === 'dark' || raw === 'light' ? raw : (osDark ? 'dark' : 'light');
     var root = document.documentElement;
     root.classList.toggle('dark', resolved === 'dark');
     root.setAttribute('data-theme', resolved);

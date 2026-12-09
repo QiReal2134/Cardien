@@ -969,7 +969,7 @@ onUnmounted(() => {
               <span>“{{ searchQuery }}” {{ visibleItems.length }}</span>
               <button
                 type="button"
-                class="w-7 h-7 rounded-full inline-flex items-center justify-center border-0 bg-transparent p-0 text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-sink)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
+                class="w-8 h-8 rounded-full inline-flex items-center justify-center border-0 bg-transparent p-0 text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-sink)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
                 aria-label="清除搜索"
                 @click="clearSearch"
               >
@@ -1184,7 +1184,7 @@ onUnmounted(() => {
                 </button>
                 <button
                   type="button"
-                  class="ds-btn ds-btn--ghost ds-btn--sm !h-8 sm:!h-7 !px-1.5 sm:opacity-0 sm:group-hover/row:opacity-100 sm:group-focus-within/row:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
+                  class="ds-btn ds-btn--ghost ds-btn--sm !h-8 sm:!h-7 !px-1.5 sm:opacity-55 sm:group-hover/row:opacity-100 sm:group-focus-within/row:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
                   aria-label="举报"
                   title="举报"
                   @click="openReport(post.id)"

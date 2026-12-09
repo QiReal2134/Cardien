@@ -696,7 +696,7 @@ onUnmounted(() => {
           </span>
           <button
             type="button"
-            class="w-7 h-7 rounded-full inline-flex items-center justify-center border-0 bg-transparent cursor-pointer text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-soft)] hover:text-[var(--ds-color-text)] transition-colors"
+            class="w-8 h-8 rounded-full inline-flex items-center justify-center border-0 bg-transparent cursor-pointer text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-soft)] hover:text-[var(--ds-color-text)] transition-colors"
             aria-label="取消引用"
             @click="replyTarget = null"
           >

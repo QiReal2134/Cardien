@@ -470,7 +470,7 @@ onUnmounted(() => {
                       {{ site.config.chatRoomName }}
                     </span>
                     <span
-                      class="px-1.5 py-0.5 rounded text-[0.625rem] font-medium shrink-0"
+                      class="px-1.5 py-0.5 rounded text-[0.6875rem] font-medium shrink-0"
                       style="background: var(--ds-color-brand-soft); color: var(--ds-color-brand-text)"
                     >
                       置顶

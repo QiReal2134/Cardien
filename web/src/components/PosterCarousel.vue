@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import type { PosterSlide } from '@shared/constants';
 import { sanitizeUrl } from '@web/utils/text';
+import IconSvg from './IconSvg.vue';
 
 const props = defineProps<{
   slides: PosterSlide[];
@@ -213,15 +214,11 @@ onUnmounted(() => {
 
       <template v-if="multi">
         <button type="button" class="home-poster-nav ds-glass-clear left-3" aria-label="上一张" @click="onPrev">
-          <svg viewBox="0 0 24 24" fill="none" width="16" height="16" aria-hidden="true">
-            <path stroke="currentColor" stroke-linecap="square" stroke-width="2" d="M14.5 17.5 9 12l5.5-5.5" />
-          </svg>
+          <IconSvg name="chevron-left" :size="16" />
         </button>
 
         <button type="button" class="home-poster-nav ds-glass-clear right-3" aria-label="下一张" @click="onNext">
-          <svg viewBox="0 0 24 24" fill="none" width="16" height="16" aria-hidden="true">
-            <path stroke="currentColor" stroke-linecap="square" stroke-width="2" d="M9.5 17.5 15 12 9.5 6.5" />
-          </svg>
+          <IconSvg name="chevron-right" :size="16" />
         </button>
       </template>
     </div>

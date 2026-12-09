@@ -897,7 +897,7 @@ onUnmounted(() => {
             </Transition>
             <button
               type="button"
-              class="absolute top-1 right-1 w-7 h-7 rounded-full bg-black/65 text-white border-0 flex items-center justify-center cursor-pointer transition-transform hover:scale-105 active:scale-95"
+              class="absolute top-1 right-1 w-8 h-8 rounded-full bg-black/65 text-white border-0 flex items-center justify-center cursor-pointer transition-transform hover:scale-105 active:scale-95"
               aria-label="移除图片"
               @click="removeImage(img.localId)"
             >

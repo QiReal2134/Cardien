@@ -1279,17 +1279,17 @@ onUnmounted(() => {
                           {{ formatRelativeTime(c.createdAt) }}
                         </span>
                       </div>
-                      <div class="flex items-center gap-3">
+                      <div class="flex items-center gap-1.5">
                         <button
                           type="button"
-                          class="text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-brand-text)] border-0 bg-transparent cursor-pointer sm:opacity-0 sm:group-hover/c:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
+                          class="min-h-[28px] sm:min-h-[24px] px-1.5 inline-flex items-center text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-brand-text)] border-0 bg-transparent cursor-pointer sm:opacity-55 sm:group-hover/c:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
                           @click="openReply(c)"
                         >
                           回复
                         </button>
                         <button
                           type="button"
-                          class="text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] border-0 bg-transparent cursor-pointer sm:opacity-0 sm:group-hover/c:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
+                          class="min-h-[28px] sm:min-h-[24px] px-1.5 inline-flex items-center text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] border-0 bg-transparent cursor-pointer sm:opacity-55 sm:group-hover/c:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
                           @click="openReport('comment', c.id)"
                         >
                           举报
@@ -1338,17 +1338,17 @@ onUnmounted(() => {
                             {{ formatRelativeTime(r.createdAt) }}
                           </span>
                         </div>
-                        <div class="flex items-center gap-3">
+                        <div class="flex items-center gap-1.5">
                           <button
                             type="button"
-                            class="text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-brand-text)] border-0 bg-transparent cursor-pointer sm:opacity-0 sm:group-hover/r:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
+                            class="min-h-[28px] sm:min-h-[24px] px-1.5 inline-flex items-center text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-brand-text)] border-0 bg-transparent cursor-pointer sm:opacity-55 sm:group-hover/r:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
                             @click="openReply(r)"
                           >
                             回复
                           </button>
                           <button
                             type="button"
-                            class="text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] border-0 bg-transparent cursor-pointer sm:opacity-0 sm:group-hover/r:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
+                            class="min-h-[28px] sm:min-h-[24px] px-1.5 inline-flex items-center text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] border-0 bg-transparent cursor-pointer sm:opacity-55 sm:group-hover/r:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
                             @click="openReport('comment', r.id)"
                           >
                             举报

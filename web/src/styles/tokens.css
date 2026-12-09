@@ -235,7 +235,7 @@
 
   --td-text-color-primary: var(--td-font-gray-1);
   --td-text-color-secondary: var(--td-font-gray-2);
-  --td-text-color-placeholder: var(--td-font-gray-3);
+  --td-text-color-placeholder: var(--td-font-gray-2);
   --td-text-color-disabled: var(--td-font-gray-4);
   --td-text-color-anti: #ffffff;
   --td-text-color-brand: #0066cc;

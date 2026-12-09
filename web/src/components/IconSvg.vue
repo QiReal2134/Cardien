@@ -51,7 +51,8 @@ export type IconName =
   | 'download'
   | 'trophy'
   | 'copy'
-  | 'arrow-right';
+  | 'arrow-right'
+  | 'arrow-up';
 
 withDefaults(defineProps<{ name: IconName; size?: number }>(), {
   size: 18,
@@ -287,6 +288,10 @@ withDefaults(defineProps<{ name: IconName; size?: number }>(), {
     <template v-else-if="name === 'arrow-right'">
       <path d="M5 12h14" />
       <path d="m12 5 7 7-7 7" />
+    </template>
+    <template v-else-if="name === 'arrow-up'">
+      <path d="M12 19V5" />
+      <path d="m5 12 7-7 7 7" />
     </template>
   </svg>
 </template>
