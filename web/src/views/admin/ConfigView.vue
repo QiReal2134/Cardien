@@ -144,55 +144,112 @@ function removeCredit(idx: number) {
 }
 
 const creditUploading = ref<Set<number>>(new Set());
+const slideUploading = ref<Map<number, number>>(new Map());
+
+async function uploadPublicImage(
+  file: File,
+  opts: {
+    targetMaxBytes: number;
+    maxDimension: number;
+    purpose?: 'post' | 'poster';
+    onProgress?: (percent: number) => void;
+  }
+): Promise<string> {
+  const compressed = await compressImageForUpload(file, {
+    targetMaxBytes: opts.targetMaxBytes,
+    maxDimension: opts.maxDimension,
+    createPreviewUrl: false,
+    onProgress: (p) => opts.onProgress?.(Math.round(p.percent * 0.35)),
+  });
+  const presign = await api.presignUpload({
+    sha256: compressed.sha256,
+    sizeBytes: compressed.sizeBytes,
+    mimeType: compressed.mimeType,
+    visibility: 'public',
+    ...(opts.purpose ? { purpose: opts.purpose } : {}),
+    filename: `${compressed.sha256.slice(0, 12)}.${compressed.extension}`,
+  });
+
+  if (!presign.deduplicated) {
+    if (!presign.uploadUrl) throw new Error('服务端未返回上传地址');
+    await uploadFileToPresignedUrl(
+      presign.uploadUrl,
+      compressed.blob,
+      compressed.mimeType,
+      (pct) => opts.onProgress?.(40 + Math.round(pct * 0.45)),
+      presign.requiredHeaders
+    );
+    opts.onProgress?.(90);
+    const done = await api.completeUpload({ mediaId: presign.mediaId });
+    if (done.status === 'blocked') {
+      throw new Error(done.message || '图片未通过安全审核');
+    }
+    if (done.status !== 'approved' || !done.url) {
+      throw new Error(
+        done.status === 'review' ? '图片已提交审核，通过后请重新上传' : '未获取到图片地址'
+      );
+    }
+    return done.url;
+  }
+
+  if (presign.url && presign.status === 'approved') {
+    return presign.url;
+  }
+  throw new Error('图片已存在但尚未公开，请稍后重试');
+}
+
+async function uploadPosterSlide(slide: PosterSlide, file: File) {
+  const uid = getSlideKey(slide);
+  if (slideUploading.value.has(uid)) return;
+  slideUploading.value.set(uid, 5);
+  try {
+    const url = await uploadPublicImage(file, {
+      targetMaxBytes: 250 * 1024,
+      maxDimension: 1920,
+      purpose: 'poster',
+      onProgress: (pct) => slideUploading.value.set(uid, pct),
+    });
+    const target = form.value.posterSlides.find((s) => getSlideKey(s) === uid);
+    if (target) target.url = url;
+    site.notify('海报已上传', 'success');
+  } catch (err) {
+    site.notify(err instanceof Error ? err.message : '海报上传失败', 'error');
+  } finally {
+    slideUploading.value.delete(uid);
+  }
+}
+
+function onPosterFileChange(slide: PosterSlide, e: Event) {
+  const input = e.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  void uploadPosterSlide(slide, file);
+}
+
+function onNewPosterFileChange(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file || form.value.posterSlides.length >= MAX_POSTER_SLIDES) return;
+  const slide: PosterSlide = { url: '', link: '' };
+  form.value.posterSlides.push(slide);
+  const reactiveSlide = form.value.posterSlides[form.value.posterSlides.length - 1]!;
+  void uploadPosterSlide(reactiveSlide, file);
+}
 
 async function uploadCreditAvatar(credit: CreditEntry, file: File) {
   const uid = getCreditKey(credit);
   if (creditUploading.value.has(uid)) return;
   creditUploading.value.add(uid);
   try {
-    const compressed = await compressImageForUpload(file, {
+    const url = await uploadPublicImage(file, {
       targetMaxBytes: 120 * 1024,
       maxDimension: 640,
-      createPreviewUrl: false,
     });
-    const presign = await api.presignUpload({
-      sha256: compressed.sha256,
-      sizeBytes: compressed.sizeBytes,
-      mimeType: compressed.mimeType,
-      visibility: 'public',
-      filename: `${compressed.sha256.slice(0, 12)}.${compressed.extension}`,
-    });
-    const findTarget = () => form.value.credits.find((c) => getCreditKey(c) === uid);
-    if (!presign.deduplicated) {
-      if (!presign.uploadUrl) throw new Error('服务端未返回上传地址');
-      await uploadFileToPresignedUrl(
-        presign.uploadUrl,
-        compressed.blob,
-        compressed.mimeType,
-        undefined,
-        presign.requiredHeaders
-      );
-      const done = await api.completeUpload({ mediaId: presign.mediaId });
-      if (done.status === 'blocked') {
-        site.notify(done.message || '图片未通过安全审核', 'error');
-        return;
-      }
-      if (done.url) {
-        const target = findTarget();
-        if (target) target.avatarUrl = done.url;
-        site.notify('头像已上传', 'success');
-        return;
-      }
-      site.notify('图片已提交审核，通过后请重新上传', 'warning');
-      return;
-    }
-    if (presign.url) {
-      const target = findTarget();
-      if (target) target.avatarUrl = presign.url;
-      site.notify('头像已上传', 'success');
-    } else {
-      site.notify('图片已存在但尚未公开，请稍后重试', 'warning');
-    }
+    const target = form.value.credits.find((c) => getCreditKey(c) === uid);
+    if (target) target.avatarUrl = url;
+    site.notify('头像已上传', 'success');
   } catch (err) {
     site.notify(err instanceof Error ? err.message : '头像上传失败', 'error');
   } finally {
@@ -360,22 +417,61 @@ onMounted(loadConfig);
           <div
             v-for="(slide, idx) in form.posterSlides"
             :key="getSlideKey(slide)"
-            class="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-2 items-center"
+            class="p-2.5 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] flex flex-col sm:flex-row sm:items-center gap-2.5"
           >
-            <t-input
-              v-model="slide.url"
-              :maxlength="500"
-              placeholder="图片地址"
-            />
-            <t-input
-              v-model="slide.link"
-              :maxlength="500"
-              placeholder="跳转链接"
-            />
+            <div
+              class="w-24 h-9 rounded-[var(--ds-radius-sm)] border border-[var(--ds-color-border)] overflow-hidden shrink-0 flex items-center justify-center"
+              style="background: var(--ds-color-surface-soft)"
+            >
+              <img
+                v-if="slide.url && isSafePosterUrl(slide.url)"
+                :src="slide.url"
+                alt=""
+                width="96"
+                height="36"
+                loading="lazy"
+                decoding="async"
+                class="w-full h-full object-cover block"
+              />
+              <span v-else class="text-[0.6875rem] text-[var(--ds-color-text-3)]">无图片</span>
+            </div>
+            <div class="flex-1 min-w-0 grid grid-cols-1 sm:grid-cols-2 gap-2 items-center">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <t-input
+                  v-model="slide.url"
+                  :maxlength="500"
+                  placeholder="图片地址"
+                  class="flex-1 min-w-0"
+                />
+                <label
+                  class="ds-btn ds-btn--sm cursor-pointer shrink-0 tabular-nums"
+                  :class="{ 'opacity-60 pointer-events-none': slideUploading.has(getSlideKey(slide)) }"
+                >
+                  {{
+                    slideUploading.has(getSlideKey(slide))
+                      ? `上传中 ${slideUploading.get(getSlideKey(slide)) ?? 0}%`
+                      : '上传'
+                  }}
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,image/gif"
+                    class="hidden"
+                    :disabled="slideUploading.has(getSlideKey(slide))"
+                    @change="onPosterFileChange(slide, $event)"
+                  />
+                </label>
+              </div>
+              <t-input
+                v-model="slide.link"
+                :maxlength="500"
+                placeholder="跳转链接"
+              />
+            </div>
             <t-button
               size="small"
               variant="text"
               theme="danger"
+              class="self-end sm:self-center shrink-0"
               @click="removePosterSlide(idx)"
             >
               删除
@@ -383,7 +479,7 @@ onMounted(loadConfig);
           </div>
         </TransitionGroup>
 
-        <div>
+        <div class="flex items-center gap-2 flex-wrap">
           <t-button
             size="small"
             variant="outline"
@@ -392,6 +488,19 @@ onMounted(loadConfig);
           >
             添加海报
           </t-button>
+          <label
+            class="ds-btn ds-btn--sm cursor-pointer"
+            :class="{ 'opacity-50 pointer-events-none': form.posterSlides.length >= MAX_POSTER_SLIDES }"
+          >
+            上传海报
+            <input
+              type="file"
+              accept="image/jpeg,image/png,image/webp,image/gif"
+              class="hidden"
+              :disabled="form.posterSlides.length >= MAX_POSTER_SLIDES"
+              @change="onNewPosterFileChange"
+            />
+          </label>
         </div>
       </div>
     </t-card>

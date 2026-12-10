@@ -20,6 +20,8 @@ export const allowedImageMimeSchema = z.enum(ALLOWED_IMAGE_MIME_TYPES, {
 });
 
 export const MIN_IMAGE_SIZE_BYTES = 12;
+export const UPLOAD_PURPOSES = ['post', 'poster'] as const;
+export type UploadPurpose = (typeof UPLOAD_PURPOSES)[number];
 
 export const uploadPresignSchema = z.object({
   sha256: sha256HexSchema,
@@ -30,6 +32,7 @@ export const uploadPresignSchema = z.object({
     .min(MIN_IMAGE_SIZE_BYTES, `图片文件过小（至少 ${MIN_IMAGE_SIZE_BYTES} 字节）`)
     .max(MAX_IMAGE_SIZE_BYTES, `单张图片不能超过 ${Math.floor(MAX_IMAGE_SIZE_BYTES / (1024 * 1024))} MB`),
   visibility: z.enum(MEDIA_VISIBILITIES).default('public'),
+  purpose: z.enum(UPLOAD_PURPOSES).default('post'),
   filename: z.string().trim().max(160).optional(),
 });
 

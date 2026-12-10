@@ -1207,6 +1207,7 @@ export const api = {
     sizeBytes: number;
     mimeType: string;
     visibility: MediaVisibility;
+    purpose?: 'post' | 'poster';
     filename?: string;
   }) => apiRequest<UploadPresignResult>('/api/upload/presign', { method: 'POST', body: payload }),
   completeUpload: (payload: { mediaId: string }) =>

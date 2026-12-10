@@ -79,7 +79,16 @@ export function createUploadRoutes(deps: AppDeps) {
 
       const parsed = await parseJsonBody(c, uploadPresignSchema);
       if (!parsed.ok) return parsed.response;
-      const { sha256, mimeType, sizeBytes, visibility } = parsed.data;
+      const { sha256, mimeType, sizeBytes, visibility, purpose } = parsed.data;
+
+      if (purpose === 'poster') {
+        if (!canAdminCap(user.permissions, 'manageConfig', user.role)) {
+          return fail(c, ERROR_CODES.FORBIDDEN, '仅站长可上传站点海报图片', 403);
+        }
+        if (visibility !== 'public') {
+          return fail(c, ERROR_CODES.VALIDATION_ERROR, '站点海报仅支持公开可见范围', 400);
+        }
+      }
 
       /* 1. 清理过期未完成 quarantine 记录（防预签名永久占用配额）并检查全站/个人配额 */
       const todayStart = getShanghaiTodayStart(nowMs);
@@ -264,7 +273,7 @@ export function createUploadRoutes(deps: AppDeps) {
           visibility,
           status: 'quarantine',
           modProvider: null,
-          modDetail: null,
+          modDetail: purpose === 'poster' ? { purpose: 'poster' } : null,
           createdAt: now,
           updatedAt: now,
         });
@@ -315,6 +324,7 @@ export function createUploadRoutes(deps: AppDeps) {
           sha256: mediaAssets.sha256,
           visibility: mediaAssets.visibility,
           status: mediaAssets.status,
+          modDetail: mediaAssets.modDetail,
         })
         .from(mediaAssets)
         .where(eq(mediaAssets.id, mediaId))
@@ -323,6 +333,13 @@ export function createUploadRoutes(deps: AppDeps) {
       const asset = rows[0];
       if (!asset || asset.uploaderId !== user.id) {
         return fail(c, ERROR_CODES.NOT_FOUND, '未找到该上传记录', 404);
+      }
+      const assetPurpose =
+        asset.modDetail && typeof asset.modDetail === 'object'
+          ? (asset.modDetail as Record<string, unknown>).purpose
+          : undefined;
+      if (assetPurpose === 'poster' && !canAdminCap(user.permissions, 'manageConfig', user.role)) {
+        return fail(c, ERROR_CODES.FORBIDDEN, '仅站长可上传站点海报图片', 403);
       }
 
       if (asset.status === 'approved') {
@@ -543,6 +560,7 @@ export function createUploadRoutes(deps: AppDeps) {
             ? 'aliyun_image'
             : 'ims';
       const modDetail: Record<string, unknown> = {
+        ...(assetPurpose === 'poster' ? { purpose: 'poster' } : {}),
         detectedMime: magic.detectedMime,
         imsDecision: imgMod.ims.decision,
         imsLabel: imgMod.ims.label ?? null,
