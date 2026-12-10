@@ -355,16 +355,25 @@ export class ExternalKvStore implements KvStore {
   }
 }
 
+const counterMutexesByStore = new WeakMap<KvStore, Map<string, Promise<unknown>>>();
+
+function getCounterMutexMap(store: KvStore): Map<string, Promise<unknown>> {
+  let map = counterMutexesByStore.get(store);
+  if (!map) {
+    map = new Map<string, Promise<unknown>>();
+    counterMutexesByStore.set(store, map);
+  }
+  return map;
+}
+
 /**
- * Uses a PostgreSQL transaction-scoped advisory lock so counter updates are atomic across instances.
- *
- * WARNING: Avoid wrapping remote KV stores in a PostgreSQL transaction on high-QPS hot paths,
- * as holding a DB connection across remote KV network round-trips can exhaust the connection pool.
+ * Serializes counter updates per `(base, key)` using an in-process async mutex so
+ * remote KV round-trips never hold PostgreSQL transactions or pool connections.
  */
 export class AtomicCounterKvStore implements KvStore {
   constructor(
     private readonly base: KvStore,
-    private readonly db: DbClient,
+    private readonly _db?: DbClient,
     private readonly now: () => number = Date.now
   ) {}
 
@@ -375,22 +384,33 @@ export class AtomicCounterKvStore implements KvStore {
   delete(key: string): Promise<void> { return this.base.delete(key); }
 
   async incrWithTtl(key: string, ttlSeconds: number, delta = 1): Promise<number> {
-    const safeTtlSec = normalizeTtlSeconds(ttlSeconds);
-    const safeDelta = Number.isFinite(delta) ? delta : 1;
-    return this.db.transaction(async (tx) => {
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`kv-counter:${key}`}))`);
-      const raw = await this.base.get(key);
-      const nowMs = this.now();
-      const current = parseCounterEnvelope(raw, nowMs);
-      const nextCount = current ? current.count + safeDelta : safeDelta;
-      const expiresAt =
-        current && current.expiresAt > nowMs ? current.expiresAt : nowMs + safeTtlSec * 1000;
-      const envelope: CounterEnvelope = { __kvCounter: 1, count: nextCount, expiresAt };
-      await this.base.put(key, JSON.stringify(envelope), {
-        expirationTtl: Math.max(1, Math.ceil((expiresAt - nowMs) / 1000)),
+    const mutexMap = getCounterMutexMap(this.base);
+    const prev = mutexMap.get(key) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(async () => {
+        const safeTtlSec = normalizeTtlSeconds(ttlSeconds);
+        const safeDelta = Number.isFinite(delta) ? delta : 1;
+        const raw = await this.base.get(key);
+        const nowMs = this.now();
+        const current = parseCounterEnvelope(raw, nowMs);
+        const nextCount = current ? current.count + safeDelta : safeDelta;
+        const expiresAt =
+          current && current.expiresAt > nowMs ? current.expiresAt : nowMs + safeTtlSec * 1000;
+        const envelope: CounterEnvelope = { __kvCounter: 1, count: nextCount, expiresAt };
+        await this.base.put(key, JSON.stringify(envelope), {
+          expirationTtl: Math.max(1, Math.ceil((expiresAt - nowMs) / 1000)),
+        });
+        return nextCount;
       });
-      return nextCount;
-    });
+    mutexMap.set(key, next);
+    try {
+      return await next;
+    } finally {
+      if (mutexMap.get(key) === next) {
+        mutexMap.delete(key);
+      }
+    }
   }
 }
 

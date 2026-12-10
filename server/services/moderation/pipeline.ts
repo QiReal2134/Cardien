@@ -1451,9 +1451,9 @@ export function createModerationService(config: ModerationServiceConfig = {}): M
       let ocrAcHits: AcMatchHit[] = [];
       let ocrPatternHits: CampusPatternHit[] = [];
 
-      // Alibaba Cloud Green fallback: only when Tencent IMS produced no verdict.
+      // Alibaba Cloud Green fallback: run when Tencent IMS was skipped or failed.
       let aliyun: AliyunImageResult | null = null;
-      if (ims.skipped && config.aliyun?.accessKeyId && config.aliyun?.accessKeySecret) {
+      if ((ims.skipped || ims.failed) && config.aliyun?.accessKeyId && config.aliyun?.accessKeySecret) {
         const imageContentBase64 = input.fileUrl
           ? undefined
           : (input.fileContentBase64 ??
@@ -1464,7 +1464,11 @@ export function createModerationService(config: ModerationServiceConfig = {}): M
           dataId: input.dataId,
         });
         if (!aliyun.skipped) {
-          decision = upgradeDecision(decision, aliyun.decision);
+          if (ims.failed && !aliyun.failed) {
+            decision = aliyun.decision;
+          } else {
+            decision = upgradeDecision(decision, aliyun.decision);
+          }
           for (const tag of aliyun.riskTags) tagSet.add(tag);
         }
       }

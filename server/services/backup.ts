@@ -23,6 +23,10 @@ import {
   postVisibilityAllow,
   posts,
   siteConfig,
+  toyChallengeQuestions,
+  toyChallenges,
+  toyQuizAttempts,
+  toyQuizzes,
   userCheckins,
   userCustomTitles,
   users,
@@ -32,6 +36,23 @@ import {
 import { readCurrentVersion } from './update-check';
 
 const TZ_OFFSET_MS = 8 * 3600_000;
+const DEFAULT_BACKUP_PAGE_SIZE = 1000;
+
+async function fetchTableInChunks<T>(
+  fetchPage: (limit: number, offset: number) => Promise<T[]>,
+  pageSize: number,
+): Promise<T[]> {
+  const rows: T[] = [];
+  let offset = 0;
+  for (;;) {
+    const batch = await fetchPage(pageSize, offset);
+    if (batch.length === 0) break;
+    rows.push(...batch);
+    if (batch.length < pageSize) break;
+    offset += batch.length;
+  }
+  return rows;
+}
 
 export interface BackupPayload {
   format: 'cardien-backup-v1';
@@ -83,116 +104,84 @@ export function serializeBackupJson(payload: BackupPayload): string {
 export async function exportDatabaseBackup(
   db: DbClient,
   actor: { id: string; name: string },
-  opts: { now?: () => number; appVersion?: string } = {},
+  opts: { now?: () => number; appVersion?: string; pageSize?: number } = {},
 ): Promise<BackupPayload> {
   const nowMs = opts.now ? opts.now() : Date.now();
   const appVersion = opts.appVersion ?? (await readCurrentVersion());
+  const pageSize = Math.max(1, Math.trunc(opts.pageSize ?? DEFAULT_BACKUP_PAGE_SIZE));
 
-  const [
-    siteConfigRows,
-    userRows,
-    blockRows,
-    blockMemberRows,
-    postRows,
-    postVisibilityAllowRows,
-    postLikeRows,
-    bookmarkRows,
-    followRows,
-    voteRows,
-    voteRecordRows,
-    pinnedItemRows,
-    chatMessageRows,
-    userCheckinRows,
-    forbiddenWordRows,
-    auditLogRows,
-    mediaAssetRows,
-    contentReportRows,
-    moderationLogRows,
-    directMessageRows,
-    notificationRows,
-    inviteCodeRows,
-    customTitleRows,
-    userCustomTitleRows,
-  ] = await Promise.all([
-    db.select().from(siteConfig),
-    db
-      .select({
-        id: users.id,
-        username: users.username,
-        phone: users.phone,
-        name: users.name,
-        role: users.role,
-        level: users.level,
-        exp: users.exp,
-        nameColor: users.nameColor,
-        avatarUrl: users.avatarUrl,
-        badge: users.badge,
-        specialTitle: users.specialTitle,
-        permissions: users.permissions,
-        isBanned: users.isBanned,
-        lastCheckinDate: users.lastCheckinDate,
-        checkinStreak: users.checkinStreak,
-        totalCheckins: users.totalCheckins,
-        inviteUsedCount: users.inviteUsedCount,
-        invitedBy: users.invitedBy,
-        usernameChangedAt: users.usernameChangedAt,
-        createdAt: users.createdAt,
-        updatedAt: users.updatedAt,
-      })
-      .from(users),
-    db.select().from(blocks),
-    db.select().from(blockMembers),
-    db.select().from(posts),
-    db.select().from(postVisibilityAllow),
-    db.select().from(postLikes),
-    db.select().from(bookmarks),
-    db.select().from(follows),
-    db.select().from(votes),
-    db.select().from(voteRecords),
-    db.select().from(pinnedItems),
-    db.select().from(chatMessages),
-    db.select().from(userCheckins),
-    db.select().from(forbiddenWords),
-    db.select().from(auditLogs),
-    db.select().from(mediaAssets),
-    db.select().from(contentReports),
-    db.select().from(moderationLogs),
-    db.select().from(directMessages),
-    db.select().from(notifications),
-    db.select().from(inviteCodes),
-    db.select().from(customTitles),
-    db.select().from(userCustomTitles),
-  ]);
+  const tableLoaders: Array<[string, (limit: number, offset: number) => Promise<unknown[]>]> = [
+    ['site_config', (limit, offset) => db.select().from(siteConfig).limit(limit).offset(offset)],
+    [
+      'users',
+      (limit, offset) =>
+        db
+          .select({
+            id: users.id,
+            username: users.username,
+            phone: users.phone,
+            name: users.name,
+            role: users.role,
+            level: users.level,
+            exp: users.exp,
+            nameColor: users.nameColor,
+            avatarUrl: users.avatarUrl,
+            badge: users.badge,
+            specialTitle: users.specialTitle,
+            permissions: users.permissions,
+            isBanned: users.isBanned,
+            lastCheckinDate: users.lastCheckinDate,
+            checkinStreak: users.checkinStreak,
+            totalCheckins: users.totalCheckins,
+            inviteUsedCount: users.inviteUsedCount,
+            invitedBy: users.invitedBy,
+            usernameChangedAt: users.usernameChangedAt,
+            createdAt: users.createdAt,
+            updatedAt: users.updatedAt,
+          })
+          .from(users)
+          .limit(limit)
+          .offset(offset),
+    ],
+    ['blocks', (limit, offset) => db.select().from(blocks).limit(limit).offset(offset)],
+    ['block_members', (limit, offset) => db.select().from(blockMembers).limit(limit).offset(offset)],
+    ['posts', (limit, offset) => db.select().from(posts).limit(limit).offset(offset)],
+    [
+      'post_visibility_allow',
+      (limit, offset) => db.select().from(postVisibilityAllow).limit(limit).offset(offset),
+    ],
+    ['post_likes', (limit, offset) => db.select().from(postLikes).limit(limit).offset(offset)],
+    ['bookmarks', (limit, offset) => db.select().from(bookmarks).limit(limit).offset(offset)],
+    ['follows', (limit, offset) => db.select().from(follows).limit(limit).offset(offset)],
+    ['votes', (limit, offset) => db.select().from(votes).limit(limit).offset(offset)],
+    ['vote_records', (limit, offset) => db.select().from(voteRecords).limit(limit).offset(offset)],
+    ['pinned_items', (limit, offset) => db.select().from(pinnedItems).limit(limit).offset(offset)],
+    ['chat_messages', (limit, offset) => db.select().from(chatMessages).limit(limit).offset(offset)],
+    ['user_checkins', (limit, offset) => db.select().from(userCheckins).limit(limit).offset(offset)],
+    ['forbidden_words', (limit, offset) => db.select().from(forbiddenWords).limit(limit).offset(offset)],
+    ['audit_logs', (limit, offset) => db.select().from(auditLogs).limit(limit).offset(offset)],
+    ['media_assets', (limit, offset) => db.select().from(mediaAssets).limit(limit).offset(offset)],
+    ['content_reports', (limit, offset) => db.select().from(contentReports).limit(limit).offset(offset)],
+    ['moderation_logs', (limit, offset) => db.select().from(moderationLogs).limit(limit).offset(offset)],
+    ['direct_messages', (limit, offset) => db.select().from(directMessages).limit(limit).offset(offset)],
+    ['notifications', (limit, offset) => db.select().from(notifications).limit(limit).offset(offset)],
+    ['invite_codes', (limit, offset) => db.select().from(inviteCodes).limit(limit).offset(offset)],
+    ['custom_titles', (limit, offset) => db.select().from(customTitles).limit(limit).offset(offset)],
+    ['user_custom_titles', (limit, offset) => db.select().from(userCustomTitles).limit(limit).offset(offset)],
+    ['toy_quizzes', (limit, offset) => db.select().from(toyQuizzes).limit(limit).offset(offset)],
+    ['toy_quiz_attempts', (limit, offset) => db.select().from(toyQuizAttempts).limit(limit).offset(offset)],
+    ['toy_challenges', (limit, offset) => db.select().from(toyChallenges).limit(limit).offset(offset)],
+    [
+      'toy_challenge_questions',
+      (limit, offset) => db.select().from(toyChallengeQuestions).limit(limit).offset(offset),
+    ],
+  ];
 
-  const tables: Record<string, unknown[]> = {
-    site_config: siteConfigRows,
-    users: userRows,
-    blocks: blockRows,
-    block_members: blockMemberRows,
-    posts: postRows,
-    post_visibility_allow: postVisibilityAllowRows,
-    post_likes: postLikeRows,
-    bookmarks: bookmarkRows,
-    follows: followRows,
-    votes: voteRows,
-    vote_records: voteRecordRows,
-    pinned_items: pinnedItemRows,
-    chat_messages: chatMessageRows,
-    user_checkins: userCheckinRows,
-    forbidden_words: forbiddenWordRows,
-    audit_logs: auditLogRows,
-    media_assets: mediaAssetRows,
-    content_reports: contentReportRows,
-    moderation_logs: moderationLogRows,
-    direct_messages: directMessageRows,
-    notifications: notificationRows,
-    invite_codes: inviteCodeRows,
-    custom_titles: customTitleRows,
-    user_custom_titles: userCustomTitleRows,
-  };
-
+  const tables: Record<string, unknown[]> = {};
   const counts: Record<string, number> = {};
-  for (const [tableName, rows] of Object.entries(tables)) {
+  for (const [tableName, fetchPage] of tableLoaders) {
+    const rows = await fetchTableInChunks(fetchPage, pageSize);
+    tables[tableName] = rows;
     counts[tableName] = rows.length;
   }
 
