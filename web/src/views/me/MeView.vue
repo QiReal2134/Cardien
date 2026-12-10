@@ -24,6 +24,8 @@ const InviteCodesPanel = defineAsyncComponent(() => import('@web/components/Invi
 type SpaceTab = 'home' | 'posts' | 'saved' | 'liked' | 'settings';
 type SortMode = 'latest' | 'likes' | 'views';
 
+const DEFAULT_ME_BANNER_URL = '/me-bg-default.jpg';
+
 const router = useRouter();
 const auth = useAuthStore();
 const prefs = usePrefsStore();
@@ -518,14 +520,23 @@ onUnmounted(() => {
       <section class="ds-card overflow-hidden">
         <!-- Hero Banner -->
         <div
-          class="relative min-h-[148px] sm:min-h-[176px] px-4 sm:px-6 py-4 sm:py-5 flex flex-col justify-end overflow-hidden bg-[var(--ds-color-surface-sink)] border-b border-[var(--ds-color-border)]"
+          class="me-hero-banner relative min-h-[172px] sm:min-h-[212px] px-4 sm:px-6 py-4 sm:py-5 flex flex-col justify-end overflow-hidden bg-[var(--ds-color-surface-sink)] border-b border-[var(--ds-color-border)]"
         >
+          <img
+            :src="DEFAULT_ME_BANNER_URL"
+            alt=""
+            aria-hidden="true"
+            decoding="async"
+            fetchpriority="high"
+            class="absolute inset-0 w-full h-full object-cover object-[30%_46%] select-none pointer-events-none"
+          />
+          <div class="me-hero-scrim absolute inset-0 pointer-events-none" aria-hidden="true" />
           <div class="relative z-10 flex items-end justify-between gap-4 flex-wrap">
             <!-- Left: Avatar + Identity -->
             <div class="flex items-center gap-3.5 sm:gap-4 min-w-0">
               <button
                 type="button"
-                class="relative rounded-full p-0 border-0 bg-transparent cursor-pointer group shrink-0"
+                class="relative rounded-full p-0 border-0 bg-transparent cursor-pointer group shrink-0 ring-2 ring-white/85 shadow-sm"
                 aria-label="头像设置"
                 @click="selectTab('settings')"
               >
@@ -539,13 +550,13 @@ onUnmounted(() => {
                 />
               </button>
 
-              <div class="min-w-0 text-[var(--ds-color-text)]">
+              <div class="min-w-0 text-white me-hero-text">
                 <div class="flex items-center gap-2 flex-wrap">
-                  <h1 class="text-[1.1875rem] sm:text-[1.375rem] font-semibold tracking-[-0.02em] truncate text-[var(--ds-color-text)]">
+                  <h1 class="text-[1.1875rem] sm:text-[1.375rem] font-semibold tracking-[-0.02em] truncate text-white">
                     {{ auth.user.name }}
                   </h1>
                   <span
-                    class="inline-flex items-center px-2 py-0.5 rounded-[var(--ds-radius-sm)] text-[0.75rem] font-semibold leading-none tracking-wide bg-[var(--ds-color-surface)] text-[var(--ds-color-text-2)] border border-[var(--ds-color-border)]"
+                    class="me-hero-pill inline-flex items-center px-2 py-0.5 rounded-[var(--ds-radius-sm)] text-[0.75rem] font-semibold leading-none tracking-wide text-white border border-white/25"
                   >
                     Lv{{ auth.user.level ?? 1 }}
                   </span>
@@ -553,13 +564,13 @@ onUnmounted(() => {
                   <CustomTitleBadges :titles="auth.user.customTitles" />
                 </div>
 
-                <p class="mt-1 text-[0.8125rem] text-[var(--ds-color-text-2)] flex items-center gap-x-2.5 gap-y-0.5 flex-wrap">
+                <p class="mt-1 text-[0.8125rem] text-white/90 flex items-center gap-x-2.5 gap-y-0.5 flex-wrap">
                   <span>@{{ auth.user.username || '—' }}</span>
                   <span v-if="userBio" class="truncate max-w-[360px]">· {{ userBio }}</span>
                   <button
                     v-else-if="!visitorPreview"
                     type="button"
-                    class="border border-[var(--ds-color-border)] bg-[var(--ds-color-surface)] hover:bg-[var(--ds-color-surface-soft)] py-1 px-2.5 rounded-full text-[0.8125rem] text-[var(--ds-color-text)] cursor-pointer transition-colors"
+                    class="me-hero-pill border border-white/30 py-1 px-2.5 rounded-full text-[0.8125rem] text-white cursor-pointer transition-colors"
                     @click="selectTab('settings')"
                   >
                     编辑资料
@@ -572,7 +583,7 @@ onUnmounted(() => {
             <div class="flex items-center gap-2 ml-auto">
               <button
                 type="button"
-                class="h-9 sm:h-8 px-3 rounded-[var(--ds-radius-md)] text-[0.8125rem] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors border border-[var(--ds-color-border)] bg-[var(--ds-color-surface)] hover:bg-[var(--ds-color-surface-soft)] text-[var(--ds-color-text)]"
+                class="me-hero-pill h-9 sm:h-8 px-3 rounded-[var(--ds-radius-md)] text-[0.8125rem] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors border border-white/30 text-white"
                 @click="toggleVisitorPreview"
               >
                 <IconSvg :name="visitorPreview ? 'eye' : 'user'" :size="14" />
@@ -1101,3 +1112,33 @@ onUnmounted(() => {
     </template>
   </div>
 </template>
+
+<style scoped>
+.me-hero-scrim {
+  background: linear-gradient(
+    to top,
+    rgba(10, 18, 32, 0.72) 0%,
+    rgba(10, 18, 32, 0.34) 48%,
+    rgba(10, 18, 32, 0.06) 100%
+  );
+}
+:global([data-theme='dark']) .me-hero-scrim {
+  background: linear-gradient(
+    to top,
+    rgba(8, 12, 22, 0.8) 0%,
+    rgba(8, 12, 22, 0.42) 52%,
+    rgba(8, 12, 22, 0.16) 100%
+  );
+}
+.me-hero-text {
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.38);
+}
+.me-hero-pill {
+  background: rgba(15, 23, 42, 0.36);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+button.me-hero-pill:hover {
+  background: rgba(15, 23, 42, 0.54);
+}
+</style>
