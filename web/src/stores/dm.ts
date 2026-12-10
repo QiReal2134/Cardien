@@ -47,7 +47,7 @@ export const useDmStore = defineStore('dm', () => {
   let timer: number | null = null;
   let delayMs = POLL_MIN_MS;
   let baselineDone = false;
-  let inFlight = false;
+  let inFlightGen: number | null = null;
   let runGen = 0;
   let suppress: ((peerId: string) => boolean) | null = null;
   const seen = new Set<string>();
@@ -137,18 +137,19 @@ export const useDmStore = defineStore('dm', () => {
   }
 
   async function tick(): Promise<void> {
-    if (inFlight || !running.value) return;
+    if (!running.value) return;
+    const gen = runGen;
+    if (inFlightGen === gen) return;
     const auth = useAuthStore();
     if (!auth.isLoggedIn) return;
     if (typeof document !== 'undefined' && document.hidden) return;
 
-    const gen = runGen;
     const site = useSiteStore();
     if (site.loading) {
       schedule(POLL_MIN_MS);
       return;
     }
-    inFlight = true;
+    inFlightGen = gen;
     try {
       const counts = await api.getUnreadCounts();
       if (gen !== runGen || !running.value || !auth.isLoggedIn) return;
@@ -178,7 +179,9 @@ export const useDmStore = defineStore('dm', () => {
         delayMs = POLL_MAX_MS;
       }
     } finally {
-      inFlight = false;
+      if (inFlightGen === gen) {
+        inFlightGen = null;
+      }
       if (gen === runGen && running.value && auth.isLoggedIn) {
         schedule();
       }
@@ -215,6 +218,7 @@ export const useDmStore = defineStore('dm', () => {
 
   function stop(): void {
     runGen += 1;
+    inFlightGen = null;
     running.value = false;
     stopTimer();
     baselineDone = false;

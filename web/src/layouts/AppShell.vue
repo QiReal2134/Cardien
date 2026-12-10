@@ -592,6 +592,7 @@ onUnmounted(() => {
                     v-for="n in notifItems"
                     :key="n.id"
                     type="button"
+                    role="menuitem"
                     class="w-full px-3.5 py-2.5 border-0 text-left flex flex-col gap-0.5 cursor-pointer transition-colors hover:bg-[var(--ds-color-surface-soft)]"
                     :class="n.isRead ? 'bg-transparent' : 'bg-[var(--ds-color-brand-soft)]'"
                     @click="openNotification(n)"

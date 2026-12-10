@@ -42,6 +42,7 @@ function createEmptyQuestions(): DraftQuestion[] {
 
 // Hub 列表状态
 const hubLoading = ref(false);
+const hubError = ref('');
 const quizzes = ref<
   Array<{
     id: string;
@@ -189,20 +190,24 @@ async function submitCreate() {
   }
 }
 
+let quizLoadSeq = 0;
+
 async function loadHub() {
   hubLoading.value = true;
+  hubError.value = '';
   try {
     const res = await api.listQuizzes(24);
     quizzes.value = res.quizzes;
     schoolLeaderboard.value = res.leaderboard;
-  } catch {
-    /* ignore */
+  } catch (err) {
+    hubError.value = err instanceof Error ? err.message : '加载失败';
   } finally {
     hubLoading.value = false;
   }
 }
 
 async function loadQuiz(code: string) {
+  const seq = ++quizLoadSeq;
   quizLoading.value = true;
   quizError.value = '';
   submitResult.value = null;
@@ -212,15 +217,19 @@ async function loadQuiz(code: string) {
   chosenAnswers.value = Array(TOY_QUIZ_QUESTION_COUNT).fill(-1);
   try {
     const res = await api.getQuiz(code);
+    if (seq !== quizLoadSeq) return;
     currentQuiz.value = res.quiz;
     isQuizOwner.value = Boolean(res.isOwner ?? (auth.isLoggedIn && res.quiz.authorId === auth.currentUid));
     quizLeaderboard.value = res.leaderboard;
   } catch (err) {
+    if (seq !== quizLoadSeq) return;
     currentQuiz.value = null;
     isQuizOwner.value = false;
     quizError.value = err instanceof Error ? err.message : '默契考验不存在';
   } finally {
-    quizLoading.value = false;
+    if (seq === quizLoadSeq) {
+      quizLoading.value = false;
+    }
   }
 }
 
@@ -333,15 +342,15 @@ onMounted(() => {
   <div class="max-w-[880px] mx-auto space-y-5">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex items-center gap-3">
-        <RouterLink :to="routeCode || isCreateMode ? '/toys/quiz' : '/toys'" class="ds-btn ds-btn-ghost ds-btn-sm">
+        <RouterLink :to="routeCode || isCreateMode ? '/toys/quiz' : '/toys'" class="ds-btn ds-btn--ghost ds-btn--sm">
           <IconSvg name="back" :size="16" />
           <span>{{ routeCode || isCreateMode ? '全部考验' : '玩具' }}</span>
         </RouterLink>
-        <h1 class="text-[1.25rem] font-semibold text-[var(--ds-color-text-1)] m-0">
+        <h1 class="text-[1.25rem] font-semibold text-[var(--ds-color-text)] m-0">
           默契考验
         </h1>
       </div>
-      <button v-if="!isCreateMode" type="button" class="ds-btn ds-btn-primary ds-btn-sm" @click="startCreate">
+      <button v-if="!isCreateMode" type="button" class="ds-btn ds-btn--primary ds-btn--sm" @click="startCreate">
         <IconSvg name="plus" :size="15" />
         <span>编制 10 题并发布</span>
       </button>
@@ -353,56 +362,58 @@ onMounted(() => {
         <div class="text-[0.875rem] text-[var(--ds-color-text-3)]">
           已完成 {{ filledCount }} / {{ TOY_QUIZ_QUESTION_COUNT }} 题
         </div>
-        <button type="button" class="ds-btn ds-btn-secondary ds-btn-sm" @click="fillSampleQuestions">
+        <button type="button" class="ds-btn ds-btn--sm" @click="fillSampleQuestions">
           填入示例题库
         </button>
       </div>
 
       <div class="space-y-1.5">
-        <label class="block text-[0.875rem] font-medium text-[var(--ds-color-text-2)]">考验标题</label>
-        <input v-model="createTitle" type="text" maxlength="60" placeholder="例如：张三的默契考验" class="ds-input w-full" />
+        <label for="quiz-title" class="block text-[0.875rem] font-medium text-[var(--ds-color-text-2)]">考验标题</label>
+        <input id="quiz-title" v-model="createTitle" type="text" maxlength="60" placeholder="考验标题" class="ds-input w-full" />
       </div>
 
       <div class="space-y-4">
         <div
           v-for="(q, idx) in draftQuestions"
           :key="idx"
-          class="p-4 rounded-[var(--ds-radius-lg)] bg-[var(--ds-surface-muted)] space-y-3"
+          class="p-4 rounded-[var(--ds-radius-lg)] bg-[var(--ds-color-surface-soft)] space-y-3"
         >
           <div class="flex items-center justify-between gap-2">
-            <span class="text-[0.875rem] font-semibold text-[var(--ds-color-text-1)]">
+            <span class="text-[0.875rem] font-semibold text-[var(--ds-color-text)]">
               第 {{ idx + 1 }} 题
             </span>
-            <span class="text-[0.75rem] text-[var(--ds-color-text-3)]">勾选左侧单选框设为正确答案</span>
           </div>
           <input
             v-model="q.prompt"
             type="text"
             maxlength="120"
+            :aria-label="`第 ${idx + 1} 题问题`"
             :placeholder="`输入第 ${idx + 1} 题问题`"
             class="ds-input w-full"
           />
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            <label
+            <div
               v-for="(_, oIdx) in q.options"
               :key="oIdx"
-              class="flex items-center gap-2 p-2 rounded-[var(--ds-radius-md)] bg-[var(--ds-surface-card)] border border-[var(--ds-border-subtle)] cursor-pointer"
+              class="flex items-center gap-2 p-2 rounded-[var(--ds-radius-md)] bg-[var(--ds-color-surface)] border border-[var(--ds-color-border)]"
             >
               <input
                 v-model="q.correctIndex"
                 type="radio"
                 :name="`correct-${idx}`"
                 :value="oIdx"
-                class="accent-[#059669]"
+                :aria-label="`设为第 ${idx + 1} 题正确答案：选项 ${String.fromCharCode(65 + oIdx)}`"
+                class="accent-[#059669] cursor-pointer"
               />
               <input
                 v-model="q.options[oIdx]"
                 type="text"
                 maxlength="60"
-                :placeholder="`选项 ${String.fromCharCode(65 + oIdx)}${oIdx >= 2 ? '（可选）' : ''}`"
-                class="w-full bg-transparent outline-none text-[0.875rem] text-[var(--ds-color-text-1)]"
+                :aria-label="`第 ${idx + 1} 题选项 ${String.fromCharCode(65 + oIdx)}`"
+                :placeholder="`选项 ${String.fromCharCode(65 + oIdx)}`"
+                class="w-full bg-transparent outline-none text-[0.875rem] text-[var(--ds-color-text)]"
               />
-            </label>
+            </div>
           </div>
         </div>
       </div>
@@ -412,8 +423,8 @@ onMounted(() => {
       </p>
 
       <div class="flex justify-end gap-2">
-        <RouterLink to="/toys/quiz" class="ds-btn ds-btn-ghost">取消</RouterLink>
-        <button type="button" class="ds-btn ds-btn-primary" :disabled="creating" @click="submitCreate">
+        <RouterLink to="/toys/quiz" class="ds-btn ds-btn--ghost">取消</RouterLink>
+        <button type="button" class="ds-btn ds-btn--primary" :disabled="creating" @click="submitCreate">
           {{ creating ? '发布中...' : '发布并生成专属网页' }}
         </button>
       </div>
@@ -424,36 +435,38 @@ onMounted(() => {
       <div v-if="quizLoading" class="ds-card p-10 text-center text-[var(--ds-color-text-3)]">
         加载中...
       </div>
-      <div v-else-if="quizError" class="ds-card p-10 text-center text-[var(--ds-color-danger)]">
-        {{ quizError }}
+      <div v-else-if="quizError" class="ds-card p-10 text-center space-y-3">
+        <div class="text-[var(--ds-color-danger)]">{{ quizError }}</div>
+        <button type="button" class="ds-btn ds-btn--sm" @click="loadQuiz(routeCode)">重试</button>
       </div>
       <div v-else-if="currentQuiz" class="grid grid-cols-1 lg:grid-cols-3 gap-5">
         <!-- 左侧答题区 -->
         <div class="lg:col-span-2 ds-card p-5 sm:p-6 space-y-5">
-          <div class="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-[var(--ds-border-subtle)]">
+          <div class="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-[var(--ds-color-border)]">
             <div class="min-w-0 flex-1">
               <form v-if="editingTitle" class="flex flex-wrap items-center gap-2" @submit.prevent="saveTitle">
                 <input
                   v-model="titleDraft"
                   type="text"
                   maxlength="60"
+                  aria-label="考验标题"
                   placeholder="考验标题"
                   class="ds-input flex-1 min-w-[180px]"
                   :disabled="savingTitle"
                 />
-                <button type="submit" class="ds-btn ds-btn-primary ds-btn-sm" :disabled="savingTitle">
+                <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm" :disabled="savingTitle">
                   {{ savingTitle ? '保存中…' : '保存' }}
                 </button>
                 <button
                   type="button"
-                  class="ds-btn ds-btn-ghost ds-btn-sm"
+                  class="ds-btn ds-btn--ghost ds-btn--sm"
                   :disabled="savingTitle"
                   @click="editingTitle = false"
                 >
                   取消
                 </button>
               </form>
-              <h2 v-else class="text-[1.25rem] font-semibold text-[var(--ds-color-text-1)] m-0 break-words">
+              <h2 v-else class="text-[1.25rem] font-semibold text-[var(--ds-color-text)] m-0 break-words">
                 {{ currentQuiz.title }}
               </h2>
               <p v-if="titleError" class="text-[0.75rem] text-[var(--ds-color-danger)] mt-1 mb-0">
@@ -467,12 +480,12 @@ onMounted(() => {
               <button
                 v-if="isQuizOwner && !editingTitle"
                 type="button"
-                class="ds-btn ds-btn-ghost ds-btn-sm"
+                class="ds-btn ds-btn--ghost ds-btn--sm"
                 @click="startEditTitle"
               >
                 编辑标题
               </button>
-              <button type="button" class="ds-btn ds-btn-secondary ds-btn-sm" @click="copyShareLink">
+              <button type="button" class="ds-btn ds-btn--sm" @click="copyShareLink">
                 <IconSvg name="share" :size="14" />
                 <span>分享专属网页</span>
               </button>
@@ -481,7 +494,7 @@ onMounted(() => {
 
           <!-- 提交结果 -->
           <div v-if="submitResult" class="space-y-4">
-            <div class="p-5 rounded-[var(--ds-radius-lg)] bg-[var(--ds-surface-muted)] text-center space-y-1">
+            <div class="p-5 rounded-[var(--ds-radius-lg)] bg-[var(--ds-color-surface-soft)] text-center space-y-1">
               <div class="text-[0.875rem] text-[var(--ds-color-text-3)]">{{ submitResult.takerName }} 的默契得分</div>
               <div class="text-[2.5rem] font-bold text-[#059669]">{{ submitResult.score }} 分</div>
               <div class="text-[0.875rem] text-[var(--ds-color-text-2)]">
@@ -500,7 +513,7 @@ onMounted(() => {
                     : 'border-[#ef4444]/40 bg-[#ef4444]/5'
                 "
               >
-                <div class="text-[0.875rem] font-medium text-[var(--ds-color-text-1)]">
+                <div class="text-[0.875rem] font-medium text-[var(--ds-color-text)]">
                   {{ idx + 1 }}. {{ item.prompt }}
                 </div>
                 <div class="text-[0.8125rem] mt-1 text-[var(--ds-color-text-2)]">
@@ -512,7 +525,7 @@ onMounted(() => {
               </div>
             </div>
 
-            <button type="button" class="ds-btn ds-btn-secondary w-full" @click="loadQuiz(currentQuiz.code)">
+            <button type="button" class="ds-btn w-full" @click="loadQuiz(currentQuiz.code)">
               再测一次
             </button>
           </div>
@@ -520,16 +533,16 @@ onMounted(() => {
           <!-- 答题表单 -->
           <form v-else class="space-y-5" @submit.prevent="submitAnswers">
             <div v-if="!auth.isLoggedIn" class="space-y-1.5">
-              <label class="block text-[0.875rem] font-medium text-[var(--ds-color-text-2)]">你的昵称</label>
-              <input v-model="takerName" type="text" maxlength="30" placeholder="输入昵称参与排行榜" class="ds-input w-full sm:w-64" />
+              <label for="quiz-taker-name" class="block text-[0.875rem] font-medium text-[var(--ds-color-text-2)]">你的昵称</label>
+              <input id="quiz-taker-name" v-model="takerName" type="text" maxlength="30" placeholder="输入昵称" class="ds-input w-full sm:w-64" />
             </div>
 
             <div
               v-for="(q, idx) in currentQuiz.questions"
               :key="idx"
-              class="p-4 rounded-[var(--ds-radius-lg)] bg-[var(--ds-surface-muted)] space-y-2.5"
+              class="p-4 rounded-[var(--ds-radius-lg)] bg-[var(--ds-color-surface-soft)] space-y-2.5"
             >
-              <div class="text-[0.9375rem] font-medium text-[var(--ds-color-text-1)]">
+              <div class="text-[0.9375rem] font-medium text-[var(--ds-color-text)]">
                 {{ idx + 1 }}. {{ q.prompt }}
               </div>
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -539,8 +552,8 @@ onMounted(() => {
                   class="flex items-center gap-2.5 p-2.5 rounded-[var(--ds-radius-md)] border cursor-pointer transition-colors"
                   :class="
                     chosenAnswers[idx] === oIdx
-                      ? 'border-[#059669] bg-[#10b981]/10 text-[var(--ds-color-text-1)]'
-                      : 'border-[var(--ds-border-subtle)] bg-[var(--ds-surface-card)] text-[var(--ds-color-text-2)]'
+                      ? 'border-[#059669] bg-[#10b981]/10 text-[var(--ds-color-text)]'
+                      : 'border-[var(--ds-color-border)] bg-[var(--ds-color-surface)] text-[var(--ds-color-text-2)]'
                   "
                 >
                   <input
@@ -559,7 +572,7 @@ onMounted(() => {
               {{ submitError }}
             </p>
 
-            <button type="submit" class="ds-btn ds-btn-primary w-full" :disabled="submitting">
+            <button type="submit" class="ds-btn ds-btn--primary w-full" :disabled="submitting">
               {{ submitting ? '批改中...' : '提交答卷' }}
             </button>
           </form>
@@ -567,7 +580,7 @@ onMounted(() => {
 
         <!-- 右侧本题排行榜 -->
         <div class="ds-card p-5 space-y-3 h-fit">
-          <h3 class="text-[1rem] font-semibold text-[var(--ds-color-text-1)] m-0 flex items-center gap-2">
+          <h3 class="text-[1rem] font-semibold text-[var(--ds-color-text)] m-0 flex items-center gap-2">
             <IconSvg name="trophy" :size="17" class="text-[#059669]" />
             <span>本题排行榜</span>
           </h3>
@@ -578,7 +591,7 @@ onMounted(() => {
             <div
               v-for="(row, rIdx) in quizLeaderboard"
               :key="row.id"
-              class="flex items-center justify-between gap-2 p-2.5 rounded-[var(--ds-radius-md)] bg-[var(--ds-surface-muted)]"
+              class="flex items-center justify-between gap-2 p-2.5 rounded-[var(--ds-radius-md)] bg-[var(--ds-color-surface-soft)]"
             >
               <div class="flex items-center gap-2.5 min-w-0">
                 <span
@@ -595,7 +608,7 @@ onMounted(() => {
                 >
                   {{ rIdx + 1 }}
                 </span>
-                <span class="text-[0.875rem] font-medium text-[var(--ds-color-text-1)] truncate">
+                <span class="text-[0.875rem] font-medium text-[var(--ds-color-text)] truncate">
                   {{ row.takerName }}
                 </span>
               </div>
@@ -612,24 +625,29 @@ onMounted(() => {
     <div v-else class="grid grid-cols-1 lg:grid-cols-3 gap-5">
       <div class="lg:col-span-2 space-y-5">
         <div class="ds-card p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <span class="text-[0.9375rem] font-semibold text-[var(--ds-color-text-1)]">凭邀请码进入</span>
+          <span class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)]">凭邀请码进入</span>
           <form class="flex items-center gap-2 w-full sm:w-auto" @submit.prevent="goByInviteCode">
             <input
               v-model="inviteCodeInput"
               type="text"
               maxlength="32"
+              aria-label="默契考验邀请码"
               placeholder="输入邀请码"
               class="ds-input w-full sm:w-48 font-mono"
             />
-            <button type="submit" class="ds-btn ds-btn-primary shrink-0" :disabled="!inviteCodeInput.trim()">
+            <button type="submit" class="ds-btn ds-btn--primary shrink-0" :disabled="!inviteCodeInput.trim()">
               进入
             </button>
           </form>
         </div>
 
         <div class="ds-card p-5 space-y-3">
-          <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text-1)] m-0">我创建的默契考验</h2>
+          <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)] m-0">我创建的默契考验</h2>
           <div v-if="hubLoading" class="py-8 text-center text-[var(--ds-color-text-3)]">加载中...</div>
+          <div v-else-if="hubError" class="py-8 text-center space-y-2">
+            <div class="text-[var(--ds-color-danger)]">{{ hubError }}</div>
+            <button type="button" class="ds-btn ds-btn--sm" @click="loadHub">重试</button>
+          </div>
           <div v-else-if="quizzes.length === 0" class="py-8 text-center text-[var(--ds-color-text-3)]">
             暂无我创建的默契考验
           </div>
@@ -638,10 +656,10 @@ onMounted(() => {
               v-for="q in quizzes"
               :key="q.id"
               :to="`/toys/quiz/${q.code}`"
-              class="flex items-center justify-between gap-3 p-3 rounded-[var(--ds-radius-md)] bg-[var(--ds-surface-muted)] hover:opacity-90 transition-opacity"
+              class="flex items-center justify-between gap-3 p-3 rounded-[var(--ds-radius-md)] bg-[var(--ds-color-surface-soft)] hover:opacity-90 transition-opacity"
             >
               <div class="min-w-0">
-                <div class="text-[0.9375rem] font-medium text-[var(--ds-color-text-1)] truncate">
+                <div class="text-[0.9375rem] font-medium text-[var(--ds-color-text)] truncate">
                   {{ q.title }}
                 </div>
                 <div class="text-[0.8125rem] text-[var(--ds-color-text-3)]">
@@ -657,7 +675,7 @@ onMounted(() => {
       </div>
 
       <div class="ds-card p-5 space-y-3 h-fit">
-        <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text-1)] m-0 flex items-center gap-2">
+        <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)] m-0 flex items-center gap-2">
           <IconSvg name="trophy" :size="17" class="text-[#059669]" />
           <span>全校答题排行榜</span>
         </h2>
@@ -668,10 +686,10 @@ onMounted(() => {
           <div
             v-for="(item, idx) in schoolLeaderboard"
             :key="item.id"
-            class="flex items-center justify-between gap-2 p-2.5 rounded-[var(--ds-radius-md)] bg-[var(--ds-surface-muted)]"
+            class="flex items-center justify-between gap-2 p-2.5 rounded-[var(--ds-radius-md)] bg-[var(--ds-color-surface-soft)]"
           >
             <div class="min-w-0">
-              <div class="text-[0.875rem] font-medium text-[var(--ds-color-text-1)] truncate">
+              <div class="text-[0.875rem] font-medium text-[var(--ds-color-text)] truncate">
                 {{ idx + 1 }}. {{ item.takerName }}
               </div>
               <div class="text-[0.75rem] text-[var(--ds-color-text-3)] truncate">

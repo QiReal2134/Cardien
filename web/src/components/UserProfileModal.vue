@@ -134,8 +134,13 @@ function openPost(postId: string) {
 watch(
   () => [props.open, props.userId] as const,
   ([open, uid]) => {
-    if (open && uid) {
+    if (!open) return;
+    if (uid) {
       void loadProfile();
+    } else {
+      loading.value = false;
+      profileUser.value = null;
+      error.value = '无效的用户信息';
     }
   },
   { immediate: true }

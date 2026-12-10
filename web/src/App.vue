@@ -10,6 +10,7 @@ const route = useRoute();
 const prefs = usePrefsStore();
 const site = useSiteStore();
 
+const isRouteReady = computed(() => route.matched.length > 0);
 const isAdminRoute = computed(() => route.meta.layout === 'admin');
 
 onMounted(() => {
@@ -21,7 +22,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <Transition name="ds-page" mode="out-in">
+  <Transition v-if="isRouteReady" name="ds-page" mode="out-in">
     <RouterView v-if="isAdminRoute" key="admin-shell" />
     <AppShell v-else key="app-shell">
       <RouterView v-slot="{ Component }">

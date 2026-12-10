@@ -76,9 +76,20 @@ export const useSiteStore = defineStore('site', () => {
       },
     };
     if (typeof document !== 'undefined' && config.value.siteName) {
-      document.title = `${config.value.siteName} · Cardien`;
+      syncDocumentTitle();
     }
     usePrefsStore().syncSiteDefaultTheme(config.value.siteTheme);
+  }
+
+  const currentPageTitle = ref('');
+
+  function syncDocumentTitle(pageTitle?: string): void {
+    if (pageTitle !== undefined) {
+      currentPageTitle.value = pageTitle;
+    }
+    if (typeof document === 'undefined') return;
+    const siteName = config.value.siteName || 'Cardien';
+    document.title = currentPageTitle.value ? `${currentPageTitle.value} · ${siteName}` : siteName;
   }
 
   /**
@@ -202,6 +213,7 @@ export const useSiteStore = defineStore('site', () => {
     notify,
     dismissToast,
     applyConfig,
+    syncDocumentTitle,
     loadBootstrap,
     syncUnreadCounts,
     refreshUnread,

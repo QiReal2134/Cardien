@@ -422,6 +422,8 @@ export const usePrefsStore = defineStore('prefs', () => {
   }
 
   let listenerInitialized = false;
+  const mediaCleanupFns: Array<() => void> = [];
+  let stopFpsProbe: (() => void) | null = null;
 
   function initThemeListener(): void {
     applyDomTheme();
@@ -438,6 +440,7 @@ export const usePrefsStore = defineStore('prefs', () => {
     try {
       const colorMq = window.matchMedia('(prefers-color-scheme: dark)');
       colorMq.addEventListener?.('change', syncOsColorScheme);
+      mediaCleanupFns.push(() => colorMq.removeEventListener?.('change', syncOsColorScheme));
     } catch {
       // ignore unsupported media query
     }
@@ -456,19 +459,36 @@ export const usePrefsStore = defineStore('prefs', () => {
       try {
         const mq = window.matchMedia(q);
         mq.addEventListener?.('change', syncOsMediaPrefs);
+        mediaCleanupFns.push(() => mq.removeEventListener?.('change', syncOsMediaPrefs));
       } catch {
         // ignore unsupported media query
       }
     }
 
     if (perfMode.value === 'auto' && detectedTier.value !== 'low') {
-      startRuntimeFpsProbe(() => {
+      stopFpsProbe = startRuntimeFpsProbe(() => {
         if (perfMode.value === 'auto' && !fpsDowngraded.value) {
           fpsDowngraded.value = true;
           applyDomTheme();
         }
       });
     }
+  }
+
+  function cleanupThemeListener(): void {
+    while (mediaCleanupFns.length > 0) {
+      const fn = mediaCleanupFns.pop();
+      fn?.();
+    }
+    if (stopFpsProbe) {
+      stopFpsProbe();
+      stopFpsProbe = null;
+    }
+    if (themeTransitionTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(themeTransitionTimer);
+      themeTransitionTimer = null;
+    }
+    listenerInitialized = false;
   }
 
   // Strict user-isolated compose draft API
@@ -507,6 +527,7 @@ export const usePrefsStore = defineStore('prefs', () => {
     setPerfMode,
     cyclePerfMode,
     initThemeListener,
+    cleanupThemeListener,
     readComposeDraft,
     saveComposeDraft,
     clearComposeDraft,

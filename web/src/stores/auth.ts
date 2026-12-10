@@ -197,7 +197,7 @@ export const useAuthStore = defineStore('auth', () => {
     avatarMediaId?: string | null;
   }): Promise<SessionUser> {
     const res = await api.updateProfile(payload);
-    applySessionUser(res.user);
+    applySessionUser(res.user, res.user.permissions ?? permissionsRaw.value);
     return res.user;
   }
 
