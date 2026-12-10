@@ -231,14 +231,16 @@ stop_heartbeat
 status_step "dist" "下载并替换前端产物"
 if [ -z "$RELEASE_TAG" ]; then
   log "查询 $REPO 最新 release …"
-  RELEASE_TAG="$(curl -fsSL --connect-timeout 15 --max-time 300 "https://api.github.com/repos/$REPO/releases/latest" \
-    | node -e '
+  RELEASE_JSON=""
+  if RELEASE_JSON="$(curl -fsSL --connect-timeout 15 --max-time 300 "https://api.github.com/repos/$REPO/releases/latest")"; then
+    RELEASE_TAG="$(printf '%s' "$RELEASE_JSON" | node -e '
         const fs = require("fs");
         try {
           const data = JSON.parse(fs.readFileSync(0, "utf8"));
           if (data && typeof data.tag_name === "string") process.stdout.write(data.tag_name.trim());
         } catch {}
-      ')"
+      ' || true)"
+  fi
 fi
 [ -n "$RELEASE_TAG" ] || fail "无法确定 release tag，请显式传入 RELEASE_TAG=vX.Y.Z"
 validate_semver_tag "$RELEASE_TAG" || fail "非法的 release tag：$RELEASE_TAG"

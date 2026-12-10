@@ -158,10 +158,34 @@ async function isKnownMigrationApplied(db: DbClient, tag: string): Promise<boole
     }
     case '0013_user_avatar':
       return columnExists(db, 'users', 'avatar_url');
+    case '0014_toys_section':
+      return (
+        (await tableExists(db, 'toy_transfers')) &&
+        (await tableExists(db, 'toy_quizzes')) &&
+        (await tableExists(db, 'toy_quiz_attempts')) &&
+        (await tableExists(db, 'toy_challenges')) &&
+        (await tableExists(db, 'toy_challenge_questions'))
+      );
+    case '0015_perf_user_follow_indexes':
+      return (
+        (await indexExists(db, 'idx_users_name_created')) &&
+        (await indexExists(db, 'idx_follows_follower_created')) &&
+        (await indexExists(db, 'idx_follows_following_created'))
+      );
     case '0016_student_verify_and_ban_until':
       return (
         (await columnExists(db, 'users', 'is_verified')) &&
         (await columnExists(db, 'users', 'banned_until'))
+      );
+    case '0017_audit_remediation':
+      return (
+        (await constraintExists(db, 'chk_toy_transfers_file_size_nonneg')) &&
+        (await constraintExists(db, 'chk_toy_quizzes_attempt_count_nonneg')) &&
+        (await constraintExists(db, 'chk_toy_quiz_attempts_counts_nonneg')) &&
+        (await constraintExists(db, 'chk_toy_challenges_counts_nonneg')) &&
+        (await indexExists(db, 'idx_chat_messages_reply_to')) &&
+        (await indexExists(db, 'idx_users_invited_by')) &&
+        (await indexExists(db, 'idx_pinned_items_created_at'))
       );
     default:
       return false;

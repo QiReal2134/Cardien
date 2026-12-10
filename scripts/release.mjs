@@ -138,7 +138,21 @@ function compareSemver(a, b) {
   }
   if (pa[4] && !pb[4]) return -1;
   if (!pa[4] && pb[4]) return 1;
-  return 0;
+  if (!pa[4] && !pb[4]) return 0;
+
+  const idsA = pa[4].split('.');
+  const idsB = pb[4].split('.');
+  const len = Math.min(idsA.length, idsB.length);
+  for (let i = 0; i < len; i += 1) {
+    if (idsA[i] === idsB[i]) continue;
+    const numA = /^\d+$/.test(idsA[i]);
+    const numB = /^\d+$/.test(idsB[i]);
+    if (numA && numB) return Number(idsA[i]) < Number(idsB[i]) ? -1 : 1;
+    if (numA !== numB) return numA ? -1 : 1;
+    return idsA[i] < idsB[i] ? -1 : 1;
+  }
+  if (idsA.length === idsB.length) return 0;
+  return idsA.length < idsB.length ? -1 : 1;
 }
 
 function sha256File(path) {
@@ -219,9 +233,10 @@ let activeWorktree = null;
 // die() 走 process.exit()，不会执行 finally；这里用 exit 事件兜底清理临时 worktree
 process.on('exit', () => {
   if (!activeWorktree) return;
-  const opts = { cwd: ROOT, shell: process.platform === 'win32' };
+  const opts = { cwd: ROOT, shell: IS_WIN };
+  const target = IS_WIN ? `"${activeWorktree.replace(/"/g, '')}"` : activeWorktree;
   try {
-    spawnSync('git', ['worktree', 'remove', '--force', activeWorktree], opts);
+    spawnSync('git', ['worktree', 'remove', '--force', target], opts);
     spawnSync('git', ['worktree', 'prune'], opts);
   } catch {
     /* 清理失败不阻断退出 */
@@ -294,45 +309,32 @@ function main() {
     die(`远端已存在 tag ${target.tag}（指向 ${sha}）。产物必须与 tag 指向的提交一致，请改用新的版本号`);
   }
 
-  // ---- 版本号提交必须在构建之前：产物必须与 tag 指向的提交一致 ----
-  if (!opts.dryRun && target.version !== current.version) {
-    step('1. 写入版本号并提交');
-    const pkgPath = join(ROOT, 'package.json');
-    const raw = readFileSync(pkgPath, 'utf8');
-    const next = raw.replace(/("version"\s*:\s*")[^"]+(")/, `$1${target.version}$2`);
-    if (next === raw) die('未能更新 package.json 的 version 字段');
-    writeFileSync(pkgPath, next, 'utf8');
-    console.log(`  package.json: ${current.version} → ${target.version}`);
-    git(['add', 'package.json']);
-    git(['commit', '-m', `chore(release): bump version to ${target.tag}`]);
-  }
-
   const buildRoot = opts.cleanBuild ? createCleanWorktree() : ROOT;
   let tarPath = null;
   let shaPath = null;
   try {
     if (opts.cleanBuild) {
-      step('2. 干净 worktree 装依赖（npm ci）');
+      step('1. 干净 worktree 装依赖（npm ci）');
       console.log(`  worktree：${buildRoot}`);
       run('npm', ['ci', '--no-audit', '--no-fund'], { cwd: buildRoot });
     }
 
-    step(`${opts.cleanBuild ? '3' : '2'}. 类型检查（tsc --noEmit）`);
+    step(`${opts.cleanBuild ? '2' : '1'}. 类型检查（tsc --noEmit）`);
     run('npx', ['tsc', '--noEmit'], { cwd: buildRoot });
     console.log('  0 error');
 
     if (opts.skipTests) {
       step('测试（已按 --skip-tests 跳过）');
     } else {
-      step(`${opts.cleanBuild ? '4' : '3'}. 全量测试（vitest run）`);
+      step(`${opts.cleanBuild ? '3' : '2'}. 全量测试（vitest run）`);
       run('npx', ['vitest', 'run'], { cwd: buildRoot });
     }
 
-    step(`${opts.cleanBuild ? '5' : '4'}. 编译前端（npm run build）`);
+    step(`${opts.cleanBuild ? '4' : '3'}. 编译前端（npm run build）`);
     run('npm', ['run', 'build'], { cwd: buildRoot });
     if (!existsSync(join(buildRoot, 'web', 'dist', 'index.html'))) die('构建产物缺少 web/dist/index.html');
 
-    step(`${opts.cleanBuild ? '6' : '5'}. 打包产物 + SHA-256`);
+    step(`${opts.cleanBuild ? '5' : '4'}. 打包产物 + SHA-256`);
     const assetName = ASSET_TEMPLATE(target.version);
     tarPath = join(ROOT, assetName);
     shaPath = `${tarPath}.sha256`;
@@ -345,7 +347,7 @@ function main() {
     console.log(`  ${assetName}`);
     console.log(`  sha256 ${digest}`);
 
-    step(`${opts.cleanBuild ? '7' : '6'}. 产物自检（正斜杠 / dist 范围 / 无符号链接 / 体积）`);
+    step(`${opts.cleanBuild ? '6' : '5'}. 产物自检（正斜杠 / dist 范围 / 无符号链接 / 体积）`);
     verifyTarball(assetName, buildRoot);
 
     if (buildRoot !== ROOT) {
@@ -360,6 +362,19 @@ function main() {
       console.log('\n[release] dry-run 完成：未提交、未打 tag、未发布。');
       console.log(`[release] 产物已生成：${tarPath}`);
       return;
+    }
+
+    // ---- 校验/测试/构建全部通过后再提交版本号，避免失败时在 main 上留下 bump 提交 ----
+    if (target.version !== current.version) {
+      step(`${opts.cleanBuild ? '7' : '6'}. 写入版本号并提交`);
+      const pkgPath = join(ROOT, 'package.json');
+      const raw = readFileSync(pkgPath, 'utf8');
+      const next = raw.replace(/("version"\s*:\s*")[^"]+(")/, `$1${target.version}$2`);
+      if (next === raw) die('未能更新 package.json 的 version 字段');
+      writeFileSync(pkgPath, next, 'utf8');
+      console.log(`  package.json: ${current.version} → ${target.version}`);
+      git(['add', 'package.json']);
+      git(['commit', '-m', `chore(release): bump version to ${target.tag}`]);
     }
 
     step('打 tag 并推送');

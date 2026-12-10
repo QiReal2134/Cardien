@@ -218,6 +218,19 @@ if [ "$UPDATE_EXIT" -ne 0 ]; then
   exit "$UPDATE_EXIT"
 fi
 
+# 检查 update.sh 是否因存在需 root 人工执行的步骤而写入了 step=manual
+MANUAL_MSG="$(run_as_cardien env S_FILE="$STATUS_FILE" node -e '
+  const fs = require("fs");
+  try {
+    const st = fs.lstatSync(process.env.S_FILE);
+    if (!st.isFile()) process.exit(0);
+    const cur = JSON.parse(fs.readFileSync(process.env.S_FILE, "utf8")) || {};
+    if (cur.step === "manual" && typeof cur.message === "string" && cur.message) {
+      process.stdout.write(cur.message);
+    }
+  } catch {}
+' 2>/dev/null || true)"
+
 # ---- 4. 重启 API（需要 root）------------------------------------------------
 write_status "running" "restart" "重启 API 服务"
 
@@ -231,4 +244,8 @@ if [ "$RESTART_EXIT" -ne 0 ]; then
   exit "$RESTART_EXIT"
 fi
 
-write_status "success" "done" "更新完成，API 已重启"
+if [ -n "$MANUAL_MSG" ]; then
+  write_status "success" "manual" "${MANUAL_MSG}（API 已重启）"
+else
+  write_status "success" "done" "更新完成，API 已重启"
+fi
