@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
+import { createPgliteDb } from '../server/db/client';
+import { toyChallenges, toyQuizzes, toyTransfers, users } from '../server/db/schema';
 import {
+  exportDatabaseBackup,
   formatBackupFilename,
   serializeBackupJson,
   type BackupPayload,
 } from '../server/services/backup';
+import { hashPassword } from '../server/services/password';
 
 describe('backup service', () => {
   it('formats Shanghai timestamped backup filename', () => {
@@ -39,5 +43,59 @@ describe('backup service', () => {
     expect(parsed.format).toBe('cardien-backup-v1');
     expect(parsed.tables.users[0]?.permissions).toBe('274877906943');
     expect(parsed.tables.users[0]?.raw).toBe('AQID');
+  });
+
+  it('exports tables in bounded chunks including persistent toy_* tables and excluding toy_transfers', async () => {
+    const handle = await createPgliteDb({ applySchema: true });
+    try {
+      const pwHash = await hashPassword('Pass1234!');
+      const now = new Date(Date.UTC(2026, 5, 15, 0, 5, 9));
+      await handle.db.insert(users).values([
+        { id: 'u1', username: 'u1', name: 'U1', passwordHash: pwHash, createdAt: now, updatedAt: now },
+        { id: 'u2', username: 'u2', name: 'U2', passwordHash: pwHash, createdAt: now, updatedAt: now },
+        { id: 'u3', username: 'u3', name: 'U3', passwordHash: pwHash, createdAt: now, updatedAt: now },
+      ]);
+      await handle.db.insert(toyQuizzes).values({
+        id: 'q1',
+        code: 'QUIZ1234',
+        authorId: 'u1',
+        title: 'Test Quiz',
+        questionsJson: [{ prompt: 'Q?', options: ['A', 'B'], correctIndex: 0 }],
+        attemptCount: 0,
+        createdAt: now,
+      });
+      await handle.db.insert(toyChallenges).values({
+        id: 'c1',
+        code: 'AMA12345',
+        authorId: 'u1',
+        theme: 'AMA',
+        description: '',
+        questionCount: 0,
+        answeredCount: 0,
+        createdAt: now,
+      });
+      await handle.db.insert(toyTransfers).values({
+        id: 't1',
+        code: '123456',
+        textContent: 'ephemeral',
+        expiresAt: new Date(now.getTime() + 60_000),
+        createdAt: now,
+      });
+
+      const payload = await exportDatabaseBackup(
+        handle.db,
+        { id: 'u1', name: 'U1' },
+        { now: () => now.getTime(), appVersion: '2.13.3', pageSize: 2 },
+      );
+
+      expect(payload.counts.users).toBe(3);
+      expect(payload.counts.toy_quizzes).toBe(1);
+      expect(payload.counts.toy_challenges).toBe(1);
+      expect(payload.tables.toy_quiz_attempts).toEqual([]);
+      expect(payload.tables.toy_challenge_questions).toEqual([]);
+      expect(payload.tables.toy_transfers).toBeUndefined();
+    } finally {
+      await handle.close();
+    }
   });
 });

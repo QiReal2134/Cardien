@@ -909,6 +909,8 @@ export function createPostRoutes(deps: AppDeps) {
 
       /* 校验附加媒体：拒绝未完成隔离上传或已拦截媒体，防止未审先露 */
       const mediaIds = [...new Set((body.mediaIds ?? []).filter(Boolean))];
+      const requirePrivateMedia = body.visibility !== 'public' || Boolean(block.isPrivate);
+      const initialMediaVisibility = new Map<string, string>();
       let hasReviewMedia = false;
       if (mediaIds.length > 0) {
         const mediaRows = await db
@@ -924,8 +926,8 @@ export function createPostRoutes(deps: AppDeps) {
         if (mediaRows.length !== mediaIds.length) {
           return fail(c, ERROR_CODES.MEDIA_NOT_READY, '部分图片不存在或尚未完成上传校验', 400);
         }
-        const requirePrivateMedia = body.visibility !== 'public' || Boolean(block.isPrivate);
         for (const m of mediaRows) {
+          initialMediaVisibility.set(m.id, m.visibility);
           if (m.status === 'blocked') {
             return fail(c, ERROR_CODES.CONTENT_BLOCKED, '附件图片未通过内容安全审核', 400);
           }
@@ -1127,9 +1129,32 @@ export function createPostRoutes(deps: AppDeps) {
         try {
           /* 单事务原子落库：发帖 + 可见白名单 + bumpUserExp + 审核日志 + 审计日志（根治 P1-2 & P1-9） */
           await db.transaction(async (tx) => {
-            if (body.visibility === 'public' && mediaIds.length > 0) {
-              for (const mid of [...new Set(mediaIds)].sort()) {
+            if (mediaIds.length > 0) {
+              for (const mid of [...mediaIds].sort()) {
                 await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`media-vis:${mid}`}))`);
+              }
+              const lockedMediaRows = await tx
+                .select({
+                  id: mediaAssets.id,
+                  uploaderId: mediaAssets.uploaderId,
+                  visibility: mediaAssets.visibility,
+                  status: mediaAssets.status,
+                })
+                .from(mediaAssets)
+                .where(inArray(mediaAssets.id, mediaIds));
+              if (lockedMediaRows.length !== mediaIds.length) {
+                throw new Error('MEDIA_STATE_CHANGED');
+              }
+              for (const m of lockedMediaRows) {
+                if (m.uploaderId !== user.id || m.status === 'blocked' || m.status === 'quarantine') {
+                  throw new Error('MEDIA_STATE_CHANGED');
+                }
+                if (requirePrivateMedia && m.visibility !== 'private') {
+                  throw new Error('MEDIA_VISIBILITY_CHANGED');
+                }
+                if (!requirePrivateMedia && initialMediaVisibility.get(m.id) === 'public' && m.visibility !== 'public') {
+                  throw new Error('MEDIA_VISIBILITY_CHANGED');
+                }
               }
             }
             await tx.insert(posts).values({
@@ -1221,6 +1246,12 @@ export function createPostRoutes(deps: AppDeps) {
         } catch (err) {
           if (err instanceof Error && err.message === 'SELECTED_VISIBILITY_TARGETS_CHANGED') {
             return fail(c, ERROR_CODES.VALIDATION_ERROR, '指定可见范围包含无效或已变更的用户，请重新选择', 400);
+          }
+          if (err instanceof Error && err.message === 'MEDIA_VISIBILITY_CHANGED') {
+            return fail(c, ERROR_CODES.VALIDATION_ERROR, '附件图片可见范围已变更，请重新选择后重试', 400);
+          }
+          if (err instanceof Error && err.message === 'MEDIA_STATE_CHANGED') {
+            return fail(c, ERROR_CODES.MEDIA_NOT_READY, '附件图片状态已变更，请刷新后重试', 400);
           }
           if (!isPgUniqueViolation(err) || attempt === 2) throw err;
         }

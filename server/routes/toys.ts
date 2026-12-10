@@ -7,6 +7,7 @@ import { Hono } from 'hono';
 import { and, desc, eq, gt, isNotNull, isNull, lt, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { ERROR_CODES } from '../../shared/constants';
+import { isEffectivelyBanned } from '../../shared/ban';
 import {
   answerChallengeQuestionSchema,
   createChallengeQuestionSchema,
@@ -41,6 +42,30 @@ import {
 } from './context';
 
 const SHORT_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const TOY_TRANSFER_GLOBAL_ANON_STORAGE_CAP_BYTES = 200 * 1024 * 1024; // 200 MB
+const TOY_TRANSFER_IP_ANON_STORAGE_CAP_BYTES = 50 * 1024 * 1024; // 50 MB / 24h per IP
+
+async function readKvCounterValue(kv: AppDeps['kv'], key: string, nowMs: number): Promise<number> {
+  const raw = await kv.get(key);
+  if (!raw) return 0;
+  const num = Number(raw);
+  if (Number.isFinite(num)) return Math.max(0, num);
+  try {
+    const parsed = JSON.parse(raw) as { __kvCounter?: number; count?: number; expiresAt?: number };
+    if (
+      parsed &&
+      parsed.__kvCounter === 1 &&
+      typeof parsed.count === 'number' &&
+      Number.isFinite(parsed.count) &&
+      (typeof parsed.expiresAt !== 'number' || parsed.expiresAt > nowMs)
+    ) {
+      return Math.max(0, parsed.count);
+    }
+  } catch {
+    /* ignore malformed envelope */
+  }
+  return 0;
+}
 
 function generateNumericCode(length = 6): string {
   let out = '';
@@ -67,15 +92,19 @@ function sanitizeFileName(raw: string): string {
 async function checkTextAllowed(
   deps: AppDeps,
   text: string
-): Promise<{ allowed: boolean; reason?: string }> {
-  const rules = await loadEnabledForbiddenWords(deps.db, deps.kv);
-  if (rules.length === 0) return { allowed: true };
+): Promise<{ allowed: boolean; sanitizedText: string; reason?: string }> {
   const cleaned = sanitizeTextInput(text);
+  const rules = await loadEnabledForbiddenWords(deps.db, deps.kv);
+  if (rules.length === 0) return { allowed: true, sanitizedText: cleaned };
   const result = evaluateForbiddenWords(rules, { content: cleaned });
-  if (result.decision === 'block') {
-    return { allowed: false, reason: '内容包含违禁词，请修改后重试' };
+  if (result.decision === 'block' || result.decision === 'review') {
+    return {
+      allowed: false,
+      sanitizedText: result.sanitizedContent,
+      reason: '内容包含敏感或违禁词，请修改后重试',
+    };
   }
-  return { allowed: true };
+  return { allowed: true, sanitizedText: result.sanitizedContent };
 }
 
 const quizSubmitBodySchema = submitQuizSchema.extend({
@@ -136,6 +165,11 @@ export function createToysRoutes(deps: AppDeps) {
         const parsed = await parseJsonBody(c, createTransferTextSchema);
         if (!parsed.ok) return parsed.response;
 
+        const mod = await checkTextAllowed(deps, parsed.data.textContent);
+        if (!mod.allowed) {
+          return fail(c, ERROR_CODES.INVALID_INPUT, mod.reason || '内容包含违禁词，请修改后重试', 400);
+        }
+
         const nowDate = new Date(nowMs);
         await purgeExpiredTransfers(nowDate);
 
@@ -149,7 +183,7 @@ export function createToysRoutes(deps: AppDeps) {
               id: randomId(),
               code,
               creatorId: user?.id ?? null,
-              textContent: parsed.data.textContent,
+              textContent: mod.sanitizedText,
               expiresAt,
               createdAt: nowDate,
             });
@@ -207,6 +241,16 @@ export function createToysRoutes(deps: AppDeps) {
           return fail(c, ERROR_CODES.INVALID_INPUT, '文本内容不能超过 200,000 字', 400);
         }
 
+        let finalText: string | null = null;
+        if (rawText) {
+          const mod = await checkTextAllowed(deps, rawText);
+          if (!mod.allowed) {
+            return fail(c, ERROR_CODES.INVALID_INPUT, mod.reason || '内容包含违禁词，请修改后重试', 400);
+          }
+          finalText = mod.sanitizedText || null;
+        }
+
+        const user = c.get('user');
         let fileName: string | null = null;
         let fileMime: string | null = null;
         let fileSize: number | null = null;
@@ -228,8 +272,31 @@ export function createToysRoutes(deps: AppDeps) {
         const nowDate = new Date(nowMs);
         await purgeExpiredTransfers(nowDate);
 
+        const ipQuotaKey = `toy_transfer_ip_bytes:${clientIp}`;
+        if (!user && fileSize !== null && fileSize > 0) {
+          const currentIpBytes = await readKvCounterValue(kv, ipQuotaKey, nowMs);
+          if (currentIpBytes + fileSize > TOY_TRANSFER_IP_ANON_STORAGE_CAP_BYTES) {
+            return fail(c, ERROR_CODES.RATE_LIMITED, '当前网络临时文件上传容量已达上限，请稍后再试', 429);
+          }
+          const globalUsageRows = await db
+            .select({
+              totalBytes: sql<string>`COALESCE(SUM(${toyTransfers.fileSize}), 0)::text`,
+            })
+            .from(toyTransfers)
+            .where(
+              and(
+                isNull(toyTransfers.creatorId),
+                gt(toyTransfers.expiresAt, nowDate),
+                isNotNull(toyTransfers.fileSize)
+              )
+            );
+          const currentGlobalBytes = Number(globalUsageRows[0]?.totalBytes ?? 0);
+          if (currentGlobalBytes + fileSize > TOY_TRANSFER_GLOBAL_ANON_STORAGE_CAP_BYTES) {
+            return fail(c, ERROR_CODES.RATE_LIMITED, '全站临时文件存储空间已满，请稍后再试', 429);
+          }
+        }
+
         const expiresAt = new Date(nowMs + ttlMinutes * 60_000);
-        const user = c.get('user');
         let code = '';
         for (let attempt = 0; attempt < 5; attempt += 1) {
           code = await allocateTransferCode(nowDate);
@@ -238,7 +305,7 @@ export function createToysRoutes(deps: AppDeps) {
               id: randomId(),
               code,
               creatorId: user?.id ?? null,
-              textContent: rawText || null,
+              textContent: finalText,
               fileName,
               fileMime,
               fileSize,
@@ -252,12 +319,16 @@ export function createToysRoutes(deps: AppDeps) {
           }
         }
 
+        if (!user && fileSize !== null && fileSize > 0) {
+          await kv.incrWithTtl(ipQuotaKey, 86_400, fileSize).catch(() => {});
+        }
+
         return ok(
           c,
           {
             code,
             expiresAt: expiresAt.toISOString(),
-            hasText: Boolean(rawText),
+            hasText: Boolean(finalText),
             hasFile: Boolean(fileData),
             fileName,
             fileSize,
@@ -569,15 +640,17 @@ export function createToysRoutes(deps: AppDeps) {
           return fail(c, ERROR_CODES.FORBIDDEN, '只有考验创建者可以修改标题', 403);
         }
 
+        const finalTitle = mod.sanitizedText;
+
         await db
           .update(toyQuizzes)
-          .set({ title: cleanTitle })
+          .set({ title: finalTitle })
           .where(and(eq(toyQuizzes.id, quizId), eq(toyQuizzes.authorId, user.id)));
 
         return ok(c, {
           id: existing.id,
           code: existing.code,
-          title: cleanTitle,
+          title: finalTitle,
         });
       })
 
@@ -595,13 +668,19 @@ export function createToysRoutes(deps: AppDeps) {
 
         const code = parsed.data.code.toUpperCase();
         const rows = await db
-          .select()
+          .select({
+            id: toyQuizzes.id,
+            questionsJson: toyQuizzes.questionsJson,
+            authorIsBanned: users.isBanned,
+            authorBannedUntil: users.bannedUntil,
+          })
           .from(toyQuizzes)
+          .innerJoin(users, eq(toyQuizzes.authorId, users.id))
           .where(eq(toyQuizzes.code, code))
           .limit(1);
 
         const quiz = rows[0];
-        if (!quiz) {
+        if (!quiz || isEffectivelyBanned(quiz.authorIsBanned, quiz.authorBannedUntil, nowMs)) {
           return fail(c, ERROR_CODES.NOT_FOUND, '默契考验不存在', 404);
         }
 
@@ -615,6 +694,7 @@ export function createToysRoutes(deps: AppDeps) {
         if (!mod.allowed) {
           return fail(c, ERROR_CODES.INVALID_INPUT, mod.reason || '昵称包含违禁词', 400);
         }
+        const finalTakerName = mod.sanitizedText;
 
         let correctCount = 0;
         const results = quiz.questionsJson.map((q, idx) => {
@@ -633,27 +713,29 @@ export function createToysRoutes(deps: AppDeps) {
         const score = correctCount * 10;
         const nowDate = new Date(nowMs);
 
-        await db.insert(toyQuizAttempts).values({
-          id: randomId(),
-          quizId: quiz.id,
-          userId: user?.id ?? null,
-          takerName,
-          answersJson: parsed.data.answers,
-          correctCount,
-          score,
-          createdAt: nowDate,
-        });
+        await db.transaction(async (tx) => {
+          await tx.insert(toyQuizAttempts).values({
+            id: randomId(),
+            quizId: quiz.id,
+            userId: user?.id ?? null,
+            takerName: finalTakerName,
+            answersJson: parsed.data.answers,
+            correctCount,
+            score,
+            createdAt: nowDate,
+          });
 
-        await db
-          .update(toyQuizzes)
-          .set({ attemptCount: sql`${toyQuizzes.attemptCount} + 1` })
-          .where(eq(toyQuizzes.id, quiz.id));
+          await tx
+            .update(toyQuizzes)
+            .set({ attemptCount: sql`${toyQuizzes.attemptCount} + 1` })
+            .where(eq(toyQuizzes.id, quiz.id));
+        });
 
         return ok(c, {
           score,
           correctCount,
           total: quiz.questionsJson.length,
-          takerName,
+          takerName: finalTakerName,
           results,
         });
       })
@@ -832,13 +914,18 @@ export function createToysRoutes(deps: AppDeps) {
 
         const code = parsed.data.code.toUpperCase();
         const challengeRows = await db
-          .select({ id: toyChallenges.id })
+          .select({
+            id: toyChallenges.id,
+            authorIsBanned: users.isBanned,
+            authorBannedUntil: users.bannedUntil,
+          })
           .from(toyChallenges)
+          .innerJoin(users, eq(toyChallenges.authorId, users.id))
           .where(eq(toyChallenges.code, code))
           .limit(1);
 
         const challenge = challengeRows[0];
-        if (!challenge) {
+        if (!challenge || isEffectivelyBanned(challenge.authorIsBanned, challenge.authorBannedUntil, nowMs)) {
           return fail(c, ERROR_CODES.NOT_FOUND, '真心话挑战专页不存在', 404);
         }
 
@@ -850,17 +937,19 @@ export function createToysRoutes(deps: AppDeps) {
         const id = randomId();
         const nowDate = new Date(nowMs);
 
-        await db.insert(toyChallengeQuestions).values({
-          id,
-          challengeId: challenge.id,
-          content: parsed.data.content,
-          createdAt: nowDate,
-        });
+        await db.transaction(async (tx) => {
+          await tx.insert(toyChallengeQuestions).values({
+            id,
+            challengeId: challenge.id,
+            content: mod.sanitizedText,
+            createdAt: nowDate,
+          });
 
-        await db
-          .update(toyChallenges)
-          .set({ questionCount: sql`${toyChallenges.questionCount} + 1` })
-          .where(eq(toyChallenges.id, challenge.id));
+          await tx
+            .update(toyChallenges)
+            .set({ questionCount: sql`${toyChallenges.questionCount} + 1` })
+            .where(eq(toyChallenges.id, challenge.id));
+        });
 
         return ok(c, { id, createdAt: nowDate.toISOString() }, 201);
       })
@@ -907,7 +996,7 @@ export function createToysRoutes(deps: AppDeps) {
           await tx
             .update(toyChallengeQuestions)
             .set({
-              answer: parsed.data.answer,
+              answer: mod.sanitizedText,
               answeredAt: nowDate,
             })
             .where(eq(toyChallengeQuestions.id, q.id));

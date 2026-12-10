@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { eq } from 'drizzle-orm';
 import { createApp } from '@server/app';
 import { createPgliteDb, type PgliteDbHandle } from '@server/db/client';
-import { users } from '@server/db/schema';
+import { forbiddenWords, toyTransfers, users } from '@server/db/schema';
 import { hashPassword } from '@server/services/password';
 import { MemoryKvStore } from '@server/services/cache-kv';
 import { MemoryStorageService } from '@server/services/storage-r2';
@@ -89,6 +90,7 @@ async function createHarness() {
 
   return {
     dbHandle,
+    kv,
     req,
     initSite,
     advanceMs: (ms: number) => {
@@ -311,5 +313,86 @@ describe('Toys Section Integration Suite (Quick Transfer / Quiz / Truth Challeng
       cookie: ownerCookie,
     });
     expect(delRes.status).toBe(200);
+  });
+
+  it('4. 玩具板块安全加固：快传文本审核与未登录 IP 容量上限、review/replace 规则与封禁作者校验', async () => {
+    const ownerCookie = await h.initSite();
+
+    await h.dbHandle.db.insert(forbiddenWords).values([
+      { id: 'fw_rev', word: '敏感待审词', action: 'review', category: 'spam', isEnabled: true },
+      { id: 'fw_rep', word: '脏话词', action: 'replace', category: 'abuse', isEnabled: true },
+    ]);
+
+    // 1) POST /transfer/file runs checkTextAllowed on rawText (blocks 'review' and sanitizes 'replace')
+    const revForm = new FormData();
+    revForm.set('textContent', '包含敏感待审词的说明');
+    const revRes = await h.req('/api/toys/transfer/file', { body: revForm });
+    expect(revRes.status).toBe(400);
+
+    const repForm = new FormData();
+    repForm.set('textContent', '这里有脏话词请注意');
+    const repRes = await h.req('/api/toys/transfer/file', { body: repForm });
+    expect(repRes.status).toBe(201);
+    const repEnv = (await repRes.json()) as Envelope<{ code: string }>;
+    const getRep = await h.req(`/api/toys/transfer?code=${repEnv.data!.code}`);
+    const getRepEnv = (await getRep.json()) as Envelope<{ textContent: string }>;
+    expect(getRepEnv.data!.textContent).toBe('这里有***请注意');
+
+    // 2) Unauthenticated /transfer/file enforces per-IP (50 MB) and global (200 MB) bytea caps
+    const threeMb = new Uint8Array(3 * 1024 * 1024);
+    await h.kv.incrWithTtl('toy_transfer_ip_bytes:203.0.113.10', 86_400, 48 * 1024 * 1024);
+    const overIpCapFd = new FormData();
+    overIpCapFd.set('file', new File([threeMb], 'over-ip.bin', { type: 'application/octet-stream' }));
+    const overIpCapRes = await h.req('/api/toys/transfer/file', { body: overIpCapFd, ip: '203.0.113.10' });
+    expect(overIpCapRes.status).toBe(429);
+
+    await h.dbHandle.db.insert(toyTransfers).values({
+      id: 'tt_global_fill',
+      code: '999888',
+      creatorId: null,
+      fileName: 'fill.bin',
+      fileMime: 'application/octet-stream',
+      fileSize: 198 * 1024 * 1024,
+      expiresAt: new Date(Date.now() + 600_000),
+      createdAt: new Date(),
+    });
+    const overGlobalCapFd = new FormData();
+    overGlobalCapFd.set('file', new File([threeMb], 'over-global.bin', { type: 'application/octet-stream' }));
+    const overGlobalCapRes = await h.req('/api/toys/transfer/file', { body: overGlobalCapFd, ip: '203.0.113.11' });
+    expect(overGlobalCapRes.status).toBe(429);
+
+    // 3) Create quiz & AMA, then ban author -> quiz/submit and ama/ask return 404
+    const quizCreate = await h.req('/api/toys/quiz', {
+      cookie: ownerCookie,
+      body: {
+        title: '封禁测试考验',
+        questions: Array.from({ length: 10 }, (_, idx) => ({
+          prompt: `Q${idx + 1}?`,
+          options: ['A', 'B'],
+          correctIndex: 1,
+        })),
+      },
+    });
+    expect(quizCreate.status).toBe(201);
+    const quizCode = ((await quizCreate.json()) as Envelope<{ code: string }>).data!.code;
+
+    const amaCreate = await h.req('/api/toys/ama', {
+      cookie: ownerCookie,
+      body: { theme: '封禁测试专页', description: '' },
+    });
+    expect(amaCreate.status).toBe(201);
+    const amaCode = ((await amaCreate.json()) as Envelope<{ code: string }>).data!.code;
+
+    await h.dbHandle.db.update(users).set({ isBanned: true }).where(eq(users.username, 'admin01'));
+
+    const bannedQuizSubmit = await h.req('/api/toys/quiz/submit', {
+      body: { code: quizCode, takerName: '路人', answers: Array.from({ length: 10 }, () => 1) },
+    });
+    expect(bannedQuizSubmit.status).toBe(404);
+
+    const bannedAmaAsk = await h.req('/api/toys/ama/ask', {
+      body: { code: amaCode, content: '还能提问吗？' },
+    });
+    expect(bannedAmaAsk.status).toBe(404);
   });
 });
