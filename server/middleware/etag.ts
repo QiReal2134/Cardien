@@ -50,6 +50,9 @@ const NO_STORE_CACHE_PREFIXES = [
   '/api/upload/private/',
   '/api/messages/',
   '/api/permissions/',
+  '/api/checkin/status',
+  '/api/notifications',
+  '/api/user/profile',
 ];
 const NO_STORE_CACHE_EXACT: ReadonlySet<string> = new Set([
   '/api/bootstrap',

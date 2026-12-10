@@ -32,6 +32,7 @@ import {
 } from '../../shared/schemas/auth';
 import { isPgUniqueViolation, type DbTransaction } from '../db/client';
 import { getCachedSiteConfigRow } from '../db/queries/config';
+import { loadCustomTitlesForUser } from '../db/queries/custom-titles';
 import { inviteCodes, mediaAssets, phoneVerificationCodes, sessions, userCheckins, users } from '../db/schema';
 import {
   buildSessionCookie,
@@ -402,23 +403,25 @@ export function createAuthRoutes(deps: AppDeps) {
 
       await cleanupExpiredSessions(db, now);
 
-      let latestCheckin = null;
-      if (row.lastCheckinDate) {
-        const chkRows = await db
-          .select({
-            checkinDate: userCheckins.checkinDate,
-            luckValue: userCheckins.luckValue,
-            dailyQuote: userCheckins.dailyQuote,
-            createdAt: userCheckins.createdAt,
-          })
-          .from(userCheckins)
-          .where(eq(userCheckins.userId, row.id))
-          .orderBy(desc(userCheckins.checkinDate), desc(userCheckins.createdAt))
-          .limit(1);
-        latestCheckin = chkRows[0] ?? null;
-      }
+      const [chkRows, customTitles] = await Promise.all([
+        row.lastCheckinDate
+          ? db
+              .select({
+                checkinDate: userCheckins.checkinDate,
+                luckValue: userCheckins.luckValue,
+                dailyQuote: userCheckins.dailyQuote,
+                createdAt: userCheckins.createdAt,
+              })
+              .from(userCheckins)
+              .where(eq(userCheckins.userId, row.id))
+              .orderBy(desc(userCheckins.checkinDate), desc(userCheckins.createdAt))
+              .limit(1)
+          : Promise.resolve([]),
+        loadCustomTitlesForUser(db, row.id),
+      ]);
+      const latestCheckin = chkRows[0] ?? null;
 
-      const authUser = serializeAuthUser(row, latestCheckin);
+      const authUser = serializeAuthUser({ ...row, customTitles }, latestCheckin, nowMs);
       const publicUser = toPublicAuthUser(authUser);
 
       c.header('Set-Cookie', buildSessionCookie(sessToken, maxAge, isSecure, remember));
@@ -480,7 +483,7 @@ export function createAuthRoutes(deps: AppDeps) {
       }
 
       const existing = await db
-        .select({ id: users.id, isBanned: users.isBanned })
+        .select({ id: users.id, isBanned: users.isBanned, bannedUntil: users.bannedUntil })
         .from(users)
         .where(eq(users.phone, phone))
         .limit(1);
@@ -488,7 +491,10 @@ export function createAuthRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.PHONE_ALREADY_REGISTERED, '该手机号已注册，请直接登录', 409);
       }
       if (purpose === 'reset') {
-        if (existing.length === 0 || existing[0]!.isBanned) {
+        if (
+          existing.length === 0 ||
+          isEffectivelyBanned(existing[0]!.isBanned, existing[0]!.bannedUntil, nowMs)
+        ) {
           /* 找回密码不暴露手机号是否已注册或封禁状态 */
           return ok(c, {
             sent: true,
@@ -685,21 +691,6 @@ export function createAuthRoutes(deps: AppDeps) {
         }
       }
 
-      let verifiedPhoneCodeHash: string;
-      try {
-        verifiedPhoneCodeHash = await verifyAndClaimPhoneCodeAttempt(
-          db,
-          body.phone,
-          body.smsCode,
-          nowMs,
-        );
-      } catch (err) {
-        if (err instanceof PhoneVerificationError) {
-          return fail(c, err.code, err.message, err.status);
-        }
-        throw err;
-      }
-
       /* 未显式指定 @handle 时，由昵称派生（冲突自动加序号） */
       const username = explicitUsername ?? (await allocateHandle(db, name));
       if (!username) {
@@ -711,6 +702,7 @@ export function createAuthRoutes(deps: AppDeps) {
         );
       }
 
+      /* 先校验 @handle 与手机号唯一性，避免 409 冲突白白消耗短信验证码尝试次数 */
       const dup = await db
         .select({ id: users.id })
         .from(users)
@@ -727,6 +719,21 @@ export function createAuthRoutes(deps: AppDeps) {
         .limit(1);
       if (phoneDup.length > 0) {
         return fail(c, ERROR_CODES.PHONE_ALREADY_REGISTERED, '该手机号已注册，请直接登录', 409);
+      }
+
+      let verifiedPhoneCodeHash: string;
+      try {
+        verifiedPhoneCodeHash = await verifyAndClaimPhoneCodeAttempt(
+          db,
+          body.phone,
+          body.smsCode,
+          nowMs,
+        );
+      } catch (err) {
+        if (err instanceof PhoneVerificationError) {
+          return fail(c, err.code, err.message, err.status);
+        }
+        throw err;
       }
 
       const uid = randomId('u');
@@ -1094,9 +1101,25 @@ export function createAuthRoutes(deps: AppDeps) {
         return ok(c, { updated: false, user: toPublicAuthUser(user) });
       }
 
+      let latestCheckin = null;
+      if (outcome.row.lastCheckinDate) {
+        const chkRows = await db
+          .select({
+            checkinDate: userCheckins.checkinDate,
+            luckValue: userCheckins.luckValue,
+            dailyQuote: userCheckins.dailyQuote,
+            createdAt: userCheckins.createdAt,
+          })
+          .from(userCheckins)
+          .where(eq(userCheckins.userId, user.id))
+          .orderBy(desc(userCheckins.checkinDate), desc(userCheckins.createdAt))
+          .limit(1);
+        latestCheckin = chkRows[0] ?? null;
+      }
+
       const nextUser = serializeAuthUser(
         { ...outcome.row, customTitles: user.customTitles },
-        null,
+        latestCheckin,
         nowMs,
       );
 
@@ -1250,12 +1273,17 @@ export function createAuthRoutes(deps: AppDeps) {
       }
 
       const userRows = await db
-        .select({ id: users.id, name: users.name, isBanned: users.isBanned })
+        .select({
+          id: users.id,
+          name: users.name,
+          isBanned: users.isBanned,
+          bannedUntil: users.bannedUntil,
+        })
         .from(users)
         .where(eq(users.phone, phone))
         .limit(1);
       const targetUser = userRows[0];
-      if (!targetUser || targetUser.isBanned) {
+      if (!targetUser || isEffectivelyBanned(targetUser.isBanned, targetUser.bannedUntil, nowMs)) {
         const nextLock = await recordAuthFailure(db, kv, 'reset_password', phoneKey, clientIp, nowMs);
         if (nextLock.locked) {
           c.header('Retry-After', String(Math.max(1, nextLock.retryAfterSec)));

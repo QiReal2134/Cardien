@@ -10,15 +10,20 @@ import { createPgliteDb, type PgliteDbHandle } from '@server/db/client';
 import {
   blockMembers,
   blocks,
+  customTitles,
   directMessages,
   notifications,
+  phoneVerificationCodes,
   posts,
   sessions,
+  userCustomTitles,
   users,
 } from '@server/db/schema';
+import { envSchema, validateStartupEnv } from '@server/env';
 import { MemoryKvStore } from '@server/services/cache-kv';
 import { MemoryStorageService } from '@server/services/storage-r2';
-import { randomId, randomToken, sha256Hex } from '@server/services/password';
+import { hashPassword, randomId, randomToken, sha256Hex } from '@server/services/password';
+import { isSafeHttpOrRelativeUrl } from '@shared/schemas/admin';
 import {
   ADMIN_PERMISSIONS,
   BLOCK_PERM,
@@ -764,5 +769,229 @@ describe('PATCH /api/admin/users · 越权与封禁踢会话', () => {
       body: { credits: [{ name: '测试', description: '', avatarUrl: 'javascript:alert(1)' }] },
     });
     expect(badCredit.status).toBe(400);
+  });
+
+  it('isSafeHttpOrRelativeUrl 拒绝反斜杠相对路径（防 /\\evil.com 协议相对跳转）', () => {
+    expect(isSafeHttpOrRelativeUrl('/poster.png')).toBe(true);
+    expect(isSafeHttpOrRelativeUrl('https://example.com/a.png')).toBe(true);
+    expect(isSafeHttpOrRelativeUrl('//evil.com')).toBe(false);
+    expect(isSafeHttpOrRelativeUrl('/\\evil.com')).toBe(false);
+    expect(isSafeHttpOrRelativeUrl('/foo\\bar')).toBe(false);
+  });
+
+  it('envSchema 校验 GREEN_FAIL_POLICY 并由 validateStartupEnv 校验 GREEN_ENDPOINT', () => {
+    const parsedDefault = envSchema.parse({});
+    expect(parsedDefault.GREEN_FAIL_POLICY).toBe('review');
+
+    const parsedPass = envSchema.parse({ GREEN_FAIL_POLICY: 'PASS' });
+    expect(parsedPass.GREEN_FAIL_POLICY).toBe('pass');
+
+    expect(() => envSchema.parse({ GREEN_FAIL_POLICY: 'block' })).toThrow();
+
+    const prodCheck = validateStartupEnv(
+      envSchema.parse({
+        NODE_ENV: 'production',
+        SETUP_TOKEN: 'a'.repeat(48),
+        GREEN_ENDPOINT: 'http://green-cip.cn-shanghai.aliyuncs.com',
+      }),
+      { initialized: true, hasSuperAdmin: true },
+    );
+    expect(prodCheck.errors.some((e) => e.includes('GREEN_ENDPOINT'))).toBe(true);
+  });
+
+  it('GET /api/bootstrap 的 inviteRequired 跟随站点 requireInviteCode 配置', async () => {
+    const owner = await addUser(
+      'adm-bootstrap-invite',
+      ADMIN_PERMISSIONS | PERM.MANAGE_CONFIG,
+      'super_admin',
+    );
+
+    const putFalse = await req('/api/admin/config', {
+      method: 'PUT',
+      cookie: owner,
+      body: { requireInviteCode: false },
+    });
+    expect(putFalse.status).toBe(200);
+
+    const resFalse = await app.request(`${ORIGIN}/api/bootstrap`, {
+      headers: { 'EO-Connecting-IP': '203.0.113.81' },
+    });
+    expect(resFalse.status).toBe(200);
+    const bodyFalse = (await resFalse.json()) as { inviteRequired: boolean };
+    expect(bodyFalse.inviteRequired).toBe(false);
+
+    const putTrue = await req('/api/admin/config', {
+      method: 'PUT',
+      cookie: owner,
+      body: { requireInviteCode: true },
+    });
+    expect(putTrue.status).toBe(200);
+
+    const resTrue = await app.request(`${ORIGIN}/api/bootstrap`, {
+      headers: { 'EO-Connecting-IP': '203.0.113.82' },
+    });
+    expect(resTrue.status).toBe(200);
+    const bodyTrue = (await resTrue.json()) as { inviteRequired: boolean };
+    expect(bodyTrue.inviteRequired).toBe(true);
+  });
+
+  it('etag 中间件对 /api/checkin/status、/api/notifications、/api/user/profile 跳过 ETag', async () => {
+    const cookie = await addUser('etag-user', DEFAULT_USER_PERMISSIONS);
+    for (const path of ['/api/checkin/status', '/api/notifications', '/api/user/profile']) {
+      const res = await app.request(`${ORIGIN}${path}`, {
+        headers: {
+          Cookie: cookie,
+          'EO-Connecting-IP': '203.0.113.83',
+        },
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.get('etag')).toBeNull();
+    }
+  });
+
+  it('POST /api/auth/register 在 409 冲突时不消耗短信验证码尝试次数，且过期封禁用户可找回密码', async () => {
+    const phone = '13900139001';
+    const existingCookie = await addUser('reg_dup_user', DEFAULT_USER_PERMISSIONS);
+    expect(existingCookie).toBeTruthy();
+
+    await handle.db
+      .update(users)
+      .set({
+        phone,
+        isBanned: true,
+        bannedUntil: new Date(Date.now() - 60_000),
+      })
+      .where(eq(users.id, 'reg_dup_user'));
+
+    const owner = await addUser(
+      'adm-reg-invite-toggle',
+      ADMIN_PERMISSIONS | PERM.MANAGE_CONFIG,
+      'super_admin',
+    );
+    const cfgRes = await req('/api/admin/config', {
+      method: 'PUT',
+      cookie: owner,
+      body: { requireInviteCode: false },
+    });
+    expect(cfgRes.status).toBe(200);
+
+    const code = '123456';
+    const now = new Date();
+    await handle.db.insert(phoneVerificationCodes).values({
+      phone,
+      codeHash: sha256Hex(`${phone}:${code}`),
+      attempts: 0,
+      expiresAt: new Date(Date.now() + 300_000),
+      consumedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    // 409 handle 冲突不应消耗 attempts
+    const dupHandle = await req('/api/auth/register', {
+      body: {
+        name: '新昵称',
+        username: 'reg_dup_user',
+        phone: '13900139002',
+        smsCode: '000000',
+        password: 'Password123!',
+      },
+      ip: '203.0.113.84',
+    });
+    expect(dupHandle.status).toBe(409);
+
+    // 409 phone 冲突不应消耗 attempts
+    const dupPhone = await req('/api/auth/register', {
+      body: {
+        name: '新昵称二',
+        username: 'fresh_handle_99',
+        phone,
+        smsCode: '000000',
+        password: 'Password123!',
+      },
+      ip: '203.0.113.85',
+    });
+    expect(dupPhone.status).toBe(409);
+
+    const [codeRow] = await handle.db
+      .select()
+      .from(phoneVerificationCodes)
+      .where(eq(phoneVerificationCodes.phone, phone));
+    expect(codeRow?.attempts).toBe(0);
+
+    // 过期封禁用户可通过 /api/auth/reset-password 重置密码
+    const resetRes = await req('/api/auth/reset-password', {
+      body: {
+        phone,
+        code,
+        newPassword: 'NewPassword123!',
+      },
+      ip: '203.0.113.86',
+    });
+    expect(resetRes.status).toBe(200);
+  });
+
+  it('POST /api/auth/login 返回 customTitles 且 POST /api/auth/profile 保留今日签到运势', async () => {
+    const uid = 'login_title_user';
+    const pwdHash = await hashPassword('LoginPass123!');
+    await handle.db.insert(users).values({
+      id: uid,
+      username: uid,
+      name: '称号用户',
+      passwordHash: pwdHash,
+      permissions: DEFAULT_USER_PERMISSIONS,
+      role: 'user',
+      level: 1,
+      exp: 0,
+    });
+    await handle.db.insert(customTitles).values({
+      id: 'ct_login_test',
+      name: '测试称号',
+      color: '#ff6b6b',
+      createdBy: uid,
+    });
+    await handle.db.insert(userCustomTitles).values({
+      userId: uid,
+      titleId: 'ct_login_test',
+      grantedBy: uid,
+    });
+
+    const loginRes = await app.request(`${ORIGIN}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        Origin: ORIGIN,
+        'Sec-Fetch-Site': 'same-origin',
+        'EO-Connecting-IP': '203.0.113.87',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ account: uid, password: 'LoginPass123!' }),
+    });
+    expect(loginRes.status).toBe(200);
+    const setCookie = loginRes.headers.get('set-cookie') || '';
+    const cookie = setCookie.split(';')[0]!;
+    const loginBody = (await loginRes.json()) as Envelope<{
+      user: { customTitles: Array<{ id: string; name: string }> };
+    }>;
+    expect(loginBody.data?.user.customTitles).toEqual([
+      { id: 'ct_login_test', name: '测试称号', color: '#ff6b6b' },
+    ]);
+
+    const checkinRes = await req('/api/checkin', {
+      method: 'POST',
+      cookie,
+      body: {},
+      ip: '203.0.113.87',
+    });
+    expect(checkinRes.status).toBe(200);
+
+    const profileRes = await req('/api/auth/profile', {
+      method: 'POST',
+      cookie,
+      body: { name: '称号用户改名' },
+      ip: '203.0.113.87',
+    });
+    expect(profileRes.status).toBe(200);
+    expect(profileRes.body.data?.user?.todayLuck).not.toBeNull();
+    expect(profileRes.body.data?.user?.lastCheckinAt).not.toBeNull();
   });
 });

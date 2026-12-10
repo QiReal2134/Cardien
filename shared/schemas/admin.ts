@@ -28,7 +28,7 @@ const optionalIntParam = (min: number, max: number) =>
 
 export function isSafeHttpOrRelativeUrl(raw: string, allowEmpty = false): boolean {
   if (!raw) return allowEmpty;
-  if (raw.startsWith('/')) return !raw.startsWith('//');
+  if (raw.startsWith('/')) return !raw.startsWith('//') && !raw.includes('\\');
   try {
     const parsed = new URL(raw);
     return parsed.protocol === 'https:' || parsed.protocol === 'http:';
