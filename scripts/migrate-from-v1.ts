@@ -647,13 +647,16 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
     }
 
     // 幂等检查：已存在于 media_assets 的旧媒体不重复下载上传，避免重试失败误删线上 R2 对象
+    // 分批查询（每批 500 条），避免超出 PostgreSQL 65535 绑定参数上限
     const candidateMediaIds = [...mediaJobs.keys()];
     const existingMediaIdSet = new Set<string>();
-    if (candidateMediaIds.length > 0) {
+    const MEDIA_IN_CHUNK = 500;
+    for (let i = 0; i < candidateMediaIds.length; i += MEDIA_IN_CHUNK) {
+      const chunk = candidateMediaIds.slice(i, i + MEDIA_IN_CHUNK);
       const existingRows = await options.db
         .select({ id: mediaAssets.id })
         .from(mediaAssets)
-        .where(inArray(mediaAssets.id, candidateMediaIds));
+        .where(inArray(mediaAssets.id, chunk));
       for (const row of existingRows) {
         existingMediaIdSet.add(row.id);
         mediaRowsById.delete(row.id);
@@ -717,7 +720,11 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
       }
 
       /* 2. users (preserves legacy `pbkdf2$` password_hash verbatim!) */
-      const usedUsernames = new Set<string>();
+      const existingPgUsers = await tx
+        .select({ id: users.id, username: users.username })
+        .from(users);
+      const existingPgUserIds = new Set<string>(existingPgUsers.map((r) => r.id));
+      const usedUsernames = new Set<string>(existingPgUsers.map((r) => r.username));
       const deriveUsername = (rawStudentId: unknown, id: string): string => {
         let base = String(rawStudentId ?? '')
           .toLowerCase()
@@ -738,7 +745,7 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
 
       for (const u of rawUsers) {
         const id = String(u.id ?? '');
-        if (!id) continue;
+        if (!id || existingPgUserIds.has(id)) continue;
         const role = toUserRole(u.role);
         const level = clampLevel(u.level ?? 1);
         const exp = Math.max(0, Math.floor(Number(u.exp ?? 0) || 0));
@@ -799,7 +806,7 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
         }
       }
 
-      /* 4. blocks + legacy target blocks for v1 posts */
+      /* 4. blocks + legacy target blocks for v1 posts (reconcile slug collisions to avoid FK aborts) */
       await tx
         .insert(blocks)
         .values(LEGACY_BLOCKS.map((b) => ({ ...b, createdAt: new Date() })))
@@ -807,14 +814,35 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
       blockIds.add('b_discussion');
       blockIds.add('b_confession');
 
+      const existingPgBlocks = await tx
+        .select({ id: blocks.id, slug: blocks.slug })
+        .from(blocks);
+      const existingBlockIds = new Set<string>(existingPgBlocks.map((b) => b.id));
+      const existingBlockIdBySlug = new Map<string, string>(existingPgBlocks.map((b) => [b.slug, b.id]));
+      const blockIdMap = new Map<string, string>();
+      for (const b of existingPgBlocks) {
+        blockIdMap.set(b.id, b.id);
+      }
+
       for (const b of rawBlocks) {
         const id = String(b.id ?? '');
         if (!id) continue;
+        const slug = String(b.slug ?? id).slice(0, 64);
+        if (existingBlockIds.has(id)) {
+          blockIdMap.set(id, id);
+          continue;
+        }
+        const slugOwnerId = existingBlockIdBySlug.get(slug);
+        if (slugOwnerId) {
+          /* 同 slug 板块已存在于 PG（如 LEGACY_BLOCKS），将关联成员与帖子重映射到已有板块 ID */
+          blockIdMap.set(id, slugOwnerId);
+          continue;
+        }
         await tx
           .insert(blocks)
           .values({
             id,
-            slug: String(b.slug ?? id).slice(0, 64),
+            slug,
             name: String(b.name ?? id).slice(0, 128),
             description: String(b.description ?? '').slice(0, 500),
             isAnonymous: toBool(b.is_anonymous, false),
@@ -823,13 +851,17 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
             createdAt: toDate(b.created_at),
           })
           .onConflictDoNothing();
+        existingBlockIds.add(id);
+        existingBlockIdBySlug.set(slug, id);
+        blockIdMap.set(id, id);
       }
 
       /* 5. block_members */
       for (const bm of rawBlockMembers) {
-        const blockId = String(bm.block_id ?? '');
+        const rawBlockId = String(bm.block_id ?? '');
+        const blockId = blockIdMap.get(rawBlockId) ?? (existingBlockIds.has(rawBlockId) ? rawBlockId : '');
         const userId = String(bm.user_id ?? '');
-        if (!blockIds.has(blockId) || !userIds.has(userId)) continue;
+        if (!blockId || !userIds.has(userId)) continue;
         await tx
           .insert(blockMembers)
           .values({
@@ -851,7 +883,9 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
           return;
         }
         const rawBlockId = p.block_id ? String(p.block_id) : null;
-        const blockId = rawBlockId && blockIds.has(rawBlockId) ? rawBlockId : null;
+        const blockId = rawBlockId
+          ? (blockIdMap.get(rawBlockId) ?? (existingBlockIds.has(rawBlockId) ? rawBlockId : null))
+          : null;
         const parentId = p.parent_id ? String(p.parent_id) : null;
         if (parentId && !insertedPostIds.has(parentId)) {
           skippedPostsCount += 1;
@@ -1060,6 +1094,8 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
         const authorId = String(m.author_id ?? '');
         if (!id || !userIds.has(authorId)) continue;
         const isDeleted = toBool(m.is_deleted, false);
+        const createdAt = toDate(m.created_at);
+        const recalledAt = isDeleted ? (toOptionalDate(m.recalled_at) ?? createdAt) : null;
         await tx
           .insert(chatMessages)
           .values({
@@ -1070,7 +1106,8 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
             content: String(m.content ?? ''),
             moderationStatus: isDeleted ? 'recalled' : 'approved',
             isDeleted,
-            createdAt: toDate(m.created_at),
+            recalledAt,
+            createdAt,
           })
           .onConflictDoNothing();
       }

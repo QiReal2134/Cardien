@@ -162,6 +162,7 @@ async function handleAvatarFileChange(e: Event) {
     const compressed = await compressImageForUpload(file, {
       targetMaxBytes: 120 * 1024,
       maxDimension: 512,
+      createPreviewUrl: false,
     });
     const presign = await api.presignUpload({
       sha256: compressed.sha256,

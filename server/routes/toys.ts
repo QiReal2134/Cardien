@@ -8,6 +8,7 @@ import { and, desc, eq, gt, isNotNull, isNull, lt, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { ERROR_CODES } from '../../shared/constants';
 import { isEffectivelyBanned } from '../../shared/ban';
+import { PERM, hasPerm } from '../../shared/permissions';
 import {
   answerChallengeQuestionSchema,
   createChallengeQuestionSchema,
@@ -40,10 +41,18 @@ import {
   type AppDeps,
   type AppHonoEnv,
 } from './context';
+import { isNotEffectivelyBannedSql } from './ban-filter';
 
 const SHORT_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const TOY_TRANSFER_GLOBAL_ANON_STORAGE_CAP_BYTES = 200 * 1024 * 1024; // 200 MB
-const TOY_TRANSFER_IP_ANON_STORAGE_CAP_BYTES = 50 * 1024 * 1024; // 50 MB / 24h per IP
+const TOY_TRANSFER_GLOBAL_STORAGE_CAP_BYTES = 200 * 1024 * 1024; // 200 MB
+const TOY_TRANSFER_ACTOR_STORAGE_CAP_BYTES = 50 * 1024 * 1024; // 50 MB / 24h per IP or user
+
+class ToyTransferQuotaError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ToyTransferQuotaError';
+  }
+}
 
 async function readKvCounterValue(kv: AppDeps['kv'], key: string, nowMs: number): Promise<number> {
   const raw = await kv.get(key);
@@ -251,6 +260,10 @@ export function createToysRoutes(deps: AppDeps) {
         }
 
         const user = c.get('user');
+        if (user && !hasPerm(user.permissions, PERM.CREATE_POST)) {
+          return fail(c, ERROR_CODES.FORBIDDEN, '当前账号暂无上传文件权限', 403);
+        }
+
         let fileName: string | null = null;
         let fileMime: string | null = null;
         let fileSize: number | null = null;
@@ -272,55 +285,78 @@ export function createToysRoutes(deps: AppDeps) {
         const nowDate = new Date(nowMs);
         await purgeExpiredTransfers(nowDate);
 
-        const ipQuotaKey = `toy_transfer_ip_bytes:${clientIp}`;
-        if (!user && fileSize !== null && fileSize > 0) {
-          const currentIpBytes = await readKvCounterValue(kv, ipQuotaKey, nowMs);
-          if (currentIpBytes + fileSize > TOY_TRANSFER_IP_ANON_STORAGE_CAP_BYTES) {
-            return fail(c, ERROR_CODES.RATE_LIMITED, '当前网络临时文件上传容量已达上限，请稍后再试', 429);
-          }
-          const globalUsageRows = await db
-            .select({
-              totalBytes: sql<string>`COALESCE(SUM(${toyTransfers.fileSize}), 0)::text`,
-            })
-            .from(toyTransfers)
-            .where(
-              and(
-                isNull(toyTransfers.creatorId),
-                gt(toyTransfers.expiresAt, nowDate),
-                isNotNull(toyTransfers.fileSize)
-              )
-            );
-          const currentGlobalBytes = Number(globalUsageRows[0]?.totalBytes ?? 0);
-          if (currentGlobalBytes + fileSize > TOY_TRANSFER_GLOBAL_ANON_STORAGE_CAP_BYTES) {
-            return fail(c, ERROR_CODES.RATE_LIMITED, '全站临时文件存储空间已满，请稍后再试', 429);
-          }
-        }
+        const actorQuotaKey = user
+          ? `toy_transfer_user_bytes:${user.id}`
+          : `toy_transfer_ip_bytes:${clientIp}`;
+        const actorLockKey = user
+          ? `toy-transfer-user:${user.id}`
+          : `toy-transfer-ip:${clientIp}`;
 
         const expiresAt = new Date(nowMs + ttlMinutes * 60_000);
         let code = '';
-        for (let attempt = 0; attempt < 5; attempt += 1) {
-          code = await allocateTransferCode(nowDate);
-          try {
-            await db.insert(toyTransfers).values({
-              id: randomId(),
-              code,
-              creatorId: user?.id ?? null,
-              textContent: finalText,
-              fileName,
-              fileMime,
-              fileSize,
-              fileData,
-              expiresAt,
-              createdAt: nowDate,
-            });
-            break;
-          } catch (err) {
-            if (!isPgUniqueViolation(err) || attempt === 4) throw err;
+        try {
+          for (let attempt = 0; attempt < 5; attempt += 1) {
+            code = await allocateTransferCode(nowDate);
+            try {
+              await db.transaction(async (tx) => {
+                if (fileSize !== null && fileSize > 0) {
+                  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'toy-transfer-global'}))`);
+                  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${actorLockKey}))`);
+
+                  const currentActorBytes = await readKvCounterValue(kv, actorQuotaKey, nowMs);
+                  if (currentActorBytes + fileSize > TOY_TRANSFER_ACTOR_STORAGE_CAP_BYTES) {
+                    throw new ToyTransferQuotaError(
+                      user
+                        ? '当前账号临时文件上传容量已达上限，请稍后再试'
+                        : '当前网络临时文件上传容量已达上限，请稍后再试'
+                    );
+                  }
+
+                  const globalUsageRows = await tx
+                    .select({
+                      totalBytes: sql<string>`COALESCE(SUM(${toyTransfers.fileSize}), 0)::text`,
+                    })
+                    .from(toyTransfers)
+                    .where(
+                      and(
+                        gt(toyTransfers.expiresAt, nowDate),
+                        isNotNull(toyTransfers.fileSize)
+                      )
+                    );
+                  const currentGlobalBytes = Number(globalUsageRows[0]?.totalBytes ?? 0);
+                  if (currentGlobalBytes + fileSize > TOY_TRANSFER_GLOBAL_STORAGE_CAP_BYTES) {
+                    throw new ToyTransferQuotaError('全站临时文件存储空间已满，请稍后再试');
+                  }
+                }
+
+                await tx.insert(toyTransfers).values({
+                  id: randomId(),
+                  code,
+                  creatorId: user?.id ?? null,
+                  textContent: finalText,
+                  fileName,
+                  fileMime,
+                  fileSize,
+                  fileData,
+                  expiresAt,
+                  createdAt: nowDate,
+                });
+              });
+              break;
+            } catch (err) {
+              if (err instanceof ToyTransferQuotaError) throw err;
+              if (!isPgUniqueViolation(err) || attempt === 4) throw err;
+            }
           }
+        } catch (err) {
+          if (err instanceof ToyTransferQuotaError) {
+            return fail(c, ERROR_CODES.RATE_LIMITED, err.message, 429);
+          }
+          throw err;
         }
 
-        if (!user && fileSize !== null && fileSize > 0) {
-          await kv.incrWithTtl(ipQuotaKey, 86_400, fileSize).catch(() => {});
+        if (fileSize !== null && fileSize > 0) {
+          await kv.incrWithTtl(actorQuotaKey, 86_400, fileSize).catch(() => {});
         }
 
         return ok(
@@ -429,6 +465,7 @@ export function createToysRoutes(deps: AppDeps) {
          -------------------------------------------------------------------- */
       .get('/quizzes', async (c) => {
         const user = c.get('user');
+        const nowDate = new Date(getNowMs());
         const rawLimit = Number(c.req.query('limit') || 20);
         const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 50) : 20;
 
@@ -447,7 +484,7 @@ export function createToysRoutes(deps: AppDeps) {
               })
               .from(toyQuizzes)
               .innerJoin(users, eq(toyQuizzes.authorId, users.id))
-              .where(and(eq(toyQuizzes.authorId, user.id), eq(users.isBanned, false)))
+              .where(and(eq(toyQuizzes.authorId, user.id), isNotEffectivelyBannedSql(nowDate)))
               .orderBy(desc(toyQuizzes.createdAt))
               .limit(limit)
           : [];
@@ -465,7 +502,7 @@ export function createToysRoutes(deps: AppDeps) {
           .from(toyQuizAttempts)
           .innerJoin(toyQuizzes, eq(toyQuizAttempts.quizId, toyQuizzes.id))
           .innerJoin(users, eq(toyQuizzes.authorId, users.id))
-          .where(eq(users.isBanned, false))
+          .where(isNotEffectivelyBannedSql(nowDate))
           .orderBy(desc(toyQuizAttempts.score), desc(toyQuizAttempts.createdAt))
           .limit(20);
 
@@ -484,6 +521,9 @@ export function createToysRoutes(deps: AppDeps) {
       .post('/quiz', async (c) => {
         const user = c.get('user');
         if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录后再创建默契考验', 401);
+        if (!hasPerm(user.permissions, PERM.CREATE_POST)) {
+          return fail(c, ERROR_CODES.FORBIDDEN, '当前账号暂无创建默契考验权限', 403);
+        }
 
         const nowMs = getNowMs();
         const rl = await checkRouteRateLimit(kv, 'toy_quiz_create', user.id, 10, 60_000, nowMs);
@@ -495,13 +535,34 @@ export function createToysRoutes(deps: AppDeps) {
         const parsed = await parseJsonBody(c, createQuizSchema);
         if (!parsed.ok) return parsed.response;
 
-        const combinedText = [
-          parsed.data.title,
-          ...parsed.data.questions.flatMap((q) => [q.prompt, ...q.options]),
-        ].join('\n');
-        const mod = await checkTextAllowed(deps, combinedText);
-        if (!mod.allowed) {
-          return fail(c, ERROR_CODES.INVALID_INPUT, mod.reason || '内容包含违禁词', 400);
+        const titleMod = await checkTextAllowed(deps, parsed.data.title);
+        if (!titleMod.allowed) {
+          return fail(c, ERROR_CODES.INVALID_INPUT, titleMod.reason || '内容包含违禁词', 400);
+        }
+        const finalTitle = titleMod.sanitizedText;
+        if (!finalTitle) {
+          return fail(c, ERROR_CODES.INVALID_INPUT, '请填写考验标题', 400);
+        }
+
+        const sanitizedQuestions: typeof parsed.data.questions = [];
+        for (const q of parsed.data.questions) {
+          const promptMod = await checkTextAllowed(deps, q.prompt);
+          if (!promptMod.allowed) {
+            return fail(c, ERROR_CODES.INVALID_INPUT, promptMod.reason || '内容包含违禁词', 400);
+          }
+          const sanitizedOptions: string[] = [];
+          for (const opt of q.options) {
+            const optMod = await checkTextAllowed(deps, opt);
+            if (!optMod.allowed) {
+              return fail(c, ERROR_CODES.INVALID_INPUT, optMod.reason || '内容包含违禁词', 400);
+            }
+            sanitizedOptions.push(optMod.sanitizedText);
+          }
+          sanitizedQuestions.push({
+            prompt: promptMod.sanitizedText,
+            options: sanitizedOptions,
+            correctIndex: q.correctIndex,
+          });
         }
 
         const id = randomId();
@@ -512,8 +573,8 @@ export function createToysRoutes(deps: AppDeps) {
           id,
           code,
           authorId: user.id,
-          title: parsed.data.title,
-          questionsJson: parsed.data.questions,
+          title: finalTitle,
+          questionsJson: sanitizedQuestions,
           attemptCount: 0,
           createdAt: nowDate,
         });
@@ -523,7 +584,7 @@ export function createToysRoutes(deps: AppDeps) {
           {
             id,
             code,
-            title: parsed.data.title,
+            title: finalTitle,
             createdAt: nowDate.toISOString(),
           },
           201
@@ -535,6 +596,7 @@ export function createToysRoutes(deps: AppDeps) {
         if (!code) {
           return fail(c, ERROR_CODES.INVALID_INPUT, '缺少考验码', 400);
         }
+        const nowDate = new Date(getNowMs());
 
         const rows = await db
           .select({
@@ -550,7 +612,7 @@ export function createToysRoutes(deps: AppDeps) {
           })
           .from(toyQuizzes)
           .innerJoin(users, eq(toyQuizzes.authorId, users.id))
-          .where(and(eq(toyQuizzes.code, code), eq(users.isBanned, false)))
+          .where(and(eq(toyQuizzes.code, code), isNotEffectivelyBannedSql(nowDate)))
           .limit(1);
 
         const quiz = rows[0];
@@ -600,6 +662,9 @@ export function createToysRoutes(deps: AppDeps) {
       .patch('/quiz/:id', async (c) => {
         const user = c.get('user');
         if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
+        if (!hasPerm(user.permissions, PERM.CREATE_POST)) {
+          return fail(c, ERROR_CODES.FORBIDDEN, '当前账号暂无修改默契考验权限', 403);
+        }
 
         const nowMs = getNowMs();
         const rl = await checkRouteRateLimit(kv, 'toy_quiz_update', user.id, 20, 60_000, nowMs);
@@ -744,6 +809,7 @@ export function createToysRoutes(deps: AppDeps) {
          3. 发起真心话挑战 (专属挑战专页 + 匿名发问 + 敢问你就敢答)
          -------------------------------------------------------------------- */
       .get('/amas', async (c) => {
+        const nowDate = new Date(getNowMs());
         const rawLimit = Number(c.req.query('limit') || 24);
         const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 50) : 24;
 
@@ -762,7 +828,7 @@ export function createToysRoutes(deps: AppDeps) {
           })
           .from(toyChallenges)
           .innerJoin(users, eq(toyChallenges.authorId, users.id))
-          .where(eq(users.isBanned, false))
+          .where(isNotEffectivelyBannedSql(nowDate))
           .orderBy(desc(toyChallenges.createdAt))
           .limit(limit);
 
@@ -777,6 +843,9 @@ export function createToysRoutes(deps: AppDeps) {
       .post('/ama', async (c) => {
         const user = c.get('user');
         if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录后再设立真心话挑战专页', 401);
+        if (!hasPerm(user.permissions, PERM.CREATE_POST)) {
+          return fail(c, ERROR_CODES.FORBIDDEN, '当前账号暂无发起真心话挑战权限', 403);
+        }
 
         const nowMs = getNowMs();
         const rl = await checkRouteRateLimit(kv, 'toy_ama_create', user.id, 10, 60_000, nowMs);
@@ -788,10 +857,18 @@ export function createToysRoutes(deps: AppDeps) {
         const parsed = await parseJsonBody(c, createChallengeSchema);
         if (!parsed.ok) return parsed.response;
 
-        const mod = await checkTextAllowed(deps, `${parsed.data.theme}\n${parsed.data.description}`);
-        if (!mod.allowed) {
-          return fail(c, ERROR_CODES.INVALID_INPUT, mod.reason || '内容包含违禁词', 400);
+        const themeMod = await checkTextAllowed(deps, parsed.data.theme);
+        if (!themeMod.allowed) {
+          return fail(c, ERROR_CODES.INVALID_INPUT, themeMod.reason || '内容包含违禁词', 400);
         }
+        const descMod = parsed.data.description
+          ? await checkTextAllowed(deps, parsed.data.description)
+          : { allowed: true, sanitizedText: '' };
+        if (!descMod.allowed) {
+          return fail(c, ERROR_CODES.INVALID_INPUT, descMod.reason || '内容包含违禁词', 400);
+        }
+        const finalTheme = themeMod.sanitizedText;
+        const finalDescription = descMod.sanitizedText;
 
         const id = randomId();
         const code = generateShortCode(8);
@@ -801,8 +878,8 @@ export function createToysRoutes(deps: AppDeps) {
           id,
           code,
           authorId: user.id,
-          theme: parsed.data.theme,
-          description: parsed.data.description,
+          theme: finalTheme,
+          description: finalDescription,
           questionCount: 0,
           answeredCount: 0,
           createdAt: nowDate,
@@ -813,8 +890,8 @@ export function createToysRoutes(deps: AppDeps) {
           {
             id,
             code,
-            theme: parsed.data.theme,
-            description: parsed.data.description,
+            theme: finalTheme,
+            description: finalDescription,
             createdAt: nowDate.toISOString(),
           },
           201
@@ -826,6 +903,7 @@ export function createToysRoutes(deps: AppDeps) {
         if (!code) {
           return fail(c, ERROR_CODES.INVALID_INPUT, '缺少挑战码', 400);
         }
+        const nowDate = new Date(getNowMs());
 
         const rows = await db
           .select({
@@ -842,7 +920,7 @@ export function createToysRoutes(deps: AppDeps) {
           })
           .from(toyChallenges)
           .innerJoin(users, eq(toyChallenges.authorId, users.id))
-          .where(and(eq(toyChallenges.code, code), eq(users.isBanned, false)))
+          .where(and(eq(toyChallenges.code, code), isNotEffectivelyBannedSql(nowDate)))
           .limit(1);
 
         const challenge = rows[0];
@@ -957,6 +1035,9 @@ export function createToysRoutes(deps: AppDeps) {
       .post('/ama/answer', async (c) => {
         const user = c.get('user');
         if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
+        if (!hasPerm(user.permissions, PERM.CREATE_COMMENT)) {
+          return fail(c, ERROR_CODES.FORBIDDEN, '当前账号已被禁言，暂无法回答提问', 403);
+        }
 
         const nowMs = getNowMs();
         const rl = await checkRouteRateLimit(kv, 'toy_ama_answer', user.id, 30, 60_000, nowMs);
@@ -1020,7 +1101,7 @@ export function createToysRoutes(deps: AppDeps) {
 
         return ok(c, {
           id: outcome.id,
-          answer: parsed.data.answer,
+          answer: mod.sanitizedText,
           answeredAt: nowDate.toISOString(),
         });
       })

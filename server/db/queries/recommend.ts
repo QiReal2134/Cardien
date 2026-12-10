@@ -26,6 +26,7 @@ import {
   chunkIds,
   listActivePinned,
   loadViewableBlockIds,
+  MAX_PINNED_ITEMS,
   preloadUserPollVotes,
   preloadVisibilityContext,
   serializePostItem,
@@ -188,16 +189,16 @@ export async function listRecommendations(
       for (const r of pinnedRows) {
         if (!(await canUserSeePost(db, r, user, pinnedVisCtx))) continue;
         excludePostIds.push(r.id);
-        if (excludePostIds.length >= 30) break;
+        if (excludePostIds.length >= MAX_PINNED_ITEMS) break;
       }
     }
   }
 
-  /* 2. Build SQL score expression & keyset-paginated query (no fixed 300-row recency truncation) */
-  const followExpr =
-    user && w.follow > 0
-      ? sql`CASE WHEN ${posts.isAnonymous} = FALSE AND EXISTS (SELECT 1 FROM ${follows} f WHERE f.follower_id = ${user.id} AND f.following_id = ${posts.authorId}) THEN 1 ELSE 0 END`
-      : sql`0`;
+  /* 2. Build SQL score expression once inside a subquery (LEFT JOIN follows, no 4× scoreExpr re-evaluation) */
+  const useFollowJoin = Boolean(user && w.follow > 0);
+  const followExpr = useFollowJoin
+    ? sql`CASE WHEN ${posts.isAnonymous} = FALSE AND ${follows.followingId} IS NOT NULL THEN 1 ELSE 0 END`
+    : sql`0`;
 
   const blockExpr =
     user && w.block > 0 && myBlockSet.size > 0
@@ -261,29 +262,14 @@ export async function listRecommendations(
     conditions.push(eq(blocks.slug, blockFilter));
   }
 
-  if (cursor.score !== null && cursor.id !== null) {
-    const cScoreNumeric = sql`CAST(${cursor.score.toFixed(6)} AS NUMERIC)`;
-    const cId = cursor.id;
-    if (isBlockFiltered && cursor.pinned !== null) {
-      const cPin = cursor.pinned ? 1 : 0;
-      conditions.push(
-        sql`((CASE WHEN ${posts.isPinned} THEN 1 ELSE 0 END) < ${cPin} OR ((CASE WHEN ${posts.isPinned} THEN 1 ELSE 0 END) = ${cPin} AND (${scoreExpr} < ${cScoreNumeric} OR (${scoreExpr} = ${cScoreNumeric} AND ${posts.id} > ${cId}))))`,
-      );
-    } else {
-      conditions.push(
-        sql`(${scoreExpr} < ${cScoreNumeric} OR (${scoreExpr} = ${cScoreNumeric} AND ${posts.id} > ${cId}))`,
-      );
-    }
-  }
-
-  const rows = await db
+  const baseSelect = db
     .select({
       id: posts.id,
       authorId: posts.authorId,
       blockId: posts.blockId,
       parentId: posts.parentId,
       title: posts.title,
-      content: sql<string>`SUBSTRING(${posts.content} FROM 1 FOR 601)`,
+      content: sql<string>`SUBSTRING(${posts.content} FROM 1 FOR 601)`.as('content'),
       mediaIds: posts.mediaIds,
       pollJson: posts.pollJson,
       isAnonymous: posts.isAnonymous,
@@ -299,7 +285,7 @@ export async function listRecommendations(
       isArchived: posts.isArchived,
       createdAt: posts.createdAt,
       updatedAt: posts.updatedAt,
-      authorName: users.name,
+      authorName: sql<string | null>`${users.name}`.as('author_name'),
       authorColor: users.nameColor,
       authorAvatarUrl: users.avatarUrl,
       authorBadge: users.badge,
@@ -308,16 +294,49 @@ export async function listRecommendations(
       authorSpecialTitle: users.specialTitle,
       authorIsVerified: users.isVerified,
       authorIsBanned: users.isBanned,
-      blockName: blocks.name,
+      blockName: sql<string | null>`${blocks.name}`.as('block_name'),
       blockSlug: blocks.slug,
       blockIsPrivate: blocks.isPrivate,
-      score: scoreExpr,
+      score: scoreExpr.as('score'),
     })
     .from(posts)
     .leftJoin(users, eq(users.id, posts.authorId))
-    .leftJoin(blocks, eq(blocks.id, posts.blockId))
+    .leftJoin(blocks, eq(blocks.id, posts.blockId));
+
+  const scored = (
+    useFollowJoin
+      ? baseSelect.leftJoin(
+          follows,
+          and(eq(follows.followerId, user!.id), eq(follows.followingId, posts.authorId)),
+        )
+      : baseSelect
+  )
     .where(and(...conditions))
-    .orderBy(...(isBlockFiltered ? [desc(posts.isPinned), desc(scoreExpr), asc(posts.id)] : [desc(scoreExpr), asc(posts.id)]))
+    .as('scored');
+
+  const cursorConditions: SQL[] = [];
+  if (cursor.score !== null && cursor.id !== null) {
+    const cScoreNumeric = sql`CAST(${cursor.score.toFixed(6)} AS NUMERIC)`;
+    const cId = cursor.id;
+    if (isBlockFiltered && cursor.pinned !== null) {
+      const cPin = cursor.pinned ? 1 : 0;
+      cursorConditions.push(
+        sql`((CASE WHEN ${scored.isPinned} THEN 1 ELSE 0 END) < ${cPin} OR ((CASE WHEN ${scored.isPinned} THEN 1 ELSE 0 END) = ${cPin} AND (${scored.score} < ${cScoreNumeric} OR (${scored.score} = ${cScoreNumeric} AND ${scored.id} > ${cId}))))`,
+      );
+    } else {
+      cursorConditions.push(
+        sql`(${scored.score} < ${cScoreNumeric} OR (${scored.score} = ${cScoreNumeric} AND ${scored.id} > ${cId}))`,
+      );
+    }
+  }
+
+  const outerBase = db.select().from(scored);
+  const rows = await (cursorConditions.length > 0 ? outerBase.where(and(...cursorConditions)) : outerBase)
+    .orderBy(
+      ...(isBlockFiltered
+        ? [desc(scored.isPinned), desc(scored.score), asc(scored.id)]
+        : [desc(scored.score), asc(scored.id)]),
+    )
     .limit(limit + 1);
 
   const hasMore = rows.length > limit;

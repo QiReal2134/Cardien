@@ -38,14 +38,18 @@ useModalA11y(computed(() => auth.authModalOpen), dialogRef, {
 });
 
 watch(
-  () => [auth.authModalOpen, auth.authModalTab] as const,
-  ([open, tab]) => {
+  () => [auth.authModalOpen, auth.authModalTab, auth.pendingInviteCode] as const,
+  ([open, tab, pendingInvite]) => {
     if (open) {
       errorMsg.value = '';
       showPassword.value = false;
       legalOpen.value = false;
       if (auth.user?.username && !account.value) {
         account.value = auth.user.username;
+      }
+      if (tab === 'register' && pendingInvite) {
+        inviteCode.value = pendingInvite;
+        auth.pendingInviteCode = '';
       }
       nextTick(() => {
         if (tab === 'register') nicknameInputEl.value?.focus();

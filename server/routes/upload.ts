@@ -525,12 +525,23 @@ export function createUploadRoutes(deps: AppDeps) {
 
       const hasTencentIms = !imgMod.ims.skipped;
       const hasAliyunImg = Boolean(imgMod.aliyun && !imgMod.aliyun.skipped);
-      const modProvider = hasTencentIms
-        ? 'tencent-ims'
-        : hasAliyunImg
-          ? 'aliyun-green'
-          : 'magic_bytes';
-      const modStage = hasTencentIms ? 'ims' : hasAliyunImg ? 'aliyun_image' : 'ims';
+      const usedAliyunFallback = Boolean(
+        imgMod.ims.failed && imgMod.aliyun && !imgMod.aliyun.skipped && !imgMod.aliyun.failed
+      );
+      const modProvider = usedAliyunFallback
+        ? 'aliyun-green'
+        : hasTencentIms
+          ? 'tencent-ims'
+          : hasAliyunImg
+            ? 'aliyun-green'
+            : 'magic_bytes';
+      const modStage = usedAliyunFallback
+        ? 'aliyun_image'
+        : hasTencentIms
+          ? 'ims'
+          : hasAliyunImg
+            ? 'aliyun_image'
+            : 'ims';
       const modDetail: Record<string, unknown> = {
         detectedMime: magic.detectedMime,
         imsDecision: imgMod.ims.decision,

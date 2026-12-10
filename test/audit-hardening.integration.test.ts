@@ -626,10 +626,11 @@ describe('Wave 2 Audit Hardening Regression Suite (AUD-007 ~ AUD-048)', () => {
     const migDb = await createPgliteDb({ applySchema: true });
     try {
       const first = await reconcileBaselineMigrations(migDb.db);
-      expect(first.baselined).toBe(17);
+      expect(first.baselined).toBe(18);
       expect(first.tags).toContain('0001_initial_pg');
       expect(first.tags).toContain('0011_audit_hardening');
       expect(first.tags).toContain('0017_audit_remediation');
+      expect(first.tags).toContain('0018_reply_fk_set_null');
 
       const second = await reconcileBaselineMigrations(migDb.db);
       expect(second.baselined).toBe(0);

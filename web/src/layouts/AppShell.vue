@@ -7,6 +7,11 @@ import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
 import { useDmStore } from '@web/stores/dm';
 import { useMediaQuery } from '@web/composables/useMediaQuery';
+import {
+  onSystemNotificationClick,
+  registerNotificationServiceWorker,
+  setupAutoPermissionRequest,
+} from '@web/utils/system-notification';
 import { formatRelativeTime } from '@web/utils/format';
 import IconSvg, { type IconName } from '@web/components/IconSvg.vue';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
@@ -133,6 +138,23 @@ watch(
     searchText.value = q;
     if (q) searchOpen.value = true;
   }
+);
+
+watch(
+  () => [route.query.invite, site.bootstrapped, auth.isLoggedIn] as const,
+  ([rawInvite, bootstrapped, loggedIn]) => {
+    if (!bootstrapped) return;
+    const code = typeof rawInvite === 'string' ? rawInvite.trim() : '';
+    if (!code) return;
+    const nextQuery = { ...route.query };
+    delete nextQuery.invite;
+    void router.replace({ path: route.path, query: nextQuery, hash: route.hash });
+    if (!loggedIn) {
+      auth.pendingInviteCode = code;
+      auth.openAuthModal('register');
+    }
+  },
+  { immediate: true }
 );
 
 interface NavItem {
@@ -391,11 +413,18 @@ dm.setSuppress(
   (peerId: string) => route.path.startsWith('/messages') && String(route.query.peer || '') === peerId
 );
 
+let stopAutoPermission: (() => void) | null = null;
+let stopNotifClick: (() => void) | null = null;
+
 watch(
   () => auth.isLoggedIn,
   (loggedIn) => {
-    if (loggedIn) dm.start();
-    else dm.stop();
+    if (loggedIn) {
+      dm.start();
+      void registerNotificationServiceWorker();
+    } else {
+      dm.stop();
+    }
   }
 );
 
@@ -412,7 +441,20 @@ onMounted(() => {
     if (railRef.value) navResizeObserver.observe(railRef.value);
     if (topNavRef.value) navResizeObserver.observe(topNavRef.value);
   }
-  if (auth.isLoggedIn) dm.start();
+  stopNotifClick = onSystemNotificationClick(({ url, notificationId }) => {
+    if (notificationId) {
+      dm.dismiss(notificationId);
+      void dm.markRead(notificationId);
+    }
+    void router.push(url || '/messages');
+  });
+  stopAutoPermission = setupAutoPermissionRequest(
+    () => auth.isLoggedIn && prefs.systemNotificationEnabled
+  );
+  if (auth.isLoggedIn) {
+    dm.start();
+    void registerNotificationServiceWorker();
+  }
 });
 onUnmounted(() => {
   window.removeEventListener('keydown', onGlobalKeydown);
@@ -420,6 +462,10 @@ onUnmounted(() => {
   window.removeEventListener('scroll', onWindowScroll);
   window.removeEventListener('resize', updateNavIndicators);
   document.removeEventListener('visibilitychange', dm.onVisibilityChange);
+  stopAutoPermission?.();
+  stopAutoPermission = null;
+  stopNotifClick?.();
+  stopNotifClick = null;
   navResizeObserver?.disconnect();
   navResizeObserver = null;
   if (navIndicatorRaf) {

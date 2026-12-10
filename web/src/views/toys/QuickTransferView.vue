@@ -165,6 +165,7 @@ watch(
     if (typeof code === 'string' && /^\d{6}$/.test(code)) {
       activeTab.value = 'receive';
       lookupCode.value = code;
+      if (fetchedItem.value?.code === code) return;
       void fetchByCode(code);
     }
   }

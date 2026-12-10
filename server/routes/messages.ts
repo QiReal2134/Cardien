@@ -37,6 +37,7 @@ import {
   type AppDeps,
   type AppHonoEnv,
 } from './context';
+import { isNotEffectivelyBannedSql } from './ban-filter';
 
 const optionalIntParam = (min: number, max: number) =>
   z.preprocess(
@@ -62,6 +63,7 @@ export function createMessageRoutes(deps: AppDeps) {
         return apiOk(c, { unreadMessages: 0, unreadNotifications: 0 });
       }
 
+      const nowDate = new Date(deps.now ? deps.now() : Date.now());
       const [[dmRow], [notifRow]] = await Promise.all([
         deps.db
           .select({ count: sql<number>`count(*)::int` })
@@ -71,7 +73,7 @@ export function createMessageRoutes(deps: AppDeps) {
             and(
               eq(directMessages.recipientId, user.id),
               eq(directMessages.isRead, false),
-              eq(users.isBanned, false)
+              isNotEffectivelyBannedSql(nowDate)
             )
           ),
         deps.db
@@ -92,6 +94,8 @@ export function createMessageRoutes(deps: AppDeps) {
         return apiErr(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
       }
 
+      const nowDate = new Date(deps.now ? deps.now() : Date.now());
+      const nowIso = nowDate.toISOString();
       /* SQL DISTINCT ON 按会话对端取最新一条消息，再单独聚合未读数，避免 300 行截断丢失旧会话与未读统计 */
       const [latestRes, unreadRows] = await Promise.all([
         deps.db.execute(sql`
@@ -106,7 +110,7 @@ export function createMessageRoutes(deps: AppDeps) {
             INNER JOIN users peer_u
               ON peer_u.id = (CASE WHEN dm.sender_id = ${user.id} THEN dm.recipient_id ELSE dm.sender_id END)
             WHERE (dm.sender_id = ${user.id} OR dm.recipient_id = ${user.id})
-              AND peer_u.is_banned = false
+              AND (peer_u.is_banned = false OR (peer_u.banned_until IS NOT NULL AND peer_u.banned_until <= CAST(${nowIso} AS TIMESTAMPTZ)))
             ORDER BY peer_id, dm.created_at DESC, dm.id DESC
           ) conv
           ORDER BY created_at DESC
@@ -147,7 +151,7 @@ export function createMessageRoutes(deps: AppDeps) {
               avatarUrl: users.avatarUrl,
             })
             .from(users)
-            .where(and(inArray(users.id, peerIds), eq(users.isBanned, false)))
+            .where(and(inArray(users.id, peerIds), isNotEffectivelyBannedSql(nowDate)))
         : [];
       const userById = new Map(peerUsers.map((u) => [u.id, u]));
 
@@ -195,6 +199,7 @@ export function createMessageRoutes(deps: AppDeps) {
       const canManageUsers = canAdminCap(user.permissions, 'manageUsers', user.role);
       const canSeeRole = hasPerm(user.permissions, PERM.ACCESS_ADMIN);
 
+      const nowDate = new Date(deps.now ? deps.now() : Date.now());
       const [peerRow] = await deps.db
         .select({
           id: users.id,
@@ -206,7 +211,7 @@ export function createMessageRoutes(deps: AppDeps) {
           avatarUrl: users.avatarUrl,
         })
         .from(users)
-        .where(and(eq(users.id, peerId), eq(users.isBanned, false)))
+        .where(and(eq(users.id, peerId), isNotEffectivelyBannedSql(nowDate)))
         .limit(1);
 
       if (!peerRow) {
@@ -435,7 +440,7 @@ export function createMessageRoutes(deps: AppDeps) {
         const [u] = await deps.db
           .select({ id: users.id, name: users.name })
           .from(users)
-          .where(and(eq(users.id, toUserId), eq(users.isBanned, false)))
+          .where(and(eq(users.id, toUserId), isNotEffectivelyBannedSql(now)))
           .limit(1);
         recipient = u;
       } else if (toAccount) {

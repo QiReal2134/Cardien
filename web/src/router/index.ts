@@ -2,6 +2,7 @@ import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 import type { AdminCapKey } from '@shared/permissions';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
+import FeedView from '@web/views/feed/FeedView.vue';
 
 declare module 'vue-router' {
   interface RouteMeta {
@@ -15,7 +16,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/',
     name: 'feed',
-    component: () => import('@web/views/feed/FeedView.vue'),
+    component: FeedView,
     props: { mode: 'feed' },
     meta: { layout: 'app', title: '首页' },
   },
@@ -28,14 +29,14 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/boards',
     name: 'boards',
-    component: () => import('@web/views/feed/FeedView.vue'),
+    component: FeedView,
     props: { mode: 'boards' },
     meta: { layout: 'app', title: '板块' },
   },
   {
     path: '/saved',
     name: 'saved',
-    component: () => import('@web/views/feed/FeedView.vue'),
+    component: FeedView,
     props: { mode: 'saved' },
     meta: { layout: 'app', title: '收藏' },
   },

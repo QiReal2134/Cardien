@@ -5,6 +5,7 @@
 import { Hono } from 'hono';
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { ERROR_CODES } from '../../shared/constants';
+import { isEffectivelyBanned } from '../../shared/ban';
 import { computeLevelInfo, resolveUserTitles } from '../../shared/levels';
 import { PERM, canAdminCap, hasPerm } from '../../shared/permissions';
 import { followTargetSchema, getFollowsQuerySchema } from '../../shared/schemas/post';
@@ -13,6 +14,7 @@ import { follows, notifications, users } from '../db/schema';
 import { checkRouteRateLimit } from '../middleware/rate-limit';
 import { randomId } from '../services/password';
 import { fail, ok, parseJsonBody, parseQuery, type AppDeps, type AppHonoEnv } from './context';
+import { isNotEffectivelyBannedSql } from './ban-filter';
 
 export function createFollowRoutes(deps: AppDeps) {
   const { db, kv } = deps;
@@ -38,12 +40,12 @@ export function createFollowRoutes(deps: AppDeps) {
       }
 
       const targetRows = await db
-        .select({ id: users.id, isBanned: users.isBanned })
+        .select({ id: users.id, isBanned: users.isBanned, bannedUntil: users.bannedUntil })
         .from(users)
         .where(eq(users.id, targetId))
         .limit(1);
       const target = targetRows[0];
-      if (!target || target.isBanned) {
+      if (!target || isEffectivelyBanned(target.isBanned, target.bannedUntil, nowMs)) {
         return fail(c, ERROR_CODES.NOT_FOUND, '用户不存在', 404);
       }
 
@@ -59,17 +61,30 @@ export function createFollowRoutes(deps: AppDeps) {
         .returning({ followerId: follows.followerId });
 
       if (inserted.length > 0) {
-        await db.insert(notifications).values({
-          id: randomId('ntf'),
-          userId: targetId,
-          actorId: user.id,
-          type: 'follow',
-          title: `${user.name} 关注了你`,
-          body: '',
-          link: null,
-          isRead: false,
-          createdAt: now,
-        });
+        const existingNotif = await db
+          .select({ id: notifications.id })
+          .from(notifications)
+          .where(
+            and(
+              eq(notifications.userId, targetId),
+              eq(notifications.actorId, user.id),
+              eq(notifications.type, 'follow')
+            )
+          )
+          .limit(1);
+        if (existingNotif.length === 0) {
+          await db.insert(notifications).values({
+            id: randomId('ntf'),
+            userId: targetId,
+            actorId: user.id,
+            type: 'follow',
+            title: `${user.name} 关注了你`,
+            body: '',
+            link: null,
+            isRead: false,
+            createdAt: now,
+          });
+        }
       }
 
       return ok(c, { following: true, targetId });
@@ -125,8 +140,9 @@ export function createFollowRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录或指定用户 ID', 401);
       }
 
+      const nowDate = new Date(nowMs);
       const targetRows = await db
-        .select({ id: users.id, isBanned: users.isBanned })
+        .select({ id: users.id, isBanned: users.isBanned, bannedUntil: users.bannedUntil })
         .from(users)
         .where(eq(users.id, targetUserId))
         .limit(1);
@@ -134,7 +150,7 @@ export function createFollowRoutes(deps: AppDeps) {
       const canSeeBanned = Boolean(
         user && (user.id === targetUserId || hasPerm(user.permissions, PERM.ACCESS_ADMIN))
       );
-      if (!targetUser || (targetUser.isBanned && !canSeeBanned)) {
+      if (!targetUser || (isEffectivelyBanned(targetUser.isBanned, targetUser.bannedUntil, nowMs) && !canSeeBanned)) {
         return fail(c, ERROR_CODES.NOT_FOUND, '用户不存在', 404);
       }
 
@@ -147,12 +163,12 @@ export function createFollowRoutes(deps: AppDeps) {
           .select({ c: sql<number>`COUNT(*)::int` })
           .from(follows)
           .innerJoin(users, eq(users.id, follows.followerId))
-          .where(and(eq(follows.followingId, targetUserId), eq(users.isBanned, false))),
+          .where(and(eq(follows.followingId, targetUserId), isNotEffectivelyBannedSql(nowDate))),
         db
           .select({ c: sql<number>`COUNT(*)::int` })
           .from(follows)
           .innerJoin(users, eq(users.id, follows.followingId))
-          .where(and(eq(follows.followerId, targetUserId), eq(users.isBanned, false))),
+          .where(and(eq(follows.followerId, targetUserId), isNotEffectivelyBannedSql(nowDate))),
         type === 'all' || type === 'followers'
           ? db
               .select({
@@ -170,7 +186,7 @@ export function createFollowRoutes(deps: AppDeps) {
               })
               .from(follows)
               .innerJoin(users, eq(users.id, follows.followerId))
-              .where(and(eq(follows.followingId, targetUserId), eq(users.isBanned, false)))
+              .where(and(eq(follows.followingId, targetUserId), isNotEffectivelyBannedSql(nowDate)))
               .orderBy(desc(follows.createdAt))
               .limit(limit)
               .offset(offset)
@@ -192,7 +208,7 @@ export function createFollowRoutes(deps: AppDeps) {
               })
               .from(follows)
               .innerJoin(users, eq(users.id, follows.followingId))
-              .where(and(eq(follows.followerId, targetUserId), eq(users.isBanned, false)))
+              .where(and(eq(follows.followerId, targetUserId), isNotEffectivelyBannedSql(nowDate)))
               .orderBy(desc(follows.createdAt))
               .limit(limit)
               .offset(offset)

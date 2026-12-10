@@ -102,6 +102,7 @@ import {
   type AppHonoEnv,
   type HydratedMediaItem,
 } from './context';
+import { isNotEffectivelyBannedOrNullSql, isNotEffectivelyBannedSql } from './ban-filter';
 
 interface NormalizedPollOption {
   index: number;
@@ -215,6 +216,7 @@ const POST_SELECT_FIELDS = {
   authorSpecialTitle: users.specialTitle,
   authorIsVerified: users.isVerified,
   authorIsBanned: users.isBanned,
+  authorBannedUntil: users.bannedUntil,
   blockName: blocks.name,
   blockSlug: blocks.slug,
   blockIsPrivate: blocks.isPrivate,
@@ -352,7 +354,8 @@ async function serializeVisiblePosts(
 async function findVisiblePublishedPost(
   db: DbExecutor,
   postId: string,
-  user: AuthUser | null
+  user: AuthUser | null,
+  now: Date = new Date()
 ) {
   if (!isValidPostId(postId)) return null;
   const rows = await db
@@ -382,7 +385,7 @@ async function findVisiblePublishedPost(
         eq(posts.isDeleted, false),
         eq(posts.isArchived, false),
         eq(posts.status, 'published'),
-        eq(users.isBanned, false)
+        isNotEffectivelyBannedSql(now)
       )
     )
     .limit(1);
@@ -582,13 +585,14 @@ export function createPostRoutes(deps: AppDeps) {
           .where(and(eq(posts.id, id), isNull(posts.parentId)))
           .limit(1);
 
+        const nowMs = deps.now ? deps.now() : Date.now();
         const row = rows[0];
         const canBypassBan = Boolean(
           user && (user.id === row?.authorId || hasPerm(user.permissions, PERM.MODERATE_POST))
         );
         if (
           !row ||
-          (row.authorIsBanned && !canBypassBan) ||
+          (isEffectivelyBanned(row.authorIsBanned, row.authorBannedUntil, nowMs) && !canBypassBan) ||
           !(await canUserSeePost(db, row, toAuthCtx(user)))
         ) {
           return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在或无权查看', 404);
@@ -764,8 +768,9 @@ export function createPostRoutes(deps: AppDeps) {
       if (mineOnly && user) {
         conds.push(eq(posts.authorId, user.id));
       } else {
+        const listNow = new Date(deps.now ? deps.now() : Date.now());
         conds.push(eq(posts.status, 'published'));
-        conds.push(or(isNull(users.isBanned), eq(users.isBanned, false))!);
+        conds.push(isNotEffectivelyBannedOrNullSql(listNow));
       }
 
       conds.push(...buildVisibilityWhereConditions(user));
@@ -1326,7 +1331,7 @@ export function createPostRoutes(deps: AppDeps) {
       }
 
       const id = parsed.data.id;
-      const row = await findVisiblePublishedPost(db, id, user);
+      const row = await findVisiblePublishedPost(db, id, user, new Date(nowMs));
       if (!row || row.visibility === 'private' || !(await canPinPost(db, user, row.blockId))) {
         return fail(c, ERROR_CODES.NOT_FOUND, '未找到目标帖子', 404);
       }
@@ -1410,6 +1415,7 @@ export function createPostRoutes(deps: AppDeps) {
           blockIsAnonymous: blocks.isAnonymous,
           blockSlug: blocks.slug,
           authorIsBanned: users.isBanned,
+          authorBannedUntil: users.bannedUntil,
         })
         .from(posts)
         .leftJoin(users, eq(users.id, posts.authorId))
@@ -1424,7 +1430,7 @@ export function createPostRoutes(deps: AppDeps) {
       if (row.authorId !== user.id) {
         /* 仅当请求者本来就能看到该帖时返回 403，否则统一 404 防止私密帖 ID 枚举 */
         const canSee =
-          (!row.authorIsBanned || hasPerm(user.permissions, PERM.MODERATE_POST)) &&
+          (!isEffectivelyBanned(row.authorIsBanned, row.authorBannedUntil, nowMs) || hasPerm(user.permissions, PERM.MODERATE_POST)) &&
           (await canUserSeePost(db, row, toAuthCtx(user)));
         if (!canSee) {
           return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在或已删除', 404);
@@ -1918,6 +1924,7 @@ export function createPostRoutes(deps: AppDeps) {
           isArchived: posts.isArchived,
           blockIsPrivate: blocks.isPrivate,
           authorIsBanned: users.isBanned,
+          authorBannedUntil: users.bannedUntil,
         })
         .from(posts)
         .leftJoin(users, eq(users.id, posts.authorId))
@@ -1930,7 +1937,7 @@ export function createPostRoutes(deps: AppDeps) {
       if (row.authorId !== user.id) {
         const canSee =
           !row.isDeleted &&
-          (!row.authorIsBanned || hasPerm(user.permissions, PERM.MODERATE_POST)) &&
+          (!isEffectivelyBanned(row.authorIsBanned, row.authorBannedUntil, nowMs) || hasPerm(user.permissions, PERM.MODERATE_POST)) &&
           (await canUserSeePost(db, row, toAuthCtx(user)));
         if (!canSee) {
           return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在或已删除', 404);
@@ -2024,6 +2031,7 @@ export function createPostRoutes(deps: AppDeps) {
           isArchived: posts.isArchived,
           blockIsPrivate: blocks.isPrivate,
           authorIsBanned: users.isBanned,
+          authorBannedUntil: users.bannedUntil,
         })
         .from(posts)
         .leftJoin(users, eq(users.id, posts.authorId))
@@ -2031,13 +2039,15 @@ export function createPostRoutes(deps: AppDeps) {
         .where(and(eq(posts.id, postId), isNull(posts.parentId)))
         .limit(1);
 
+      const nowMs = deps.now ? deps.now() : Date.now();
+      const nowDate = new Date(nowMs);
       const parent = parentRows[0];
       const canBypassBan = Boolean(
         user && (user.id === parent?.authorId || hasPerm(user.permissions, PERM.MODERATE_POST))
       );
       if (
         !parent ||
-        (parent.authorIsBanned && !canBypassBan) ||
+        (isEffectivelyBanned(parent.authorIsBanned, parent.authorBannedUntil, nowMs) && !canBypassBan) ||
         !(await canUserSeePost(db, parent, toAuthCtx(user)))
       ) {
         return fail(c, ERROR_CODES.NOT_FOUND, '原帖不存在或无权查看', 404);
@@ -2051,7 +2061,7 @@ export function createPostRoutes(deps: AppDeps) {
         eq(posts.isDeleted, false),
         eq(posts.isArchived, false),
         eq(posts.status, 'published'),
-        eq(users.isBanned, false)
+        isNotEffectivelyBannedSql(nowDate)
       );
 
       /* 分页只针对根评论；回复随所属根评论一次性带回（单帖回复硬顶 1000 条） */
@@ -2176,7 +2186,7 @@ export function createPostRoutes(deps: AppDeps) {
 
       const [{ config }, parent] = await Promise.all([
         getCachedSiteConfigRow(db, kv),
-        findVisiblePublishedPost(db, postId, user),
+        findVisiblePublishedPost(db, postId, user, new Date(nowMs)),
       ]);
       if (!parent) {
         return fail(c, ERROR_CODES.NOT_FOUND, '原帖不存在或不可评论', 404);
@@ -2205,6 +2215,7 @@ export function createPostRoutes(deps: AppDeps) {
             status: posts.status,
             authorName: users.name,
             authorIsBanned: users.isBanned,
+            authorBannedUntil: users.bannedUntil,
           })
           .from(posts)
           .innerJoin(users, eq(users.id, posts.authorId))
@@ -2218,7 +2229,7 @@ export function createPostRoutes(deps: AppDeps) {
           target.isDeleted ||
           target.isArchived ||
           target.status !== 'published' ||
-          target.authorIsBanned
+          isEffectivelyBanned(target.authorIsBanned, target.authorBannedUntil, nowMs)
         ) {
           return fail(c, ERROR_CODES.NOT_FOUND, '回复的评论不存在或已删除', 404);
         }
@@ -2545,7 +2556,7 @@ export function createPostRoutes(deps: AppDeps) {
       if (!parsed.ok) return parsed.response;
       const postId = (parsed.data.id || parsed.data.targetId || '').trim();
 
-      const target = await findVisiblePublishedPost(db, postId, user);
+      const target = await findVisiblePublishedPost(db, postId, user, new Date(nowMs));
       if (!target) return fail(c, ERROR_CODES.NOT_FOUND, '目标帖子不存在或无权操作', 404);
 
       const now = new Date(nowMs);
@@ -2651,7 +2662,7 @@ export function createPostRoutes(deps: AppDeps) {
       if (!parsed.ok) return parsed.response;
       const postId = (parsed.data.id || parsed.data.postId || '').trim();
 
-      const target = await findVisiblePublishedPost(db, postId, user);
+      const target = await findVisiblePublishedPost(db, postId, user, new Date(nowMs));
       if (!target) return fail(c, ERROR_CODES.NOT_FOUND, '目标帖子不存在或无权收藏', 404);
 
       const now = new Date(nowMs);
@@ -2700,7 +2711,7 @@ export function createPostRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.VALIDATION_ERROR, '请选择投票选项', 400);
       }
 
-      const visible = await findVisiblePublishedPost(db, postId, user);
+      const visible = await findVisiblePublishedPost(db, postId, user, new Date(nowMs));
       if (!visible || !visible.pollJson) {
         return fail(c, ERROR_CODES.NOT_FOUND, '投票不存在', 404);
       }
@@ -2830,7 +2841,7 @@ export function createPostRoutes(deps: AppDeps) {
         eq(posts.isDeleted, false),
         eq(posts.isArchived, false),
         eq(posts.status, 'published'),
-        or(isNull(users.isBanned), eq(users.isBanned, false))!,
+        isNotEffectivelyBannedOrNullSql(new Date(nowMs)),
         ...buildVisibilityWhereConditions(user),
       ];
 
@@ -2931,7 +2942,9 @@ export function createPostRoutes(deps: AppDeps) {
       const canSeeUsername = Boolean(
         user && (user.id === u.id || canAdminCap(user.permissions, 'manageUsers', user.role))
       );
-      const effectivelyBanned = isEffectivelyBanned(u.isBanned, u.bannedUntil);
+      const nowMs = deps.now ? deps.now() : Date.now();
+      const nowDate = new Date(nowMs);
+      const effectivelyBanned = isEffectivelyBanned(u.isBanned, u.bannedUntil, nowMs);
       const bannedUntilIso =
         effectivelyBanned && u.bannedUntil
           ? u.bannedUntil instanceof Date
@@ -2974,12 +2987,12 @@ export function createPostRoutes(deps: AppDeps) {
           .select({ c: sql<number>`COUNT(*)::int` })
           .from(follows)
           .innerJoin(users, eq(users.id, follows.followerId))
-          .where(and(eq(follows.followingId, u.id), eq(users.isBanned, false))),
+          .where(and(eq(follows.followingId, u.id), isNotEffectivelyBannedSql(nowDate))),
         db
           .select({ c: sql<number>`COUNT(*)::int` })
           .from(follows)
           .innerJoin(users, eq(users.id, follows.followingId))
-          .where(and(eq(follows.followerId, u.id), eq(users.isBanned, false))),
+          .where(and(eq(follows.followerId, u.id), isNotEffectivelyBannedSql(nowDate))),
         user && user.id !== u.id
           ? db
               .select({ followerId: follows.followerId })

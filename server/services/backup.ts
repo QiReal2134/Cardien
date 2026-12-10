@@ -2,7 +2,8 @@
    Backup Service · 全站数据一键导出（JSON 格式，脱敏处理）
    ========================================================================== */
 
-import type { DbClient } from '../db/client';
+import { asc } from 'drizzle-orm';
+import type { DbClient, DbExecutor } from '../db/client';
 import {
   auditLogs,
   blockMembers,
@@ -110,12 +111,17 @@ export async function exportDatabaseBackup(
   const appVersion = opts.appVersion ?? (await readCurrentVersion());
   const pageSize = Math.max(1, Math.trunc(opts.pageSize ?? DEFAULT_BACKUP_PAGE_SIZE));
 
-  const tableLoaders: Array<[string, (limit: number, offset: number) => Promise<unknown[]>]> = [
-    ['site_config', (limit, offset) => db.select().from(siteConfig).limit(limit).offset(offset)],
+  const buildTableLoaders = (
+    exec: DbExecutor,
+  ): Array<[string, (limit: number, offset: number) => Promise<unknown[]>]> => [
+    [
+      'site_config',
+      (limit, offset) => exec.select().from(siteConfig).orderBy(asc(siteConfig.key)).limit(limit).offset(offset),
+    ],
     [
       'users',
       (limit, offset) =>
-        db
+        exec
           .select({
             id: users.id,
             username: users.username,
@@ -129,7 +135,9 @@ export async function exportDatabaseBackup(
             badge: users.badge,
             specialTitle: users.specialTitle,
             permissions: users.permissions,
+            isVerified: users.isVerified,
             isBanned: users.isBanned,
+            bannedUntil: users.bannedUntil,
             lastCheckinDate: users.lastCheckinDate,
             checkinStreak: users.checkinStreak,
             totalCheckins: users.totalCheckins,
@@ -140,50 +148,169 @@ export async function exportDatabaseBackup(
             updatedAt: users.updatedAt,
           })
           .from(users)
+          .orderBy(asc(users.id))
           .limit(limit)
           .offset(offset),
     ],
-    ['blocks', (limit, offset) => db.select().from(blocks).limit(limit).offset(offset)],
-    ['block_members', (limit, offset) => db.select().from(blockMembers).limit(limit).offset(offset)],
-    ['posts', (limit, offset) => db.select().from(posts).limit(limit).offset(offset)],
+    ['blocks', (limit, offset) => exec.select().from(blocks).orderBy(asc(blocks.id)).limit(limit).offset(offset)],
+    [
+      'block_members',
+      (limit, offset) =>
+        exec
+          .select()
+          .from(blockMembers)
+          .orderBy(asc(blockMembers.blockId), asc(blockMembers.userId))
+          .limit(limit)
+          .offset(offset),
+    ],
+    ['posts', (limit, offset) => exec.select().from(posts).orderBy(asc(posts.id)).limit(limit).offset(offset)],
     [
       'post_visibility_allow',
-      (limit, offset) => db.select().from(postVisibilityAllow).limit(limit).offset(offset),
+      (limit, offset) =>
+        exec
+          .select()
+          .from(postVisibilityAllow)
+          .orderBy(asc(postVisibilityAllow.postId), asc(postVisibilityAllow.userId))
+          .limit(limit)
+          .offset(offset),
     ],
-    ['post_likes', (limit, offset) => db.select().from(postLikes).limit(limit).offset(offset)],
-    ['bookmarks', (limit, offset) => db.select().from(bookmarks).limit(limit).offset(offset)],
-    ['follows', (limit, offset) => db.select().from(follows).limit(limit).offset(offset)],
-    ['votes', (limit, offset) => db.select().from(votes).limit(limit).offset(offset)],
-    ['vote_records', (limit, offset) => db.select().from(voteRecords).limit(limit).offset(offset)],
-    ['pinned_items', (limit, offset) => db.select().from(pinnedItems).limit(limit).offset(offset)],
-    ['chat_messages', (limit, offset) => db.select().from(chatMessages).limit(limit).offset(offset)],
-    ['user_checkins', (limit, offset) => db.select().from(userCheckins).limit(limit).offset(offset)],
-    ['forbidden_words', (limit, offset) => db.select().from(forbiddenWords).limit(limit).offset(offset)],
-    ['audit_logs', (limit, offset) => db.select().from(auditLogs).limit(limit).offset(offset)],
-    ['media_assets', (limit, offset) => db.select().from(mediaAssets).limit(limit).offset(offset)],
-    ['content_reports', (limit, offset) => db.select().from(contentReports).limit(limit).offset(offset)],
-    ['moderation_logs', (limit, offset) => db.select().from(moderationLogs).limit(limit).offset(offset)],
-    ['direct_messages', (limit, offset) => db.select().from(directMessages).limit(limit).offset(offset)],
-    ['notifications', (limit, offset) => db.select().from(notifications).limit(limit).offset(offset)],
-    ['invite_codes', (limit, offset) => db.select().from(inviteCodes).limit(limit).offset(offset)],
-    ['custom_titles', (limit, offset) => db.select().from(customTitles).limit(limit).offset(offset)],
-    ['user_custom_titles', (limit, offset) => db.select().from(userCustomTitles).limit(limit).offset(offset)],
-    ['toy_quizzes', (limit, offset) => db.select().from(toyQuizzes).limit(limit).offset(offset)],
-    ['toy_quiz_attempts', (limit, offset) => db.select().from(toyQuizAttempts).limit(limit).offset(offset)],
-    ['toy_challenges', (limit, offset) => db.select().from(toyChallenges).limit(limit).offset(offset)],
+    [
+      'post_likes',
+      (limit, offset) =>
+        exec
+          .select()
+          .from(postLikes)
+          .orderBy(asc(postLikes.userId), asc(postLikes.targetType), asc(postLikes.targetId))
+          .limit(limit)
+          .offset(offset),
+    ],
+    [
+      'bookmarks',
+      (limit, offset) =>
+        exec
+          .select()
+          .from(bookmarks)
+          .orderBy(asc(bookmarks.userId), asc(bookmarks.postId))
+          .limit(limit)
+          .offset(offset),
+    ],
+    [
+      'follows',
+      (limit, offset) =>
+        exec
+          .select()
+          .from(follows)
+          .orderBy(asc(follows.followerId), asc(follows.followingId))
+          .limit(limit)
+          .offset(offset),
+    ],
+    ['votes', (limit, offset) => exec.select().from(votes).orderBy(asc(votes.id)).limit(limit).offset(offset)],
+    [
+      'vote_records',
+      (limit, offset) =>
+        exec
+          .select()
+          .from(voteRecords)
+          .orderBy(asc(voteRecords.voteId), asc(voteRecords.userId))
+          .limit(limit)
+          .offset(offset),
+    ],
+    [
+      'pinned_items',
+      (limit, offset) => exec.select().from(pinnedItems).orderBy(asc(pinnedItems.id)).limit(limit).offset(offset),
+    ],
+    [
+      'chat_messages',
+      (limit, offset) => exec.select().from(chatMessages).orderBy(asc(chatMessages.id)).limit(limit).offset(offset),
+    ],
+    [
+      'user_checkins',
+      (limit, offset) => exec.select().from(userCheckins).orderBy(asc(userCheckins.id)).limit(limit).offset(offset),
+    ],
+    [
+      'forbidden_words',
+      (limit, offset) =>
+        exec.select().from(forbiddenWords).orderBy(asc(forbiddenWords.id)).limit(limit).offset(offset),
+    ],
+    [
+      'audit_logs',
+      (limit, offset) => exec.select().from(auditLogs).orderBy(asc(auditLogs.id)).limit(limit).offset(offset),
+    ],
+    [
+      'media_assets',
+      (limit, offset) => exec.select().from(mediaAssets).orderBy(asc(mediaAssets.id)).limit(limit).offset(offset),
+    ],
+    [
+      'content_reports',
+      (limit, offset) =>
+        exec.select().from(contentReports).orderBy(asc(contentReports.id)).limit(limit).offset(offset),
+    ],
+    [
+      'moderation_logs',
+      (limit, offset) =>
+        exec.select().from(moderationLogs).orderBy(asc(moderationLogs.id)).limit(limit).offset(offset),
+    ],
+    [
+      'direct_messages',
+      (limit, offset) =>
+        exec.select().from(directMessages).orderBy(asc(directMessages.id)).limit(limit).offset(offset),
+    ],
+    [
+      'notifications',
+      (limit, offset) =>
+        exec.select().from(notifications).orderBy(asc(notifications.id)).limit(limit).offset(offset),
+    ],
+    [
+      'invite_codes',
+      (limit, offset) => exec.select().from(inviteCodes).orderBy(asc(inviteCodes.id)).limit(limit).offset(offset),
+    ],
+    [
+      'custom_titles',
+      (limit, offset) => exec.select().from(customTitles).orderBy(asc(customTitles.id)).limit(limit).offset(offset),
+    ],
+    [
+      'user_custom_titles',
+      (limit, offset) =>
+        exec
+          .select()
+          .from(userCustomTitles)
+          .orderBy(asc(userCustomTitles.userId), asc(userCustomTitles.titleId))
+          .limit(limit)
+          .offset(offset),
+    ],
+    [
+      'toy_quizzes',
+      (limit, offset) => exec.select().from(toyQuizzes).orderBy(asc(toyQuizzes.id)).limit(limit).offset(offset),
+    ],
+    [
+      'toy_quiz_attempts',
+      (limit, offset) =>
+        exec.select().from(toyQuizAttempts).orderBy(asc(toyQuizAttempts.id)).limit(limit).offset(offset),
+    ],
+    [
+      'toy_challenges',
+      (limit, offset) =>
+        exec.select().from(toyChallenges).orderBy(asc(toyChallenges.id)).limit(limit).offset(offset),
+    ],
     [
       'toy_challenge_questions',
-      (limit, offset) => db.select().from(toyChallengeQuestions).limit(limit).offset(offset),
+      (limit, offset) =>
+        exec.select().from(toyChallengeQuestions).orderBy(asc(toyChallengeQuestions.id)).limit(limit).offset(offset),
     ],
   ];
 
   const tables: Record<string, unknown[]> = {};
   const counts: Record<string, number> = {};
-  for (const [tableName, fetchPage] of tableLoaders) {
-    const rows = await fetchTableInChunks(fetchPage, pageSize);
-    tables[tableName] = rows;
-    counts[tableName] = rows.length;
-  }
+  await db.transaction(
+    async (tx) => {
+      for (const [tableName, fetchPage] of buildTableLoaders(tx)) {
+        const rows = await fetchTableInChunks(fetchPage, pageSize);
+        tables[tableName] = rows;
+        counts[tableName] = rows.length;
+      }
+    },
+    { isolationLevel: 'repeatable read', accessMode: 'read only' },
+  );
 
   return {
     format: 'cardien-backup-v1',

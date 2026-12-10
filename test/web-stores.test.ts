@@ -334,3 +334,70 @@ describe('deploy/nginx.conf security headers & SPA fallback', () => {
     expect(conf).not.toContain('return 301 https://$host$request_uri');
   });
 });
+
+describe('system notification defaults & service worker assets', () => {
+  beforeEach(() => {
+    storage.clear();
+    setActivePinia(createPinia());
+  });
+
+  it('defaults systemNotificationEnabled to true and persists toggle', async () => {
+    const { usePrefsStore } = await import('@web/stores/prefs');
+    const prefs = usePrefsStore();
+    expect(prefs.systemNotificationEnabled).toBe(true);
+
+    prefs.setSystemNotificationEnabled(false);
+    expect(prefs.systemNotificationEnabled).toBe(false);
+    expect(storage.getItem('cardien.sysnotif.v1')).toBe('off');
+
+    prefs.setSystemNotificationEnabled(true);
+    expect(prefs.systemNotificationEnabled).toBe(true);
+    expect(storage.getItem('cardien.sysnotif.v1')).toBe('on');
+  });
+
+  it('ships sw.js and manifest.webmanifest for mobile notification bar & desktop click handling', async () => {
+    const { existsSync, readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const swPath = resolve(process.cwd(), 'web/public/sw.js');
+    const manifestPath = resolve(process.cwd(), 'web/public/manifest.webmanifest');
+    expect(existsSync(swPath)).toBe(true);
+    expect(existsSync(manifestPath)).toBe(true);
+    const sw = readFileSync(swPath, 'utf8');
+    expect(sw).toContain('notificationclick');
+    expect(sw).toContain('cardien:notification-click');
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { display?: string; start_url?: string };
+    expect(manifest.display).toBe('standalone');
+    expect(manifest.start_url).toBe('/');
+  });
+
+  it('dispatches desktop Notification fallback when permission is granted and SW is absent', async () => {
+    const instances: Array<{ title: string; options?: NotificationOptions; onclick?: (() => void) | null; close: () => void }> = [];
+    class FakeNotification {
+      static permission: NotificationPermission = 'granted';
+      static requestPermission = vi.fn(async () => 'granted' as NotificationPermission);
+      title: string;
+      options?: NotificationOptions;
+      onclick: (() => void) | null = null;
+      close = vi.fn();
+      constructor(title: string, options?: NotificationOptions) {
+        this.title = title;
+        this.options = options;
+        instances.push(this);
+      }
+    }
+    vi.stubGlobal('window', { localStorage: storage, Notification: FakeNotification, focus: vi.fn() });
+    vi.stubGlobal('navigator', { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' });
+
+    const { showSystemNotification } = await import('@web/utils/system-notification');
+    const ok = await showSystemNotification({
+      id: 'n-1',
+      title: '小明 发来私信',
+      body: '你好',
+      url: '/messages?peer=u2',
+    });
+    expect(ok).toBe(true);
+    expect(instances).toHaveLength(1);
+    expect(instances[0]!.title).toBe('小明 发来私信');
+    expect(instances[0]!.options?.body).toBe('你好');
+  });
+});

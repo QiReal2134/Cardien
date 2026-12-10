@@ -47,19 +47,26 @@ escape_sed_repl() {
 log "创建状态目录 $STATE_DIR"
 install -d -o "$RUN_AS" -g "$RUN_AS" -m 0755 "$STATE_DIR"
 
+# ---- 校验仓库内文件（防符号链接、非法写权限与未审阅的非 root 文件）--------
+verify_repo_file() {
+  local src="$1" label="$2" allow_nonroot_var="$3"
+  [ -f "$src" ] && [ ! -L "$src" ] || fail "缺少或非法的${label}：$src"
+  local file_uid file_mode file_sha
+  file_uid="$(stat -c '%u' "$src")"
+  file_mode="$(stat -c '%a' "$src")"
+  case "$file_mode" in
+    *[2367]?|*[2367]) fail "拒绝安装：${label}对组或其他用户可写（$src mode=$file_mode）" ;;
+  esac
+  if [ "$file_uid" != "0" ] && [ "${!allow_nonroot_var:-0}" != "1" ] && [ "${ALLOW_NONROOT_RUNNER:-0}" != "1" ]; then
+    fail "拒绝安装：${label}属主非 root（uid=$file_uid）。人工审阅后可设 ${allow_nonroot_var}=1 继续"
+  fi
+  file_sha="$(sha256sum "$src" | awk '{print $1}')"
+  log "${label}校验通过（uid=$file_uid, mode=$file_mode, sha256=$file_sha）"
+}
+
 # ---- 2. 安装 root 独占的更新执行器 ------------------------------------------
 RUNNER_SRC="$APP_DIR/deploy/update-runner.sh"
-[ -f "$RUNNER_SRC" ] && [ ! -L "$RUNNER_SRC" ] || fail "缺少或非法的执行器脚本：$RUNNER_SRC"
-RUNNER_UID="$(stat -c '%u' "$RUNNER_SRC")"
-RUNNER_MODE="$(stat -c '%a' "$RUNNER_SRC")"
-case "$RUNNER_MODE" in
-  *[2367]?|*[2367]) fail "拒绝安装：执行器脚本对组或其他用户可写（$RUNNER_SRC mode=$RUNNER_MODE）" ;;
-esac
-if [ "$RUNNER_UID" != "0" ] && [ "${ALLOW_NONROOT_RUNNER:-0}" != "1" ]; then
-  fail "拒绝安装：执行器脚本属主非 root（uid=$RUNNER_UID）。人工审阅后可设 ALLOW_NONROOT_RUNNER=1 继续"
-fi
-RUNNER_SHA="$(sha256sum "$RUNNER_SRC" | awk '{print $1}')"
-log "执行器校验通过（uid=$RUNNER_UID, mode=$RUNNER_MODE, sha256=$RUNNER_SHA）"
+verify_repo_file "$RUNNER_SRC" "执行器脚本" "ALLOW_NONROOT_RUNNER"
 if [ -f "$RUNNER_DEST" ] && command -v diff >/dev/null 2>&1; then
   diff -u "$RUNNER_DEST" "$RUNNER_SRC" || true
 fi
@@ -79,7 +86,7 @@ install_templated_unit() {
   local src="$APP_DIR/deploy/$unit"
   local dst="$SYSTEMD_DIR/$unit"
   local tmp
-  [ -f "$src" ] || fail "缺少单元文件：$src"
+  verify_repo_file "$src" "systemd 单元模板 $unit" "ALLOW_NONROOT_UNITS"
   tmp="$(mktemp)"
   sed \
     -e "s|^WorkingDirectory=.*|WorkingDirectory=$ESC_APP|" \
@@ -90,6 +97,9 @@ install_templated_unit() {
     -e "s|^ExecStart=.*|ExecStart=$ESC_RUNNER|" \
     -e "s|^PathChanged=.*|PathChanged=$ESC_STATE/request.json|" \
     "$src" > "$tmp"
+  if [ -f "$dst" ] && command -v diff >/dev/null 2>&1; then
+    diff -u "$dst" "$tmp" || true
+  fi
   install -o root -g root -m 0644 "$tmp" "$dst"
   rm -f "$tmp"
   log "已安装 $dst"
@@ -98,22 +108,48 @@ install_templated_unit() {
 install_templated_unit cardien-update.service
 install_templated_unit cardien-update.path
 
-# ---- 4. API 单元补 StateDirectory（备份放 /var/backups/cardien，不污染 /etc/systemd/system）----
+# ---- 4. API 单元补 StateDirectory / ReadWritePaths（备份放 /var/backups/cardien）----
 API_UNIT="$SYSTEMD_DIR/${SERVICE}.service"
 if [ -f "$API_UNIT" ]; then
+  if ! grep -q '^\[Service\]' "$API_UNIT"; then
+    fail "${API_UNIT} 缺少 [Service] 段，无法自动配置状态目录写权限"
+  fi
+  API_UNIT_BACKED_UP=0
+  backup_api_unit_once() {
+    if [ "$API_UNIT_BACKED_UP" -eq 0 ]; then
+      install -d -o root -g root -m 0750 "$BACKUP_DIR"
+      cp -a "$API_UNIT" "$BACKUP_DIR/${SERVICE}.service.bak.$(date +%Y%m%d%H%M%S)"
+      API_UNIT_BACKED_UP=1
+    fi
+  }
+
   if grep -q '^StateDirectory=' "$API_UNIT"; then
     log "${SERVICE}.service 已含 StateDirectory，跳过"
-  elif ! grep -q '^\[Service\]' "$API_UNIT"; then
-    fail "${API_UNIT} 缺少 [Service] 段，无法自动追加 StateDirectory=cardien"
   else
-    install -d -o root -g root -m 0750 "$BACKUP_DIR"
-    cp -a "$API_UNIT" "$BACKUP_DIR/${SERVICE}.service.bak.$(date +%Y%m%d%H%M%S)"
+    backup_api_unit_once
     # 插到 [Service] 段之后的第一行配置位置
     sed -i '/^\[Service\]/a StateDirectory=cardien' "$API_UNIT"
     grep -q '^StateDirectory=cardien$' "$API_UNIT" \
       || fail "未能向 ${API_UNIT} 写入 StateDirectory=cardien，请检查文件格式（备份位于 $BACKUP_DIR）"
     log "已为 ${SERVICE}.service 追加 StateDirectory=cardien（备份位于 $BACKUP_DIR）"
   fi
+
+  # 若自定义了非 /var/lib/cardien 的 UPDATE_STATE_DIR，ProtectSystem=strict 下需额外授权 ReadWritePaths
+  case "$STATE_DIR" in
+    /var/lib/cardien|/var/lib/cardien/*)
+      ;;
+    *)
+      if grep -Fqx "ReadWritePaths=$STATE_DIR" "$API_UNIT"; then
+        log "${SERVICE}.service 已含 ReadWritePaths=$STATE_DIR，跳过"
+      else
+        backup_api_unit_once
+        sed -i "/^\[Service\]/a ReadWritePaths=$ESC_STATE" "$API_UNIT"
+        grep -Fqx "ReadWritePaths=$STATE_DIR" "$API_UNIT" \
+          || fail "未能向 ${API_UNIT} 写入 ReadWritePaths=$STATE_DIR（备份位于 $BACKUP_DIR）"
+        log "已为 ${SERVICE}.service 追加 ReadWritePaths=$STATE_DIR（备份位于 $BACKUP_DIR）"
+      fi
+      ;;
+  esac
 else
   log "未找到 $API_UNIT，请确认 API 单元已部署；本次仅安装更新触发单元"
 fi

@@ -203,6 +203,7 @@ export async function compressImageForUpload(
   options: {
     targetMaxBytes?: number;
     maxDimension?: number;
+    createPreviewUrl?: boolean;
     onProgress?: (p: CompressProgress) => void;
   } = {}
 ): Promise<CompressedImageResult> {
@@ -301,7 +302,7 @@ export async function compressImageForUpload(
       sizeBytes: bestBlob.size,
       originalSizeBytes: file.size,
       sha256,
-      previewUrl: URL.createObjectURL(bestBlob),
+      previewUrl: options.createPreviewUrl === false ? '' : URL.createObjectURL(bestBlob),
     };
   } finally {
     decoded.cleanup();

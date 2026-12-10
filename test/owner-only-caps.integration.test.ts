@@ -14,7 +14,8 @@ const TOKEN = 'b'.repeat(48);
 let handle: PgliteDbHandle;
 let app: ReturnType<typeof createApp>;
 let ownerCookie = '';
-let adminCookie = '';
+let plainAdminCookie = '';
+let blockAdminCookie = '';
 let adminId = '';
 
 async function req(path: string, opts: { method?: string; cookie?: string; body?: unknown } = {}) {
@@ -79,9 +80,11 @@ beforeAll(async () => {
 
   // 站长账号即使显式持有全部权限位，也必须能管理板块与站点配置
   ownerCookie = await addUser('owner-2', ALL_PERMISSIONS, 'super_admin');
-  // 普通管理员：即使被误授予 MANAGE_BLOCK / MANAGE_CONFIG 位，也必须被拒绝
+  // 默认普通管理员（ADMIN_PERMISSIONS 不含 MANAGE_BLOCK / MANAGE_CONFIG）
   adminId = 'plain-admin';
-  adminCookie = await addUser(adminId, ALL_PERMISSIONS, 'admin');
+  plainAdminCookie = await addUser(adminId, ADMIN_PERMISSIONS, 'admin');
+  // 获授 MANAGE_BLOCK 的普通管理员（即使同时持有 MANAGE_CONFIG 位，站点配置仍仅限站长）
+  blockAdminCookie = await addUser('block-admin', ALL_PERMISSIONS, 'admin');
 }, 60_000);
 
 afterAll(async () => {
@@ -106,28 +109,52 @@ describe('站点不再预置板块', () => {
   });
 });
 
-describe('板块管理仅限站长', () => {
-  it('普通管理员即使持有全部权限位也无法新建板块', async () => {
+describe('板块管理按 MANAGE_BLOCK 授权，站点配置仅限站长', () => {
+  it('未获授 MANAGE_BLOCK 的普通管理员无法新建板块', async () => {
     const res = await req('/api/admin/blocks', {
-      cookie: adminCookie,
+      cookie: plainAdminCookie,
       body: { slug: 'hijack', name: '越权板块' },
     });
     expect(res.status).toBe(403);
   });
 
-  it('普通管理员无法修改站点配置', async () => {
+  it('获授 MANAGE_BLOCK 的普通管理员可新建、编辑、删除板块', async () => {
+    const created = await req('/api/admin/blocks', {
+      cookie: blockAdminCookie,
+      body: { slug: 'admin-club', name: '社团活动', description: '', sortOrder: 20 },
+    });
+    expect(created.status).toBe(200);
+    const blockId = created.body.data.id;
+
+    const updated = await req('/api/admin/blocks', {
+      method: 'PATCH',
+      cookie: blockAdminCookie,
+      body: { id: blockId, name: '校园社团', sortOrder: 15 },
+    });
+    expect(updated.status).toBe(200);
+    expect(updated.body.data.name).toBe('校园社团');
+
+    const deleted = await req('/api/admin/blocks', {
+      method: 'DELETE',
+      cookie: blockAdminCookie,
+      body: { id: blockId },
+    });
+    expect(deleted.status).toBe(200);
+  });
+
+  it('普通管理员即使持有 MANAGE_CONFIG 权限位也无法修改站点配置', async () => {
     const res = await req('/api/admin/config', {
       method: 'PUT',
-      cookie: adminCookie,
+      cookie: blockAdminCookie,
       body: { siteName: 'hijacked' },
     });
     expect(res.status).toBe(403);
   });
 
   it('普通管理员仍可进行用户管理与内容审核', async () => {
-    expect((await req('/api/admin/users', { cookie: adminCookie })).status).toBe(200);
-    expect((await req('/api/admin/review-queue', { cookie: adminCookie })).status).toBe(200);
-    expect((await req('/api/admin/forbidden-words', { cookie: adminCookie })).status).toBe(200);
+    expect((await req('/api/admin/users', { cookie: plainAdminCookie })).status).toBe(200);
+    expect((await req('/api/admin/review-queue', { cookie: plainAdminCookie })).status).toBe(200);
+    expect((await req('/api/admin/forbidden-words', { cookie: plainAdminCookie })).status).toBe(200);
   });
 
   it('ADMIN_PERMISSIONS 预设不含板块管理与站点配置', () => {

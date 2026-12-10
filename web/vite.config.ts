@@ -1,7 +1,9 @@
 import { fileURLToPath, URL } from 'node:url';
 import { tmpdir } from 'node:os';
+import fs from 'node:fs';
 import path from 'node:path';
-import { defineConfig } from 'vite';
+import { gzipSync } from 'node:zlib';
+import { defineConfig, type Plugin } from 'vite';
 import vue from '@vitejs/plugin-vue';
 import tailwindcss from '@tailwindcss/vite';
 import Components from 'unplugin-vue-components/vite';
@@ -28,6 +30,34 @@ const baseTDesignResolver = TDesignResolver({
   esm: false,
 });
 
+const GZIP_EXTS = new Set(['.js', '.css', '.html', '.svg', '.webmanifest']);
+
+function gzipStaticPlugin(outDir: string): Plugin {
+  return {
+    name: 'cardien-gzip-static',
+    apply: 'build',
+    closeBundle() {
+      const walk = (dir: string) => {
+        if (!fs.existsSync(dir)) return;
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) {
+            walk(full);
+          } else if (entry.isFile() && GZIP_EXTS.has(path.extname(entry.name).toLowerCase())) {
+            const raw = fs.readFileSync(full);
+            if (raw.byteLength < 256) continue;
+            const gz = gzipSync(raw, { level: 9 });
+            if (gz.byteLength < raw.byteLength) {
+              fs.writeFileSync(`${full}.gz`, gz);
+            }
+          }
+        }
+      };
+      walk(outDir);
+    },
+  };
+}
+
 export default defineConfig({
   root: webDir,
   // Keep dependency optimizer artifacts out of the project tree and package output.
@@ -36,6 +66,7 @@ export default defineConfig({
   plugins: [
     vue(),
     tailwindcss(),
+    gzipStaticPlugin(path.resolve(webDir, 'dist')),
     Components({
       dirs: [],
       // Only resolve TDesign components inside views/admin/** so foreground stays 100% TDesign-free

@@ -542,6 +542,8 @@ function invalidateCachesForMutation(url: string): void {
     return;
   }
 
+  cacheEpoch += 1;
+
   let prefixes: string[] | null = null;
   for (const [prefix, targets] of MUTATION_INVALIDATION_RULES) {
     if (path.startsWith(prefix)) {

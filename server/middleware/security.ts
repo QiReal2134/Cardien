@@ -273,6 +273,106 @@ async function readBodyWithLimit(request: Request, maxBytes: number): Promise<Re
 export interface SecurityMiddlewareOptions {
   maxBodyBytes?: number;
   resolveSocketIp?: (req: Request) => string | undefined;
+  /** 是否在安全头中间件内同步读取并校验请求体大小（默认 true；主应用在限流/CSRF/鉴权之后单独挂载 createBodyLimitMiddleware） */
+  enforceBodyLimit?: boolean;
+}
+
+export interface BodyLimitMiddlewareOptions {
+  maxBodyBytes?: number;
+}
+
+async function enforceRequestBodyLimit(c: Context, maxBodyBytes: number): Promise<Response | null> {
+  if (!WRITE_METHODS.has(c.req.method)) return null;
+
+  const effectiveMaxBodyBytes =
+    c.req.method === 'POST' && c.req.path === '/api/toys/transfer/file'
+      ? 10 * 1024 * 1024 + 64 * 1024
+      : maxBodyBytes;
+  const rawLen = c.req.header('content-length');
+  if (rawLen !== undefined && rawLen.trim() !== '') {
+    const trimmed = rawLen.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      return c.json(
+        {
+          success: false,
+          error: { code: 'INVALID_CONTENT_LENGTH', message: '非法 Content-Length 请求头' },
+        },
+        400
+      );
+    }
+    if (Number(trimmed) > effectiveMaxBodyBytes) {
+      return c.json(
+        {
+          success: false,
+          error: {
+            code: ERROR_CODES.PAYLOAD_TOO_LARGE,
+            message: `请求体超过 ${Math.floor(effectiveMaxBodyBytes / 1024)} KB 大小限制`,
+          },
+        },
+        413
+      );
+    }
+  }
+
+  if (c.req.raw.body !== null) {
+    const readResult = await readBodyWithLimit(c.req.raw, effectiveMaxBodyBytes);
+    if (readResult.exceeded) {
+      return c.json(
+        {
+          success: false,
+          error: {
+            code: ERROR_CODES.PAYLOAD_TOO_LARGE,
+            message: `请求体超过 ${Math.floor(effectiveMaxBodyBytes / 1024)} KB 大小限制`,
+          },
+        },
+        413
+      );
+    }
+    if (readResult.readError) {
+      return c.json(
+        {
+          success: false,
+          error: {
+            code: ERROR_CODES.INVALID_INPUT,
+            message: '请求体读取失败',
+          },
+        },
+        400
+      );
+    }
+    if (readResult.bytes !== null) {
+      const replayHeaders = new Headers(c.req.raw.headers);
+      replayHeaders.delete('transfer-encoding');
+      replayHeaders.set('content-length', String(readResult.bytes.byteLength));
+      const bodyCopy =
+        readResult.bytes.byteLength > 0
+          ? readResult.bytes.byteOffset === 0 &&
+            readResult.bytes.byteLength === readResult.bytes.buffer.byteLength
+            ? (readResult.bytes.buffer as ArrayBuffer)
+            : readResult.bytes.slice().buffer
+          : undefined;
+      const replayed = new Request(c.req.raw.url, {
+        method: c.req.raw.method,
+        headers: replayHeaders,
+        body: bodyCopy,
+      });
+      (c.req as unknown as { raw: Request }).raw = replayed;
+    }
+  }
+
+  return null;
+}
+
+export function createBodyLimitMiddleware(
+  opts: BodyLimitMiddlewareOptions = {}
+): MiddlewareHandler {
+  const maxBodyBytes = opts.maxBodyBytes ?? MAX_JSON_BODY_BYTES;
+
+  return async (c, next) => {
+    const rejected = await enforceRequestBodyLimit(c, maxBodyBytes);
+    if (rejected) return rejected;
+    await next();
+  };
 }
 
 export function createSecurityMiddleware(
@@ -280,6 +380,7 @@ export function createSecurityMiddleware(
   opts: SecurityMiddlewareOptions = {}
 ): MiddlewareHandler {
   const maxBodyBytes = opts.maxBodyBytes ?? MAX_JSON_BODY_BYTES;
+  const enforceBodyLimit = opts.enforceBodyLimit ?? true;
 
   return async (c, next) => {
     const socketIp = opts.resolveSocketIp?.(c.req.raw);
@@ -311,93 +412,12 @@ export function createSecurityMiddleware(
       }
     }
 
-    if (WRITE_METHODS.has(c.req.method)) {
-      const effectiveMaxBodyBytes =
-        c.req.method === 'POST' && c.req.path === '/api/toys/transfer/file'
-          ? 10 * 1024 * 1024 + 64 * 1024
-          : maxBodyBytes;
-      const rawLen = c.req.header('content-length');
-      if (rawLen !== undefined && rawLen.trim() !== '') {
-        const trimmed = rawLen.trim();
-        if (!/^\d+$/.test(trimmed)) {
-          const resp = c.json(
-            {
-              success: false,
-              error: { code: 'INVALID_CONTENT_LENGTH', message: '非法 Content-Length 请求头' },
-            },
-            400
-          );
-          c.res = resp;
-          applySecurityHeaders(c, isSecure);
-          return c.res;
-        }
-        if (Number(trimmed) > effectiveMaxBodyBytes) {
-          const resp = c.json(
-            {
-              success: false,
-              error: {
-                code: ERROR_CODES.PAYLOAD_TOO_LARGE,
-                message: `请求体超过 ${Math.floor(effectiveMaxBodyBytes / 1024)} KB 大小限制`,
-              },
-            },
-            413
-          );
-          c.res = resp;
-          applySecurityHeaders(c, isSecure);
-          return c.res;
-        }
-      }
-
-      if (c.req.raw.body !== null) {
-        const readResult = await readBodyWithLimit(c.req.raw, effectiveMaxBodyBytes);
-        if (readResult.exceeded) {
-          const resp = c.json(
-            {
-              success: false,
-              error: {
-                code: ERROR_CODES.PAYLOAD_TOO_LARGE,
-                message: `请求体超过 ${Math.floor(effectiveMaxBodyBytes / 1024)} KB 大小限制`,
-              },
-            },
-            413
-          );
-          c.res = resp;
-          applySecurityHeaders(c, isSecure);
-          return c.res;
-        }
-        if (readResult.readError) {
-          const resp = c.json(
-            {
-              success: false,
-              error: {
-                code: ERROR_CODES.INVALID_INPUT,
-                message: '请求体读取失败',
-              },
-            },
-            400
-          );
-          c.res = resp;
-          applySecurityHeaders(c, isSecure);
-          return c.res;
-        }
-        if (readResult.bytes !== null) {
-          const replayHeaders = new Headers(c.req.raw.headers);
-          replayHeaders.delete('transfer-encoding');
-          replayHeaders.set('content-length', String(readResult.bytes.byteLength));
-          const bodyCopy =
-            readResult.bytes.byteLength > 0
-              ? readResult.bytes.byteOffset === 0 &&
-                readResult.bytes.byteLength === readResult.bytes.buffer.byteLength
-                ? (readResult.bytes.buffer as ArrayBuffer)
-                : readResult.bytes.slice().buffer
-              : undefined;
-          const replayed = new Request(c.req.raw.url, {
-            method: c.req.raw.method,
-            headers: replayHeaders,
-            body: bodyCopy,
-          });
-          (c.req as unknown as { raw: Request }).raw = replayed;
-        }
+    if (enforceBodyLimit) {
+      const rejected = await enforceRequestBodyLimit(c, maxBodyBytes);
+      if (rejected) {
+        c.res = rejected;
+        applySecurityHeaders(c, isSecure);
+        return c.res;
       }
     }
 

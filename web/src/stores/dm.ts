@@ -3,6 +3,8 @@ import { ref } from 'vue';
 import { api } from '@web/api/client';
 import { useAuthStore } from './auth';
 import { useSiteStore } from './site';
+import { usePrefsStore } from './prefs';
+import { getNotificationPermission, showSystemNotification } from '@web/utils/system-notification';
 
 export interface DmPopupItem {
   /** 通知 ID（用于去重与标记已读） */
@@ -16,6 +18,7 @@ export interface DmPopupItem {
 
 const POLL_MIN_MS = 10_000;
 const POLL_MAX_MS = 30_000;
+const POLL_HIDDEN_MS = 30_000;
 const FIRST_TICK_MS = 1_200;
 const POPUP_TTL_MS = 12_000;
 const MAX_POPUPS = 3;
@@ -107,12 +110,19 @@ export const useDmStore = defineStore('dm', () => {
     scheduleDismiss(item.id);
   }
 
+  function canPollInBackground(): boolean {
+    const prefs = usePrefsStore();
+    return prefs.systemNotificationEnabled && getNotificationPermission() === 'granted';
+  }
+
   async function syncDmNotifications(gen: number): Promise<void> {
     const auth = useAuthStore();
+    const prefs = usePrefsStore();
     const res = await api.listNotifications();
     if (gen !== runGen || !running.value || !auth.isLoggedIn) return;
     const items = (res.items || []).filter((n) => n.type === 'dm' && !n.isRead);
     const fresh: DmPopupItem[] = [];
+    const isHidden = typeof document !== 'undefined' && document.hidden;
 
     for (const n of items) {
       if (seen.has(n.id)) continue;
@@ -120,7 +130,7 @@ export const useDmStore = defineStore('dm', () => {
       /* 首轮只建基线：页面打开前就存在的未读私信不补弹，避免刷屏 */
       if (!baselineDone) continue;
       const peerId = parsePeerId(n.link);
-      if (peerId && suppress?.(peerId)) continue;
+      if (!isHidden && peerId && suppress?.(peerId)) continue;
       fresh.push({
         id: n.id,
         peerId,
@@ -133,7 +143,20 @@ export const useDmStore = defineStore('dm', () => {
     baselineDone = true;
 
     fresh.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
-    for (const item of fresh) pushPopup(item);
+    for (const item of fresh) {
+      if (!isHidden) {
+        pushPopup(item);
+      }
+      if (prefs.systemNotificationEnabled) {
+        void showSystemNotification({
+          id: item.id,
+          title: `${item.peerName} 发来私信`,
+          body: item.content || '发来一条新消息',
+          url: item.link || '/messages',
+          tag: `cardien-dm-${item.id}`,
+        });
+      }
+    }
   }
 
   async function tick(): Promise<void> {
@@ -142,7 +165,8 @@ export const useDmStore = defineStore('dm', () => {
     if (inFlightGen === gen) return;
     const auth = useAuthStore();
     if (!auth.isLoggedIn) return;
-    if (typeof document !== 'undefined' && document.hidden) return;
+    const isHidden = typeof document !== 'undefined' && document.hidden;
+    if (isHidden && !canPollInBackground()) return;
 
     const site = useSiteStore();
     if (site.loading) {
@@ -198,10 +222,12 @@ export const useDmStore = defineStore('dm', () => {
   function schedule(overrideMs?: number): void {
     stopTimer();
     if (!running.value) return;
-    if (typeof document !== 'undefined' && document.hidden) return;
+    const isHidden = typeof document !== 'undefined' && document.hidden;
+    if (isHidden && !canPollInBackground()) return;
+    const nextDelay = overrideMs ?? (isHidden ? Math.max(POLL_HIDDEN_MS, delayMs) : delayMs);
     timer = window.setTimeout(() => {
       void tick();
-    }, overrideMs ?? delayMs);
+    }, nextDelay);
   }
 
   function start(): void {
@@ -234,7 +260,11 @@ export const useDmStore = defineStore('dm', () => {
   function onVisibilityChange(): void {
     if (!running.value) return;
     if (document.hidden) {
-      stopTimer();
+      if (canPollInBackground()) {
+        schedule(POLL_HIDDEN_MS);
+      } else {
+        stopTimer();
+      }
     } else {
       delayMs = POLL_MIN_MS;
       schedule(600);

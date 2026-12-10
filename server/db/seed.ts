@@ -80,7 +80,10 @@ export async function ensureSeeded(db: DbClient, options: EnsureSeededOptions = 
   return task;
 }
 
+const SEED_ADVISORY_LOCK_ID = 72839104;
+
 async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<boolean> {
+  /* Fast-path pre-check to avoid scrypt hashing when already initialized */
   const existing = await db
     .select({ initialized: siteConfig.initialized })
     .from(siteConfig)
@@ -105,7 +108,18 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
   const stu1Id = 'u_stu_lin';
   const stu2Id = 'u_stu_zhou';
 
-  await db.transaction(async (tx) => {
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(${SEED_ADVISORY_LOCK_ID})`);
+    const locked = await tx
+      .select({ initialized: siteConfig.initialized })
+      .from(siteConfig)
+      .where(eq(siteConfig.key, SITE_CONFIG_KEY))
+      .for('update')
+      .limit(1);
+
+    if (locked[0]?.initialized) {
+      return false;
+    }
     /* 1. Default users */
     await tx
       .insert(users)
@@ -356,7 +370,7 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
           updatedAt: sql`CASE WHEN ${siteConfig.initialized} = FALSE THEN CAST(${initAt.toISOString()} AS TIMESTAMPTZ) ELSE ${siteConfig.updatedAt} END`,
         },
       });
-  });
 
-  return true;
+    return true;
+  });
 }

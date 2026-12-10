@@ -13,16 +13,94 @@ export interface ToastItem {
 
 let toastSeq = 1;
 
+const SITE_META_CACHE_KEY = 'cardien.site_meta.v1';
+const SITE_META_CACHE_TTL_MS = 5 * 60_000;
+
+interface PublicSiteMetaCache {
+  expiresAt: number;
+  siteName: string;
+  siteTheme: SiteConfig['siteTheme'];
+  posterSlides: SiteConfig['posterSlides'];
+  perPage: number;
+  blocks: BlockItem[];
+}
+
+function readSiteMetaCache(): PublicSiteMetaCache | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage?.getItem(SITE_META_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PublicSiteMetaCache>;
+    if (!parsed || typeof parsed.expiresAt !== 'number' || Date.now() > parsed.expiresAt) {
+      window.localStorage?.removeItem(SITE_META_CACHE_KEY);
+      return null;
+    }
+    if (typeof parsed.siteName !== 'string' || !Array.isArray(parsed.posterSlides)) {
+      return null;
+    }
+    return parsed as PublicSiteMetaCache;
+  } catch {
+    return null;
+  }
+}
+
+function writeSiteMetaCache(cfg: SiteConfig, blockList: BlockItem[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const publicBlocks = blockList
+      .filter((b) => !b.isPrivate)
+      .map((b) => ({
+        id: b.id,
+        slug: b.slug,
+        name: b.name,
+        description: b.description,
+        isAnonymous: b.isAnonymous,
+        isPrivate: false,
+        sortOrder: b.sortOrder,
+        postCount: b.postCount,
+      }));
+    const payload: PublicSiteMetaCache = {
+      expiresAt: Date.now() + SITE_META_CACHE_TTL_MS,
+      siteName: cfg.siteName,
+      siteTheme: cfg.siteTheme,
+      posterSlides: cfg.posterSlides,
+      perPage: cfg.perPage,
+      blocks: publicBlocks,
+    };
+    window.localStorage?.setItem(SITE_META_CACHE_KEY, JSON.stringify(payload));
+  } catch {
+    // Storage unavailable in restricted WebView
+  }
+}
+
+function clearSiteMetaCache(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage?.removeItem(SITE_META_CACHE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
 export const useSiteStore = defineStore('site', () => {
+  const cachedMeta = readSiteMetaCache();
   const config = ref<SiteConfig>({
     ...DEFAULT_SITE_CONFIG,
+    ...(cachedMeta
+      ? {
+          siteName: cachedMeta.siteName,
+          siteTheme: cachedMeta.siteTheme,
+          posterSlides: cachedMeta.posterSlides,
+          perPage: cachedMeta.perPage,
+        }
+      : {}),
     recommendWeights: { ...DEFAULT_SITE_CONFIG.recommendWeights },
     recommendTypeBonus: { ...DEFAULT_SITE_CONFIG.recommendTypeBonus },
-    posterSlides: [...DEFAULT_SITE_CONFIG.posterSlides],
+    posterSlides: [...(cachedMeta?.posterSlides ?? DEFAULT_SITE_CONFIG.posterSlides)],
     reportReasonLabels: { ...DEFAULT_SITE_CONFIG.reportReasonLabels },
     feedbackCategoryLabels: { ...DEFAULT_SITE_CONFIG.feedbackCategoryLabels },
   });
-  const blocks = ref<BlockItem[]>([]);
+  const blocks = ref<BlockItem[]>(cachedMeta?.blocks ?? []);
   const pinned = ref<PinnedItem[]>([]);
   const unreadMessages = ref(0);
   const unreadNotifications = ref(0);
@@ -128,6 +206,11 @@ export const useSiteStore = defineStore('site', () => {
         // Determine wallBlocked cleanly from bootstrap + loginWall policy
         const loggedIn = Boolean(data.user);
         wallBlocked.value = Boolean(data.wallBlocked) || (!loggedIn && config.value.loginWall === 'hard');
+        if (wallBlocked.value || config.value.loginWall !== 'none') {
+          clearSiteMetaCache();
+        } else if (!setupRequired.value) {
+          writeSiteMetaCache(config.value, blocks.value);
+        }
         bootstrapped.value = true;
       } catch (err) {
         if (err instanceof ApiError && err.code === 'NOT_INITIALIZED') {
@@ -171,6 +254,7 @@ export const useSiteStore = defineStore('site', () => {
     lastUnreadFetchAt.value = nowMs;
     try {
       const res = await api.getUnreadCounts();
+      if (!auth.isLoggedIn) return;
       syncUnreadCounts(res.unreadMessages || 0, res.unreadNotifications || 0);
     } catch {
       // ignore transient error

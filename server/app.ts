@@ -11,6 +11,7 @@ import type { DbClient } from './db/client';
 import { ensureSeeded } from './db/seed';
 import {
   createAuthMiddleware,
+  createBodyLimitMiddleware,
   createCsrfMiddleware,
   createEtagMiddleware,
   createIpRateLimitMiddleware,
@@ -160,11 +161,12 @@ export function createApp(options: CreateAppOptions) {
 
   /* 严格遵循架构文档 §5.1 的 7 层请求管线顺序，并保持完整 Hono RPC 类型链 */
   const app = new Hono<AppHonoEnv>()
-    /* 1. 安全头 & Body 256KB 上限 & 2. 可信 IP 提取 (EO-Connecting-IP) */
+    /* 1. 安全头 & 2. 可信 IP 提取 (EO-Connecting-IP，先于限流/鉴权，不预读请求体) */
     .use(
       '/api/*',
       createSecurityMiddleware(env, {
         resolveSocketIp: options.resolveSocketIp,
+        enforceBodyLimit: false,
       })
     )
     /* 3. KV 滑动窗口限流 & 内存聚合批量访问计数 */
@@ -204,6 +206,8 @@ export function createApp(options: CreateAppOptions) {
     .use('/api/*', createAuthMiddleware(deps.db, deps.now))
     /* 6. 三档登录墙 (none / soft / hard) */
     .use('/api/*', createLoginWallMiddleware({ db: deps.db, kv: deps.kv }))
+    /* 6.5 请求体大小限制与预读缓冲（置于限流/CSRF/登录墙之后，防止未授权大包耗尽内存） */
+    .use('/api/*', createBodyLimitMiddleware())
     /* 7. HTTP 响应压缩 (gzip/deflate，跳过敏感认证/管理/私密接口防 BREACH) + 弱 ETag & If-None-Match -> 304 */
     .use('/api/*', async (c, next) => {
       const path = c.req.path;

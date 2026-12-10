@@ -262,7 +262,7 @@ export const posts = pgTable(
       columns: [t.replyToId],
       foreignColumns: [t.id],
       name: 'fk_posts_reply_to',
-    }).onDelete('cascade'),
+    }).onDelete('set null'),
     foreignKey({
       columns: [t.rootCommentId],
       foreignColumns: [t.id],

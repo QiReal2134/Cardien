@@ -7,10 +7,10 @@
    - 昵称为非唯一字段，命中多人时返回候选列表由调用方决定如何处理。
    ========================================================================== */
 
-import { and, asc, eq, inArray, or } from 'drizzle-orm';
-import type { DbClient } from '../client';
-import { users } from '../schema';
-import { chunkIds } from './pinned';
+import { and, asc, eq, inArray, or, sql } from 'drizzle-orm';
+import { extractRows, type DbExecutor } from '../client.js';
+import { users } from '../schema.js';
+import { chunkIds } from './pinned.js';
 
 export interface LookupCandidate {
   id: string;
@@ -35,7 +35,7 @@ const MAX_LOOKUP_IDENTIFIERS = 200;
  * - 昵称：精确匹配，可能多条（重名）
  */
 export async function findUsersByIdentifier(
-  db: DbClient,
+  db: DbExecutor,
   raw: string,
   options: UserLookupOptions = {}
 ): Promise<LookupCandidate[]> {
@@ -106,7 +106,7 @@ function toCandidate(row: {
  * 返回每个输入标识对应的候选；调用方需自行处理 unresolved / ambiguous。
  */
 export async function resolveUserIdentifiers(
-  db: DbClient,
+  db: DbExecutor,
   identifiers: readonly string[],
   options: UserLookupOptions = {}
 ): Promise<Map<string, LookupCandidate[]>> {
@@ -158,25 +158,31 @@ export async function resolveUserIdentifiers(
     }
   }
 
-  /* 2. 仅对未命中唯一标识的项按昵称分批查询 */
+  /* 2. 仅对未命中唯一标识的项按昵称分批查询（按昵称独立分区截断，避免高重名昵称饿死同批其他昵称） */
   if (unresolvedForName.length > 0) {
     const nameRows: Array<{ id: string; name: string; username: string; phone: string | null }> = [];
     for (const chunk of chunkIds(unresolvedForName)) {
-      const rows = await db
-        .select({
-          id: users.id,
-          name: users.name,
-          username: users.username,
-          phone: users.phone,
-        })
-        .from(users)
-        .where(
-          options.excludeBanned === false
-            ? inArray(users.name, chunk)
-            : and(eq(users.isBanned, false), inArray(users.name, chunk))
-        )
-        .orderBy(asc(users.createdAt), asc(users.id))
-        .limit(chunk.length * MAX_CANDIDATES);
+      const nameList = sql.join(
+        chunk.map((n) => sql`${n}`),
+        sql`, `,
+      );
+      const bannedFilter = options.excludeBanned === false ? sql`` : sql`AND is_banned = FALSE`;
+      const res = await db.execute(sql`
+        SELECT id, name, username, phone
+        FROM (
+          SELECT
+            id,
+            name,
+            username,
+            phone,
+            ROW_NUMBER() OVER (PARTITION BY name ORDER BY created_at ASC, id ASC) AS rn
+          FROM users
+          WHERE name IN (${nameList}) ${bannedFilter}
+        ) ranked
+        WHERE rn <= ${MAX_CANDIDATES}
+        ORDER BY name ASC, rn ASC
+      `);
+      const rows = extractRows<{ id: string; name: string; username: string; phone: string | null }>(res);
       nameRows.push(...rows);
     }
 

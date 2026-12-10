@@ -692,6 +692,8 @@ function buildAdminReasonSummary(detail: {
   duplicateSpam: DuplicateSpamResult | null;
   tmsResult: TencentTmsResult | null;
   imsResults: TencentImsResult[];
+  aliyunTextResult?: AliyunTextResult | null;
+  aliyunImageResults?: AliyunImageResult[];
   llmResult: LlmJudgeResult | null;
   modeTriggered: boolean;
   modeReason: string | null;
@@ -720,6 +722,23 @@ function buildAdminReasonSummary(detail: {
   if (flaggedIms.length > 0) {
     parts.push(
       `IMS图片机审[${flaggedIms.map((r) => r.label || r.decision).join(',')}]`,
+    );
+  }
+  if (
+    detail.aliyunTextResult &&
+    !detail.aliyunTextResult.skipped &&
+    detail.aliyunTextResult.decision !== 'pass'
+  ) {
+    parts.push(
+      `阿里云文本[${detail.aliyunTextResult.decision}]${detail.aliyunTextResult.label ? `:${detail.aliyunTextResult.label}` : ''}`,
+    );
+  }
+  const flaggedAliyunImg = (detail.aliyunImageResults ?? []).filter(
+    (r) => !r.skipped && r.decision !== 'pass',
+  );
+  if (flaggedAliyunImg.length > 0) {
+    parts.push(
+      `阿里云图片机审[${flaggedAliyunImg.map((r) => r.label || r.decision).join(',')}]`,
     );
   }
   if (detail.llmResult && !detail.llmResult.skipped && detail.llmResult.decision !== 'pass') {
@@ -1162,6 +1181,8 @@ export async function runModerationPipeline(
     duplicateSpam,
     tmsResult,
     imsResults,
+    aliyunTextResult,
+    aliyunImageResults,
     llmResult,
     modeTriggered,
     modeReason,

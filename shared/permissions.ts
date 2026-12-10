@@ -202,8 +202,9 @@ export const ADMIN_CAP_KEYS = Object.keys(ADMIN_CAPS) as readonly AdminCapKey[];
 
 /**
  * 站长（super_admin）专属能力：即使权限位被误授予普通管理员也必须拒绝
+ * （板块管理 MANAGE_BLOCK 可由站长按需授予普通管理员，默认不在 ADMIN_PERMISSIONS 中）
  */
-export const OWNER_ONLY_CAPS: readonly AdminCapKey[] = ['manageBlocks', 'manageConfig'];
+export const OWNER_ONLY_CAPS: readonly AdminCapKey[] = ['manageConfig'];
 
 export function isOwnerOnlyCap(cap: AdminCapKey): boolean {
   return OWNER_ONLY_CAPS.includes(cap);

@@ -603,7 +603,7 @@ async function loadEditPost() {
       p.visibility === 'selected' && Array.isArray(p.allowedUserIds)
         ? p.allowedUserIds.join(', ')
         : '';
-    images.value = (p.media || []).map((m, i) => ({
+    const mappedImages: UploadedImageEntry[] = (p.media || []).map((m, i) => ({
       localId: `existing-${m.id}-${i}`,
       mediaId: m.id,
       previewUrl: m.url || '',
@@ -612,6 +612,22 @@ async function loadEditPost() {
       progress: 100,
       sizeText: '',
     }));
+    images.value = mappedImages;
+    const privateItems = (p.media || []).filter((m) => !m.url && m.visibility === 'private' && m.id);
+    if (privateItems.length) {
+      void Promise.all(
+        privateItems.map(async (m) => {
+          try {
+            const urlRes = await api.getPrivateMediaUrl(m.id);
+            if (isUnmounted || !urlRes.url) return;
+            const target = images.value.find((entry) => entry.mediaId === m.id);
+            if (target) target.previewUrl = urlRes.url;
+          } catch {
+            // ignore if user lacks view rights or media unavailable
+          }
+        })
+      );
+    }
   } catch (err) {
     submitError.value = err instanceof ApiError ? err.message : '加载帖子失败';
   } finally {

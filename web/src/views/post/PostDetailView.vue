@@ -465,13 +465,15 @@ async function submitComment() {
   const text = commentInput.value.trim();
   if (!text) return;
 
+  const targetPostId = post.value.id;
   commentSubmitting.value = true;
   try {
     const res = await api.createComment({
-      postId: post.value.id,
+      postId: targetPostId,
       content: text,
       isAnonymous: commentAnon.value,
     });
+    if (post.value?.id !== targetPostId) return;
     commentInput.value = '';
     if (res.status === 'pending') {
       site.notify('评论已提交，审核通过后展示', 'info');
@@ -489,7 +491,9 @@ async function submitComment() {
       site.notify(awarded > 0 ? `评论发布成功 +${awarded} EXP` : '评论发布成功', 'success', 2400);
     }
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '发布评论失败', 'error');
+    if (post.value?.id === targetPostId) {
+      site.notify(err instanceof ApiError ? err.message : '发布评论失败', 'error');
+    }
   } finally {
     commentSubmitting.value = false;
   }
@@ -538,14 +542,16 @@ async function submitReply() {
   const text = replyInput.value.trim();
   if (!text) return;
 
+  const targetPostId = post.value.id;
   replySubmitting.value = true;
   try {
     const res = await api.createComment({
-      postId: post.value.id,
+      postId: targetPostId,
       content: text,
       isAnonymous: commentAnon.value,
       replyToId: replyTarget.value.id,
     });
+    if (post.value?.id !== targetPostId) return;
     if (res.status === 'pending') {
       site.notify('回复已提交，审核通过后展示', 'info');
     } else if (res.comment) {
@@ -561,7 +567,9 @@ async function submitReply() {
     }
     cancelReply();
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '发布回复失败', 'error');
+    if (post.value?.id === targetPostId) {
+      site.notify(err instanceof ApiError ? err.message : '发布回复失败', 'error');
+    }
   } finally {
     replySubmitting.value = false;
   }
@@ -579,7 +587,9 @@ function onReplyKeydown(e: KeyboardEvent) {
 function openVisibilityPanel() {
   if (!post.value) return;
   visDraft.value = (post.value.visibility ?? 'public') as PostVisibility;
-  visAllowedText.value = '';
+  visAllowedText.value = Array.isArray(post.value.allowedUserIds)
+    ? post.value.allowedUserIds.join(', ')
+    : '';
   visError.value = '';
   visPanelOpen.value = true;
 }

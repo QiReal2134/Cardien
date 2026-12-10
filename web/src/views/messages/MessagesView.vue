@@ -16,6 +16,7 @@ interface ConvItem {
   peerRole?: string | null;
   peerLevel: number;
   peerNameColor: string | null;
+  peerAvatarUrl?: string | null;
   lastMessage: string;
   lastAt: string;
   unreadCount: number;
@@ -44,7 +45,7 @@ const activeRoom = ref<boolean>(
 const hasActivePane = computed(() => activeRoom.value || Boolean(activePeerId.value));
 const canViewSoftRoom = computed(() => !auth.isLoggedIn && site.config.loginWall === 'soft');
 const showGuestWall = computed(() => !auth.isLoggedIn && !canViewSoftRoom.value);
-const activePeer = ref<{ id: string; name: string; username?: string | null; role?: string | null; level: number; nameColor: string | null } | null>(null);
+const activePeer = ref<{ id: string; name: string; username?: string | null; role?: string | null; level: number; nameColor: string | null; avatarUrl?: string | null } | null>(null);
 const messages = ref<DmItem[]>([]);
 const loadingList = ref(false);
 const loadingThread = ref(false);
@@ -199,6 +200,7 @@ async function sendNewMessage(forcedUserId?: string) {
         ? { toUserId: forcedUserId, content: text }
         : { toAccount: account, content: text }
     );
+    if (isUnmounted || !auth.isLoggedIn) return;
     peerCandidates.value = [];
     newMessageDraft.value = '';
     newModalOpen.value = false;
@@ -209,13 +211,16 @@ async function sendNewMessage(forcedUserId?: string) {
           messages.value.push(res.message);
         }
         await nextTick();
-        if (threadEl.value) threadEl.value.scrollTop = threadEl.value.scrollHeight;
+        if (!isUnmounted && activePeerId.value === res.peerId && threadEl.value) {
+          threadEl.value.scrollTop = threadEl.value.scrollHeight;
+        }
       } else {
         selectPeer(res.peerId);
       }
     }
     void loadConversations();
   } catch (err) {
+    if (isUnmounted) return;
     if (err instanceof ApiError && err.status === 409) {
       const details = err.details as { candidates?: Array<{ id: string; name: string; username: string }> } | undefined;
       if (details?.candidates?.length) {
@@ -225,7 +230,7 @@ async function sendNewMessage(forcedUserId?: string) {
     }
     site.notify(err instanceof ApiError ? err.message : '发送失败', 'error');
   } finally {
-    sending.value = false;
+    if (!isUnmounted) sending.value = false;
   }
 }
 

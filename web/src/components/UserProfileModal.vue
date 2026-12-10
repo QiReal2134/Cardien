@@ -140,7 +140,7 @@ watch(
     } else {
       loading.value = false;
       profileUser.value = null;
-      error.value = '无效的用户信息';
+      errorMsg.value = '无效的用户信息';
     }
   },
   { immediate: true }

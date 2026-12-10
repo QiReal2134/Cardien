@@ -8,6 +8,7 @@ import {
   ERROR_CODES,
   REPORT_AUTO_FOLD_THRESHOLD,
 } from '../../shared/constants';
+import { isEffectivelyBanned } from '../../shared/ban';
 import { createReportSchema } from '../../shared/schemas/report';
 import { PERM, hasPerm } from '../../shared/permissions';
 import { isPgUniqueViolation } from '../db/client';
@@ -38,6 +39,7 @@ import {
   type AppDeps,
   type AppHonoEnv,
 } from './context';
+import { isNotEffectivelyBannedSql } from './ban-filter';
 
 class DuplicateReportError extends Error {}
 
@@ -83,6 +85,7 @@ export function createReportRoutes(deps: AppDeps) {
           authorRole: users.role,
           authorPermissions: users.permissions,
           authorIsBanned: users.isBanned,
+          authorBannedUntil: users.bannedUntil,
         })
         .from(posts)
         .leftJoin(blocks, eq(blocks.id, posts.blockId))
@@ -94,7 +97,7 @@ export function createReportRoutes(deps: AppDeps) {
       if (!target || target.isDeleted) {
         return fail(c, ERROR_CODES.NOT_FOUND, '举报目标不存在或已删除', 404);
       }
-      if (target.authorIsBanned && !hasPerm(user.permissions, PERM.MODERATE_POST)) {
+      if (isEffectivelyBanned(target.authorIsBanned, target.authorBannedUntil, nowMs) && !hasPerm(user.permissions, PERM.MODERATE_POST)) {
         return fail(c, ERROR_CODES.NOT_FOUND, '举报目标不存在或已删除', 404);
       }
       if (target.authorId === user.id) {
@@ -136,6 +139,7 @@ export function createReportRoutes(deps: AppDeps) {
             isArchived: posts.isArchived,
             blockIsPrivate: blocks.isPrivate,
             authorIsBanned: users.isBanned,
+            authorBannedUntil: users.bannedUntil,
           })
           .from(posts)
           .leftJoin(blocks, eq(blocks.id, posts.blockId))
@@ -146,7 +150,7 @@ export function createReportRoutes(deps: AppDeps) {
         const parent = parentRows[0];
         const canSeeParent =
           parent &&
-          !parent.authorIsBanned &&
+          !isEffectivelyBanned(parent.authorIsBanned, parent.authorBannedUntil, nowMs) &&
           (await canUserSeePost(db, parent, {
             id: user.id,
             permissions: user.permissions,
@@ -167,6 +171,7 @@ export function createReportRoutes(deps: AppDeps) {
           authorRole: users.role,
           authorPermissions: users.permissions,
           authorIsBanned: users.isBanned,
+          authorBannedUntil: users.bannedUntil,
         })
         .from(chatMessages)
         .leftJoin(users, eq(users.id, chatMessages.authorId))
@@ -177,7 +182,7 @@ export function createReportRoutes(deps: AppDeps) {
         !msg ||
         msg.isDeleted ||
         msg.moderationStatus !== 'approved' ||
-        (msg.authorIsBanned && !hasPerm(user.permissions, PERM.MODERATE_POST))
+        (isEffectivelyBanned(msg.authorIsBanned, msg.authorBannedUntil, nowMs) && !hasPerm(user.permissions, PERM.MODERATE_POST))
       ) {
         return fail(c, ERROR_CODES.NOT_FOUND, '消息不存在或已撤回', 404);
       }
@@ -247,7 +252,7 @@ export function createReportRoutes(deps: AppDeps) {
               eq(contentReports.targetType, targetType),
               eq(contentReports.targetId, targetId),
               eq(contentReports.status, 'open'),
-              eq(users.isBanned, false)
+              isNotEffectivelyBannedSql(now)
             )
           );
 

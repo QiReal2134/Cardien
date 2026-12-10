@@ -24,6 +24,7 @@ import { chatMessages, moderationLogs, users } from '../db/schema';
 import { checkRouteRateLimit } from '../middleware/rate-limit';
 import { sanitizeTextInput } from '../middleware/security';
 import { randomId } from '../services/password';
+import { isEffectivelyBanned } from '../../shared/ban';
 import {
   broadcastChatEvent,
   fail,
@@ -38,6 +39,7 @@ import {
   type AppDeps,
   type AppHonoEnv,
 } from './context';
+import { isNotEffectivelyBannedOrNullSql } from './ban-filter';
 
 interface ChatRowWithAuthor {
   id: string;
@@ -66,6 +68,7 @@ interface ReplyPreviewInfo {
   isDeleted: boolean;
   authorName: string | null;
   authorIsBanned: boolean | null;
+  authorBannedUntil?: Date | null;
 }
 
 function serializeChatMessage(
@@ -84,15 +87,18 @@ function serializeChatMessage(
 
   const color = row.authorColor || computeNameColor(row.authorRole, row.authorLevel);
   const replyRow = row.replyToId ? replyMap.get(row.replyToId) : null;
+  const replyAuthorBanned = replyRow
+    ? isEffectivelyBanned(replyRow.authorIsBanned, replyRow.authorBannedUntil)
+    : false;
   const replyPreview = row.replyToId
     ? {
         id: row.replyToId,
         authorName:
-          !replyRow || replyRow.isDeleted || replyRow.authorIsBanned
+          !replyRow || replyRow.isDeleted || replyAuthorBanned
             ? '已撤回'
             : replyRow.authorName || '同学',
         content:
-          !replyRow || replyRow.isDeleted || replyRow.authorIsBanned
+          !replyRow || replyRow.isDeleted || replyAuthorBanned
             ? '原消息已撤回'
             : String(replyRow.content || '').slice(0, 80),
       }
@@ -139,6 +145,7 @@ export function createChatRoutes(deps: AppDeps) {
         isDeleted: chatMessages.isDeleted,
         authorName: users.name,
         authorIsBanned: users.isBanned,
+        authorBannedUntil: users.bannedUntil,
       })
       .from(chatMessages)
       .leftJoin(users, eq(users.id, chatMessages.authorId))
@@ -168,6 +175,7 @@ export function createChatRoutes(deps: AppDeps) {
           /* ignore */
         }
         const since = new Date(nowMs - 10 * 60_000);
+        const nowDate = new Date(nowMs);
         const statsRows = await db
           .select({
             recentCount: sql<number>`COUNT(*)::int`,
@@ -181,7 +189,7 @@ export function createChatRoutes(deps: AppDeps) {
               eq(chatMessages.isDeleted, false),
               eq(chatMessages.moderationStatus, 'approved'),
               gte(chatMessages.createdAt, since),
-              or(isNull(users.isBanned), eq(users.isBanned, false))
+              isNotEffectivelyBannedOrNullSql(nowDate)
             )
           );
         const res = {
@@ -231,10 +239,12 @@ export function createChatRoutes(deps: AppDeps) {
         }
       }
 
+      const nowMs = deps.now ? deps.now() : Date.now();
+      const nowDate = new Date(nowMs);
       const conds: SQL[] = [
         eq(chatMessages.roomId, room),
         eq(chatMessages.isDeleted, false),
-        or(isNull(users.isBanned), eq(users.isBanned, false))!,
+        isNotEffectivelyBannedOrNullSql(nowDate),
       ];
 
       let isAsc = false;
@@ -306,7 +316,6 @@ export function createChatRoutes(deps: AppDeps) {
       const sliced = rawRows.slice(0, limit);
       const ordered = isAsc ? sliced : sliced.reverse();
 
-      const nowMs = deps.now ? deps.now() : Date.now();
       const activeSince = new Date(nowMs - 5 * 60_000);
       const minRecallMs = nowMs - 24 * 3600_000;
       const parsedRecallMs = recallAfter ? Date.parse(recallAfter) : Number.NaN;
@@ -336,7 +345,7 @@ export function createChatRoutes(deps: AppDeps) {
               eq(chatMessages.isDeleted, false),
               eq(chatMessages.moderationStatus, 'approved'),
               gte(chatMessages.createdAt, activeSince),
-              or(isNull(users.isBanned), eq(users.isBanned, false))
+              isNotEffectivelyBannedOrNullSql(nowDate)
             )
           );
         const cnt = Number(activeRows[0]?.cnt ?? 0);
@@ -362,7 +371,7 @@ export function createChatRoutes(deps: AppDeps) {
               eq(chatMessages.roomId, room),
               eq(chatMessages.isDeleted, true),
               sql`COALESCE(${chatMessages.recalledAt}, ${chatMessages.createdAt}) >= CAST(${recallSince.toISOString()} AS TIMESTAMPTZ)`,
-              or(isNull(users.isBanned), eq(users.isBanned, false))
+              isNotEffectivelyBannedOrNullSql(nowDate)
             )
           )
           .orderBy(desc(sql`COALESCE(${chatMessages.recalledAt}, ${chatMessages.createdAt})`))

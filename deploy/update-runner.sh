@@ -173,9 +173,21 @@ TARGET_TAG="$(read_request_field targetTag)"
 FROM_VERSION="$(read_version)"
 STARTED_AT="$(node -e 'process.stdout.write(new Date().toISOString())')"
 
+validate_target_tag() {
+  local tag="$1"
+  local LC_ALL=C
+  [ -n "$tag" ] || return 1
+  [ "${#tag}" -le 64 ] || return 1
+  case "$tag" in
+    *$'\n'*|*$'\r'*|*..* ) return 1 ;;
+  esac
+  [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || return 1
+  return 0
+}
+
 # 严格校验 targetTag（纵深防御，不依赖 API 层单点校验）
 if [ -n "$TARGET_TAG" ]; then
-  if [ "${#TARGET_TAG}" -gt 64 ] || ! printf '%s' "$TARGET_TAG" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' || printf '%s' "$TARGET_TAG" | grep -Fq '..'; then
+  if ! validate_target_tag "$TARGET_TAG"; then
     FINISHED_AT="$(node -e 'process.stdout.write(new Date().toISOString())')"
     write_status "failed" "validate" "目标版本号格式非法，已拒绝执行"
     echo "[runner][FATAL] 非法 targetTag: $TARGET_TAG" >&2

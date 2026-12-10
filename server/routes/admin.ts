@@ -45,7 +45,6 @@ import {
   MUTE_STRIP_PERMS,
   PERM,
   canAdminCap,
-  canManageAllBlocks,
   canOperateOn,
   computeNameColor,
   getAdminCaps,
@@ -292,6 +291,7 @@ export function createAdminRoutes(deps: AppDeps) {
 
       const canModerate = canAdminCap(user.permissions, 'moderatePost', user.role);
       const canManageBlocks = canAdminCap(user.permissions, 'manageBlocks', user.role);
+      const canManageConfig = canAdminCap(user.permissions, 'manageConfig', user.role);
       const canViewIpLogs = canAdminCap(user.permissions, 'ipLogs', user.role);
 
       const todayStartMs =
@@ -392,13 +392,21 @@ export function createAdminRoutes(deps: AppDeps) {
               .where(
                 canViewIpLogs
                   ? or(
-                      canManageBlocks
-                        ? ne(auditLogs.targetType, 'post')
-                        : and(
-                            ne(auditLogs.targetType, 'post'),
-                            ne(auditLogs.targetType, 'block'),
-                            ne(auditLogs.action, 'block_forbidden_post')
-                          ),
+                      and(
+                        ne(auditLogs.targetType, 'post'),
+                        ...(!canManageBlocks
+                          ? [
+                              ne(auditLogs.targetType, 'block'),
+                              ne(auditLogs.action, 'block_forbidden_post'),
+                            ]
+                          : []),
+                        ...(!canManageConfig
+                          ? [
+                              ne(auditLogs.targetType, 'site_config'),
+                              ne(auditLogs.targetType, 'system'),
+                            ]
+                          : [])
+                      ),
                       and(eq(auditLogs.targetType, 'post'), sql`${posts.id} IS NOT NULL`, ...scopeConds)
                     )
                   : or(
@@ -759,7 +767,7 @@ export function createAdminRoutes(deps: AppDeps) {
       if (!postRow) return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在', 404);
 
       /* 越权访问私密板块/private/selected 统一返回 404，防止 ID 枚举 */
-      if (postRow.blockIsPrivate && !canManageAllBlocks(user.permissions, user.role)) {
+      if (postRow.blockIsPrivate && !canAdminCap(user.permissions, 'manageBlocks', user.role)) {
         const canView = await canUserViewPrivateBlock(db, postRow.blockId, user.id);
         if (!canView) return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在', 404);
       }
@@ -1050,7 +1058,7 @@ export function createAdminRoutes(deps: AppDeps) {
             if (canBanTarget) {
               await tx
                 .update(users)
-                .set({ isBanned: true, updatedAt: now })
+                .set({ isBanned: true, bannedUntil: null, updatedAt: now })
                 .where(eq(users.id, author.id));
               await tx.delete(sessions).where(eq(sessions.userId, author.id));
               bannedAuthor = true;
@@ -2519,8 +2527,10 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
           }
           nextBannedUntil = parsedUntil;
         }
-      } else {
+      } else if (body.isBanned === undefined && wasBanned) {
         nextBannedUntil = target.bannedUntil ?? null;
+      } else {
+        nextBannedUntil = null;
       }
     }
 

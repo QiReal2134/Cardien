@@ -9,6 +9,11 @@ import { useSiteStore } from '@web/stores/site';
 import { computeLevelInfo, resolveUserTitles } from '@shared/levels';
 import { extractPlainExcerpt } from '@web/utils/text';
 import { formatRelativeTime } from '@web/utils/format';
+import {
+  getNotificationPermission,
+  isSystemNotificationSupported,
+  requestNotificationPermission,
+} from '@web/utils/system-notification';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
 import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
 import VerifiedBadges from '@web/components/VerifiedBadges.vue';
@@ -87,6 +92,42 @@ const perfLabel = computed(() => {
   return prefs.perfMode === 'high' ? '视效：极致' : '视效：流畅';
 });
 
+const notifPermState = ref(getNotificationPermission());
+const sysNotifSupported = isSystemNotificationSupported();
+
+const sysNotifLabel = computed(() => {
+  if (!sysNotifSupported) return '系统通知：不支持';
+  if (notifPermState.value === 'denied') return '系统通知：已禁用';
+  if (!prefs.systemNotificationEnabled) return '系统通知：关闭';
+  return notifPermState.value === 'granted' ? '系统通知：开启' : '系统通知：待授权';
+});
+
+async function toggleSystemNotification() {
+  if (!sysNotifSupported) {
+    site.notify('当前浏览器不支持系统通知', 'info');
+    return;
+  }
+  const current = getNotificationPermission();
+  notifPermState.value = current;
+  if (current === 'denied') {
+    site.notify('浏览器已禁止通知权限，请在浏览器设置中开启', 'warning');
+    return;
+  }
+  if (current === 'default') {
+    const nextPerm = await requestNotificationPermission();
+    notifPermState.value = nextPerm;
+    if (nextPerm === 'granted') {
+      prefs.setSystemNotificationEnabled(true);
+      site.notify('已开启新消息系统通知', 'success');
+    } else if (nextPerm === 'denied') {
+      site.notify('通知权限未授予', 'warning');
+    }
+    return;
+  }
+  const nextEnabled = !prefs.systemNotificationEnabled;
+  prefs.setSystemNotificationEnabled(nextEnabled);
+}
+
 const userTitles = computed(() =>
   auth.user
     ? resolveUserTitles({
@@ -98,7 +139,7 @@ const userTitles = computed(() =>
 );
 
 const levelInfo = computed(() =>
-  auth.user ? computeLevelInfo(auth.user.exp ?? 0) : null
+  auth.user ? computeLevelInfo(auth.user.exp ?? 0, auth.user.level ?? 1) : null
 );
 
 const usernameCooldownDays = computed(() => {
@@ -309,6 +350,7 @@ async function handleAvatarFileChange(e: Event) {
     const compressed = await compressImageForUpload(file, {
       targetMaxBytes: 120 * 1024,
       maxDimension: 512,
+      createPreviewUrl: false,
     });
     const presign = await api.presignUpload({
       sha256: compressed.sha256,
@@ -751,9 +793,19 @@ onUnmounted(() => {
               </form>
 
               <div class="pt-4 border-t border-[var(--ds-color-border)] flex items-center justify-between gap-3 flex-wrap">
-                <button type="button" class="ds-btn ds-btn--sm" @click="prefs.cyclePerfMode()">
-                  {{ perfLabel }}
-                </button>
+                <div class="flex items-center gap-2 flex-wrap">
+                  <button type="button" class="ds-btn ds-btn--sm" @click="prefs.cyclePerfMode()">
+                    {{ perfLabel }}
+                  </button>
+                  <button
+                    type="button"
+                    class="ds-btn ds-btn--sm"
+                    :disabled="!sysNotifSupported"
+                    @click="toggleSystemNotification"
+                  >
+                    {{ sysNotifLabel }}
+                  </button>
+                </div>
                 <button type="button" class="ds-btn ds-btn--danger ds-btn--sm" @click="handleLogout">
                   <IconSvg name="logout" :size="14" /> 退出登录
                 </button>

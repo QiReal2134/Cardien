@@ -30,6 +30,7 @@ export const useAuthStore = defineStore('auth', () => {
 
   const authModalOpen = ref(false);
   const authModalTab = ref<AuthModalTab>('login');
+  const pendingInviteCode = ref('');
   let sessionPromise: Promise<SessionUser | null> | null = null;
 
   const isLoggedIn = computed(() => Boolean(user.value && !sessionExpired.value));
@@ -128,6 +129,7 @@ export const useAuthStore = defineStore('auth', () => {
     try {
       const res = await api.login({ account: account.trim(), password, remember });
       applySessionUser(res.user, res.permissions);
+      pendingInviteCode.value = '';
       authModalOpen.value = false;
       return res.user;
     } finally {
@@ -183,6 +185,7 @@ export const useAuthStore = defineStore('auth', () => {
         ...(payload.inviteCode?.trim() ? { inviteCode: payload.inviteCode.trim() } : {}),
       });
       applySessionUser(res.user, res.permissions);
+      pendingInviteCode.value = '';
       authModalOpen.value = false;
       return res.user;
     } finally {
@@ -221,6 +224,7 @@ export const useAuthStore = defineStore('auth', () => {
       lastKnownUid.value = null;
       sessionExpired.value = false;
       sessionExpiredNotice.value = '';
+      pendingInviteCode.value = '';
       try {
         const site = useSiteStore();
         site.unreadMessages = 0;
@@ -271,6 +275,7 @@ export const useAuthStore = defineStore('auth', () => {
     lastKnownUid,
     authModalOpen,
     authModalTab,
+    pendingInviteCode,
     isLoggedIn,
     currentUid,
     permMask,

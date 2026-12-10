@@ -234,6 +234,10 @@ const NO_L1_CACHE_PREFIXES = [
   'mod:dup:',
   'view:',
   'wh:cd:',
+  'moderation:aliyun:',
+  'toy_transfer_ip_bytes:',
+  'toy_transfer_user_bytes:',
+  'feedback:',
 ];
 
 function isL1CacheableKey(key: string): boolean {
@@ -384,6 +388,11 @@ export class AtomicCounterKvStore implements KvStore {
   delete(key: string): Promise<void> { return this.base.delete(key); }
 
   async incrWithTtl(key: string, ttlSeconds: number, delta = 1): Promise<number> {
+    /* When wrapping ExternalKvStore, delegate directly to its per-key serialized incrWithTtl
+       so L1 micro-cache is strictly bypassed and invalidated on every counter mutation. */
+    if (this.base instanceof ExternalKvStore) {
+      return this.base.incrWithTtl(key, ttlSeconds, delta);
+    }
     const mutexMap = getCounterMutexMap(this.base);
     const prev = mutexMap.get(key) ?? Promise.resolve();
     const next = prev

@@ -26,7 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
-import { createPgDb, extractRows, type DbClient } from '../server/db/client.js';
+import { createPgDb, extractRows, type DbClient, type DbExecutor } from '../server/db/client.js';
 import { schema } from '../server/db/schema.js';
 
 export function resolveMigrationsFolder(): string {
@@ -78,35 +78,37 @@ interface JournalEntry {
   when: number;
 }
 
-async function tableExists(db: DbClient, tableName: string): Promise<boolean> {
+const MIGRATION_BASELINE_LOCK_ID = 72839105;
+
+async function tableExists(db: DbExecutor, tableName: string): Promise<boolean> {
   const res = await db.execute(
     sql`SELECT 1 AS ok FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ${tableName} LIMIT 1`
   );
   return extractRows(res).length > 0;
 }
 
-async function columnExists(db: DbClient, tableName: string, columnName: string): Promise<boolean> {
+async function columnExists(db: DbExecutor, tableName: string, columnName: string): Promise<boolean> {
   const res = await db.execute(
     sql`SELECT 1 AS ok FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ${tableName} AND column_name = ${columnName} LIMIT 1`
   );
   return extractRows(res).length > 0;
 }
 
-async function indexExists(db: DbClient, indexName: string): Promise<boolean> {
+async function indexExists(db: DbExecutor, indexName: string): Promise<boolean> {
   const res = await db.execute(
     sql`SELECT 1 AS ok FROM pg_indexes WHERE schemaname = 'public' AND indexname = ${indexName} LIMIT 1`
   );
   return extractRows(res).length > 0;
 }
 
-async function constraintExists(db: DbClient, constraintName: string): Promise<boolean> {
+async function constraintExists(db: DbExecutor, constraintName: string): Promise<boolean> {
   const res = await db.execute(
     sql`SELECT 1 AS ok FROM pg_constraint WHERE conname = ${constraintName} LIMIT 1`
   );
   return extractRows(res).length > 0;
 }
 
-async function isKnownMigrationApplied(db: DbClient, tag: string): Promise<boolean> {
+async function isKnownMigrationApplied(db: DbExecutor, tag: string): Promise<boolean> {
   switch (tag) {
     case '0001_initial_pg':
       return tableExists(db, 'users');
@@ -147,7 +149,8 @@ async function isKnownMigrationApplied(db: DbClient, tag: string): Promise<boole
         (await columnExists(db, 'posts', 'root_comment_id'))
       );
     case '0012_manage_title_cap': {
-      // 幂等数据迁移：无独立 DDL 对象；若已无「应持有 MANAGE_TITLE 却缺失」的账号则视为已应用
+      // 幂等数据迁移：无独立 DDL 对象；若后续 0013 列已存在，或已无缺失 MANAGE_TITLE 的账号，则视为已应用
+      if (await columnExists(db, 'users', 'avatar_url')) return true;
       const res = await db.execute(
         sql`SELECT 1 AS ok FROM users
              WHERE (role IN ('admin', 'super_admin') OR (permissions & 1048576::bigint) <> 0)
@@ -187,6 +190,19 @@ async function isKnownMigrationApplied(db: DbClient, tag: string): Promise<boole
         (await indexExists(db, 'idx_users_invited_by')) &&
         (await indexExists(db, 'idx_pinned_items_created_at'))
       );
+    case '0018_reply_fk_set_null': {
+      const res = await db.execute(
+        sql`SELECT 1 AS ok
+              FROM pg_constraint c
+              JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+             WHERE c.conrelid = 'posts'::regclass
+               AND c.contype = 'f'
+               AND a.attname = 'reply_to_id'
+               AND c.confdeltype = 'n'
+             LIMIT 1`
+      );
+      return extractRows(res).length > 0;
+    }
     default:
       return false;
   }
@@ -200,55 +216,56 @@ export async function reconcileBaselineMigrations(
   db: DbClient,
   migrationsFolder = resolveMigrationsFolder()
 ): Promise<{ baselined: number; tags: string[] }> {
-  await db.execute(sql`CREATE SCHEMA IF NOT EXISTS "drizzle"`);
-  await db.execute(sql`
-    CREATE TABLE IF NOT EXISTS "drizzle"."__drizzle_migrations" (
-      id SERIAL PRIMARY KEY,
-      hash text NOT NULL,
-      created_at bigint
-    )
-  `);
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(${MIGRATION_BASELINE_LOCK_ID})`);
+    await tx.execute(sql`CREATE SCHEMA IF NOT EXISTS "drizzle"`);
+    await tx.execute(sql`
+      CREATE TABLE IF NOT EXISTS "drizzle"."__drizzle_migrations" (
+        id SERIAL PRIMARY KEY,
+        hash text NOT NULL,
+        created_at bigint
+      )
+    `);
 
-  const existing = extractRows<{ cnt?: number }>(
-    await db.execute(sql`SELECT COUNT(*)::int AS cnt FROM "drizzle"."__drizzle_migrations"`)
-  );
-  if (Number(existing[0]?.cnt ?? 0) > 0) {
-    return { baselined: 0, tags: [] };
-  }
+    const existing = extractRows<{ cnt?: number }>(
+      await tx.execute(sql`SELECT COUNT(*)::int AS cnt FROM "drizzle"."__drizzle_migrations"`)
+    );
+    if (Number(existing[0]?.cnt ?? 0) > 0) {
+      return { baselined: 0, tags: [] };
+    }
 
-  // 全新空库：无需基线校准，交由 migrate() 从 0001 完整执行
-  if (!(await tableExists(db, 'users'))) {
-    return { baselined: 0, tags: [] };
-  }
+    // 全新空库：无需基线校准，交由 migrate() 从 0001 完整执行
+    if (!(await tableExists(tx, 'users'))) {
+      return { baselined: 0, tags: [] };
+    }
 
-  const journalRaw = readFileSync(resolve(migrationsFolder, 'meta/_journal.json'), 'utf8');
-  const parsed = JSON.parse(journalRaw) as { entries?: JournalEntry[] };
-  const entries = (Array.isArray(parsed.entries) ? parsed.entries : [])
-    .slice()
-    .sort((a, b) => a.idx - b.idx);
+    const journalRaw = readFileSync(resolve(migrationsFolder, 'meta/_journal.json'), 'utf8');
+    const parsed = JSON.parse(journalRaw) as { entries?: JournalEntry[] };
+    const entries = (Array.isArray(parsed.entries) ? parsed.entries : [])
+      .slice()
+      .sort((a, b) => a.idx - b.idx);
 
-  const toRecord: Array<{ tag: string; hash: string; when: number }> = [];
-  for (const entry of entries) {
-    const applied = await isKnownMigrationApplied(db, entry.tag);
-    if (!applied) break;
-    const sqlContent = readFileSync(resolve(migrationsFolder, `${entry.tag}.sql`), 'utf8');
-    const hash = createHash('sha256').update(sqlContent).digest('hex');
-    toRecord.push({ tag: entry.tag, hash, when: Number(entry.when) });
-  }
+    const toRecord: Array<{ tag: string; hash: string; when: number }> = [];
+    for (const entry of entries) {
+      const applied = await isKnownMigrationApplied(tx, entry.tag);
+      if (!applied) break;
+      const sqlContent = readFileSync(resolve(migrationsFolder, `${entry.tag}.sql`), 'utf8');
+      const hash = createHash('sha256').update(sqlContent).digest('hex');
+      toRecord.push({ tag: entry.tag, hash, when: Number(entry.when) });
+    }
 
-  if (toRecord.length === 0) {
-    return { baselined: 0, tags: [] };
-  }
+    if (toRecord.length === 0) {
+      return { baselined: 0, tags: [] };
+    }
 
-  await db.transaction(async (tx) => {
     for (const item of toRecord) {
       await tx.execute(
         sql`INSERT INTO "drizzle"."__drizzle_migrations" ("hash", "created_at") VALUES (${item.hash}, ${item.when})`
       );
     }
-  });
 
-  return { baselined: toRecord.length, tags: toRecord.map((i) => i.tag) };
+    return { baselined: toRecord.length, tags: toRecord.map((i) => i.tag) };
+  });
 }
 
 async function main(): Promise<void> {

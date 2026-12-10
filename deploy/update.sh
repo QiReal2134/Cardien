@@ -154,9 +154,24 @@ trap on_exit EXIT
 
 validate_semver_tag() {
   local tag="$1"
+  local LC_ALL=C
+  [ -n "$tag" ] || return 1
   [ "${#tag}" -le 64 ] || return 1
-  printf '%s' "$tag" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' || return 1
-  printf '%s' "$tag" | grep -Fq '..' && return 1
+  case "$tag" in
+    *$'\n'*|*$'\r'*|*..* ) return 1 ;;
+  esac
+  [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || return 1
+  return 0
+}
+
+validate_repo() {
+  local repo="$1"
+  local LC_ALL=C
+  [ -n "$repo" ] || return 1
+  case "$repo" in
+    *$'\n'*|*$'\r'*|*..* ) return 1 ;;
+  esac
+  [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 1
   return 0
 }
 
@@ -172,7 +187,7 @@ command -v node >/dev/null || fail "缺少 node"
 [ -d .git ] || fail "$APP_DIR 不是 git 仓库"
 [ -f "$ENV_FILE" ] || fail "缺少环境变量文件：$ENV_FILE"
 
-if ! printf '%s' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || printf '%s' "$REPO" | grep -Fq '..'; then
+if ! validate_repo "$REPO"; then
   fail "非法的 REPO 格式：$REPO"
 fi
 
@@ -251,7 +266,8 @@ ASSET_URL="https://github.com/$REPO/releases/download/$RELEASE_TAG/$ASSET_NAME"
 SHA_URL="${ASSET_URL}.sha256"
 
 log "下载前端产物：$ASSET_NAME（$RELEASE_TAG）"
-TMP_DIR="$(mktemp -d)"
+mkdir -p "$APP_DIR/web"
+TMP_DIR="$(mktemp -d "$APP_DIR/web/.dist-stage.XXXXXX")"
 
 start_heartbeat "dist" "下载并替换前端产物（进行中）"
 curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 --retry-delay 2 -o "$TMP_DIR/dist.tar.gz" "$ASSET_URL" \
@@ -340,14 +356,13 @@ npx --no-install tsx scripts/migrate-runtime.ts --env-file "$ENV_FILE" \
   || fail "数据库迁移失败，正在回滚且不重启 API。请查看上方日志后处理"
 stop_heartbeat
 
-# 迁移已成功：清理旧产物备份与未完成标记
+# 迁移已成功：清理旧产物备份（保留 INCOMPLETE_MARKER 直至 post 步骤与重启全部完成）
 if [ -n "$OLD_DIR" ] && [ -d "$OLD_DIR" ]; then
   rm -rf "$OLD_DIR"
 fi
 DIST_SWAPPED=0
 GIT_UPDATED=0
 steps_discard_snapshot
-rm -f "$INCOMPLETE_MARKER"
 
 # ---- 4.5 声明式更新步骤：post 阶段（迁移成功后、重启前）--------------------
 run_update_steps "post"
@@ -365,6 +380,8 @@ else
     log "未检测到 systemd，请手动重启 Node 进程"
   fi
 fi
+
+rm -f "$INCOMPLETE_MARKER"
 
 if [ "$STEPS_MANUAL_COUNT" -gt 0 ]; then
   log "[MANUAL] 本次有 $STEPS_MANUAL_COUNT 条步骤需要 root 人工执行，详见上方 [MANUAL] 日志"

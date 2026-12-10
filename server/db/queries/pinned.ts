@@ -24,6 +24,7 @@ import {
 } from '../schema.js';
 
 const IN_CHUNK = 80;
+export const MAX_PINNED_ITEMS = 30;
 
 export interface AuthUserContext {
   id: string;
@@ -542,7 +543,7 @@ export async function listActivePinned(
     if (seen.has(key)) continue;
     seen.add(key);
     postOut.push(serializePostItem(row, { votedIndex: votedMap.get(row.id) ?? null }, optsWithTitles));
-    if (postOut.length >= 30) break;
+    if (postOut.length >= MAX_PINNED_ITEMS) break;
   }
 
   const voteIds = extraList.filter((i) => i.targetType === 'vote').map((i) => i.targetId);
@@ -619,7 +620,9 @@ export async function listActivePinned(
       ? await preloadVisibilityContext(db, [...linkedPostMap.values()], user, preloadedMemberBlocks)
       : null;
 
+  const maxVotes = Math.max(0, MAX_PINNED_ITEMS - postOut.length);
   for (const item of extraList) {
+    if (voteOut.length >= maxVotes) break;
     const key = `${item.targetType}:${item.targetId}`;
     if (seen.has(key)) continue;
 
@@ -652,9 +655,8 @@ export async function listActivePinned(
       });
     }
 
-    if (voteOut.length >= 30) break;
+    if (voteOut.length >= maxVotes) break;
   }
 
-  const maxPosts = Math.max(0, 30 - voteOut.length);
-  return [...postOut.slice(0, maxPosts), ...voteOut];
+  return [...postOut, ...voteOut];
 }

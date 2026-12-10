@@ -153,6 +153,7 @@ async function uploadCreditAvatar(credit: CreditEntry, file: File) {
     const compressed = await compressImageForUpload(file, {
       targetMaxBytes: 120 * 1024,
       maxDimension: 640,
+      createPreviewUrl: false,
     });
     const presign = await api.presignUpload({
       sha256: compressed.sha256,

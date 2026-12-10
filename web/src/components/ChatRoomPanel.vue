@@ -569,7 +569,7 @@ onUnmounted(() => {
             <div
               v-for="msg in messages"
               :key="msg.id"
-              v-memo="[msg.id, msg.isDeleted, msg.content]"
+              v-memo="[msg.id, msg.isDeleted, msg.content, canRecall(msg)]"
               class="group flex items-start gap-2.5"
             >
               <button

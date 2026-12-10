@@ -153,7 +153,7 @@ describe('unified ADMIN_CAPS (P1-8 single source of truth)', () => {
   });
 
   it('owner-only caps are fail-closed without an explicit super_admin role', () => {
-    for (const cap of ['manageBlocks', 'manageConfig'] as const) {
+    for (const cap of ['manageConfig'] as const) {
       expect(canAdminCap(ALL_PERMISSIONS, cap)).toBe(false);
       expect(canAdminCap(ALL_PERMISSIONS, cap, undefined)).toBe(false);
       expect(canAdminCap(ALL_PERMISSIONS, cap, null)).toBe(false);
@@ -186,6 +186,8 @@ describe('unified ADMIN_CAPS (P1-8 single source of truth)', () => {
     expect(canAdminCap(PERM.ACCESS_ADMIN | PERM.MANAGE_CONFIG, 'manageUsers')).toBe(false);
     expect(canAdminCap(PERM.ACCESS_ADMIN | PERM.MANAGE_USER, 'manageUsers')).toBe(true);
     expect(canAdminCap(PERM.ACCESS_ADMIN | PERM.MANAGE_BLOCK, 'manageBlocks', 'super_admin')).toBe(true);
+    expect(canAdminCap(PERM.ACCESS_ADMIN | PERM.MANAGE_BLOCK, 'manageBlocks', 'admin')).toBe(true);
+    expect(canAdminCap(PERM.ACCESS_ADMIN, 'manageBlocks', 'admin')).toBe(false);
     expect(canAdminCap(PERM.ACCESS_ADMIN, 'manageBlocks', 'super_admin')).toBe(false);
     /* 称号库是独立权限位：仅有 MANAGE_USER 不再放行 */
     expect(canAdminCap(PERM.ACCESS_ADMIN | PERM.MANAGE_USER, 'manageTitles')).toBe(false);

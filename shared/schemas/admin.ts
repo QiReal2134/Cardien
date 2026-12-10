@@ -28,7 +28,15 @@ const optionalIntParam = (min: number, max: number) =>
 
 export function isSafeHttpOrRelativeUrl(raw: string, allowEmpty = false): boolean {
   if (!raw) return allowEmpty;
-  if (raw.startsWith('/')) return !raw.startsWith('//') && !raw.includes('\\');
+  if (/[\x00-\x1F\x7F]/.test(raw)) return false;
+  if (raw.startsWith('/')) {
+    if (raw.startsWith('//') || raw.includes('\\')) return false;
+    try {
+      return new URL(raw, 'https://placeholder.invalid').origin === 'https://placeholder.invalid';
+    } catch {
+      return false;
+    }
+  }
   try {
     const parsed = new URL(raw);
     return parsed.protocol === 'https:' || parsed.protocol === 'http:';

@@ -18,6 +18,7 @@ const THEME_STORAGE_KEY = 'cardien.theme.v2';
 const LEGACY_THEME_STORAGE_KEY = 'cardien.theme.v1';
 const MOTION_STORAGE_KEY = 'cardien.motion.v2';
 const PERF_STORAGE_KEY = 'cardien.perf.v2';
+const SYS_NOTIF_STORAGE_KEY = 'cardien.sysnotif.v1';
 const DRAFT_KEY_PREFIX = 'cardien.compose.draft.v2:';
 const LEGACY_DRAFT_KEY = 'cardien.compose.draft.v1';
 const DRAFT_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
@@ -250,6 +251,7 @@ export const usePrefsStore = defineStore('prefs', () => {
   );
   const detectedTier = ref<PerfTier>(detectHardwarePerfTier());
   const fpsDowngraded = ref<boolean>(false);
+  const systemNotificationEnabled = ref<boolean>(storage?.getItem(SYS_NOTIF_STORAGE_KEY) !== 'off');
 
   const resolvedTheme = computed<SiteTheme>(() => themePref.value);
 
@@ -507,6 +509,15 @@ export const usePrefsStore = defineStore('prefs', () => {
     clearIsolatedComposeDraft(uid);
   }
 
+  function setSystemNotificationEnabled(enabled: boolean): void {
+    systemNotificationEnabled.value = Boolean(enabled);
+    try {
+      storage?.setItem(SYS_NOTIF_STORAGE_KEY, enabled ? 'on' : 'off');
+    } catch {
+      // ignore storage errors
+    }
+  }
+
   function purgeOtherDrafts(keepUid: string | null | undefined): void {
     purgeForeignComposeDrafts(keepUid);
   }
@@ -520,12 +531,14 @@ export const usePrefsStore = defineStore('prefs', () => {
     resolvedPerfTier,
     glassEnabled,
     richMotionEnabled,
+    systemNotificationEnabled,
     setTheme,
     cycleTheme,
     syncSiteDefaultTheme,
     setReduceMotion,
     setPerfMode,
     cyclePerfMode,
+    setSystemNotificationEnabled,
     initThemeListener,
     cleanupThemeListener,
     readComposeDraft,
