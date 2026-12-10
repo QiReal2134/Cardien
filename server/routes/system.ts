@@ -379,7 +379,7 @@ export function createSystemRoutes(deps: AppDeps) {
         setupRequired: !initialized,
         setupTokenConfigured: Boolean(env.SETUP_TOKEN),
         demoMode: env.AUTO_SEED && env.NODE_ENV !== 'production' && isLoopbackIp(clientIp),
-        inviteRequired: true,
+        inviteRequired: Boolean(config.requireInviteCode),
         config: safeConfig,
         user: publicUser,
         session: session ? { id: session.id, expiresAt: session.expiresAt } : null,

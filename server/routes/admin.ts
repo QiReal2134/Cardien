@@ -1928,29 +1928,29 @@ export function createAdminRoutes(deps: AppDeps) {
       if (!title) return fail(c, ERROR_CODES.NOT_FOUND, '称号不存在', 404);
 
       const uniqueIds = [...new Set(userIds)];
-      const targets = await db
-        .select({ id: users.id, role: users.role, permissions: users.permissions })
-        .from(users)
-        .where(inArray(users.id, uniqueIds));
-      if (targets.length === 0) return fail(c, ERROR_CODES.NOT_FOUND, '未找到目标用户', 404);
 
-      /* op 校验：只能授予 op 严格低于自己的账号 */
-      const blocked = targets.find((t) => !canOperateOnRow(user, t));
-      if (blocked) {
-        return fail(c, ERROR_CODES.FORBIDDEN, OP_DENIED_MESSAGE, 403);
-      }
-
-      /* 单人持有上限校验 + 授予必须在同一事务内完成。
-         原实现先在事务外统计 held，再进事务插入，两个并发请求会读到同一份 held
-         并各自插入，导致单人持有数突破 MAX_CUSTOM_TITLES_PER_USER。
-         改为：事务内先对【每个目标用户】取事务级 advisory 锁，再在锁内重新统计与插入。
-         - 锁按用户而非按称号：上限是按人算的，并发授予【不同称号】给同一用户同样会超限；
-         - 锁按 id 升序获取：避免两个请求各自持有对方需要的锁而互相等待（死锁）。 */
+      /* 单人持有上限校验 + 目标用户权限校验 + 授予必须在同一事务内完成。
+         在事务内先对【每个目标用户】按 id 升序取事务级 advisory 锁，再在锁内查询目标用户、校验 op、统计与插入，
+         避免事务外 TOCTOU 与并发超限。 */
       const nowMs = deps.now ? deps.now() : Date.now();
-  const now = new Date(nowMs);
-      const { toGrant, skipped } = await db.transaction(async (tx) => {
+      const now = new Date(nowMs);
+      const txResult = await db.transaction(async (tx) => {
         for (const uid of [...uniqueIds].sort()) {
           await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`title-grant-user:${uid}`}))`);
+        }
+
+        const targets = await tx
+          .select({ id: users.id, role: users.role, permissions: users.permissions })
+          .from(users)
+          .where(inArray(users.id, uniqueIds));
+        if (targets.length === 0) {
+          return { kind: 'not_found' as const };
+        }
+
+        /* op 校验：只能授予 op 严格低于自己的账号 */
+        const blocked = targets.find((t) => !canOperateOnRow(user, t));
+        if (blocked) {
+          return { kind: 'forbidden' as const };
         }
 
         const held = await tx
@@ -2002,10 +2002,15 @@ export function createAdminRoutes(deps: AppDeps) {
         }
 
         return {
+          kind: 'ok' as const,
           toGrant: grantIds,
           skipped: uniqueIds.filter((id) => !grantIds.includes(id)),
         };
       });
+
+      if (txResult.kind === 'not_found') return fail(c, ERROR_CODES.NOT_FOUND, '未找到目标用户', 404);
+      if (txResult.kind === 'forbidden') return fail(c, ERROR_CODES.FORBIDDEN, OP_DENIED_MESSAGE, 403);
+      const { toGrant, skipped } = txResult;
 
       for (const uid of toGrant) {
         invalidateUserCustomTitlesCache(db, uid);

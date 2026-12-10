@@ -125,8 +125,9 @@ export async function readUpdateStatus(dir: string, nowMs = Date.now()): Promise
   const updatedAt = asString(parsed.updatedAt);
   const updatedMs = updatedAt ? Date.parse(updatedAt) : NaN;
   const inProgress = state === 'queued' || state === 'running';
-  const stale =
-    inProgress && Number.isFinite(updatedMs) ? nowMs - updatedMs > UPDATE_STALE_MS : false;
+  const stale = inProgress
+    ? !Number.isFinite(updatedMs) || nowMs - updatedMs > UPDATE_STALE_MS
+    : false;
 
   return {
     state,

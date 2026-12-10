@@ -135,7 +135,12 @@ export const envSchema = z.object({
   GREEN_DAILY_TEXT_LIMIT: numberWithDefault(20_000, 0, 10_000_000),
   /** 图片日调用硬上限（0 = 禁用该 provider） */
   GREEN_DAILY_IMAGE_LIMIT: numberWithDefault(5_000, 0, 10_000_000),
-  GREEN_FAIL_POLICY: optionalTrimmedString('review'),
+  GREEN_FAIL_POLICY: z
+    .preprocess(
+      (val) => (typeof val === 'string' && val.trim() ? val.trim().toLowerCase() : 'review'),
+      z.enum(['review', 'pass'])
+    )
+    .default('review'),
   LLM_MOD_API_URL: optionalTrimmedString(''),
   LLM_MOD_API_KEY: optionalTrimmedString(''),
   LLM_MOD_MODEL: optionalTrimmedString('qwen-turbo'),
@@ -224,6 +229,7 @@ export function validateStartupEnv(
     { name: 'SITE_ORIGIN', value: env.SITE_ORIGIN, label: '完整 http/https Origin' },
     { name: 'IMG_CDN_ORIGIN', value: env.IMG_CDN_ORIGIN, label: '完整 http/https Origin' },
     { name: 'R2_ENDPOINT', value: env.R2_ENDPOINT, label: '完整 http/https Endpoint URL' },
+    { name: 'GREEN_ENDPOINT', value: env.GREEN_ENDPOINT, label: '完整 http/https Endpoint URL' },
     { name: 'SUPABASE_URL', value: env.SUPABASE_URL, label: '完整 http/https URL' },
     { name: 'SMS_WEBHOOK_URL', value: env.SMS_WEBHOOK_URL, label: '完整 http/https URL' },
     { name: 'LLM_MOD_API_URL', value: env.LLM_MOD_API_URL, label: '完整 http/https URL' },

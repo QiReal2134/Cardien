@@ -111,6 +111,21 @@ describe('update-apply · 状态目录与触发', () => {
     expect(result.ok).toBe(true);
   });
 
+  it('running/queued 缺少或非法 updatedAt 时视为 stale 且可恢复触发', async () => {
+    for (const payload of [
+      { state: 'running', step: 'deps' },
+      { state: 'queued', step: 'init', updatedAt: 'not-a-date' },
+    ]) {
+      const dir = await makeStateDir();
+      await writeFile(join(dir, UPDATE_STATUS_FILE), JSON.stringify(payload), 'utf8');
+      const status = await readUpdateStatus(dir);
+      expect(status.stale).toBe(true);
+
+      const result = await requestUpdate({ dir, requestedBy: '站长' });
+      expect(result.ok).toBe(true);
+    }
+  });
+
   it('成功/失败状态原样读出且带日志尾部', async () => {
     const dir = await makeStateDir();
     await writeFile(
