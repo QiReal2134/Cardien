@@ -251,9 +251,8 @@ let foregroundPrefetchScheduled = false;
 router.afterEach((to) => {
   if (typeof document === 'undefined') return;
   const site = useSiteStore();
-  const siteName = site.config.siteName || 'Cardien';
-  const pageTitle = to.meta.title;
-  document.title = pageTitle ? `${pageTitle} · ${siteName}` : siteName;
+  const pageTitle = typeof to.meta.title === 'string' ? to.meta.title : '';
+  site.syncDocumentTitle(pageTitle);
 
   if (to.meta.layout !== 'admin' && !foregroundPrefetchScheduled) {
     foregroundPrefetchScheduled = true;

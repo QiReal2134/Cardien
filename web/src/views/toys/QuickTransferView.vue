@@ -184,21 +184,21 @@ onMounted(() => {
   <div class="max-w-[780px] mx-auto space-y-5">
     <div class="flex items-center justify-between gap-3">
       <div class="flex items-center gap-3">
-        <RouterLink to="/toys" class="ds-btn ds-btn-ghost ds-btn-sm">
+        <RouterLink to="/toys" class="ds-btn ds-btn--ghost ds-btn--sm">
           <IconSvg name="back" :size="16" />
           <span>玩具</span>
         </RouterLink>
-        <h1 class="text-[1.25rem] font-semibold text-[var(--ds-color-text-1)] m-0">
+        <h1 class="text-[1.25rem] font-semibold text-[var(--ds-color-text)] m-0">
           机房极速快传
         </h1>
       </div>
-      <div class="inline-flex rounded-full p-1 bg-[var(--ds-surface-muted)]">
+      <div class="inline-flex rounded-full p-1 bg-[var(--ds-color-surface-soft)]">
         <button
           type="button"
           class="px-4 py-1.5 rounded-full text-[0.875rem] font-medium transition-colors"
           :class="
             activeTab === 'send'
-              ? 'bg-[var(--ds-surface-card)] text-[var(--ds-color-text-1)] shadow-xs'
+              ? 'bg-[var(--ds-color-surface)] text-[var(--ds-color-text)] shadow-xs'
               : 'text-[var(--ds-color-text-3)]'
           "
           @click="activeTab = 'send'"
@@ -210,7 +210,7 @@ onMounted(() => {
           class="px-4 py-1.5 rounded-full text-[0.875rem] font-medium transition-colors"
           :class="
             activeTab === 'receive'
-              ? 'bg-[var(--ds-surface-card)] text-[var(--ds-color-text-1)] shadow-xs'
+              ? 'bg-[var(--ds-color-surface)] text-[var(--ds-color-text)] shadow-xs'
               : 'text-[var(--ds-color-text-3)]'
           "
           @click="activeTab = 'receive'"
@@ -222,9 +222,9 @@ onMounted(() => {
 
     <!-- 发送面板 -->
     <div v-if="activeTab === 'send'" class="ds-card p-5 sm:p-6 space-y-4">
-      <div v-if="createdResult" class="rounded-[var(--ds-radius-lg)] p-5 bg-[var(--ds-surface-muted)] text-center space-y-3">
+      <div v-if="createdResult" class="rounded-[var(--ds-radius-lg)] p-5 bg-[var(--ds-color-surface-soft)] text-center space-y-3">
         <div class="text-[0.8125rem] text-[var(--ds-color-text-3)]">6 位取件码</div>
-        <div class="text-[2.25rem] font-bold tracking-[0.25em] font-mono text-[var(--ds-color-primary)]">
+        <div class="text-[2.25rem] font-bold tracking-[0.25em] font-mono text-[var(--ds-color-brand)]">
           {{ createdResult.code }}
         </div>
         <div class="text-[0.8125rem] text-[var(--ds-color-text-3)]">
@@ -233,7 +233,7 @@ onMounted(() => {
         <div class="flex flex-wrap items-center justify-center gap-2 pt-1">
           <button
             type="button"
-            class="ds-btn ds-btn-primary ds-btn-sm"
+            class="ds-btn ds-btn--primary ds-btn--sm"
             @click="copyText(createdResult.code, '取件码已复制')"
           >
             <IconSvg name="copy" :size="15" />
@@ -241,7 +241,7 @@ onMounted(() => {
           </button>
           <button
             type="button"
-            class="ds-btn ds-btn-secondary ds-btn-sm"
+            class="ds-btn ds-btn--sm"
             @click="copyText(createdShareUrl, '直达链接已复制')"
           >
             <IconSvg name="share" :size="15" />
@@ -249,7 +249,7 @@ onMounted(() => {
           </button>
           <button
             type="button"
-            class="ds-btn ds-btn-ghost ds-btn-sm"
+            class="ds-btn ds-btn--ghost ds-btn--sm"
             @click="createdResult = null"
           >
             继续发送
@@ -259,10 +259,11 @@ onMounted(() => {
 
       <form v-else class="space-y-4" @submit.prevent="submitSend">
         <div class="space-y-1.5">
-          <label class="block text-[0.875rem] font-medium text-[var(--ds-color-text-2)]">
+          <label for="transfer-text" class="block text-[0.875rem] font-medium text-[var(--ds-color-text-2)]">
             文字或代码
           </label>
           <textarea
+            id="transfer-text"
             v-model="textContent"
             rows="6"
             placeholder="粘贴文字、代码片段或网址..."
@@ -271,19 +272,20 @@ onMounted(() => {
         </div>
 
         <div class="space-y-1.5">
-          <label class="block text-[0.875rem] font-medium text-[var(--ds-color-text-2)]">
+          <span class="block text-[0.875rem] font-medium text-[var(--ds-color-text-2)]">
             课件 / 文件
-          </label>
+          </span>
           <div class="flex flex-wrap items-center gap-3">
             <input
               ref="fileInputRef"
               type="file"
+              aria-label="选择文件"
               class="hidden"
               @change="onFileSelected"
             />
             <button
               type="button"
-              class="ds-btn ds-btn-secondary ds-btn-sm"
+              class="ds-btn ds-btn--sm"
               @click="fileInputRef?.click()"
             >
               <IconSvg name="upload" :size="15" />
@@ -302,16 +304,16 @@ onMounted(() => {
           </div>
         </div>
 
-        <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--ds-border-subtle)]">
+        <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--ds-color-border)]">
           <div class="flex items-center gap-2">
-            <span class="text-[0.8125rem] text-[var(--ds-color-text-3)]">有效期</span>
-            <select v-model="ttlMinutes" class="ds-input h-9 text-[0.875rem]">
+            <label for="transfer-ttl" class="text-[0.8125rem] text-[var(--ds-color-text-3)]">有效期</label>
+            <select id="transfer-ttl" v-model="ttlMinutes" class="ds-input h-9 text-[0.875rem]">
               <option :value="10">10 分钟</option>
               <option :value="60">1 小时</option>
               <option :value="1440">24 小时</option>
             </select>
           </div>
-          <button type="submit" class="ds-btn ds-btn-primary" :disabled="sending">
+          <button type="submit" class="ds-btn ds-btn--primary" :disabled="sending">
             {{ sending ? '生成中...' : '生成 6 位取件码' }}
           </button>
         </div>
@@ -330,10 +332,11 @@ onMounted(() => {
           type="text"
           inputmode="numeric"
           maxlength="6"
+          aria-label="6 位数字取件码"
           placeholder="输入 6 位数字取件码"
           class="ds-input flex-1 font-mono tracking-widest text-center text-[1.125rem]"
         />
-        <button type="submit" class="ds-btn ds-btn-primary" :disabled="loadingLookup">
+        <button type="submit" class="ds-btn ds-btn--primary" :disabled="loadingLookup">
           {{ loadingLookup ? '查询中...' : '提取' }}
         </button>
       </form>
@@ -342,9 +345,9 @@ onMounted(() => {
         {{ lookupError }}
       </p>
 
-      <div v-if="fetchedItem" class="space-y-4 pt-2 border-t border-[var(--ds-border-subtle)]">
+      <div v-if="fetchedItem" class="space-y-4 pt-2 border-t border-[var(--ds-color-border)]">
         <div class="flex items-center justify-between text-[0.8125rem] text-[var(--ds-color-text-3)]">
-          <span>取件码：<strong class="font-mono text-[var(--ds-color-text-1)]">{{ fetchedItem.code }}</strong></span>
+          <span>取件码：<strong class="font-mono text-[var(--ds-color-text)]">{{ fetchedItem.code }}</strong></span>
           <span>有效期至 {{ formatExpiry(fetchedItem.expiresAt) }}</span>
         </div>
 
@@ -353,29 +356,29 @@ onMounted(() => {
             <span class="text-[0.875rem] font-medium text-[var(--ds-color-text-2)]">文字 / 代码</span>
             <button
               type="button"
-              class="ds-btn ds-btn-secondary ds-btn-sm"
+              class="ds-btn ds-btn--sm"
               @click="copyText(fetchedItem.textContent!, '内容已复制')"
             >
               <IconSvg name="copy" :size="14" />
               <span>复制</span>
             </button>
           </div>
-          <pre class="p-4 rounded-[var(--ds-radius-md)] bg-[var(--ds-surface-muted)] text-[0.875rem] font-mono whitespace-pre-wrap break-all overflow-x-auto max-h-[420px]">{{ fetchedItem.textContent }}</pre>
+          <pre class="p-4 rounded-[var(--ds-radius-md)] bg-[var(--ds-color-surface-soft)] text-[0.875rem] font-mono whitespace-pre-wrap break-all overflow-x-auto max-h-[420px]">{{ fetchedItem.textContent }}</pre>
         </div>
 
         <div
           v-if="fetchedItem.fileName"
-          class="flex items-center justify-between gap-3 p-4 rounded-[var(--ds-radius-md)] bg-[var(--ds-surface-muted)]"
+          class="flex items-center justify-between gap-3 p-4 rounded-[var(--ds-radius-md)] bg-[var(--ds-color-surface-soft)]"
         >
           <div class="min-w-0">
-            <div class="text-[0.9375rem] font-medium text-[var(--ds-color-text-1)] truncate">
+            <div class="text-[0.9375rem] font-medium text-[var(--ds-color-text)] truncate">
               {{ fetchedItem.fileName }}
             </div>
             <div class="text-[0.8125rem] text-[var(--ds-color-text-3)]">
               {{ formatSize(fetchedItem.fileSize) }}
             </div>
           </div>
-          <a :href="downloadUrl" class="ds-btn ds-btn-primary ds-btn-sm shrink-0">
+          <a :href="downloadUrl" class="ds-btn ds-btn--primary ds-btn--sm shrink-0">
             <IconSvg name="download" :size="15" />
             <span>下载文件</span>
           </a>

@@ -553,6 +553,7 @@ function invalidateCachesForMutation(url: string): void {
   if (!prefixes) {
     etagCache.clear();
     shortCache.clear();
+    inFlightGets.clear();
     return;
   }
 
@@ -564,6 +565,11 @@ function invalidateCachesForMutation(url: string): void {
   for (const key of [...shortCache.keys()]) {
     if (prefixes.some((p) => key.startsWith(p))) {
       shortCache.delete(key);
+    }
+  }
+  for (const key of [...inFlightGets.keys()]) {
+    if (prefixes.some((p) => key.startsWith(p))) {
+      inFlightGets.delete(key);
     }
   }
 }
@@ -610,8 +616,10 @@ async function performApiRequest<T>(
     Accept: 'application/json',
   };
 
-  let serializedBody: string | undefined;
-  if (opts.body !== undefined) {
+  let serializedBody: BodyInit | undefined;
+  if (typeof FormData !== 'undefined' && opts.body instanceof FormData) {
+    serializedBody = opts.body;
+  } else if (opts.body !== undefined) {
     headers['Content-Type'] = 'application/json';
     serializedBody = JSON.stringify(opts.body);
   } else if (method !== 'GET' && method !== 'DELETE') {
@@ -1488,28 +1496,18 @@ export const api = {
       method: 'POST',
       body: payload,
     }),
-  uploadTransferFile: async (formData: FormData) => {
-    const res = await fetch('/api/toys/transfer/file', {
-      method: 'POST',
-      credentials: 'include',
-      body: formData,
-    });
-    const json = (await res.json().catch(() => null)) as ApiEnvelope<{
+  uploadTransferFile: (formData: FormData) =>
+    apiRequest<{
       code: string;
       expiresAt: string;
       hasText: boolean;
       hasFile: boolean;
       fileName?: string | null;
       fileSize?: number | null;
-    }> | null;
-    if (!res.ok || !json || !json.success || !json.data) {
-      throw new ApiError(json?.error?.message || `上传失败 (${res.status})`, {
-        status: res.status,
-        code: json?.error?.code || 'INTERNAL_ERROR',
-      });
-    }
-    return json.data;
-  },
+    }>('/api/toys/transfer/file', {
+      method: 'POST',
+      body: formData,
+    }),
   getTransfer: (code: string) =>
     apiRequest<{
       code: string;
