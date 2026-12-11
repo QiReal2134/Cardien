@@ -4,11 +4,11 @@ import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { api, ApiError, type PostItem } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
-import { resolveUserTitles } from '@shared/levels';
 import { extractPlainExcerpt, highlightSearchHtml } from '@web/utils/text';
 import { formatRelativeTime, resolveAdaptiveNameColor, displayAuthorName } from '@web/utils/format';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
 import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
+import VerifiedBadges from '@web/components/VerifiedBadges.vue';
 import IconSvg from '@web/components/IconSvg.vue';
 
 const ReportModal = defineAsyncComponent(() => import('@web/components/ReportModal.vue'));
@@ -172,18 +172,11 @@ const blockSlugByName = computed(() => {
 
 const renderedRowMap = computed(() => {
   const q = searchQuery.value;
-  const map = new Map<string, { titleHtml: string; excerptHtml: string; specialTitle: string | null }>();
+  const map = new Map<string, { titleHtml: string; excerptHtml: string }>();
   for (const post of displayItems.value) {
     map.set(post.id, {
       titleHtml: highlightSearchHtml(post.title || '无标题', q),
       excerptHtml: post.content ? highlightSearchHtml(extractPlainExcerpt(post.content, 160), q) : '',
-      specialTitle: post.isAnonymous
-        ? null
-        : resolveUserTitles({
-            level: post.authorLevel ?? 1,
-            role: post.authorRole ?? 'user',
-            specialTitle: post.authorSpecialTitle ?? null,
-          }).specialTitle,
     });
   }
   return map;
@@ -630,6 +623,12 @@ onUnmounted(() => {
                     {{ displayAuthorName(post) }}
                   </span>
                 </template>
+                <VerifiedBadges
+                  v-if="!post.isAnonymous"
+                  :role="post.authorRole"
+                  :is-verified="post.authorIsVerified"
+                  size="xs"
+                />
                 <span v-if="!post.isAnonymous && post.authorLevel" class="hidden sm:inline text-[0.75rem] opacity-75 tabular-nums">
                   Lv{{ post.authorLevel }}
                 </span>
@@ -638,9 +637,6 @@ onUnmounted(() => {
                   :titles="post.authorCustomTitles"
                   size="sm"
                 />
-                <span v-if="renderedRowMap.get(post.id)?.specialTitle" class="ds-badge ds-badge--accent !h-[18px] !text-[0.6875rem]">
-                  {{ renderedRowMap.get(post.id)?.specialTitle }}
-                </span>
                 <span aria-hidden="true" class="opacity-40">·</span>
                 <span class="tabular-nums">{{ formatRelativeTime(post.createdAt) }}</span>
                 <template v-if="post.blockName">
