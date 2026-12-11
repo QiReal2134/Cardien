@@ -3,7 +3,7 @@
    ========================================================================== */
 
 import { Hono } from 'hono';
-import { and, eq, or, sql } from 'drizzle-orm';
+import { and, desc, eq, isNull, or, sql } from 'drizzle-orm';
 import { ERROR_CODES } from '../../shared/constants';
 import {
   ALL_PERMISSIONS,
@@ -27,7 +27,15 @@ import {
   SITE_CONFIG_KEY,
 } from '../db/queries/config';
 import { listActivePinned } from '../db/queries/pinned';
-import { blockMembers, directMessages, notifications, siteConfig, users } from '../db/schema';
+import {
+  blockMembers,
+  blocks,
+  directMessages,
+  notifications,
+  posts,
+  siteConfig,
+  users,
+} from '../db/schema';
 import { toPublicAuthUser } from '../middleware/auth';
 import { invalidateLoginWallCache } from '../middleware/login-wall';
 import { checkRouteRateLimit } from '../middleware/rate-limit';
@@ -42,6 +50,7 @@ import {
   type AppDeps,
   type AppHonoEnv,
 } from './context';
+import { isNotEffectivelyBannedOrNullSql } from './ban-filter';
 
 class SetupConflictError extends Error {
   readonly code: string;
@@ -391,4 +400,119 @@ export function createSystemRoutes(deps: AppDeps) {
         wallBlocked,
       });
     });
+}
+
+const DEFAULT_SITEMAP_ORIGIN = 'https://xn--ehq42h.cn';
+const SITEMAP_POST_LIMIT = 200;
+
+function escapeXml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function resolveSitemapOrigin(rawOrigin: string | undefined): string {
+  const trimmed = (rawOrigin || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return DEFAULT_SITEMAP_ORIGIN;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return `${parsed.protocol}//${parsed.host}`;
+    }
+  } catch {
+    /* fallback to default origin */
+  }
+  return DEFAULT_SITEMAP_ORIGIN;
+}
+
+interface SitemapEntry {
+  loc: string;
+  lastmod?: string;
+  changefreq: string;
+  priority: string;
+}
+
+export function createSitemapRoutes(deps: AppDeps) {
+  const { db, kv, env } = deps;
+
+  return new Hono<AppHonoEnv>().get('/sitemap.xml', async (c) => {
+    const siteOrigin = resolveSitemapOrigin(env.SITE_ORIGIN);
+    const { initialized, config } = await getCachedSiteConfigRow(db, kv);
+    const entries: SitemapEntry[] = [];
+
+    if (initialized && config.loginWall === 'hard') {
+      entries.push({
+        loc: `${siteOrigin}/`,
+        changefreq: 'daily',
+        priority: '1.0',
+      });
+    } else {
+      entries.push(
+        { loc: `${siteOrigin}/`, changefreq: 'hourly', priority: '1.0' },
+        { loc: `${siteOrigin}/articles`, changefreq: 'daily', priority: '0.9' },
+        { loc: `${siteOrigin}/toys`, changefreq: 'weekly', priority: '0.6' },
+        { loc: `${siteOrigin}/privacy`, changefreq: 'monthly', priority: '0.3' },
+        { loc: `${siteOrigin}/guidelines`, changefreq: 'monthly', priority: '0.3' }
+      );
+
+      if (initialized) {
+        const nowDate = new Date(deps.now ? deps.now() : Date.now());
+        const recentPosts = await db
+          .select({
+            id: posts.id,
+            updatedAt: posts.updatedAt,
+            createdAt: posts.createdAt,
+          })
+          .from(posts)
+          .leftJoin(users, eq(users.id, posts.authorId))
+          .leftJoin(blocks, eq(blocks.id, posts.blockId))
+          .where(
+            and(
+              isNull(posts.parentId),
+              eq(posts.isDeleted, false),
+              eq(posts.isArchived, false),
+              eq(posts.status, 'published'),
+              eq(posts.visibility, 'public'),
+              or(isNull(blocks.isPrivate), eq(blocks.isPrivate, false)),
+              isNotEffectivelyBannedOrNullSql(nowDate)
+            )
+          )
+          .orderBy(desc(posts.createdAt))
+          .limit(SITEMAP_POST_LIMIT);
+
+        for (const p of recentPosts) {
+          const ts = p.updatedAt ?? p.createdAt;
+          entries.push({
+            loc: `${siteOrigin}/post/${encodeURIComponent(p.id)}`,
+            lastmod: ts instanceof Date ? ts.toISOString() : new Date(String(ts)).toISOString(),
+            changefreq: 'weekly',
+            priority: '0.7',
+          });
+        }
+      }
+    }
+
+    const urlNodes = entries
+      .map((entry) => {
+        const lines = [`  <url>`, `    <loc>${escapeXml(entry.loc)}</loc>`];
+        if (entry.lastmod) {
+          lines.push(`    <lastmod>${escapeXml(entry.lastmod)}</lastmod>`);
+        }
+        lines.push(`    <changefreq>${escapeXml(entry.changefreq)}</changefreq>`);
+        lines.push(`    <priority>${escapeXml(entry.priority)}</priority>`);
+        lines.push(`  </url>`);
+        return lines.join('\n');
+      })
+      .join('\n');
+
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urlNodes}\n</urlset>\n`;
+
+    return c.body(xml, 200, {
+      'Content-Type': 'application/xml; charset=utf-8',
+      'Cache-Control': 'public, max-age=3600',
+    });
+  });
 }

@@ -1,0 +1,9 @@
+User-agent: *
+Allow: /
+Disallow: /admin
+Disallow: /api/
+Disallow: /me
+Disallow: /messages
+Disallow: /compose
+
+Sitemap: https://xn--ehq42h.cn/sitemap.xml

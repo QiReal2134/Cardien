@@ -41,6 +41,7 @@ import {
   createPostRoutes,
   createRecommendRoutes,
   createReportRoutes,
+  createSitemapRoutes,
   createSystemRoutes,
   createToysRoutes,
   createUploadRoutes,
@@ -238,7 +239,8 @@ export function createApp(options: CreateAppOptions) {
     .route('/api', createFeedbackRoutes(deps))
     .route('/api', createMessageRoutes(deps))
     .route('/api/toys', createToysRoutes(deps))
-    .route('/api/admin', createAdminRoutes(deps));
+    .route('/api/admin', createAdminRoutes(deps))
+    .route('/', createSitemapRoutes(deps));
 
   app.notFound((c) => {
     return c.json(
