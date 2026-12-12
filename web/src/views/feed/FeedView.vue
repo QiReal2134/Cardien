@@ -879,6 +879,7 @@ onUnmounted(() => {
 
       <!-- Mode: Main Homepage (Luogu-style Unified Hero Card: Poster + Big Calendar Check-in, NO Pinned Posts) -->
       <div v-else-if="mode === 'feed'" key="mode-feed">
+        <h1 class="sr-only">三初校园墙 · 西安高新区第三初级中学校园墙与表白墙</h1>
         <Transition name="ds-expand">
           <section
             v-if="!searchQuery"
