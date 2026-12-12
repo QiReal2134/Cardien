@@ -32,10 +32,14 @@ const baseTDesignResolver = TDesignResolver({
 
 const GZIP_EXTS = new Set(['.js', '.css', '.html', '.svg', '.webmanifest']);
 
-function gzipStaticPlugin(outDir: string): Plugin {
+function gzipStaticPlugin(): Plugin {
+  let outDir: string;
   return {
     name: 'cardien-gzip-static',
     apply: 'build',
+    configResolved(config) {
+      outDir = path.resolve(config.root, config.build.outDir);
+    },
     closeBundle() {
       const walk = (dir: string) => {
         if (!fs.existsSync(dir)) return;
@@ -66,7 +70,7 @@ export default defineConfig({
   plugins: [
     vue(),
     tailwindcss(),
-    gzipStaticPlugin(path.resolve(webDir, 'dist')),
+    gzipStaticPlugin(),
     Components({
       dirs: [],
       // Only resolve TDesign components inside views/admin/** so foreground stays 100% TDesign-free
@@ -128,6 +132,10 @@ export default defineConfig({
           const normalized = id.replace(/\\/g, '/');
           if (normalized.includes('/node_modules/marked/')) return 'markdown-parser';
           if (normalized.includes('/node_modules/dompurify/')) return 'markdown-sanitizer';
+          // Keep the admin toolkit's stable utility dependencies cacheable separately.
+          if (normalized.includes('/node_modules/lodash-es/') || normalized.includes('/node_modules/@popperjs/core/')) {
+            return 'vendor-admin-utils';
+          }
           if (
             normalized.includes('/node_modules/tdesign-vue-next/') ||
             normalized.includes('/node_modules/tdesign-icons-vue-next/')

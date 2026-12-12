@@ -146,7 +146,7 @@ async function loadQueue(reset = true) {
   } catch (err) {
     if (seq !== loadSeq) return;
     const msg = err instanceof ApiError ? err.message : '加载审核队列失败';
-    if (reset) loadError.value = msg;
+    if (reset || !items.value.length) loadError.value = msg;
     site.notify(msg, 'error');
   } finally {
     if (seq === loadSeq) {
@@ -202,6 +202,7 @@ async function handleAction(action: 'approve' | 'reject' | 'delete', banAuthor =
     if (selectedIdx.value >= items.value.length) {
       selectedIdx.value = Math.max(0, items.value.length - 1);
     }
+    if (!items.value.length && hasMore.value) await loadQueue(false);
   } catch (err) {
     site.notify(err instanceof ApiError ? err.message : '审核操作失败', 'error');
   } finally {
@@ -289,7 +290,7 @@ onUnmounted(() => {
         <t-button size="small" variant="outline" @click="loadQueue(true)">重试</t-button>
       </div>
 
-      <div v-else-if="!items.length" key="empty" class="ds-card p-10 text-center text-[0.875rem] text-[var(--ds-color-text-3)]">
+      <div v-else-if="!items.length && !hasMore" key="empty" class="ds-card p-10 text-center text-[0.875rem] text-[var(--ds-color-text-3)]">
         {{ emptyText }}
       </div>
 

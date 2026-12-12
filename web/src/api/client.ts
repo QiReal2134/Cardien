@@ -186,6 +186,7 @@ export interface CommentItem {
   replyToName?: string | null;
   /** 仅根评论携带：其下的回复列表 */
   replies?: CommentItem[];
+  nextReplyOffset?: number | null;
   createdAt: string;
 }
 
@@ -1080,7 +1081,7 @@ export const api = {
       '/api/recommend',
       { query: params, cacheTtlMs: 10_000 }
     ),
-  listPosts: (params: { block?: string; saved?: number; mine?: number; liked?: number; offset?: number; limit?: number } = {}) =>
+  listPosts: (params: { q?: string; sort?: 'latest' | 'likes' | 'views'; block?: string; saved?: number; mine?: number; liked?: number; offset?: number; limit?: number } = {}) =>
     apiRequest<{ items: PostItem[]; posts?: PostItem[]; nextOffset?: number | null; hasMore?: boolean }>(
       '/api/post',
       { query: params, cacheTtlMs: 10_000 }
@@ -1123,7 +1124,7 @@ export const api = {
     }>('/api/post', { method: 'PATCH', body: payload }),
   togglePinPost: (payload: { postId: string }) =>
     apiRequest<{ pinned: boolean }>('/api/post/pin', { method: 'POST', body: { id: payload.postId } }),
-  getComments: (postId: string, params: { limit?: number; offset?: number } = {}) =>
+  getComments: (postId: string, params: { limit?: number; offset?: number; rootId?: string; replyOffset?: number } = {}) =>
     apiRequest<{ items: CommentItem[]; comments?: CommentItem[]; total?: number; hasMore?: boolean; nextOffset?: number | null }>(
       '/api/post/comments',
       { query: { postId, id: postId, ...params }, cacheTtlMs: 10_000 }
@@ -1162,11 +1163,12 @@ export const api = {
       method: 'POST',
       body: payload,
     }),
-  search: (params: { q: string; block?: string; limit?: number }) =>
-    apiRequest<{ items: PostItem[]; posts?: PostItem[]; total?: number }>('/api/search', { query: params }),
+  search: (params: { q: string; sort?: 'latest' | 'hot'; block?: string; limit?: number; offset?: number }) =>
+    apiRequest<{ items: PostItem[]; posts?: PostItem[]; total?: number; hasMore: boolean; nextOffset: number | null }>('/api/search', { query: params }),
   getUserProfile: (userId: string) =>
     apiRequest<{
       user: SessionUser & { bio?: string | null };
+      totalViews?: number;
       stats?: {
         posts: number;
         likes: number;
@@ -1443,8 +1445,10 @@ export const api = {
         unreadCount: number;
       }>;
     }>('/api/messages/conversations'),
-  getConversationMessages: (peerId: string, params?: { after?: string; afterId?: string }) =>
+  getConversationMessages: (peerId: string, params?: { after?: string; afterId?: string; before?: string; beforeId?: string }) =>
     apiRequest<{
+      hasMore: boolean;
+      remainingUnread: number;
       peer: {
         id: string;
         name: string;

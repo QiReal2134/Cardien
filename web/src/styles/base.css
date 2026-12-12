@@ -598,38 +598,24 @@ body {
 }
 
 
-/* ---------- Floating Circular '+' Compose FAB ---------- */
-.fab-compose {
-  position: fixed;
-  right: 24px;
-  bottom: 28px;
-  z-index: 35;
-  width: 52px;
-  height: 52px;
-  border-radius: 50%;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--ds-color-brand);
-  color: var(--ds-color-on-brand);
-  box-shadow: var(--ds-shadow-float);
-  text-decoration: none;
-  transition: background-color var(--dur-fast) var(--ds-ease), transform var(--dur-fast) var(--ease-out);
-}
-.fab-compose:hover {
-  background: var(--ds-color-brand-hover);
-  transform: translateY(-2px);
-}
-.fab-compose:active {
-  transform: scale(0.96);
-}
 @media (max-width: 767px) {
-  .fab-compose {
-    right: 16px;
-    bottom: calc(var(--ds-tabbar, 60px) + 12px + env(safe-area-inset-bottom));
-    width: 48px;
-    height: 48px;
+  .article-actions > :is(a, button) {
+    min-width: 44px;
+    min-height: 44px;
   }
+}
+
+@media (max-width: 639px) {
+  .ds-cv-row.has-thumbnail .article-thumbnail {
+    position: absolute;
+    top: 16px;
+    right: 16px;
+  }
+  .has-thumbnail .article-heading,
+  .has-thumbnail .article-excerpt { margin-right: 96px; }
+  .has-thumbnail .article-heading { min-height: 58px; align-content: start; }
+  .has-thumbnail .article-heading:has(+ .article-excerpt) { min-height: 0; }
+  .has-thumbnail .article-actions { min-width: 0; max-width: 100%; flex-wrap: wrap; }
 }
 
 /* ---------- Sanitized Markdown Prose ---------- */

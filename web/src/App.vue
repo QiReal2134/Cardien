@@ -31,7 +31,7 @@ onMounted(() => {
   <AppShell v-else-if="!isAdminRoute">
     <RouterView v-slot="{ Component }">
       <Transition name="ds-page" mode="out-in">
-        <component :is="Component" :key="route.path" />
+        <component :is="Component" :key="route.name === 'compose' ? 'compose:' + (route.query.edit || '') : route.path" />
       </Transition>
     </RouterView>
   </AppShell>

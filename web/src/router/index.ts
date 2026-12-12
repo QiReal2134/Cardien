@@ -246,7 +246,7 @@ export function prefetchRouteByName(name: string): void {
   }
 }
 
-const FOREGROUND_PREFETCH_QUEUE = ['post-detail', 'articles', 'compose', 'messages', 'chat'] as const;
+const ARTICLE_LISTS = new Set(['feed', 'articles', 'saved', 'me']);
 let foregroundPrefetchScheduled = false;
 
 router.afterEach((to) => {
@@ -255,15 +255,9 @@ router.afterEach((to) => {
   const pageTitle = typeof to.meta.title === 'string' ? to.meta.title : '';
   site.syncDocumentTitle(pageTitle);
 
-  if (to.meta.layout !== 'admin' && !foregroundPrefetchScheduled) {
+  if (ARTICLE_LISTS.has(String(to.name)) && !foregroundPrefetchScheduled) {
     foregroundPrefetchScheduled = true;
-    scheduleIdle(() => {
-      for (const routeName of FOREGROUND_PREFETCH_QUEUE) {
-        if (routeName !== to.name) {
-          prefetchRouteByName(routeName);
-        }
-      }
-    });
+    scheduleIdle(() => prefetchRouteByName('post-detail'));
   } else if (to.meta.layout === 'admin') {
     scheduleIdle(() => {
       prefetchRouteByName('admin-overview');

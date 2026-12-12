@@ -779,6 +779,16 @@ export function createPostRoutes(deps: AppDeps) {
         conds.push(eq(blocks.slug, blockSlug));
       }
 
+      // Filter and rank the entire personal collection before paginating.
+      const { q, sort } = parsed.data;
+      if (q && (mineOnly || savedOnly || likedOnly)) {
+        conds.push(or(ilikeEscaped(posts.title, q), ilikeEscaped(posts.content, q), ilikeEscaped(blocks.name, q))!);
+      }
+      const chronological = [desc(posts.createdAt), asc(posts.id)];
+      const personalOrder = sort === 'likes' ? [desc(posts.likeCount), ...chronological]
+        : sort === 'views' ? [desc(posts.viewCount), ...chronological]
+        : sort === 'latest' ? chronological : null;
+
       let rawList: FeedPostQueryRow[];
       if (savedOnly && user) {
         rawList = await db
@@ -791,7 +801,7 @@ export function createPostRoutes(deps: AppDeps) {
           .leftJoin(users, eq(users.id, posts.authorId))
           .leftJoin(blocks, eq(blocks.id, posts.blockId))
           .where(and(...conds))
-          .orderBy(desc(bookmarks.createdAt))
+          .orderBy(...(personalOrder ?? [desc(bookmarks.createdAt), asc(posts.id)]))
           .limit(limit + 1)
           .offset(offset);
       } else if (likedOnly && user) {
@@ -809,7 +819,7 @@ export function createPostRoutes(deps: AppDeps) {
           .leftJoin(users, eq(users.id, posts.authorId))
           .leftJoin(blocks, eq(blocks.id, posts.blockId))
           .where(and(...conds))
-          .orderBy(desc(postLikes.createdAt))
+          .orderBy(...(personalOrder ?? [desc(postLikes.createdAt), asc(posts.id)]))
           .limit(limit + 1)
           .offset(offset);
       } else {
@@ -819,7 +829,7 @@ export function createPostRoutes(deps: AppDeps) {
           .leftJoin(users, eq(users.id, posts.authorId))
           .leftJoin(blocks, eq(blocks.id, posts.blockId))
           .where(and(...conds))
-          .orderBy(desc(posts.isPinned), desc(posts.createdAt))
+          .orderBy(...(mineOnly && personalOrder ? personalOrder : [desc(posts.isPinned), ...chronological]))
           .limit(limit + 1)
           .offset(offset);
       }
@@ -2064,7 +2074,11 @@ export function createPostRoutes(deps: AppDeps) {
         isNotEffectivelyBannedSql(nowDate)
       );
 
-      /* 分页只针对根评论；回复随所属根评论一次性带回（单帖回复硬顶 1000 条） */
+      // A root page contains bounded previews. Each thread can then page
+      // independently, without a busy thread crowding out its neighbours.
+      const { rootId } = parsed.data;
+      const replyOffset = rootId ? parsed.data.replyOffset ?? 0 : 0;
+      const replyLimit = rootId ? 100 : 10;
       const [countRows, rows] = await Promise.all([
         db
           .select({ c: sql<number>`COUNT(*)::int` })
@@ -2075,10 +2089,10 @@ export function createPostRoutes(deps: AppDeps) {
           .select(COMMENT_SELECT_FIELDS)
           .from(posts)
           .innerJoin(users, eq(users.id, posts.authorId))
-          .where(and(commentCond, isNull(posts.replyToId)))
-          .orderBy(asc(posts.createdAt))
+          .where(and(commentCond, isNull(posts.replyToId), rootId ? eq(posts.id, rootId) : undefined))
+          .orderBy(asc(posts.createdAt), asc(posts.id))
           .limit(limit + 1)
-          .offset(offset),
+          .offset(rootId ? 0 : offset),
       ]);
 
       const hasMore = rows.length > limit;
@@ -2086,30 +2100,45 @@ export function createPostRoutes(deps: AppDeps) {
       const total = Number(countRows[0]?.c ?? 0);
       const nextOffset = hasMore && offset + sliced.length <= 2000 ? offset + sliced.length : null;
 
-      /* 按当前页根评论 ID 集合精准拉取回复（通过 root_comment_id 归属，避免中间回复删除/折叠后子树消失与全帖 1000 上限） */
-      const pageRootIds = sliced.map((r) => r.id);
-      const replyRows: CommentQueryRow[] = pageRootIds.length
-        ? await db
-            .select(COMMENT_SELECT_FIELDS)
-            .from(posts)
-            .innerJoin(users, eq(users.id, posts.authorId))
-            .where(
-              and(
-                commentCond,
-                isNotNull(posts.replyToId),
-                or(
-                  inArray(posts.rootCommentId, pageRootIds),
-                  and(isNull(posts.rootCommentId), inArray(posts.replyToId, pageRootIds))
-                )
-              )
+      const pageRootIds = sliced.map(r => r.id);
+      const replyRows: CommentQueryRow[] = [];
+      if (pageRootIds.length) {
+        const ranked = db
+          .select({
+            ...COMMENT_SELECT_FIELDS,
+            position: sql<number>`row_number() over (
+              partition by coalesce(${posts.rootCommentId}, ${posts.replyToId})
+              order by ${posts.createdAt}, ${posts.id}
+            )`.as('reply_position'),
+          })
+          .from(posts)
+          .innerJoin(users, eq(users.id, posts.authorId))
+          .where(and(
+            commentCond,
+            isNotNull(posts.replyToId),
+            or(
+              inArray(posts.rootCommentId, pageRootIds),
+              and(isNull(posts.rootCommentId), inArray(posts.replyToId, pageRootIds))
             )
-            .orderBy(asc(posts.createdAt), asc(posts.id))
-            .limit(500)
-        : [];
+          ))
+          .as('ranked_replies');
+        const page = await db.select().from(ranked)
+          .where(sql`${ranked.position} > ${replyOffset} AND ${ranked.position} <= ${replyOffset + replyLimit + 1}`)
+          .orderBy(asc(ranked.createdAt), asc(ranked.id));
+        replyRows.push(...page);
+      }
 
       const rowById = new Map<string, CommentQueryRow>();
       for (const r of sliced) rowById.set(r.id, r);
       for (const r of replyRows) rowById.set(r.id, r);
+      const missingTargets = [...new Set(replyRows.map(r => r.replyToId)
+        .filter((id): id is string => Boolean(id && !rowById.has(id))))];
+      if (missingTargets.length) {
+        const targets = await db.select(COMMENT_SELECT_FIELDS).from(posts)
+          .innerJoin(users, eq(users.id, posts.authorId))
+          .where(and(commentCond, inArray(posts.id, missingTargets)));
+        for (const target of targets) rowById.set(target.id, target);
+      }
 
       const customTitleMap = await loadCustomTitlesForUsers(
         db,
@@ -2151,7 +2180,9 @@ export function createPostRoutes(deps: AppDeps) {
 
       const items = sliced.map((r) => ({
         ...toCommentDto(r, postId, null, customTitleMap, revealAnonymousAuthor),
-        replies: repliesByRoot.get(r.id) ?? [],
+        replies: (repliesByRoot.get(r.id) ?? []).slice(0, replyLimit),
+        nextReplyOffset: (repliesByRoot.get(r.id)?.length ?? 0) > replyLimit
+          ? replyOffset + replyLimit : null,
       }));
 
       return ok(c, {
@@ -2882,7 +2913,12 @@ export function createPostRoutes(deps: AppDeps) {
           .leftJoin(users, eq(users.id, posts.authorId))
           .leftJoin(blocks, eq(blocks.id, posts.blockId))
           .where(whereExpr)
-          .orderBy(desc(scoreExpr), desc(posts.createdAt))
+          .orderBy(
+            ...(parsed.data.sort === 'hot'
+              ? [desc(sql`${posts.likeCount} * 2 + ${posts.commentCount}`)]
+              : parsed.data.sort === 'latest' ? [] : [desc(scoreExpr)]),
+            desc(posts.createdAt), asc(posts.id)
+          )
           .limit(limit + 1)
           .offset(offset),
       ]);
@@ -2973,6 +3009,7 @@ export function createPostRoutes(deps: AppDeps) {
         followingCountRows,
         followEdgeRows,
         recentPostRows,
+        ownViewRows,
       ] = await Promise.all([
         db
           .select({
@@ -3008,6 +3045,12 @@ export function createPostRoutes(deps: AppDeps) {
           .where(publicProfilePostCond)
           .orderBy(desc(posts.createdAt))
           .limit(10),
+        user?.id === u.id
+          ? db.select({ views: sql<string>`coalesce(sum(${posts.viewCount}), 0)` })
+              .from(posts)
+              .where(and(eq(posts.authorId, u.id), isNull(posts.parentId),
+                eq(posts.isDeleted, false), eq(posts.isArchived, false)))
+          : Promise.resolve([]),
       ]);
 
       const recentPosts = await serializeVisiblePosts(db, storage, recentPostRows, user);
@@ -3066,6 +3109,7 @@ export function createPostRoutes(deps: AppDeps) {
       return ok(c, {
         ...profile,
         user: profile,
+        ...(ownViewRows.length ? { totalViews: Number(ownViewRows[0]?.views ?? 0) } : {}),
         stats,
         recentPosts,
       });

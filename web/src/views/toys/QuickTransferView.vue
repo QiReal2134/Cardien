@@ -183,7 +183,7 @@ onMounted(() => {
 
 <template>
   <div class="max-w-[780px] mx-auto space-y-5">
-    <div class="flex items-center justify-between gap-3">
+    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
       <div class="flex items-center gap-3">
         <RouterLink to="/toys" class="ds-btn ds-btn--ghost ds-btn--sm">
           <IconSvg name="back" :size="16" />
@@ -196,7 +196,8 @@ onMounted(() => {
       <div class="inline-flex rounded-full p-1 bg-[var(--ds-color-surface-soft)]">
         <button
           type="button"
-          class="px-4 py-1.5 rounded-full text-[0.875rem] font-medium transition-colors"
+          :aria-pressed="activeTab === 'send'"
+          class="flex-1 whitespace-nowrap px-5 py-2 rounded-full text-[0.875rem] font-medium transition-colors"
           :class="
             activeTab === 'send'
               ? 'bg-[var(--ds-color-surface)] text-[var(--ds-color-text)] shadow-xs'
@@ -204,11 +205,12 @@ onMounted(() => {
           "
           @click="activeTab = 'send'"
         >
-          我要发送
+          发送
         </button>
         <button
           type="button"
-          class="px-4 py-1.5 rounded-full text-[0.875rem] font-medium transition-colors"
+          :aria-pressed="activeTab === 'receive'"
+          class="flex-1 whitespace-nowrap px-5 py-2 rounded-full text-[0.875rem] font-medium transition-colors"
           :class="
             activeTab === 'receive'
               ? 'bg-[var(--ds-color-surface)] text-[var(--ds-color-text)] shadow-xs'
@@ -216,7 +218,7 @@ onMounted(() => {
           "
           @click="activeTab = 'receive'"
         >
-          我要取件
+          取件
         </button>
       </div>
     </div>
@@ -305,9 +307,9 @@ onMounted(() => {
           </div>
         </div>
 
-        <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--ds-color-border)]">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-[var(--ds-color-border)]">
           <div class="flex items-center gap-2">
-            <label for="transfer-ttl" class="text-[0.8125rem] text-[var(--ds-color-text-3)]">有效期</label>
+            <label for="transfer-ttl" class="shrink-0 text-[0.8125rem] text-[var(--ds-color-text-3)]">有效期</label>
             <select id="transfer-ttl" v-model="ttlMinutes" class="ds-input h-9 text-[0.875rem]">
               <option :value="10">10 分钟</option>
               <option :value="60">1 小时</option>

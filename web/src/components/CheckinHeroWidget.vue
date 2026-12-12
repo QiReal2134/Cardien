@@ -202,13 +202,14 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="flex flex-col items-center justify-center text-center gap-3 py-1">
+  <div class="checkin-widget flex flex-col items-center justify-center text-center gap-3 py-1"
+    :class="{ 'checked-today': auth.isLoggedIn && checkedInToday }">
     <!-- Welcome Line -->
     <Transition name="ds-fade" mode="out-in">
       <div
         v-if="auth.isLoggedIn && auth.user"
         key="welcome-user"
-        class="inline-flex items-center justify-center gap-1.5 text-[1.125rem] font-semibold tracking-tight text-[var(--ds-color-text)] truncate max-w-full"
+        class="checkin-welcome inline-flex items-center justify-center gap-1.5 text-[1.125rem] font-semibold tracking-tight text-[var(--ds-color-text)] truncate max-w-full"
       >
         <span>欢迎回来，</span>
         <span :style="userNameColor ? { color: userNameColor } : undefined">{{ auth.user.name }}</span>
@@ -235,7 +236,7 @@ onUnmounted(() => {
       <div
         v-if="auth.isLoggedIn && checkedInToday"
         key="checked-in"
-        class="flex flex-col items-center gap-1.5 max-w-[260px]"
+        class="checkin-summary flex flex-col items-center gap-1.5 max-w-[260px]"
       >
         <div v-if="luckTierLabel" class="text-[1rem] font-semibold text-[var(--ds-fortune-color)]">
           § {{ luckTierLabel }} §
@@ -273,6 +274,19 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+@media (max-width: 767px) {
+  .checked-today .checkin-welcome,
+  .checked-today .cal-display { display: none; }
+  .checked-today .checkin-summary {
+    max-width: 100%;
+    flex-direction: row;
+    flex-wrap: wrap;
+    justify-content: center;
+    column-gap: 12px;
+  }
+  .checked-today .checkin-summary p { flex-basis: 100%; order: 1; }
+}
+
 .cal-display {
   color: var(--ds-cal-ink);
 }

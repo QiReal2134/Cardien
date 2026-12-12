@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { onMounted, ref, toRaw } from 'vue';
+import { confirmAction } from '@web/composables/useConfirm';
+import { useUnsavedChanges } from '@web/composables/useUnsavedChanges';
+import { computed, onMounted, ref, toRaw } from 'vue';
 import {
   DEFAULT_NIGHT_GUARD_WINDOW,
   DEFAULT_SITE_CONFIG,
@@ -267,6 +269,17 @@ function onCreditAvatarChange(credit: CreditEntry, e: Event) {
 
 const loadError = ref('');
 const configLoaded = ref(false);
+const original = ref('');
+const dirty = computed(() => configLoaded.value && JSON.stringify(form.value) !== original.value);
+const busy = computed(() => loading.value || saving.value || slideUploading.value.size > 0 || creditUploading.value.size > 0);
+useUnsavedChanges(() => dirty.value, '离开后未保存的配置将丢失。');
+
+async function resetConfig() {
+  if (!dirty.value || busy.value) return;
+  if (await confirmAction({ title: '重置配置？', message: '未保存的更改将丢失。', confirmText: '重置', danger: true })) {
+    form.value = JSON.parse(original.value);
+  }
+}
 
 async function loadConfig() {
   loading.value = true;
@@ -274,6 +287,7 @@ async function loadConfig() {
   try {
     const cfg = await api.getConfig();
     form.value = hydrateFormConfig(cfg);
+    original.value = JSON.stringify(form.value);
     configLoaded.value = true;
   } catch (err) {
     const msg = err instanceof ApiError ? err.message : '加载失败';
@@ -285,7 +299,7 @@ async function loadConfig() {
 }
 
 async function saveConfig() {
-  if (saving.value) return;
+  if (busy.value || !dirty.value) return;
   const win = form.value.nightGuardWindow.trim();
   if (!/^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/.test(win)) {
     site.notify('时段格式须为 HH:MM-HH:MM', 'warning');
@@ -353,6 +367,7 @@ async function saveConfig() {
       form.value.credits = cleanedCredits;
       site.applyConfig({ ...form.value, posterSlides: cleanedSlides, credits: cleanedCredits });
     }
+    original.value = JSON.stringify(form.value);
     site.notify('已保存', 'success');
   } catch (err) {
     site.notify(err instanceof ApiError ? err.message : '保存失败', 'error');
@@ -365,7 +380,7 @@ onMounted(loadConfig);
 </script>
 
 <template>
-  <div class="flex flex-col gap-5 max-w-[880px]">
+  <div class="config-page flex flex-col gap-5 max-w-[880px]">
     <Transition name="ds-expand">
       <t-alert v-if="loadError" theme="error" :message="`加载站点配置失败：${loadError}`">
         <template #operation>
@@ -374,11 +389,14 @@ onMounted(loadConfig);
       </t-alert>
     </Transition>
 
+    <div class="flex flex-col gap-5" :inert="saving || loading">
     <t-card title="基础信息" :bordered="true" :loading="loading">
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div>
-          <div class="text-[0.8125rem] font-semibold mb-1.5">站点名称</div>
-          <t-input v-model="form.siteName" :maxlength="40" />
+          <label class="block min-w-0">
+            <span class="block text-[0.8125rem] font-semibold mb-1.5">站点名称</span>
+            <t-input v-model="form.siteName" :maxlength="40" />
+          </label>
         </div>
         <div>
           <div class="text-[0.8125rem] font-semibold mb-1.5">默认主题</div>
@@ -388,8 +406,10 @@ onMounted(loadConfig);
           </t-radio-group>
         </div>
         <div class="md:col-span-2">
-          <div class="text-[0.8125rem] font-semibold mb-1.5">站点简介</div>
-          <t-textarea v-model="form.siteIntro" :maxlength="160" :autosize="{ minRows: 2, maxRows: 4 }" />
+          <label class="block min-w-0">
+            <span class="block text-[0.8125rem] font-semibold mb-1.5">站点简介</span>
+            <t-textarea v-model="form.siteIntro" :maxlength="160" :autosize="{ minRows: 2, maxRows: 4 }" />
+          </label>
         </div>
         <div class="flex items-center justify-between px-3 py-2 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)]">
           <span class="text-[0.8125rem] font-semibold">允许匿名</span>
@@ -437,12 +457,15 @@ onMounted(loadConfig);
             </div>
             <div class="flex-1 min-w-0 grid grid-cols-1 sm:grid-cols-2 gap-2 items-center">
               <div class="flex items-center gap-1.5 min-w-0">
-                <t-input
-                  v-model="slide.url"
-                  :maxlength="500"
-                  placeholder="图片地址"
-                  class="flex-1 min-w-0"
-                />
+                <label class="block min-w-0 flex-1">
+                  <span class="sr-only">海报 {{ idx + 1 }} 图片地址</span>
+                  <t-input
+                    v-model="slide.url"
+                    :maxlength="500"
+                    placeholder="图片地址"
+                    class="flex-1 min-w-0"
+                  />
+                </label>
                 <label
                   class="ds-btn ds-btn--sm cursor-pointer shrink-0 tabular-nums"
                   :class="{ 'opacity-60 pointer-events-none': slideUploading.has(getSlideKey(slide)) }"
@@ -461,11 +484,14 @@ onMounted(loadConfig);
                   />
                 </label>
               </div>
-              <t-input
-                v-model="slide.link"
-                :maxlength="500"
-                placeholder="跳转链接"
-              />
+              <label class="block min-w-0 flex-1">
+                <span class="sr-only">海报 {{ idx + 1 }} 跳转链接</span>
+                <t-input
+                  v-model="slide.link"
+                  :maxlength="500"
+                  placeholder="跳转链接"
+                />
+              </label>
             </div>
             <t-button
               size="small"
@@ -517,8 +543,10 @@ onMounted(loadConfig);
 
       <div class="flex flex-col gap-3">
         <div class="max-w-[320px]">
-          <div class="text-[0.8125rem] font-semibold mb-1.5">标题</div>
-          <t-input v-model="form.creditsTitle" :maxlength="24" placeholder="鸣谢" />
+          <label class="block min-w-0">
+            <span class="block text-[0.8125rem] font-semibold mb-1.5">鸣谢标题</span>
+            <t-input v-model="form.creditsTitle" :maxlength="24" placeholder="鸣谢" />
+          </label>
         </div>
 
         <TransitionGroup name="ds-list" tag="div" class="flex flex-col gap-3 relative">
@@ -528,24 +556,33 @@ onMounted(loadConfig);
             class="p-3 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] flex flex-col sm:flex-row gap-3"
           >
             <div class="flex-1 min-w-0 flex flex-col gap-2">
-              <t-input
-                v-model="credit.name"
-                :maxlength="MAX_CREDIT_NAME_LENGTH"
-                placeholder="姓名"
-              />
-              <t-textarea
-                v-model="credit.description"
-                :maxlength="MAX_CREDIT_DESCRIPTION_LENGTH"
-                :autosize="{ minRows: 2, maxRows: 6 }"
-                placeholder="说明"
-              />
-              <div class="flex items-center gap-2">
+              <label class="block min-w-0 flex-1">
+                <span class="sr-only">鸣谢 {{ idx + 1 }} 姓名</span>
                 <t-input
-                  v-model="credit.avatarUrl"
-                  :maxlength="500"
-                  placeholder="头像地址"
-                  class="flex-1"
+                  v-model="credit.name"
+                  :maxlength="MAX_CREDIT_NAME_LENGTH"
+                  placeholder="姓名"
                 />
+              </label>
+              <label class="block min-w-0 flex-1">
+                <span class="sr-only">鸣谢 {{ idx + 1 }} 说明</span>
+                <t-textarea
+                  v-model="credit.description"
+                  :maxlength="MAX_CREDIT_DESCRIPTION_LENGTH"
+                  :autosize="{ minRows: 2, maxRows: 6 }"
+                  placeholder="说明"
+                />
+              </label>
+              <div class="flex items-center gap-2">
+                <label class="block min-w-0 flex-1">
+                  <span class="sr-only">鸣谢 {{ idx + 1 }} 头像地址</span>
+                  <t-input
+                    v-model="credit.avatarUrl"
+                    :maxlength="500"
+                    placeholder="头像地址"
+                    class="flex-1"
+                  />
+                </label>
                 <label class="ds-btn ds-btn--sm cursor-pointer shrink-0">
                   {{ creditUploading.has(getCreditKey(credit)) ? '上传中…' : '上传' }}
                   <input
@@ -596,26 +633,34 @@ onMounted(loadConfig);
     <t-card title="文案" :bordered="true" :loading="loading">
       <div class="flex flex-col gap-4">
         <div class="max-w-[320px]">
-          <div class="text-[0.8125rem] font-semibold mb-1.5">聊天室名称</div>
-          <t-input v-model="form.chatRoomName" :maxlength="24" />
+          <label class="block min-w-0">
+            <span class="block text-[0.8125rem] font-semibold mb-1.5">聊天室名称</span>
+            <t-input v-model="form.chatRoomName" :maxlength="24" />
+          </label>
         </div>
 
         <div>
           <div class="text-[0.8125rem] font-semibold mb-1.5">举报理由</div>
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
-            <div v-for="code in REPORT_REASON_CODES" :key="code" class="flex items-center gap-2">
+          <div class="label-grid">
+            <div v-for="code in REPORT_REASON_CODES" :key="code" class="min-w-0 flex flex-col gap-1">
               <code class="text-[0.6875rem] text-[var(--ds-color-text-3)] w-28 shrink-0 truncate">{{ code }}</code>
-              <t-input v-model="form.reportReasonLabels[code as ReportReasonCode]" :maxlength="40" />
+              <label class="block min-w-0 flex-1">
+                <span class="sr-only">举报理由：{{ DEFAULT_SITE_CONFIG.reportReasonLabels[code] }}</span>
+                <t-input v-model="form.reportReasonLabels[code as ReportReasonCode]" :maxlength="40" />
+              </label>
             </div>
           </div>
         </div>
 
         <div>
           <div class="text-[0.8125rem] font-semibold mb-1.5">反馈分类</div>
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
-            <div v-for="cat in FEEDBACK_CATEGORIES" :key="cat" class="flex items-center gap-2">
+          <div class="label-grid">
+            <div v-for="cat in FEEDBACK_CATEGORIES" :key="cat" class="min-w-0 flex flex-col gap-1">
               <code class="text-[0.6875rem] text-[var(--ds-color-text-3)] w-28 shrink-0 truncate">{{ cat }}</code>
-              <t-input v-model="form.feedbackCategoryLabels[cat as FeedbackCategory]" :maxlength="40" />
+              <label class="block min-w-0 flex-1">
+                <span class="sr-only">反馈分类：{{ DEFAULT_SITE_CONFIG.feedbackCategoryLabels[cat] }}</span>
+                <t-input v-model="form.feedbackCategoryLabels[cat as FeedbackCategory]" :maxlength="40" />
+              </label>
             </div>
           </div>
         </div>
@@ -643,15 +688,28 @@ onMounted(loadConfig);
         </div>
 
         <div class="max-w-[260px]">
-          <div class="text-[0.8125rem] font-semibold mb-1.5">夜间时段 (HH:MM-HH:MM)</div>
-          <t-input v-model="form.nightGuardWindow" :placeholder="DEFAULT_NIGHT_GUARD_WINDOW" />
+          <label class="block min-w-0">
+            <span class="block text-[0.8125rem] font-semibold mb-1.5">夜间时段 (HH:MM-HH:MM)</span>
+            <t-input v-model="form.nightGuardWindow" :placeholder="DEFAULT_NIGHT_GUARD_WINDOW" />
+          </label>
         </div>
       </div>
     </t-card>
 
-    <div class="flex justify-end gap-2">
-      <t-button variant="outline" :loading="loading" @click="loadConfig">重置</t-button>
-      <t-button theme="primary" :loading="saving" :disabled="!configLoaded" @click="saveConfig">保存</t-button>
+    </div>
+    <div class="sticky bottom-0 z-10 flex flex-wrap items-center gap-4 py-3 bg-[var(--ds-color-bg)]">
+      <span v-if="dirty" role="status" class="text-sm text-[var(--ds-color-text-3)]">未保存</span>
+      <t-button class="ml-auto" variant="outline" :disabled="busy || !dirty" @click="resetConfig">重置</t-button>
+      <t-button theme="primary" :loading="saving" :disabled="busy || !dirty" @click="saveConfig">保存</t-button>
     </div>
   </div>
 </template>
+
+<style scoped>
+.label-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr));
+  gap: 12px;
+}
+.config-page :deep(input), .config-page :deep(textarea) { scroll-margin-block: 80px; }
+</style>

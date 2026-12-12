@@ -32,6 +32,7 @@ export interface ComposeDraftData {
   visibility: PostVisibility;
   allowedUserIdsText: string;
   pollEnabled: boolean;
+  pollMultiple?: boolean;
   pollQuestion?: string;
   pollOptions: string[];
   pollExpiresHours?: number;
@@ -122,11 +123,12 @@ export function readIsolatedComposeDraft(
         parsed.visibility === 'private' || parsed.visibility === 'selected' ? parsed.visibility : 'public',
       allowedUserIdsText: typeof parsed.allowedUserIdsText === 'string' ? parsed.allowedUserIdsText : '',
       pollEnabled: Boolean(parsed.pollEnabled),
+      pollMultiple: parsed.pollMultiple === true,
       pollQuestion: typeof parsed.pollQuestion === 'string' ? parsed.pollQuestion : '',
       pollOptions: Array.isArray(parsed.pollOptions)
         ? parsed.pollOptions.filter((v): v is string => typeof v === 'string')
         : ['', ''],
-      pollExpiresHours: Number.isFinite(Number(parsed.pollExpiresHours)) ? Number(parsed.pollExpiresHours) : 72,
+      pollExpiresHours: [24, 72, 168, 720].includes(Number(parsed.pollExpiresHours)) ? Number(parsed.pollExpiresHours) : 0,
       updatedAt: Number.isFinite(Number(parsed.updatedAt)) ? Number(parsed.updatedAt) : nowMs,
       expiresAt: parsed.expiresAt,
     };

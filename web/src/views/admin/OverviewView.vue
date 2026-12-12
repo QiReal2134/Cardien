@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ResponsiveTable from './ResponsiveTable.vue';
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import {
   api,
@@ -544,14 +545,10 @@ onUnmounted(() => {
       </Transition>
 
       <div class="overflow-x-auto">
-        <t-table
-          row-key="id"
+        <ResponsiveTable
           :data="ipLogs"
           :columns="ipColumns"
           :loading="ipLoading || loading"
-          size="small"
-          stripe
-          hover
           empty="暂无 IP 日志记录"
         >
           <template #status="{ row }">
@@ -573,7 +570,7 @@ onUnmounted(() => {
           <template #createdAt="{ row }">
             <span class="tabular-nums text-[0.75rem]">{{ formatShanghaiFull(row.lastSeenAt || row.createdAt) }}</span>
           </template>
-        </t-table>
+        </ResponsiveTable>
       </div>
     </t-card>
   </div>

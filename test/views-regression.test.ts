@@ -1,0 +1,340 @@
+// @vitest-environment jsdom
+import { afterEach, expect, it, vi } from 'vitest';
+import { createApp, nextTick, type App, type Component } from 'vue';
+import { createMemoryHistory, createRouter, RouterView } from 'vue-router';
+import { createPinia } from 'pinia';
+import { api } from '@web/api/client';
+import { useAuthStore } from '@web/stores/auth';
+import { useSiteStore } from '@web/stores/site';
+import { confirmState, resolveConfirm } from '@web/composables/useConfirm';
+import { usePrefsStore } from '@web/stores/prefs';
+import AppRoot from '@web/App.vue';
+import ComposeView from '@web/views/compose/ComposeView.vue';
+import PostDetail from '@web/views/post/PostDetailView.vue';
+import Messages from '@web/views/messages/MessagesView.vue';
+import { DEFAULT_CHAT_ROOM_ID } from '@shared/constants';
+import ChatRoom from '@web/components/ChatRoomPanel.vue';
+import ReviewQueue from '@web/views/admin/ReviewQueueView.vue';
+import Articles from '@web/views/articles/ArticlesView.vue';
+
+vi.mock('@web/layouts/AppShell.vue', () => ({ default: { template: '<slot />' } }));
+
+let app: App | undefined;
+const post = { id: '12', content: 'body', title: 'original', blockId: 'general', createdAt: new Date().toISOString() };
+
+async function flush() {
+  await nextTick();
+  await vi.advanceTimersByTimeAsync(100);
+  await nextTick();
+}
+
+async function mount(view: Component, path: string) {
+  vi.useFakeTimers();
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/compose', name: 'compose', component: ComposeView },
+      { path: '/post/:id', component: view === ComposeView ? { render: () => null } : view },
+      { path: '/:pathMatch(.*)*', component: view },
+    ],
+  });
+  await router.push(path);
+  const pinia = createPinia();
+  app = createApp(view === ComposeView ? AppRoot : RouterView);
+  app.use(pinia).use(router);
+  if (view === ReviewQueue) {
+    for (const tag of ['t-button', 't-card', 't-input', 't-radio-button', 't-radio-group', 't-tag']) {
+      app.component(tag, { template: '<div><slot /></div>' });
+    }
+  }
+  useAuthStore(pinia).applySessionUser({ id: 'me', name: 'Me', permissions: '31', role: 'user', level: 1, exp: 0 });
+  const site = useSiteStore(pinia);
+  site.bootstrapped = true;
+  site.blocks = [{ id: 'general', slug: 'general', name: 'General' }];
+  vi.spyOn(site, 'refreshUnread').mockResolvedValue(undefined);
+  app.mount(document.body.appendChild(document.createElement('div')));
+  await flush();
+  return router;
+}
+
+function button(text: string) {
+  const btn = Array.from(document.querySelectorAll('button')).find(el => el.textContent?.trim() === text);
+  expect(btn, text).toBeDefined();
+  return btn!;
+}
+
+afterEach(() => {
+  resolveConfirm(false);
+  app?.unmount();
+  app = undefined;
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+  document.body.innerHTML = '';
+  localStorage.clear();
+});
+
+it('retains unpreviewed media in original order and hides the immutable anonymous setting', async () => {
+  vi.spyOn(api, 'getPost').mockResolvedValue({ isOwner: true, post: {
+    ...post, mediaIds: ['pending', 'ready'], media: [{ id: 'ready', url: '/ready.jpg' }],
+  } });
+  const update = vi.spyOn(api, 'updatePost').mockResolvedValue({ post });
+  await mount(ComposeView, '/compose?edit=12');
+  expect(document.body.textContent).toContain('待人工审');
+  expect(document.body.textContent).not.toContain('匿名发布');
+  button('保存').click();
+  await flush();
+  expect(update).toHaveBeenCalledWith(expect.objectContaining({ mediaIds: ['pending', 'ready'] }));
+});
+
+it('remounts a clean composer and restores poll settings rather than copying the edited post', async () => {
+  vi.spyOn(api, 'getPost').mockResolvedValue({ isOwner: true, post });
+  const router = await mount(ComposeView, '/compose?edit=12');
+  usePrefsStore().saveComposeDraft('me', {
+    title: 'draft', content: 'text', blockId: 'general', visibility: 'public',
+    isAnonymous: false, allowedUserIdsText: '', pollEnabled: true, pollOptions: ['one', 'two'],
+    pollMultiple: true, pollExpiresHours: 168,
+  });
+  await router.push('/compose');
+  await flush();
+  expect(document.querySelector<HTMLInputElement>('#compose-title')?.value).toBe('draft');
+  expect(document.querySelector<HTMLSelectElement>('[aria-label="投票有效期"]')?.value).toBe('168');
+  expect(document.querySelectorAll('input[type=checkbox]:checked')).toHaveLength(2);
+  await vi.advanceTimersByTimeAsync(600);
+  expect(usePrefsStore().readComposeDraft('me')).toMatchObject({ pollMultiple: true, pollExpiresHours: 168 });
+});
+
+it('disables sending while switching peers, isolates drafts and polls past a local receipt', async () => {
+  const row = (n: number) => ({
+    id: String(n), content: 'message' + n, createdAt: new Date(1000 * n).toISOString(),
+    senderId: 'a', recipientId: 'me', isRead: true,
+  });
+  const page = (id: string) => ({
+    peer: { id, name: id, level: 1, nameColor: null }, items: [row(1)], hasMore: false, remainingUnread: 0,
+  });
+  vi.spyOn(api, 'listConversations').mockResolvedValue({ items: [] });
+  const get = vi.spyOn(api, 'getConversationMessages').mockImplementation(async (id, query) => {
+    if (id === 'b') return new Promise<never>(() => {});
+    return query?.after ? { ...page(id), items: [row(2), row(3)] } : page(id);
+  });
+  const send = vi.spyOn(api, 'sendDirectMessage').mockResolvedValue({ message: row(3), peerId: 'a' });
+  const router = await mount(Messages, '/messages?peer=a');
+  const input = document.querySelector<HTMLInputElement>('[aria-label="私信内容"]')!;
+  input.value = 'draft-a';
+  input.dispatchEvent(new Event('input'));
+  await router.push('/messages?peer=b');
+  await flush();
+  expect(input.disabled).toBe(true);
+  expect(input.value).toBe('');
+  input.form!.dispatchEvent(new Event('submit'));
+  expect(send).not.toHaveBeenCalled();
+  await router.push('/messages?peer=a');
+  await flush();
+  expect(input.value).toBe('draft-a');
+  input.form!.dispatchEvent(new Event('submit'));
+  await vi.advanceTimersByTimeAsync(8300);
+  expect(get).toHaveBeenLastCalledWith('a', expect.objectContaining({ afterId: '1' }));
+  expect(document.body.textContent).toMatch(/message1.*message2.*message3/s);
+});
+
+it('loads the previous DM page with the oldest displayed tuple', async () => {
+  const peer = { id: 'a', name: 'A', level: 1, nameColor: null };
+  const newer = { id: 'b', content: 'recent', senderId: 'a', recipientId: 'me', isRead: true, createdAt: post.createdAt };
+  vi.spyOn(api, 'listConversations').mockResolvedValue({ items: [] });
+  const get = vi.spyOn(api, 'getConversationMessages')
+    .mockResolvedValueOnce({ peer, items: [newer], hasMore: true, remainingUnread: 1 })
+    .mockResolvedValueOnce({ peer, items: [{ ...newer, id: 'a', content: 'earlier' }], hasMore: false, remainingUnread: 0 });
+  await mount(Messages, '/messages?peer=a');
+  button('更早消息').click();
+  await flush();
+  expect(get).toHaveBeenLastCalledWith('a', { before: post.createdAt, beforeId: 'b' });
+  expect(document.body.textContent).toMatch(/earlier.*recent/s);
+  expect(document.body.textContent).not.toContain('更早消息');
+});
+
+function chatRow(n: number) {
+  return { id: String(n), roomId: DEFAULT_CHAT_ROOM_ID, content: 'room-' + n, createdAt: new Date(n * 1000).toISOString() };
+}
+
+it('does not let a chat send receipt advance the server cursor', async () => {
+  const get = vi.spyOn(api, 'getChatMessages')
+    .mockResolvedValueOnce({ items: [chatRow(1)] })
+    .mockResolvedValue({ items: [chatRow(2), chatRow(3)] });
+  vi.spyOn(api, 'sendChatMessage').mockResolvedValue({ message: chatRow(3) });
+  await mount(ChatRoom, '/chat');
+  const input = document.querySelector<HTMLInputElement>('[aria-label="聊天消息"]')!;
+  input.value = 'reply';
+  input.dispatchEvent(new Event('input'));
+  input.form!.dispatchEvent(new Event('submit'));
+  await vi.advanceTimersByTimeAsync(5300);
+  expect(get).toHaveBeenLastCalledWith(expect.objectContaining({ afterId: '1' }));
+  const rows = document.querySelectorAll('[data-chat-row]');
+  expect(rows).toHaveLength(3);
+  expect(rows[1].textContent).toContain('room-2');
+});
+
+it('loads history beyond 300 rows and pages back to live chat', async () => {
+  const rows = Array.from({ length: 330 }, (_, i) => chatRow(i + 1));
+  vi.spyOn(api, 'getChatMessages').mockImplementation(async (q = {}) => {
+    const limit = q.limit ?? 50;
+    if (q.afterId) {
+      const after = Number(q.afterId);
+      return { items: rows.slice(after, after + limit), hasMore: after + limit < rows.length };
+    }
+    const end = q.beforeId ? Number(q.beforeId) - 1 : rows.length;
+    return { items: rows.slice(Math.max(0, end - limit), end), hasMore: end > limit };
+  });
+  await mount(ChatRoom, '/chat');
+  for (let i = 0; i < 7; i++) {
+    button('更早消息').click();
+    await flush();
+  }
+  expect(document.querySelectorAll('[data-chat-row]')).toHaveLength(300);
+  expect(document.querySelector('[data-chat-row]')?.textContent).toContain('room-1');
+  button('较新消息').click();
+  await flush();
+  expect(document.querySelectorAll('[data-chat-row]')[299].textContent).toContain('room-330');
+  expect(document.body.textContent).not.toContain('较新消息');
+});
+
+it('refills a drained review page instead of reporting a false empty state', async () => {
+  const queue = vi.spyOn(api, 'adminReviewQueue')
+    .mockResolvedValueOnce({ items: [{ ...post, status: 'pending' }], hasMore: true, nextCursor: 'more' })
+    .mockResolvedValueOnce({ items: [{ ...post, id: '13', title: 'second page', status: 'pending' }] });
+  vi.spyOn(api, 'adminPostStatus').mockResolvedValue({ updated: true });
+  await mount(ReviewQueue, '/admin/review');
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a' }));
+  await flush();
+  expect(queue).toHaveBeenLastCalledWith(expect.objectContaining({ cursor: 'more' }));
+  expect(document.body.textContent).toContain('second page');
+});
+
+it('changes the displayed poll state at its deadline', async () => {
+  vi.spyOn(api, 'getPost').mockResolvedValue({ post: {
+    ...post, poll: { options: [{ label: 'one' }, { label: 'two' }], expiresAt: new Date(Date.now() + 5000).toISOString() },
+  } });
+  vi.spyOn(api, 'getComments').mockResolvedValue({ items: [] });
+  await mount(PostDetail, '/post/12');
+  expect(document.body.textContent).not.toContain('已截止');
+  await vi.advanceTimersByTimeAsync(5100);
+  expect(document.body.textContent).toContain('已截止');
+});
+
+it('continues a thread independently of root comment pagination', async () => {
+  vi.spyOn(api, 'getPost').mockResolvedValue({ post });
+  const root = { id: 'root', postId: post.id, content: 'root comment', createdAt: post.createdAt };
+  const a = { ...root, id: 'a', content: 'first reply', replyToId: root.id };
+  const b = { ...a, id: 'b', content: 'second reply' };
+  const get = vi.spyOn(api, 'getComments')
+    .mockResolvedValueOnce({ items: [{ ...root, replies: [a], nextReplyOffset: 1 }], hasMore: false })
+    .mockResolvedValueOnce({ items: [{ ...root, replies: [b], nextReplyOffset: null }] });
+  await mount(PostDetail, '/post/12');
+  button('加载更多回复').click();
+  await flush();
+  expect(get).toHaveBeenLastCalledWith('12', { rootId: 'root', replyOffset: 1 });
+  expect(document.body.textContent).toMatch(/first reply.*second reply/s);
+  expect(document.body.textContent).not.toContain('加载更多回复');
+});
+
+it('appends the next search page using the server offset', async () => {
+  const search = vi.spyOn(api, 'search')
+    .mockResolvedValueOnce({ items: [post], hasMore: true, nextOffset: 30 })
+    .mockResolvedValueOnce({ items: [{ ...post, id: '13', title: 'extra' }], hasMore: false, nextOffset: null });
+  await mount(Articles, '/articles?q=example');
+  button('加载更多').click();
+  await flush();
+  expect(search).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 30 }));
+  expect(document.body.textContent).toContain('extra');
+  expect(document.body.textContent).toContain('已显示全部');
+});
+
+
+it('does not claim that a private draft is saved or discard it on cancelled navigation', async () => {
+  const router = await mount(ComposeView, '/compose');
+  const title = document.querySelector<HTMLInputElement>('#compose-title')!;
+  title.value = 'unfinished';
+  title.dispatchEvent(new Event('input'));
+  await vi.advanceTimersByTimeAsync(600);
+  expect(usePrefsStore().readComposeDraft('me')?.title).toBe('unfinished');
+  document.querySelector<HTMLInputElement>('input[value="private"]')!.click();
+  await flush();
+  expect(document.body.textContent).not.toContain('已自动保存');
+  expect(document.body.textContent).toContain('仅本次保留');
+  expect(usePrefsStore().readComposeDraft('me')).toBeNull();
+  const unload = new Event('beforeunload', { cancelable: true });
+  window.dispatchEvent(unload);
+  expect(unload.defaultPrevented).toBe(true);
+  const leaving = router.push('/post/12');
+  await flush();
+  expect(confirmState.open).toBe(true);
+  resolveConfirm(false);
+  await leaving;
+  expect(router.currentRoute.value.path).toBe('/compose');
+  expect(title.value).toBe('unfinished');
+});
+
+it('waits for an identity before accepting edits and reports failed storage writes', async () => {
+  await mount(ComposeView, '/compose');
+  const auth = useAuthStore();
+  auth.applySessionUser(null);
+  await flush();
+  expect(document.querySelector('#compose-title')).toBeNull();
+  auth.applySessionUser({ id: 'new', name: 'New', permissions: '31', role: 'user', level: 1, exp: 0 });
+  await flush();
+  vi.spyOn(usePrefsStore(), 'saveComposeDraft').mockReturnValue(null);
+  const title = document.querySelector<HTMLInputElement>('#compose-title')!;
+  title.value = 'new draft';
+  title.dispatchEvent(new Event('input'));
+  await vi.advanceTimersByTimeAsync(600);
+  expect(title.value).toBe('new draft');
+  expect(document.body.textContent).toContain('保存失败');
+});
+
+it('keeps loaded articles when the next page fails and retries that offset', async () => {
+  const list = vi.spyOn(api, 'listPosts')
+    .mockResolvedValueOnce({ items: [post], hasMore: true, nextOffset: 20 })
+    .mockRejectedValueOnce(new Error('failed'))
+    .mockResolvedValueOnce({ items: [{ ...post, id: '13', title: 'extra' }], hasMore: false, nextOffset: null });
+  await mount(Articles, '/articles');
+  button('加载更多').click();
+  await flush();
+  expect(document.querySelectorAll('article')).toHaveLength(1);
+  expect(document.body.textContent).not.toContain('加载更多');
+  button('重试').click();
+  await flush();
+  expect(list.mock.calls.map(args => args[0]?.offset)).toEqual([0, 20, 20]);
+  expect(document.querySelectorAll('article')).toHaveLength(2);
+});
+
+it('renders the article before comments resolve and retries only the failed comments', async () => {
+  const load = vi.spyOn(api, 'getPost').mockResolvedValue({ post });
+  let rejectComments!: (error: Error) => void;
+  const comments = vi.spyOn(api, 'getComments')
+    .mockImplementationOnce(() => new Promise((_, reject) => { rejectComments = reject; }))
+    .mockResolvedValueOnce({ items: [] });
+  await mount(PostDetail, '/post/12');
+  expect(document.querySelector('article')?.textContent).toContain('original');
+  expect(document.querySelector('#comments')?.textContent).toContain('加载中');
+  rejectComments(new Error('failed'));
+  await flush();
+  expect(document.body.textContent).not.toContain('暂无评论');
+  button('重试').click();
+  await flush();
+  expect(comments).toHaveBeenCalledTimes(2);
+  expect(load).toHaveBeenCalledTimes(1);
+  expect(document.querySelector('#comments')?.textContent).toContain('暂无评论');
+});
+
+it('returns to the mobile inbox when the room parameter disappears', async () => {
+  vi.stubGlobal('matchMedia', () => ({
+    matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn(),
+  }));
+  vi.spyOn(api, 'listConversations').mockResolvedValue({ items: [] });
+  vi.spyOn(api, 'getChatMessages').mockResolvedValue({ items: [] });
+  const router = await mount(Messages, '/messages?room=1');
+  expect(document.body.textContent).toContain('同步中');
+  await router.push('/messages');
+  await flush();
+  expect(document.body.textContent).not.toContain('同步中');
+  expect(document.body.textContent).toContain('新私信');
+});

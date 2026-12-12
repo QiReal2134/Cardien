@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ResponsiveTable from './ResponsiveTable.vue';
 import { onMounted, ref } from 'vue';
 import { api, ApiError, type BlockItem } from '@web/api/client';
 import { useSiteStore } from '@web/stores/site';
@@ -182,14 +183,10 @@ onMounted(loadBlocks);
       </Transition>
 
       <div class="overflow-x-auto">
-        <t-table
-          row-key="id"
+        <ResponsiveTable
           :data="blocks"
           :columns="columns"
           :loading="loading"
-          size="small"
-          stripe
-          hover
           empty="暂无板块"
         >
           <template #name="{ row }">
@@ -218,7 +215,7 @@ onMounted(loadBlocks);
             <t-button size="small" variant="text" theme="primary" @click="openEdit(row)">编辑</t-button>
             <t-button size="small" variant="text" theme="danger" :disabled="deletingIds.has(row.id)" @click="removeBlock(row)">删除</t-button>
           </template>
-        </t-table>
+        </ResponsiveTable>
       </div>
     </t-card>
 

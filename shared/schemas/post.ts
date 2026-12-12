@@ -34,6 +34,8 @@ export const commentIdSchema = z
   .regex(/^c_[0-9a-f]{20}$/, '无效的评论 ID');
 
 export const getPostQuerySchema = z.object({
+  q: z.string().trim().max(100).optional(),
+  sort: z.enum(['latest', 'likes', 'views']).optional(),
   id: postIdSchema.optional(),
   saved: z.enum(['0', '1']).optional(),
   mine: z.enum(['0', '1']).optional(),
@@ -102,6 +104,8 @@ export const getCommentsQuerySchema = z
   .object({
     postId: postIdSchema.optional(),
     id: postIdSchema.optional(),
+    rootId: resourceIdSchema.optional(),
+    replyOffset: optionalIntParam(0, 2147483647),
     limit: optionalIntParam(1, 50),
     offset: optionalIntParam(0, 2000),
   })
@@ -250,6 +254,7 @@ export const castVoteSchema = z
   });
 
 export const searchPostsQuerySchema = z.object({
+  sort: z.enum(['latest', 'hot']).optional(),
   q: z.string().trim().max(100, '搜索关键词最多 100 字').default(''),
   block: z.string().trim().max(64).optional(),
   limit: optionalIntParam(1, 30),

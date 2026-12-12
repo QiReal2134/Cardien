@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ResponsiveTable from './ResponsiveTable.vue';
 import { onMounted, ref } from 'vue';
 import {
   FORBIDDEN_WORD_ACTIONS,
@@ -245,14 +246,10 @@ onMounted(loadWords);
       </Transition>
 
       <div class="overflow-x-auto">
-        <t-table
-          row-key="id"
+        <ResponsiveTable
           :data="words"
           :columns="columns"
           :loading="loading"
-          size="small"
-          stripe
-          hover
           empty="暂无违禁词规则"
         >
           <template #category="{ row }">
@@ -280,7 +277,7 @@ onMounted(loadWords);
           <template #ops="{ row }">
             <t-button size="small" variant="text" theme="danger" @click="removeWord(row)">删除</t-button>
           </template>
-        </t-table>
+        </ResponsiveTable>
       </div>
     </t-card>
 

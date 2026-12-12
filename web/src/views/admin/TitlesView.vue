@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ResponsiveTable from './ResponsiveTable.vue';
 import { computed, onMounted, ref } from 'vue';
 import {
   CUSTOM_TITLE_COLOR_PATTERN,
@@ -196,14 +197,10 @@ onMounted(loadTitles);
       </Transition>
 
       <div class="overflow-x-auto">
-        <t-table
-          row-key="id"
+        <ResponsiveTable
           :data="titles"
           :columns="columns"
           :loading="loading"
-          size="small"
-          stripe
-          hover
           empty="暂未创建称号"
         >
           <template #name="{ row }">
@@ -230,7 +227,7 @@ onMounted(loadTitles);
               <t-button size="small" variant="text" theme="danger" @click="removeTitle(row)">删除</t-button>
             </div>
           </template>
-        </t-table>
+        </ResponsiveTable>
       </div>
     </t-card>
 

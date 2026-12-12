@@ -16,6 +16,7 @@ import IconSvg from '@web/components/IconSvg.vue';
 const props = defineProps<{
   open: boolean;
   userId: string | null;
+  preview?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -66,7 +67,9 @@ async function loadProfile() {
   try {
     const res = await api.getUserProfile(uid);
     if (seq !== loadSeq) return;
-    profileUser.value = res.user;
+    profileUser.value = props.preview
+      ? { ...res.user, username: null, role: 'user' }
+      : res.user;
     postCount.value = res.stats?.posts ?? 0;
     likeCount.value = res.stats?.likes ?? 0;
     followerCount.value = res.followerCount ?? res.stats?.followerCount ?? 0;
@@ -155,12 +158,12 @@ watch(
         class="ds-modal-backdrop"
         role="dialog"
         aria-modal="true"
-        aria-label="用户资料"
+        :aria-label="preview ? '访客视角' : '用户资料'"
         @click.self="emit('close')"
       >
         <div ref="dialogRef" tabindex="-1" class="ds-modal outline-none !max-w-[460px]">
           <div class="flex items-center justify-between gap-3 mb-4">
-            <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)]">用户资料</h2>
+            <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)]">{{ preview ? '访客视角' : '用户资料' }}</h2>
             <button
               type="button"
               class="ds-btn ds-btn--ghost ds-btn--sm !px-1.5"

@@ -1,6 +1,14 @@
+<script lang="ts">
+// Keep only position metadata, not personal article content, across a detail visit.
+let readingPosition: {
+  path: string; position: number; uid: string | null; id: string; offset: number; count: number;
+} | null = null;
+</script>
+
 <script setup lang="ts">
+import { usePageEnd } from '@web/composables/usePageEnd';
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
-import { RouterLink, useRoute, useRouter } from 'vue-router';
+import { onBeforeRouteLeave, RouterLink, useRoute, useRouter } from 'vue-router';
 import { api, ApiError, type PostItem } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
@@ -27,7 +35,69 @@ const hasMore = ref(false);
 const loading = ref(false);
 const loadingMore = ref(false);
 const errorMsg = ref('');
-const sortBy = ref<'latest' | 'hot'>('latest');
+const sortBy = computed<'latest' | 'hot'>(() => route.query.sort === 'hot' ? 'hot' : 'latest');
+function selectSort(value: 'latest' | 'hot') {
+  const query = { ...route.query };
+  if (value === 'latest') delete query.sort;
+  else query.sort = value;
+  void router.replace({ path: route.path, query });
+}
+function moveSort() {
+  const next = sortBy.value === 'latest' ? 'hot' : 'latest';
+  selectSort(next);
+  sortListRef.value?.querySelectorAll('button')[next === 'hot' ? 1 : 0]?.focus();
+}
+
+const listEl = ref<HTMLElement | null>(null);
+let restore = readingPosition?.path === route.fullPath &&
+  readingPosition.position === window.history.state?.position &&
+  readingPosition.uid === auth.currentUid ? readingPosition : null;
+readingPosition = null;
+
+onBeforeRouteLeave((to, from) => {
+  if (to.name !== 'post-detail' || !listEl.value) return;
+  const rows = Array.from(listEl.value.querySelectorAll<HTMLElement>('[data-article]'));
+  const row = rows.find(el => el.dataset.article === String(to.params.id))
+    ?? rows.find(el => el.getBoundingClientRect().bottom > 56);
+  if (!row?.dataset.article) return;
+  readingPosition = {
+    path: from.fullPath, position: window.history.state?.position, uid: auth.currentUid,
+    id: row.dataset.article, offset: row.getBoundingClientRect().top, count: items.value.length,
+  };
+});
+
+let alignFrame = 0;
+function cancelRestore() {
+  restore = null;
+  if (alignFrame) cancelAnimationFrame(alignFrame);
+  alignFrame = 0;
+}
+const interruptEvents = ['pointerdown', 'wheel', 'keydown', 'touchstart'] as const;
+
+function restoreReadingPosition() {
+  const target = restore;
+  if (!target || !listEl.value || loading.value || loadingMore.value) return;
+  const row = Array.from(listEl.value.querySelectorAll<HTMLElement>('[data-article]'))
+    .find(el => el.dataset.article === target.id);
+  if (!row && hasMore.value && !moreError.value && items.value.length < target.count) {
+    void loadArticles(false);
+    return;
+  }
+  restore = null;
+  if (!row) return;
+  // A later page can shift several times as content-visibility measures earlier
+  // rows and the list transition finishes. Never fight an intentional scroll.
+  const deadline = performance.now() + 450;
+  const align = () => {
+    alignFrame = 0;
+    if (!row.isConnected || route.fullPath !== target.path) return;
+    const delta = row.getBoundingClientRect().top - target.offset;
+    if (Math.abs(delta) > 1) window.scrollBy({ top: delta, behavior: 'instant' });
+    if (performance.now() < deadline) alignFrame = requestAnimationFrame(align);
+  };
+  align();
+}
+watch([listEl, loading, loadingMore], restoreReadingPosition, { flush: 'post' });
 
 const reportTargetId = ref('');
 const reportOpen = ref(false);
@@ -60,18 +130,8 @@ const activeBlockInfo = computed(() =>
   site.blocks.find((b) => b.slug === activeBlock.value) || null
 );
 
-const displayItems = computed(() => {
-  if (!searchQuery.value || sortBy.value !== 'hot') return items.value;
-  return [...items.value].sort((a, b) => {
-    const scoreA = (a.likeCount ?? 0) * 2 + (a.commentCount ?? 0);
-    const scoreB = (b.likeCount ?? 0) * 2 + (b.commentCount ?? 0);
-    if (scoreB !== scoreA) return scoreB - scoreA;
-    return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
-  });
-});
 
-const loadSentinel = ref<HTMLElement | null>(null);
-let observer: IntersectionObserver | null = null;
+const { loadSentinel, moreError } = usePageEnd(() => void loadArticles(false));
 let loadSeq = 0;
 const likeInFlight = new Set<string>();
 const bookmarkInFlight = new Set<string>();
@@ -149,6 +209,7 @@ function selectBlock(slug: string) {
   router.push({
     path: '/articles',
     query: {
+      ...(sortBy.value === 'hot' ? { sort: 'hot' } : {}),
       ...(slug ? { block: slug } : {}),
       ...(searchQuery.value ? { q: searchQuery.value } : {}),
     },
@@ -158,7 +219,7 @@ function selectBlock(slug: string) {
 function clearSearch() {
   router.push({
     path: '/articles',
-    query: activeBlock.value ? { block: activeBlock.value } : {},
+    query: { ...route.query, q: undefined },
   });
 }
 
@@ -173,7 +234,7 @@ const blockSlugByName = computed(() => {
 const renderedRowMap = computed(() => {
   const q = searchQuery.value;
   const map = new Map<string, { titleHtml: string; excerptHtml: string }>();
-  for (const post of displayItems.value) {
+  for (const post of items.value) {
     map.set(post.id, {
       titleHtml: highlightSearchHtml(post.title || '无标题', q),
       excerptHtml: post.content ? highlightSearchHtml(extractPlainExcerpt(post.content, 160), q) : '',
@@ -246,6 +307,7 @@ function onRowClick(e: MouseEvent, postId: string) {
 
 async function loadArticles(reset = true) {
   if (!reset && (loading.value || loadingMore.value || !hasMore.value)) return;
+  moreError.value = '';
   const seq = ++loadSeq;
 
   if (reset) {
@@ -262,14 +324,18 @@ async function loadArticles(reset = true) {
     if (searchQuery.value) {
       const res = await api.search({
         q: searchQuery.value,
+        sort: sortBy.value,
         block: activeBlock.value || undefined,
+        offset: reset ? 0 : (nextOffset.value ?? 0),
         limit: 30,
       });
       if (seq !== loadSeq) return;
-      items.value = res.items || res.posts || [];
-      hasMore.value = false;
+      const fetched = res.items || res.posts || [];
+      items.value = reset ? fetched : appendUniquePosts(items.value, fetched);
+      hasMore.value = Boolean(fetched.length && res.hasMore && res.nextOffset != null &&
+        res.nextOffset > (nextOffset.value ?? 0));
       nextCursor.value = null;
-      nextOffset.value = null;
+      nextOffset.value = res.nextOffset;
     } else if (sortBy.value === 'latest') {
       const res = await api.listPosts({
         block: activeBlock.value || undefined,
@@ -300,7 +366,9 @@ async function loadArticles(reset = true) {
     }
   } catch (err) {
     if (seq !== loadSeq) return;
-    errorMsg.value = err instanceof ApiError ? err.message : '加载失败';
+    const message = err instanceof ApiError ? err.message : '加载失败';
+    if (reset) errorMsg.value = message;
+    else moreError.value = message;
   } finally {
     if (seq === loadSeq) {
       loading.value = false;
@@ -314,6 +382,7 @@ let wasAuthInitialized = auth.initialized;
 watch(
   () => [activeBlock.value, searchQuery.value, sortBy.value, auth.isLoggedIn] as const,
   (next, prev) => {
+    if (route.path !== '/articles') return;
     const initializedBefore = wasAuthInitialized;
     wasAuthInitialized = auth.initialized;
     if (prev) {
@@ -322,9 +391,7 @@ watch(
       if (onlyAuthChanged && !initializedBefore) {
         return;
       }
-      if (next[1] && next[0] === prev[0] && next[1] === prev[1] && next[3] === prev[3]) {
-        return;
-      }
+      cancelRestore();
     }
     void loadArticles(true);
   },
@@ -353,27 +420,15 @@ onMounted(() => {
     updateBlockIndicator();
   });
   window.addEventListener('resize', onWindowResize, { passive: true });
-  if (typeof IntersectionObserver !== 'undefined') {
-    observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting) && hasMore.value && !loading.value && !loadingMore.value) {
-          void loadArticles(false);
-        }
-      },
-      { rootMargin: '240px' }
-    );
-    if (loadSentinel.value) observer.observe(loadSentinel.value);
+  if (restore) {
+    for (const event of interruptEvents) window.addEventListener(event, cancelRestore, { passive: true });
   }
 });
 
-watch(loadSentinel, (el) => {
-  observer?.disconnect();
-  if (el) observer?.observe(el);
-});
-
 onUnmounted(() => {
+  cancelRestore();
+  for (const event of interruptEvents) window.removeEventListener(event, cancelRestore);
   window.removeEventListener('resize', onWindowResize);
-  observer?.disconnect();
 });
 </script>
 
@@ -397,8 +452,8 @@ onUnmounted(() => {
           style="background: var(--ds-color-surface-sink)"
           role="tablist"
           aria-label="排序方式"
-          @keydown.left.prevent="sortBy = 'latest'"
-          @keydown.right.prevent="sortBy = 'hot'"
+          @keydown.left.prevent="moveSort"
+          @keydown.right.prevent="moveSort"
         >
           <span
             aria-hidden="true"
@@ -420,7 +475,8 @@ onUnmounted(() => {
             :aria-selected="sortBy === 'latest'"
             class="relative z-10 h-7 px-3 rounded-[7px] text-[0.8125rem] border-0 bg-transparent cursor-pointer transition-colors duration-200"
             :class="sortBy === 'latest' ? 'font-medium text-[var(--ds-color-text)]' : 'font-normal text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)]'"
-            @click="sortBy = 'latest'"
+            :tabindex="sortBy === 'latest' ? 0 : -1"
+            @click="selectSort('latest')"
           >
             最新
           </button>
@@ -430,7 +486,8 @@ onUnmounted(() => {
             :aria-selected="sortBy === 'hot'"
             class="relative z-10 h-7 px-3 rounded-[7px] text-[0.8125rem] border-0 bg-transparent cursor-pointer transition-colors duration-200"
             :class="sortBy === 'hot' ? 'font-medium text-[var(--ds-color-text)]' : 'font-normal text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)]'"
-            @click="sortBy = 'hot'"
+            :tabindex="sortBy === 'hot' ? 0 : -1"
+            @click="selectSort('hot')"
           >
             热门
           </button>
@@ -492,7 +549,7 @@ onUnmounted(() => {
               class="inline-flex items-center gap-1 pl-3 pr-1 h-8 rounded-full text-[0.75rem]"
               style="background: var(--ds-color-surface-soft); border: 1px solid var(--ds-color-border)"
             >
-              <span>“{{ searchQuery }}” · {{ displayItems.length }} 篇</span>
+              <span>“{{ searchQuery }}” · {{ items.length }} 篇</span>
               <button
                 type="button"
                 class="w-8 h-8 rounded-full inline-flex items-center justify-center border-0 bg-transparent p-0 text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
@@ -523,7 +580,7 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <div v-else-if="!displayItems.length" key="empty" class="p-12 text-center flex flex-col items-center gap-3">
+        <div v-else-if="!items.length" key="empty" class="p-12 text-center flex flex-col items-center gap-3">
           <p class="text-[0.9375rem] text-[var(--ds-color-text-3)]">
             {{ searchQuery ? '没有找到匹配的文章' : '暂无文章' }}
           </p>
@@ -533,9 +590,11 @@ onUnmounted(() => {
         </div>
 
         <!-- Editorial Article Rows -->
-        <TransitionGroup v-else key="list" name="ds-list" tag="div" class="relative">
+        <div v-else ref="listEl" key="list">
+          <TransitionGroup name="ds-list" tag="div" class="relative">
         <article
-          v-for="(post, idx) in displayItems"
+          v-for="(post, idx) in items"
+          :data-article="post.id"
           :key="post.id"
           v-memo="[
             post.liked,
@@ -548,9 +607,11 @@ onUnmounted(() => {
             post.title,
             post.content,
             post.blockName,
+            post.media?.[0]?.url,
             searchQuery,
             idx === 0,
           ]"
+          :class="{ 'has-thumbnail': post.media?.[0]?.url }"
           class="group/row ds-cv-row relative px-4 sm:px-6 py-4 sm:py-5 flex items-start justify-between gap-3 sm:gap-5 cursor-pointer transition-colors hover:bg-[var(--td-bg-color-container-hover)]"
           @click="onRowClick($event, post.id)"
         >
@@ -561,13 +622,13 @@ onUnmounted(() => {
             style="background: var(--ds-color-border)"
           />
           <div class="flex-1 min-w-0 flex flex-col">
-            <div class="flex items-baseline gap-2 flex-wrap">
+            <div class="article-heading flex items-baseline gap-2 flex-wrap">
               <span v-if="post.isPinned" class="inline-flex items-center text-[var(--ds-color-accent-text)] shrink-0 translate-y-[1px]" title="置顶" aria-label="置顶">
                 <IconSvg name="pin" :size="14" />
               </span>
               <RouterLink
                 :to="`/post/${post.id}`"
-                class="text-[1rem] sm:text-[1.0625rem] font-semibold leading-[1.42] tracking-[-0.015em] text-[var(--ds-color-text)] hover:text-[var(--ds-color-brand-text)] no-underline break-words transition-colors"
+                class="min-w-0 text-[1rem] sm:text-[1.0625rem] font-semibold leading-[1.42] tracking-[-0.015em] text-[var(--ds-color-text)] hover:text-[var(--ds-color-brand-text)] no-underline break-words transition-colors"
                 v-html="renderedRowMap.get(post.id)?.titleHtml || ''"
               />
               <span v-if="post.status === 'pending'" class="ds-badge ds-badge--accent shrink-0">审核中</span>
@@ -579,7 +640,7 @@ onUnmounted(() => {
 
             <p
               v-if="post.content"
-              class="mt-1.5 text-[0.9375rem] leading-[1.6] text-[var(--ds-color-text-2)] line-clamp-2 break-words max-w-[68ch]"
+              class="article-excerpt mt-1.5 text-[0.9375rem] leading-[1.6] text-[var(--ds-color-text-2)] line-clamp-2 break-words max-w-[68ch]"
               v-html="renderedRowMap.get(post.id)?.excerptHtml || ''"
             />
 
@@ -651,7 +712,7 @@ onUnmounted(() => {
                 </template>
               </div>
 
-              <div class="flex items-center gap-1 sm:gap-1 self-end sm:self-auto -mr-1.5 sm:mr-0">
+              <div class="article-actions flex items-center gap-1 self-end sm:self-auto -mr-1.5 sm:mr-0">
                 <span
                   v-if="(post.viewCount ?? 0) > 0"
                   class="hidden sm:inline-flex items-center gap-1 px-1.5 text-[0.8125rem] text-[var(--ds-color-muted)] tabular-nums"
@@ -663,7 +724,7 @@ onUnmounted(() => {
                   type="button"
                   class="ds-btn ds-btn--ghost ds-btn--sm !h-8 sm:!h-7 !px-2 tabular-nums"
                   :style="post.liked ? { color: 'var(--ds-color-danger)' } : undefined"
-                  aria-label="点赞"
+                  aria-label="点赞" :aria-pressed="Boolean(post.liked)"
                   @click="onLike(post)"
                 >
                   <Transition name="ds-icon-swap" mode="out-in">
@@ -683,7 +744,7 @@ onUnmounted(() => {
                   type="button"
                   class="ds-btn ds-btn--ghost ds-btn--sm !h-8 sm:!h-7 !px-2"
                   :style="post.bookmarked ? { color: 'var(--ds-color-brand-text)' } : undefined"
-                  aria-label="收藏"
+                  aria-label="收藏" :aria-pressed="Boolean(post.bookmarked)"
                   @click="onBookmark(post)"
                 >
                   <Transition name="ds-icon-swap" mode="out-in">
@@ -707,7 +768,7 @@ onUnmounted(() => {
             v-if="post.media?.[0]?.url"
             type="button"
             aria-label="预览图片"
-            class="block w-[84px] h-[58px] sm:w-[120px] sm:h-[80px] shrink-0 rounded-[var(--ds-radius-md)] overflow-hidden border border-[var(--ds-color-border)] p-0 bg-[var(--ds-color-surface-soft)] cursor-zoom-in"
+            class="article-thumbnail block w-[84px] h-[58px] sm:w-[120px] sm:h-[80px] shrink-0 rounded-[var(--ds-radius-md)] overflow-hidden border border-[var(--ds-color-border)] p-0 bg-[var(--ds-color-surface-soft)] cursor-zoom-in"
             @click="openLightbox(post.media[0].url)"
           >
             <img
@@ -722,16 +783,16 @@ onUnmounted(() => {
             />
           </button>
         </article>
-        </TransitionGroup>
-      </Transition>
+          </TransitionGroup>
 
       <!-- Pagination Footer -->
       <Transition name="ds-fade">
         <div
-          v-if="displayItems.length"
+          v-if="items.length"
           ref="loadSentinel"
           class="px-4 sm:px-5 py-4 flex justify-center"
         >
+          <span v-if="moreError" role="alert" class="self-center text-sm text-[var(--ds-color-danger)] mr-3">{{ moreError }}</span>
           <Transition name="ds-fade" mode="out-in">
             <button
               v-if="hasMore"
@@ -741,13 +802,15 @@ onUnmounted(() => {
               :disabled="loadingMore"
               @click="loadArticles(false)"
             >
-              {{ loadingMore ? '加载中…' : '加载更多' }}
+              {{ loadingMore ? '加载中…' : moreError ? '重试' : '加载更多' }}
             </button>
             <span v-else key="articles-end" class="text-[0.8125rem] text-[var(--ds-color-muted)]">· 已显示全部 ·</span>
           </Transition>
         </div>
       </Transition>
-    </section>
+        </div>
+      </Transition>
+      </section>
 
     <ReportModal
       v-if="reportMounted"

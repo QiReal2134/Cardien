@@ -248,7 +248,7 @@ watch(
       </Transition>
 
       <!-- Access Denied Guard Fallback -->
-      <main class="p-3 sm:p-6 max-w-[1360px] w-full mx-auto flex-1">
+      <main class="admin-content p-3 sm:p-6 max-w-[1360px] w-full mx-auto flex-1">
         <Transition name="ds-fade" mode="out-in">
           <t-alert
             v-if="!auth.isLoggedIn"
@@ -309,5 +309,15 @@ watch(
   border-radius: var(--ds-radius-md);
   background: var(--ds-color-brand-soft);
   will-change: transform, height, opacity;
+}
+@media (max-width: 767px) {
+  .admin-content :deep(.t-card__header) {
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 16px;
+  }
+  .admin-content :deep(.t-card__title) { white-space: nowrap; }
+  .admin-content :deep(.t-card__actions) { max-width: 100%; margin-left: 0; }
+  .admin-content :deep(.t-card__body) { padding: 16px; }
 }
 </style>

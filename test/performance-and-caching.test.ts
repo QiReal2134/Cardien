@@ -282,6 +282,92 @@ describe('Bandwidth, Compression, ETag & Concurrency Optimizations', () => {
     expect(partialBody.data.items.map((m) => m.id)).toEqual(['dm_2']);
   });
 
+  it('pages older DMs with tied timestamps and only reads delivered rows', async () => {
+    const createdAt = new Date('2026-12-09T00:00:00Z');
+    await handle.db.insert(directMessages).values(Array.from({ length: 101 }, (_, i) => ({
+      id: 'history_' + String(i).padStart(3, '0'), senderId: bobId,
+      recipientId: adminId, content: 'history', isRead: false, createdAt,
+    })));
+    const page = async (query = '') => {
+      const res = await req('/api/messages/with/' + bobId + query, { cookie: adminCookie });
+      expect(res.status).toBe(200);
+      return (await res.json()).data;
+    };
+    const recent = await page();
+    expect(recent.items).toHaveLength(100);
+    expect(recent).toMatchObject({ hasMore: true, remainingUnread: 1 });
+    expect(recent.items[0].id).toBe('history_001');
+    const older = await page('?before=' + createdAt.toISOString() + '&beforeId=history_001');
+    expect(older.items.map((m: { id: string }) => m.id)).toEqual(['history_000']);
+    expect(older).toMatchObject({ hasMore: false, remainingUnread: 0 });
+  });
+
+  it('paginates 501 replies without losing a neighbouring root or reply names', async () => {
+    const parentId = '800000000001';
+    const rootId = 'c_10000000000000000000';
+    const other = 'c_20000000000000000000';
+    const fixture = { parentId, authorId: bobId, content: 'reply', status: 'published' as const };
+    await handle.db.insert(posts).values([{ ...fixture, id: rootId }, { ...fixture, id: other }]);
+    const replyId = (i: number) => 'c_3' + String(i).padStart(19, '0');
+    await handle.db.insert(posts).values(Array.from({ length: 501 }, (_, i) => ({
+      ...fixture, id: replyId(i), rootCommentId: rootId, replyToId: rootId,
+      createdAt: new Date(1_700_000_000_000 + i),
+    })));
+    await handle.db.update(posts).set({ replyToId: replyId(0) }).where(eq(posts.id, replyId(500)));
+    const get = async (query = '') => {
+      const res = await req('/api/post/comments?postId=' + parentId + query, { cookie: aliceCookie });
+      expect(res.status).toBe(200);
+      return (await res.json()).data;
+    };
+    const initial = await get();
+    expect(initial.items).toHaveLength(2);
+    const root = initial.items.find((row: {id: string}) => row.id === rootId);
+    const all = [...root.replies];
+    let offset = root.nextReplyOffset;
+    for (let n = 0; offset !== null && n < 6; n++) {
+      const { items } = await get('&rootId=' + rootId + '&replyOffset=' + offset);
+      all.push(...items[0].replies);
+      offset = items[0].nextReplyOffset;
+    }
+    expect(offset).toBeNull();
+    expect(all.map(r => r.id)).toEqual(Array.from({ length: 501 }, (_, i) => replyId(i)));
+    expect(all[500].replyToName).toBe(bobId);
+  });
+
+  it('searches past 30 results and totals all own post views independent of the loaded page', async () => {
+    await handle.db.insert(posts).values(Array.from({ length: 31 }, (_, i) => ({
+      id: String(910000 + i), authorId: adminId, title: 'paginationfixture',
+      content: 'paginationfixture', status: 'published' as const, viewCount: 3,
+    })));
+    const search = async (offset: number) =>
+      (await (await req('/api/search?q=paginationfixture&limit=30&offset=' + offset)).json()).data;
+    const first = await search(0);
+    const last = await search(first.nextOffset);
+    expect(last.items).toHaveLength(1);
+    expect(new Set([...first.items, ...last.items].map(r => r.id)).size).toBe(31);
+    const profile = await req('/api/user/profile?id=' + adminId, { cookie: adminCookie });
+    expect((await profile.json()).data.totalViews).toBe(93);
+  });
+
+  it('filters and ranks personal and hot search results before pagination', async () => {
+    await handle.db.insert(posts).values(Array.from({ length: 120 }, (_, i) => ({
+      id: String(940000 + i), authorId: aliceId, title: 'rankingfixture-' + i,
+      content: 'reading club', status: 'published' as const, blockId: 'b_perf',
+      createdAt: new Date(Date.now() - i * 60_000), likeCount: i, viewCount: i === 90 ? 500 : 1,
+    })));
+    const firstId = async (url: string) => {
+      const response = await req(url, { cookie: aliceCookie });
+      expect(response.status).toBe(200);
+      return (await response.json()).data.items[0].id;
+    };
+    const mine = '/api/post?mine=1&limit=1&q=rankingfixture';
+    expect(await firstId(mine + '-90')).toBe('940090');
+    expect(await firstId(mine + '&sort=latest')).toBe('940000');
+    expect(await firstId(mine + '&sort=likes')).toBe('940119');
+    expect(await firstId(mine + '&sort=views')).toBe('940090');
+    expect(await firstId('/api/search?q=rankingfixture&limit=1&sort=hot')).toBe('940119');
+  });
+
   it('batches IP access logs in memory and flushes accurately for admin queries', async () => {
     const testIp = '198.51.100.200';
     for (let i = 0; i < 4; i += 1) {

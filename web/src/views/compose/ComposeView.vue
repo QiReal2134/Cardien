@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import {
   MAX_IMAGES_PER_POST,
@@ -16,6 +16,7 @@ import { useSiteStore } from '@web/stores/site';
 import { renderSafeMarkdown } from '@web/utils/markdown';
 import { compressImageForUpload, formatBytes } from '@web/utils/image-compress';
 import { formatShanghaiTime } from '@web/utils/format';
+import { useUnsavedChanges } from '@web/composables/useUnsavedChanges';
 import { confirmAction } from '@web/composables/useConfirm';
 import IconSvg from '@web/components/IconSvg.vue';
 
@@ -36,10 +37,12 @@ const auth = useAuthStore();
 const prefs = usePrefsStore();
 const site = useSiteStore();
 
-const editPostId = computed(() =>
-  typeof route.query.edit === 'string' ? route.query.edit.trim() : ''
-);
-const isEditMode = computed(() => Boolean(editPostId.value));
+// App keys the editor by edit ID. Keep the outgoing editor's mode stable
+// during the leave transition so it never writes a post into the new draft.
+const editPostId = typeof route.query.edit === 'string' ? route.query.edit.trim() : '';
+const isEditMode = Boolean(editPostId);
+const editReady = ref(!isEditMode);
+let editSeq = 0;
 const loadingEdit = ref(false);
 
 const blockId = ref('');
@@ -68,7 +71,28 @@ const careNotice = ref('');
 const pendingSubmittedWithCare = ref(false);
 
 let draftTimer: number | null = null;
-let submittedSuccess = false;
+let restoring = false;
+const submitted = ref(false);
+const saveFailed = ref(false);
+let initialEdit = '';
+function editSnapshot() {
+  return JSON.stringify([title.value, content.value, visibility.value, allowedUserIdsText.value,
+    images.value.map(image => image.localId)]);
+}
+
+function hasUnsavedChanges() {
+  if (submitted.value) return false;
+  if (isEditMode) return editReady.value && editSnapshot() !== initialEdit;
+  return images.value.length > 0 || (hasDraftContent() && (!draftSavedAt.value || noLocalDraft.value));
+}
+
+const draftStatus = computed(() => {
+  if (!hasDraftContent() && !images.value.length) return '';
+  if (noLocalDraft.value || !auth.currentUid) return '仅本次保留';
+  if (saveFailed.value) return '保存失败';
+  if (images.value.length) return draftSavedAt.value ? '文字已保存，图片未保存' : '未保存';
+  return draftSavedAt.value ? '已自动保存 ' + formatShanghaiTime(draftSavedAt.value) : '未保存';
+});
 let isUnmounted = false;
 
 const postableBlocks = computed(() =>
@@ -77,6 +101,10 @@ const postableBlocks = computed(() =>
 
 const selectedBlock = computed(
   () => site.blocks.find((b) => b.id === blockId.value || b.slug === blockId.value) ?? null
+);
+
+const noLocalDraft = computed(() =>
+  isAnonymous.value || visibility.value !== 'public' || Boolean(selectedBlock.value?.isPrivate)
 );
 
 const requiredMediaVisibility = computed<MediaVisibility>(() =>
@@ -118,6 +146,8 @@ function loadDraftForCurrentUser() {
   visibility.value = saved.visibility;
   allowedUserIdsText.value = saved.allowedUserIdsText;
   pollEnabled.value = saved.pollEnabled;
+  pollMultiple.value = Boolean(saved.pollMultiple);
+  pollExpireHours.value = saved.pollExpiresHours ? String(saved.pollExpiresHours) : '';
   pollOptions.value = saved.pollOptions.length >= 2 ? [...saved.pollOptions] : ['', ''];
   pollOptionKeys.value = pollOptions.value.map(() => ++nextPollKey);
   draftSavedAt.value = saved.updatedAt;
@@ -139,14 +169,14 @@ function hasDraftContent(): boolean {
 
 function saveDraftNow(targetUid?: string | null) {
   cancelDraftSave();
-  if (submittedSuccess || isEditMode.value) return;
+  if (submitted.value || isEditMode) return;
   // Save using explicit targetUid if provided, otherwise currentUid (or lastKnownUid while sessionExpired so accidental 401 keeps edits safe!)
   const ownerUid =
     targetUid !== undefined
       ? targetUid
       : (auth.currentUid ?? (auth.sessionExpired ? auth.lastKnownUid : null));
   if (!ownerUid) return;
-  if (!hasDraftContent()) {
+  if (!hasDraftContent() || noLocalDraft.value) {
     prefs.clearComposeDraft(ownerUid);
     draftSavedAt.value = null;
     return;
@@ -159,19 +189,28 @@ function saveDraftNow(targetUid?: string | null) {
     visibility: visibility.value,
     allowedUserIdsText: allowedUserIdsText.value,
     pollEnabled: pollEnabled.value,
+    pollMultiple: pollMultiple.value,
+    pollExpiresHours: Number(pollExpireHours.value),
     pollOptions: [...pollOptions.value],
   });
-  if (saved) draftSavedAt.value = saved.updatedAt;
+  draftSavedAt.value = saved?.updatedAt ?? null;
+  saveFailed.value = !saved;
 }
 
 function scheduleDraftSave() {
-  if (isEditMode.value) return;
+  if (isEditMode || restoring || !auth.currentUid) return;
+  draftSavedAt.value = null;
+  saveFailed.value = false;
   if (pendingSubmittedWithCare.value && hasDraftContent()) {
-    submittedSuccess = false;
+    submitted.value = false;
     pendingSubmittedWithCare.value = false;
   }
-  if (submittedSuccess) return;
   cancelDraftSave();
+  if (submitted.value) return;
+  if (noLocalDraft.value || !hasDraftContent()) {
+    prefs.clearComposeDraft(auth.currentUid);
+    return;
+  }
   draftTimer = window.setTimeout(() => saveDraftNow(), 500);
 }
 
@@ -228,16 +267,13 @@ async function discardDraft() {
   site.notify('已清空草稿', 'info', 2000);
 }
 
-async function cancelCompose() {
-  if (title.value.trim() || content.value.trim() || images.value.length > 0) {
-    const ok = await confirmAction({
-      title: '离开编辑',
-      message: '确定离开编辑？',
-      confirmText: '离开',
-    });
-    if (!ok) return;
-  }
-  router.push('/');
+useUnsavedChanges(hasUnsavedChanges, '离开后未保存的内容将丢失。', {
+  flush: () => { if (draftTimer !== null) saveDraftNow(); },
+  guardEditId: true,
+});
+
+function cancelCompose() {
+  void router.push('/');
 }
 
 function insertMarkdown(before: string, after = '', placeholder = '文本') {
@@ -397,7 +433,7 @@ function removeImage(localId: string) {
 }
 
 async function submitPost() {
-  if (submitting.value) return;
+  if (submitting.value || !editReady.value || loadingEdit.value) return;
   submitError.value = '';
   careNotice.value = '';
   pendingSubmittedWithCare.value = false;
@@ -436,7 +472,7 @@ async function submitPost() {
 
   let validPollOptions: string[] | undefined;
   let pollExpiresAt: string | null | undefined;
-  if (!isEditMode.value && pollEnabled.value) {
+  if (!isEditMode && pollEnabled.value) {
     validPollOptions = pollOptions.value.map((o) => o.trim()).filter(Boolean);
     if (validPollOptions.length < MIN_POLL_OPTIONS) {
       submitError.value = `投票至少需要 ${MIN_POLL_OPTIONS} 个非空选项`;
@@ -471,18 +507,19 @@ async function submitPost() {
 
   submitting.value = true;
   try {
-    if (isEditMode.value) {
+    if (isEditMode) {
       const res = await api.updatePost({
-        id: editPostId.value,
+        id: editPostId,
         title: trimmedTitle,
         content: trimmedContent,
         mediaIds: readyMediaIds.value,
         visibility: visibility.value,
         allowedUserIds,
       });
-      submittedSuccess = true;
+      if (isUnmounted) return;
+      submitted.value = true;
       site.notify(res.status === 'pending' ? '修改已提交，等待审核' : '已保存修改', 'success');
-      router.push(`/post/${encodeURIComponent(editPostId.value)}`);
+      router.push(`/post/${encodeURIComponent(editPostId)}`);
       return;
     }
 
@@ -500,7 +537,7 @@ async function submitPost() {
       ...(validPollOptions ? { pollMultiple: pollMultiple.value, pollExpiresAt } : {}),
     });
 
-    submittedSuccess = true;
+    submitted.value = true;
     cancelDraftSave();
     prefs.clearComposeDraft(auth.currentUid);
     if (res.expAwarded && auth.user) {
@@ -548,19 +585,13 @@ watch(
     visibility,
     allowedUserIdsText,
     pollEnabled,
+    pollMultiple,
+    pollExpireHours,
     () => pollOptions.value.join('\0'),
+    () => selectedBlock.value?.isPrivate,
   ],
-  () => scheduleDraftSave()
-);
-
-watch(
-  () => postableBlocks.value,
-  (list) => {
-    if (!blockId.value && list.length > 0) {
-      blockId.value = list[0]!.id;
-    }
-  },
-  { immediate: true }
+  () => scheduleDraftSave(),
+  { flush: 'sync' }
 );
 
 watch(
@@ -568,13 +599,30 @@ watch(
   (uid, prev) => {
     if (uid === prev) return;
     // 先按旧 UID 落盘，再清空编辑区，禁止把旧账号内容写入新账号草稿。
-    if (prev) saveDraftNow(prev);
-    submittedSuccess = false;
-    pendingSubmittedWithCare.value = false;
-    resetComposeFields();
-    if (uid) loadDraftForCurrentUser();
-  }
+    if (prev && draftTimer !== null) saveDraftNow(prev);
+    restoring = true;
+    try {
+      submitted.value = false;
+      saveFailed.value = false;
+      pendingSubmittedWithCare.value = false;
+      resetComposeFields();
+      if (isEditMode) {
+        editSeq++;
+        editReady.value = false;
+        loadingEdit.value = false;
+        if (uid) void loadEditPost();
+      } else if (uid) loadDraftForCurrentUser();
+    } finally {
+      restoring = false;
+    }
+  },
+  { immediate: true }
 );
+
+// Initialize the account's draft before giving an empty editor its default block.
+watch(postableBlocks, list => {
+  if (!blockId.value && list.length > 0) blockId.value = list[0]!.id;
+});
 
 function onEditorKeydown(e: KeyboardEvent) {
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
@@ -584,13 +632,15 @@ function onEditorKeydown(e: KeyboardEvent) {
 }
 
 async function loadEditPost() {
-  if (!editPostId.value) return;
+  if (!editPostId) return;
+  const seq = ++editSeq;
   loadingEdit.value = true;
   submitError.value = '';
   try {
-    const res = await api.getPost(editPostId.value);
+    const res = await api.getPost(editPostId);
+    if (seq !== editSeq || isUnmounted) return;
     const p = res.post;
-    if (!p) {
+    if (!p || !res.isOwner) {
       submitError.value = '帖子不存在';
       return;
     }
@@ -603,23 +653,30 @@ async function loadEditPost() {
       p.visibility === 'selected' && Array.isArray(p.allowedUserIds)
         ? p.allowedUserIds.join(', ')
         : '';
-    const mappedImages: UploadedImageEntry[] = (p.media || []).map((m, i) => ({
-      localId: `existing-${m.id}-${i}`,
-      mediaId: m.id,
-      previewUrl: m.url || '',
-      visibility: (m.visibility || 'public') as MediaVisibility,
-      status: m.status === 'review' ? 'review' : 'approved',
-      progress: 100,
-      sizeText: '',
-    }));
-    images.value = mappedImages;
+    // media contains previewable attachments only; mediaIds preserves every
+    // attachment, including pending reviews, in the author's original order.
+    const previews = new Map((p.media ?? []).map(m => [m.id, m]));
+    images.value = (p.mediaIds ?? [...previews.keys()]).map((id, i): UploadedImageEntry => {
+      const m = previews.get(id);
+      return {
+        localId: `existing-${id}-${i}`,
+        mediaId: id,
+        previewUrl: m?.url || '',
+        visibility: m?.visibility ?? requiredMediaVisibility.value,
+        status: !m || m.status === 'review' ? 'review' : 'approved',
+        progress: 100,
+        sizeText: '',
+      };
+    });
+    initialEdit = editSnapshot();
+    editReady.value = true;
     const privateItems = (p.media || []).filter((m) => !m.url && m.visibility === 'private' && m.id);
     if (privateItems.length) {
       void Promise.all(
         privateItems.map(async (m) => {
           try {
             const urlRes = await api.getPrivateMediaUrl(m.id);
-            if (isUnmounted || !urlRes.url) return;
+            if (isUnmounted || seq !== editSeq || !urlRes.url) return;
             const target = images.value.find((entry) => entry.mediaId === m.id);
             if (target) target.previewUrl = urlRes.url;
           } catch {
@@ -629,23 +686,15 @@ async function loadEditPost() {
       );
     }
   } catch (err) {
-    submitError.value = err instanceof ApiError ? err.message : '加载帖子失败';
+    if (seq === editSeq) submitError.value = err instanceof ApiError ? err.message : '加载帖子失败';
   } finally {
-    loadingEdit.value = false;
+    if (seq === editSeq) loadingEdit.value = false;
   }
 }
 
-onMounted(() => {
-  if (isEditMode.value) {
-    void loadEditPost();
-  } else {
-    loadDraftForCurrentUser();
-  }
-});
-
 onUnmounted(() => {
   isUnmounted = true;
-  saveDraftNow();
+  if (draftTimer !== null) saveDraftNow();
   for (const img of images.value) {
     if (img.previewUrl.startsWith('blob:')) URL.revokeObjectURL(img.previewUrl);
   }
@@ -653,7 +702,12 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="max-w-[920px] mx-auto flex flex-col gap-4">
+  <div v-if="!auth.currentUid" class="ds-card max-w-[920px] mx-auto p-8 text-center">
+    <p v-if="!auth.initialized && site.loading" role="status">加载中…</p>
+    <button v-else-if="!auth.initialized && !site.bootstrapped" type="button" class="ds-btn" @click="site.loadBootstrap()">重试</button>
+    <button v-else type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">登录后写文章</button>
+  </div>
+  <div v-else class="max-w-[920px] mx-auto flex flex-col gap-4">
     <div class="ds-card p-4 sm:p-6 flex flex-col gap-5">
       <!-- Header + Draft Status Pill -->
       <div class="flex items-center justify-between gap-3 flex-wrap">
@@ -674,15 +728,15 @@ onUnmounted(() => {
         <div v-if="!isEditMode" class="flex items-center gap-2">
           <Transition name="ds-fade">
             <span
-              v-if="draftSavedAt"
+              v-if="draftStatus" role="status"
               class="ds-badge ds-badge--brand tabular-nums"
             >
-              已自动保存 {{ formatShanghaiTime(draftSavedAt) }}
+              {{ draftStatus }}
             </span>
           </Transition>
           <Transition name="ds-fade">
             <button
-              v-if="title || content"
+              v-if="hasDraftContent() || images.length"
               type="button"
               class="ds-btn ds-btn--ghost ds-btn--sm"
               @click="discardDraft"
@@ -725,6 +779,8 @@ onUnmounted(() => {
         </div>
       </Transition>
 
+      <div v-if="isEditMode && loadingEdit" role="status">加载中…</div>
+      <fieldset v-if="editReady" class="flex flex-col gap-5 min-w-0 border-0 p-0 m-0" :disabled="submitting">
       <!-- Block & Title Row -->
       <div class="grid grid-cols-1 sm:grid-cols-[200px_minmax(0,1fr)] gap-3.5">
         <div class="flex flex-col gap-1.5">
@@ -777,7 +833,7 @@ onUnmounted(() => {
           </div>
 
           <label
-            v-if="site.config.allowAnonymous"
+            v-if="!isEditMode && site.config.allowAnonymous"
             class="inline-flex items-center gap-2 text-[0.8125rem] text-[var(--ds-color-text-2)] cursor-pointer select-none"
           >
             <input v-model="isAnonymous" type="checkbox" class="accent-[var(--ds-color-brand)]" />
@@ -996,6 +1052,7 @@ onUnmounted(() => {
         </Transition>
       </div>
 
+      </fieldset>
       <!-- Submit Footer -->
       <Transition name="ds-expand">
         <p
@@ -1012,7 +1069,7 @@ onUnmounted(() => {
         <button
           type="button"
           class="ds-btn ds-btn--primary ds-btn--lg"
-          :disabled="submitting || hasUploadingImage || loadingEdit"
+          :disabled="submitting || hasUploadingImage || loadingEdit || !editReady"
           @click="submitPost"
         >
           {{ submitting ? (isEditMode ? '保存中…' : '发布中…') : isEditMode ? '保存' : '发布' }}

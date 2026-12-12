@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { useMediaQuery } from '@web/composables/useMediaQuery';
 import { useRoute, useRouter } from 'vue-router';
 import { api, ApiError } from '@web/api/client';
+import { mergeMessages, pageCursor, type MessageCursor } from '@web/utils/message-page';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { formatRelativeTime, formatShanghaiTime, resolveAdaptiveNameColor } from '@web/utils/format';
@@ -39,8 +41,9 @@ const site = useSiteStore();
 const conversations = ref<ConvItem[]>([]);
 const initialPeerQuery = typeof route.query.peer === 'string' ? route.query.peer.trim() : '';
 const activePeerId = ref<string>(initialPeerQuery);
-const activeRoom = ref<boolean>(
-  !initialPeerQuery && (route.query.room === '1' || (typeof window !== 'undefined' && window.innerWidth >= 768))
+const desktop = useMediaQuery('(min-width: 768px)');
+const activeRoom = computed(() =>
+  !activePeerId.value && (route.query.room === '1' || desktop.value)
 );
 const hasActivePane = computed(() => activeRoom.value || Boolean(activePeerId.value));
 const canViewSoftRoom = computed(() => !auth.isLoggedIn && site.config.loginWall === 'soft');
@@ -49,11 +52,26 @@ const activePeer = ref<{ id: string; name: string; username?: string | null; rol
 const messages = ref<DmItem[]>([]);
 const loadingList = ref(false);
 const loadingThread = ref(false);
-const threadDraft = ref('');
+const drafts = ref(new Map<string, string>());
+const threadDraft = computed({
+  get: () => drafts.value.get(activePeerId.value) ?? '',
+  set: (text: string) => {
+    if (text) drafts.value.set(activePeerId.value, text);
+    else drafts.value.delete(activePeerId.value);
+  },
+});
+const hasOlder = ref(false);
+const loadingOlder = ref(false);
+let syncCursor: MessageCursor | null = null;
+let threadGeneration = 0;
 const newMessageDraft = ref('');
 const sending = ref(false);
 const listError = ref('');
 const threadError = ref('');
+const threadReady = computed(() =>
+  !loadingThread.value && !threadError.value && activePeer.value?.id === activePeerId.value &&
+  route.query.peer === activePeerId.value
+);
 
 const newPeerAccount = ref('');
 const peerCandidates = ref<Array<{ id: string; name: string; username: string }>>([]);
@@ -77,9 +95,6 @@ async function loadConversations() {
     const res = await api.listConversations();
     if (isUnmounted || seq !== convReqSeq || !auth.isLoggedIn) return;
     conversations.value = res.items || [];
-    if (!activePeerId.value && !activeRoom.value && window.innerWidth >= 768) {
-      activeRoom.value = true;
-    }
   } catch (err) {
     if (isUnmounted || seq !== convReqSeq) return;
     const msg = err instanceof ApiError ? err.message : '加载私信列表失败';
@@ -96,6 +111,12 @@ async function loadThread(peerId: string) {
   if (!auth.isLoggedIn || !peerId) return;
   const seq = ++threadReqSeq;
   stopThreadPoll();
+  threadGeneration++;
+  activePeer.value = null;
+  messages.value = [];
+  syncCursor = null;
+  hasOlder.value = false;
+  loadingOlder.value = false;
   loadingThread.value = true;
   threadError.value = '';
   try {
@@ -103,11 +124,15 @@ async function loadThread(peerId: string) {
     if (isUnmounted || seq !== threadReqSeq || activePeerId.value !== peerId || !auth.isLoggedIn) return;
     activePeer.value = res.peer;
     messages.value = res.items || [];
+    syncCursor = pageCursor(messages.value);
+    hasOlder.value = res.hasMore;
     const target = conversations.value.find((c) => c.peerId === peerId);
-    if (target) target.unreadCount = 0;
+    if (target) target.unreadCount = res.remainingUnread;
+    loadingThread.value = false;
     void site.refreshUnread(true);
     await nextTick();
     if (!isUnmounted && seq === threadReqSeq && threadEl.value) {
+      msgInputEl.value?.focus();
       threadEl.value.scrollTop = threadEl.value.scrollHeight;
     }
   } catch (err) {
@@ -118,15 +143,39 @@ async function loadThread(peerId: string) {
   } finally {
     if (!isUnmounted && seq === threadReqSeq) {
       loadingThread.value = false;
-      if (auth.isLoggedIn && activePeerId.value === peerId) {
+      if (auth.isLoggedIn && activePeerId.value === peerId && !threadError.value) {
         scheduleThreadPoll();
       }
     }
   }
 }
 
+async function loadOlder() {
+  const first = messages.value[0];
+  if (!first || loadingOlder.value || !hasOlder.value || !threadReady.value) return;
+  const peerId = activePeerId.value;
+  const gen = threadGeneration;
+  loadingOlder.value = true;
+  try {
+    const res = await api.getConversationMessages(peerId, { before: first.createdAt, beforeId: first.id });
+    if (isUnmounted || gen !== threadGeneration || activePeerId.value !== peerId) return;
+    const el = threadEl.value;
+    const height = el?.scrollHeight ?? 0;
+    messages.value = mergeMessages(messages.value, res.items);
+    hasOlder.value = res.hasMore;
+    const target = conversations.value.find(c => c.peerId === peerId);
+    if (target) target.unreadCount = res.remainingUnread;
+    void site.refreshUnread(true);
+    await nextTick();
+    if (el && gen === threadGeneration) el.scrollTop += el.scrollHeight - height;
+  } catch {
+    if (!isUnmounted && gen === threadGeneration) site.notify('加载历史私信失败', 'error');
+  } finally {
+    if (gen === threadGeneration) loadingOlder.value = false;
+  }
+}
+
 function selectRoom() {
-  activeRoom.value = true;
   activePeerId.value = '';
   activePeer.value = null;
   messages.value = [];
@@ -136,15 +185,12 @@ function selectRoom() {
 }
 
 function selectPeer(peerId: string) {
-  activeRoom.value = false;
   activePeerId.value = peerId;
   newModalOpen.value = false;
   router.replace({ path: '/messages', query: { peer: peerId } });
-  nextTick(() => msgInputEl.value?.focus());
 }
 
 function backToList() {
-  activeRoom.value = false;
   activePeerId.value = '';
   activePeer.value = null;
   messages.value = [];
@@ -162,17 +208,18 @@ function toggleNewDm() {
 async function sendThreadMessage() {
   const text = threadDraft.value.trim();
   const targetPeerId = activePeerId.value;
-  if (!text || sending.value || !targetPeerId) return;
+  if (!text || sending.value || !targetPeerId || !threadReady.value) return;
+  const draft = threadDraft.value;
+  const owner = auth.currentUid;
 
   sending.value = true;
   try {
     const res = await api.sendDirectMessage({ toUserId: targetPeerId, content: text });
     if (isUnmounted || !auth.isLoggedIn) return;
-    threadDraft.value = '';
+    if (auth.currentUid !== owner) return;
+    if (drafts.value.get(targetPeerId) === draft) drafts.value.delete(targetPeerId);
     if (res.message && activePeerId.value === targetPeerId) {
-      if (!messages.value.some((m) => m.id === res.message.id)) {
-        messages.value.push(res.message);
-      }
+      messages.value = mergeMessages(messages.value, [res.message]);
       await nextTick();
       if (!isUnmounted && activePeerId.value === targetPeerId && threadEl.value) {
         threadEl.value.scrollTop = threadEl.value.scrollHeight;
@@ -207,9 +254,7 @@ async function sendNewMessage(forcedUserId?: string) {
     newPeerAccount.value = '';
     if (res.peerId) {
       if (res.peerId === activePeerId.value && res.message) {
-        if (!messages.value.some((m) => m.id === res.message.id)) {
-          messages.value.push(res.message);
-        }
+        messages.value = mergeMessages(messages.value, [res.message]);
         await nextTick();
         if (!isUnmounted && activePeerId.value === res.peerId && threadEl.value) {
           threadEl.value.scrollTop = threadEl.value.scrollHeight;
@@ -256,13 +301,14 @@ async function pollActiveThread() {
     stopThreadPoll();
     return;
   }
-  if (sending.value || loadingThread.value) {
+  if (threadError.value) return;
+  if (sending.value || loadingThread.value || loadingOlder.value) {
     scheduleThreadPoll();
     return;
   }
   const peerId = activePeerId.value;
   const seq = ++threadReqSeq;
-  const last = messages.value[messages.value.length - 1];
+  const last = syncCursor;
   try {
     /* 增量拉取新消息，避免每次轮询重复传输全部 100 条历史私信 */
     const res = await api.getConversationMessages(
@@ -271,13 +317,15 @@ async function pollActiveThread() {
     );
     if (isUnmounted || seq !== threadReqSeq || activePeerId.value !== peerId || !auth.isLoggedIn) return;
     const incoming = res.items || [];
+    syncCursor = pageCursor(incoming) ?? last;
+    if (!last) hasOlder.value = res.hasMore;
     if (incoming.length > 0) {
       const seen = new Set(messages.value.map((m) => m.id));
       const fresh = incoming.filter((m) => !seen.has(m.id));
       if (fresh.length > 0) {
         const el = threadEl.value;
         const nearBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-        messages.value = [...messages.value, ...fresh];
+        messages.value = mergeMessages(messages.value, fresh);
         if (nearBottom) {
           await nextTick();
           if (!isUnmounted && seq === threadReqSeq && threadEl.value) {
@@ -286,8 +334,8 @@ async function pollActiveThread() {
         }
         const target = conversations.value.find((c) => c.peerId === peerId);
         if (target) {
-          target.unreadCount = 0;
-          const newest = fresh[fresh.length - 1]!;
+          target.unreadCount = res.remainingUnread;
+          const newest = messages.value[messages.value.length - 1]!;
           target.lastMessage = newest.content;
           target.lastAt = newest.createdAt;
         }
@@ -328,12 +376,11 @@ function bootstrapMessagesView() {
 }
 
 watch(
-  () => [route.query.peer, route.query.room] as const,
-  ([peerVal, roomVal]) => {
+  () => route.query.peer,
+  (peerVal) => {
     const nextPeer = typeof peerVal === 'string' ? peerVal.trim() : '';
     if (nextPeer) {
       if (nextPeer !== activePeerId.value || activeRoom.value) {
-        activeRoom.value = false;
         activePeerId.value = nextPeer;
       }
       return;
@@ -344,9 +391,6 @@ watch(
       messages.value = [];
       threadError.value = '';
     }
-    if (roomVal === '1') {
-      activeRoom.value = true;
-    }
   }
 );
 
@@ -356,6 +400,9 @@ watch(activePeerId, (id) => {
     void loadThread(id);
   } else {
     threadReqSeq += 1;
+    threadGeneration++;
+    hasOlder.value = false;
+    loadingThread.value = false;
     stopThreadPoll();
   }
 });
@@ -380,7 +427,7 @@ watch(
       activePeerId.value = '';
       activePeer.value = null;
       messages.value = [];
-      threadDraft.value = '';
+      drafts.value.clear();
       newPeerAccount.value = '';
       newMessageDraft.value = '';
       peerCandidates.value = [];
@@ -589,6 +636,8 @@ onUnmounted(() => {
         </div>
 
         <div ref="threadEl" class="flex-1 overflow-y-auto p-4 flex flex-col gap-3 min-h-0">
+          <button v-if="hasOlder && threadReady" type="button" class="ds-btn ds-btn--ghost ds-btn--sm self-center shrink-0"
+            :disabled="loadingOlder" @click="loadOlder">{{ loadingOlder ? '加载中…' : '更早消息' }}</button>
           <Transition name="ds-fade" mode="out-in">
             <div v-if="loadingThread" key="thread-loading" class="py-10 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
               加载中…
@@ -637,13 +686,14 @@ onUnmounted(() => {
             <input
               ref="msgInputEl"
               v-model="threadDraft"
+              :disabled="!threadReady"
               type="text"
               class="ds-input flex-1"
               aria-label="私信内容"
               placeholder="输入私信内容…"
               maxlength="2000"
             />
-            <button type="submit" class="ds-btn ds-btn--primary shrink-0" :disabled="sending || !threadDraft.trim()" aria-label="发送">
+            <button type="submit" class="ds-btn ds-btn--primary shrink-0" :disabled="!threadReady || sending || !threadDraft.trim()" aria-label="发送">
               <IconSvg name="send" :size="15" /> <span class="hidden sm:inline">发送</span>
             </button>
           </form>

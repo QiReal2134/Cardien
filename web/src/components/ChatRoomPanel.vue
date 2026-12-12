@@ -3,6 +3,7 @@ import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, 
 import { CHAT_MAX_MESSAGE_LENGTH, DEFAULT_CHAT_ROOM_ID } from '@shared/constants';
 import { PERM } from '@shared/permissions';
 import { api, ApiError, type ChatMessageItem } from '@web/api/client';
+import { mergeMessages, pageCursor, type MessageCursor } from '@web/utils/message-page';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { confirmAction } from '@web/composables/useConfirm';
@@ -37,6 +38,8 @@ const messages = ref<ChatMessageItem[]>([]);
 const loading = ref(false);
 const loadingOlder = ref(false);
 const hasMoreOlder = ref(false);
+const browsingHistory = ref(false);
+const loadingNewer = ref(false);
 const sending = ref(false);
 
 const draftText = ref('');
@@ -79,7 +82,7 @@ let pollDelayMs = POLL_MIN_MS;
 let pollInFlight = false;
 let loadSeq = 0;
 let transportGen = 0;
-let latestCursor: { createdAt: string; id: string } | null = null;
+let latestCursor: MessageCursor | null = null;
 let isUnmounted = false;
 type SupabaseClientType = ReturnType<typeof import('@supabase/supabase-js')['createClient']>;
 type SupabaseChannelType = ReturnType<SupabaseClientType['channel']>;
@@ -92,23 +95,6 @@ function canPollChat(): boolean {
   if (isUnmounted) return false;
   if (isReadOnlyGuest.value) return false;
   return true;
-}
-
-function updateLatestCursor(list: ChatMessageItem[]) {
-  for (const m of list) {
-    if (!latestCursor) {
-      latestCursor = { createdAt: m.createdAt, id: m.id };
-      continue;
-    }
-    const curMs = Date.parse(latestCursor.createdAt);
-    const nextMs = Date.parse(m.createdAt);
-    if (
-      (Number.isFinite(nextMs) && Number.isFinite(curMs) && nextMs > curMs) ||
-      (nextMs === curMs && m.id > latestCursor.id)
-    ) {
-      latestCursor = { createdAt: m.createdAt, id: m.id };
-    }
-  }
 }
 
 const canModerate = computed(() => auth.can(PERM.MODERATE_POST));
@@ -126,23 +112,12 @@ function isNearBottom(): boolean {
   return el.scrollHeight - el.scrollTop - el.clientHeight < 96;
 }
 
-function mergeIncomingMessages(incoming: ChatMessageItem[], prepend = false) {
-  if (!incoming.length) return;
-  updateLatestCursor(incoming);
-  const shouldAutoScroll = !prepend && isNearBottom();
-  const map = new Map<string, ChatMessageItem>();
-
-  const ordered = prepend ? [...incoming, ...messages.value] : [...messages.value, ...incoming];
-  for (const m of ordered) {
-    map.set(m.id, m);
-  }
-  const merged = Array.from(map.values());
-  /* Always keep the live tail intact so pollDelta() never rewinds and re-fetches trimmed messages */
-  messages.value =
-    merged.length > MAX_BUFFER_MESSAGES
-      ? merged.slice(merged.length - MAX_BUFFER_MESSAGES)
-      : merged;
-
+function mergeIncomingMessages(incoming: ChatMessageItem[]) {
+  if (!incoming.length || browsingHistory.value) return;
+  const shouldAutoScroll = isNearBottom();
+  const merged = mergeMessages(messages.value, incoming);
+  if (merged.length > MAX_BUFFER_MESSAGES) hasMoreOlder.value = true;
+  messages.value = merged.slice(-MAX_BUFFER_MESSAGES);
   if (shouldAutoScroll) scrollToBottom();
 }
 
@@ -165,6 +140,10 @@ async function loadInitialMessages() {
   loadError.value = '';
   messages.value = [];
   latestCursor = null;
+  hasMoreOlder.value = false;
+  browsingHistory.value = false;
+  loadingNewer.value = false;
+  loadingOlder.value = false;
   replyTarget.value = null;
   try {
     const res = await api.getChatMessages({ room: PUBLIC_ROOM_ID, limit: 50 });
@@ -172,7 +151,7 @@ async function loadInitialMessages() {
     const list = res.items || res.messages || [];
     const sliced = list.slice(-MAX_BUFFER_MESSAGES);
     messages.value = sliced;
-    updateLatestCursor(sliced);
+    latestCursor = pageCursor(sliced);
     hasMoreOlder.value = Boolean(res.hasMore && list.length > 0);
     scrollToBottom();
   } catch (err) {
@@ -186,7 +165,7 @@ async function loadInitialMessages() {
 }
 
 async function loadOlderMessages() {
-  if (loadingOlder.value || !hasMoreOlder.value || !messages.value.length) return;
+  if (loadingNewer.value || loadingOlder.value || !hasMoreOlder.value || !messages.value.length) return;
   if (isReadOnlyGuest.value) {
     auth.openAuthModal('login', '请先登录');
     return;
@@ -194,7 +173,7 @@ async function loadOlderMessages() {
   const first = messages.value[0];
   if (!first) return;
   loadingOlder.value = true;
-  const prevHeight = streamEl.value?.scrollHeight ?? 0;
+  const seq = loadSeq;
   try {
     const res = await api.getChatMessages({
       room: PUBLIC_ROOM_ID,
@@ -202,17 +181,17 @@ async function loadOlderMessages() {
       beforeId: first.id,
       limit: 40,
     });
-    if (isUnmounted) return;
+    if (isUnmounted || seq !== loadSeq) return;
     const list = res.items || res.messages || [];
-    const prevFirstId = messages.value[0]?.id;
-    mergeIncomingMessages(list, true);
-    const addedOlder = messages.value[0]?.id !== prevFirstId;
-    hasMoreOlder.value = Boolean(res.hasMore && list.length > 0 && addedOlder);
-    nextTick(() => {
-      if (!isUnmounted && streamEl.value) {
-        streamEl.value.scrollTop = streamEl.value.scrollHeight - prevHeight;
-      }
-    });
+    const el = streamEl.value;
+    const anchor = el?.querySelector<HTMLElement>('[data-chat-row]');
+    const oldTop = anchor?.offsetTop ?? 0;
+    const merged = mergeMessages(list, messages.value);
+    if (merged.length > MAX_BUFFER_MESSAGES) browsingHistory.value = true;
+    messages.value = merged.slice(0, MAX_BUFFER_MESSAGES);
+    hasMoreOlder.value = Boolean(res.hasMore && list.length);
+    await nextTick();
+    if (el && anchor && seq === loadSeq) el.scrollTop += anchor.offsetTop - oldTop;
   } catch (err) {
     if (isUnmounted) return;
     if (err instanceof ApiError && err.code === 'LOGIN_WALL_REQUIRED') {
@@ -221,7 +200,37 @@ async function loadOlderMessages() {
       site.notify(err instanceof ApiError ? err.message : '加载失败', 'error');
     }
   } finally {
-    if (!isUnmounted) loadingOlder.value = false;
+    if (!isUnmounted && seq === loadSeq) loadingOlder.value = false;
+  }
+}
+
+async function loadNewerMessages() {
+  const last = pageCursor(messages.value);
+  if (!last || !browsingHistory.value || loadingOlder.value || loadingNewer.value) return;
+  const seq = loadSeq;
+  loadingNewer.value = true;
+  try {
+    const res = await api.getChatMessages({
+      room: PUBLIC_ROOM_ID, after: last.createdAt, afterId: last.id, limit: 40,
+    });
+    if (isUnmounted || seq !== loadSeq) return;
+    const list = res.items || res.messages || [];
+    const el = streamEl.value;
+    const anchor = el?.querySelectorAll<HTMLElement>('[data-chat-row]');
+    const tail = anchor?.[anchor.length - 1];
+    const oldTop = tail?.offsetTop ?? 0;
+    const merged = mergeMessages(messages.value, list);
+    if (merged.length > MAX_BUFFER_MESSAGES) hasMoreOlder.value = true;
+    messages.value = merged.slice(-MAX_BUFFER_MESSAGES);
+    applyRecalledIds(res.deletedIds ?? []);
+    browsingHistory.value = Boolean(res.hasMore && list.length);
+    if (!browsingHistory.value) latestCursor = pageCursor(list) ?? last;
+    await nextTick();
+    if (el && tail && seq === loadSeq) el.scrollTop += tail.offsetTop - oldTop;
+  } catch {
+    if (!isUnmounted && seq === loadSeq) site.notify('加载消息失败', 'error');
+  } finally {
+    if (!isUnmounted && seq === loadSeq) loadingNewer.value = false;
   }
 }
 
@@ -235,7 +244,12 @@ async function pollDelta() {
     stopPolling();
     return;
   }
-  const latest = latestCursor ?? messages.value[messages.value.length - 1];
+  if (browsingHistory.value || loading.value || loadingOlder.value) {
+    schedulePoll();
+    return;
+  }
+  const seq = loadSeq;
+  const latest = latestCursor;
   const oldest = messages.value[0];
   let hitUnauthorized = false;
   pollInFlight = true;
@@ -246,10 +260,12 @@ async function pollDelta() {
       ...(oldest ? { recallAfter: oldest.createdAt } : {}),
       limit: 50,
     });
-    if (isUnmounted) return;
+    if (isUnmounted || seq !== loadSeq || browsingHistory.value || loadingOlder.value) return;
     const list = res.items || res.messages || [];
     if (list.length > 0) {
-      mergeIncomingMessages(list, false);
+      latestCursor = pageCursor(list);
+      if (!latest && res.hasMore) hasMoreOlder.value = true;
+      mergeIncomingMessages(list);
       pollDelayMs = POLL_MIN_MS;
     } else {
       pollDelayMs = Math.min(POLL_MAX_MS, Math.round(pollDelayMs * 1.45));
@@ -370,7 +386,7 @@ async function startTransport() {
           if (isUnmounted || gen !== transportGen) return;
           const msg = payload?.payload?.message;
           if (msg?.id) {
-            mergeIncomingMessages([msg], false);
+            mergeIncomingMessages([msg]);
           }
         }
       )
@@ -420,8 +436,11 @@ async function sendMessage() {
     draftText.value = '';
     replyTarget.value = null;
     if (res.message) {
-      mergeIncomingMessages([res.message], false);
-      scrollToBottom();
+      if (browsingHistory.value) await loadInitialMessages();
+      else {
+        mergeIncomingMessages([res.message]);
+        scrollToBottom();
+      }
     }
   } catch (err) {
     if (isUnmounted) return;
@@ -545,7 +564,7 @@ onUnmounted(() => {
       <div ref="streamEl" class="flex-1 overflow-y-auto px-4 py-3 flex flex-col gap-3" @scroll.passive="onStreamScroll">
         <Transition name="ds-fade">
           <div v-if="hasMoreOlder" class="flex justify-center">
-            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" :disabled="loadingOlder" @click="loadOlderMessages">
+            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" :disabled="loadingOlder || loadingNewer" @click="loadOlderMessages">
               {{ loadingOlder ? '加载中…' : '更早消息' }}
             </button>
           </div>
@@ -569,6 +588,7 @@ onUnmounted(() => {
             <div
               v-for="msg in messages"
               :key="msg.id"
+              data-chat-row
               v-memo="[msg.id, msg.isDeleted, msg.content, canRecall(msg)]"
               class="group flex items-start gap-2.5"
             >
@@ -669,6 +689,10 @@ onUnmounted(() => {
             </div>
           </TransitionGroup>
         </Transition>
+        <div v-if="browsingHistory" class="flex justify-center gap-2 shrink-0">
+          <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" :disabled="loadingOlder || loadingNewer" @click="loadNewerMessages">较新消息</button>
+          <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="loadInitialMessages">回到最新</button>
+        </div>
       </div>
 
       <Transition name="ds-pop">

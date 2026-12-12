@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ResponsiveTable from './ResponsiveTable.vue';
 import { computed, onMounted, ref } from 'vue';
 import {
   ADMIN_CAPABILITY_PERMS,
@@ -460,14 +461,10 @@ onMounted(() => {
       </Transition>
 
       <div class="overflow-x-auto">
-        <t-table
-          row-key="id"
+        <ResponsiveTable
           :data="users"
           :columns="columns"
           :loading="loading"
-          size="small"
-          stripe
-          hover
           empty="未找到匹配的用户"
         >
           <template #user="{ row }">
@@ -556,7 +553,7 @@ onMounted(() => {
               编辑
             </t-button>
           </template>
-        </t-table>
+        </ResponsiveTable>
       </div>
 
       <div

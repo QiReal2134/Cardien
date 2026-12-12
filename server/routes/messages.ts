@@ -9,7 +9,7 @@
    ========================================================================== */
 
 import { Hono } from 'hono';
-import { and, asc, desc, eq, gt, inArray, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, lt, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { ERROR_CODES } from '../../shared/constants';
 import { PERM, canAdminCap, hasPerm } from '../../shared/permissions';
@@ -48,7 +48,9 @@ const optionalIntParam = (min: number, max: number) =>
 const messagesWithQuerySchema = z.object({
   after: z.string().trim().max(64).optional(),
   afterId: z.string().trim().max(64).optional(),
-});
+  before: z.string().trim().max(64).optional(),
+  beforeId: z.string().trim().max(64).optional(),
+}).refine(q => !(q.before && q.after), '不能同时指定 before 和 after');
 
 const notificationsQuerySchema = z.object({
   limit: optionalIntParam(1, 100),
@@ -228,109 +230,65 @@ export function createMessageRoutes(deps: AppDeps) {
         avatarUrl: peerRow.avatarUrl || null,
       };
 
-      const afterRaw = queryParsed.data.after || '';
-      const afterId = queryParsed.data.afterId || '';
-      let afterDate: Date | null = null;
-      if (afterRaw) {
-        afterDate = new Date(afterRaw);
-        if (!Number.isFinite(afterDate.getTime())) {
-          return apiErr(c, ERROR_CODES.VALIDATION_ERROR, 'after 参数时间格式无效', 400);
-        }
+      const { after, afterId, before, beforeId } = queryParsed.data;
+      const cursor = after || before;
+      const isDelta = Boolean(after);
+      const cursorId = isDelta ? afterId : beforeId;
+      const date = cursor ? new Date(cursor) : null;
+      if (date && !Number.isFinite(date.getTime())) {
+        return apiErr(c, ERROR_CODES.VALIDATION_ERROR, '消息游标时间格式无效', 400);
       }
-      const isDelta = Boolean(afterDate);
 
       const pairCond = or(
         and(eq(directMessages.senderId, user.id), eq(directMessages.recipientId, peerId)),
         and(eq(directMessages.senderId, peerId), eq(directMessages.recipientId, user.id))
       );
 
-      let orderedRows: Array<{
-        id: string;
-        senderId: string;
-        recipientId: string;
-        content: string;
-        isRead: boolean;
-        createdAt: Date;
-      }>;
+      const compare = isDelta ? gt : lt;
+      const order = isDelta ? asc : desc;
+      const boundary = date ? or(
+        compare(directMessages.createdAt, date),
+        cursorId ? and(eq(directMessages.createdAt, date), compare(directMessages.id, cursorId)) : undefined
+      ) : undefined;
+      const rows = await deps.db
+        .select({
+          id: directMessages.id,
+          senderId: directMessages.senderId,
+          recipientId: directMessages.recipientId,
+          content: directMessages.content,
+          isRead: directMessages.isRead,
+          createdAt: directMessages.createdAt,
+        })
+        .from(directMessages)
+        .where(and(pairCond, boundary))
+        .orderBy(order(directMessages.createdAt), order(directMessages.id))
+        .limit(101);
 
-      if (isDelta && afterDate) {
-        const deltaCond = afterId
-          ? or(
-              gt(directMessages.createdAt, afterDate),
-              and(eq(directMessages.createdAt, afterDate), gt(directMessages.id, afterId))
-            )
-          : gt(directMessages.createdAt, afterDate);
-
-        orderedRows = await deps.db
-          .select({
-            id: directMessages.id,
-            senderId: directMessages.senderId,
-            recipientId: directMessages.recipientId,
-            content: directMessages.content,
-            isRead: directMessages.isRead,
-            createdAt: directMessages.createdAt,
-          })
-          .from(directMessages)
-          .where(and(pairCond, deltaCond))
-          .orderBy(asc(directMessages.createdAt), asc(directMessages.id))
-          .limit(100);
-
-        const unreadFetchedIds = orderedRows
-          .filter((m) => m.senderId === peerId && !m.isRead)
-          .map((m) => m.id);
-        if (unreadFetchedIds.length > 0) {
-          await deps.db
-            .update(directMessages)
-            .set({ isRead: true })
-            .where(
-              and(
-                inArray(directMessages.id, unreadFetchedIds),
-                eq(directMessages.recipientId, user.id),
-                eq(directMessages.isRead, false)
-              )
-            );
-          for (const m of orderedRows) {
-            if (unreadFetchedIds.includes(m.id)) m.isRead = true;
-          }
-        }
-      } else {
-        /* 先确定性读取最近 100 条，再仅把本次拉取到的未读消息标为已读，避免并发竞态与误标未读历史 */
-        const rows = await deps.db
-          .select({
-            id: directMessages.id,
-            senderId: directMessages.senderId,
-            recipientId: directMessages.recipientId,
-            content: directMessages.content,
-            isRead: directMessages.isRead,
-            createdAt: directMessages.createdAt,
-          })
-          .from(directMessages)
-          .where(pairCond)
-          .orderBy(desc(directMessages.createdAt), desc(directMessages.id))
-          .limit(100);
-        orderedRows = rows.reverse();
-        const unreadFetchedIds = orderedRows
-          .filter((m) => m.senderId === peerId && !m.isRead)
-          .map((m) => m.id);
-        if (unreadFetchedIds.length > 0) {
-          await deps.db
-            .update(directMessages)
-            .set({ isRead: true })
-            .where(
-              and(
-                inArray(directMessages.id, unreadFetchedIds),
-                eq(directMessages.recipientId, user.id),
-                eq(directMessages.isRead, false)
-              )
-            );
-          for (const m of orderedRows) {
-            if (unreadFetchedIds.includes(m.id)) m.isRead = true;
-          }
-        }
+      const hasMore = rows.length > 100;
+      const orderedRows = rows.slice(0, 100);
+      if (!isDelta) orderedRows.reverse();
+      // Only mark the delivered page, never the lookahead row.
+      const unread = orderedRows.filter(m => m.senderId === peerId && !m.isRead);
+      if (unread.length) {
+        await deps.db.update(directMessages).set({ isRead: true }).where(and(
+          inArray(directMessages.id, unread.map(m => m.id)),
+          eq(directMessages.recipientId, user.id),
+          eq(directMessages.isRead, false)
+        ));
+        for (const row of unread) row.isRead = true;
       }
+
+      const [remaining] = await deps.db.select({ count: sql<number>`count(*)::int` })
+        .from(directMessages).where(and(
+          eq(directMessages.senderId, peerId),
+          eq(directMessages.recipientId, user.id),
+          eq(directMessages.isRead, false)
+        ));
 
       return apiOk(c, {
         peer,
+        remainingUnread: remaining?.count ?? 0,
+        hasMore,
         items: orderedRows.map((m) => ({
           id: m.id,
           senderId: m.senderId,

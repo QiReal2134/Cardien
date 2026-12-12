@@ -26,6 +26,19 @@ const site = useSiteStore();
 
 const post = ref<PostItem | null>(null);
 const comments = ref<CommentItem[]>([]);
+const commentsLoading = ref(false);
+const commentsError = ref('');
+const commentsEl = ref<HTMLElement | null>(null);
+let anchorPending = route.hash === '#comments';
+
+watch(() => route.hash, hash => {
+  anchorPending = hash === '#comments';
+});
+watch([commentsEl, () => route.hash], ([el]) => {
+  if (!el || !anchorPending) return;
+  anchorPending = false;
+  el.scrollIntoView?.({ block: 'start' });
+}, { flush: 'post' });
 const loading = ref(true);
 const errorMsg = ref('');
 
@@ -119,6 +132,29 @@ async function loadMoreComments() {
     if (seq === loadSeq) {
       loadingMoreComments.value = false;
     }
+  }
+}
+
+const loadingReplies = ref(new Set<string>());
+
+async function loadMoreReplies(root: CommentItem) {
+  if (root.nextReplyOffset == null || loadingReplies.value.has(root.id)) return;
+  const seq = loadSeq;
+  loadingReplies.value.add(root.id);
+  try {
+    const res = await api.getComments(postId.value, { rootId: root.id, replyOffset: root.nextReplyOffset });
+    if (seq !== loadSeq) return;
+    const page = res.items.find(item => item.id === root.id);
+    const replies = new Map((root.replies ?? []).map(reply => [reply.id, reply]));
+    for (const reply of page?.replies ?? []) replies.set(reply.id, reply);
+    root.replies = [...replies.values()].sort((a, b) =>
+      Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.id.localeCompare(b.id)
+    );
+    root.nextReplyOffset = page?.nextReplyOffset ?? null;
+  } catch (err) {
+    if (seq === loadSeq) site.notify(err instanceof ApiError ? err.message : '加载回复失败', 'error');
+  } finally {
+    loadingReplies.value.delete(root.id);
   }
 }
 
@@ -234,14 +270,29 @@ const myPollVotes = computed<number[]>(() => {
   return myPollVote.value !== null ? [myPollVote.value] : [];
 });
 
-const isPollExpired = computed(() => {
-  const p = post.value?.poll;
-  if (!p) return false;
-  if (p.expired) return true;
-  if (!p.expiresAt) return false;
-  const ms = Date.parse(p.expiresAt);
-  return Number.isFinite(ms) && ms <= Date.now();
-});
+const isPollExpired = ref(false);
+watch(
+  () => [post.value?.poll?.expiresAt, post.value?.poll?.expired] as const,
+  ([expiresAt, expired], _, onCleanup) => {
+    const deadline = expiresAt ? Date.parse(expiresAt) : NaN;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    function update() {
+      if (timer !== undefined) clearTimeout(timer);
+      const remaining = deadline - Date.now();
+      isPollExpired.value = Boolean(expired) || remaining <= 0;
+      if (!isPollExpired.value && Number.isFinite(remaining)) {
+        timer = setTimeout(update, Math.min(remaining, 2_147_483_647));
+      }
+    }
+    update();
+    if (Number.isFinite(deadline)) document.addEventListener('visibilitychange', update);
+    onCleanup(() => {
+      if (timer !== undefined) clearTimeout(timer);
+      document.removeEventListener('visibilitychange', update);
+    });
+  },
+  { immediate: true }
+);
 
 const pollShowResults = computed(
   () => hasVoted.value || myPollVotes.value.length > 0 || isPollExpired.value
@@ -274,6 +325,25 @@ async function resolvePrivateMedia(p: PostItem, seq: number) {
   );
 }
 
+async function loadComments(seq = loadSeq) {
+  commentsLoading.value = true;
+  commentsError.value = '';
+  commentsHasMore.value = false;
+  commentsNextOffset.value = null;
+  try {
+    const data = await api.getComments(postId.value, { limit: 50 });
+    if (seq !== loadSeq) return;
+    comments.value = data.items || data.comments || [];
+    commentsNextOffset.value = data.nextOffset ?? null;
+    commentsHasMore.value = Boolean(data.hasMore);
+  } catch (err) {
+    if (seq !== loadSeq) return;
+    commentsError.value = err instanceof ApiError ? err.message : '评论加载失败';
+  } finally {
+    if (seq === loadSeq) commentsLoading.value = false;
+  }
+}
+
 async function loadPostAndComments() {
   const seq = ++loadSeq;
   if (!isValidPostId(postId.value)) {
@@ -284,17 +354,9 @@ async function loadPostAndComments() {
   loading.value = true;
   errorMsg.value = '';
   try {
-    const [postSettled, commentSettled] = await Promise.allSettled([
-      api.getPost(postId.value) as Promise<PostDetailResponse>,
-      api.getComments(postId.value, { limit: 50 }),
-    ]);
+    void loadComments(seq);
+    const postRes = await api.getPost(postId.value) as PostDetailResponse;
     if (seq !== loadSeq) return;
-    if (postSettled.status === 'rejected') {
-      const err = postSettled.reason;
-      errorMsg.value = err instanceof ApiError ? err.message : '加载帖子详情失败';
-      return;
-    }
-    const postRes = postSettled.value;
     post.value = postRes.post;
     isOwner.value = Boolean(postRes.isOwner);
     hasVoted.value = Boolean(postRes.hasVoted ?? postRes.post?.hasVoted);
@@ -304,20 +366,6 @@ async function loadPostAndComments() {
       postRes.votedIndices ?? postRes.post?.votedIndices ?? postRes.post?.poll?.votedIndices ?? [];
     multiPollSelection.value = [];
     serverCanPin.value = Boolean(postRes.canPin ?? postRes.post?.canPin);
-    if (commentSettled.status === 'fulfilled') {
-      const commentRes = commentSettled.value;
-      comments.value = commentRes.items || commentRes.comments || [];
-      commentsNextOffset.value = commentRes.nextOffset ?? null;
-      commentsHasMore.value = Boolean(commentRes.hasMore);
-    } else {
-      comments.value = [];
-      commentsNextOffset.value = null;
-      commentsHasMore.value = false;
-      const cErr = commentSettled.reason;
-      if (!(cErr instanceof ApiError && cErr.code === 'LOGIN_WALL_REQUIRED')) {
-        site.notify(cErr instanceof ApiError ? cErr.message : '加载评论失败', 'error');
-      }
-    }
     if (post.value) {
       void resolvePrivateMedia(post.value, seq);
     }
@@ -457,7 +505,7 @@ async function submitMultiVote() {
 }
 
 async function submitComment() {
-  if (!post.value || commentSubmitting.value) return;
+  if (!post.value || commentSubmitting.value || commentsLoading.value) return;
   if (!auth.isLoggedIn) {
     auth.openAuthModal('login', '请先登录');
     return;
@@ -478,11 +526,11 @@ async function submitComment() {
     if (res.status === 'pending') {
       site.notify('评论已提交，审核通过后展示', 'info');
     } else {
-      if (res.comment) {
+      if (res.comment && !commentsError.value) {
         comments.value.push({ ...res.comment, replies: res.comment.replies ?? [] });
         post.value.commentCount = Number(post.value.commentCount ?? 0) + 1;
       } else {
-        await loadPostAndComments();
+        await loadComments();
       }
       const awarded = typeof res.expAwarded === 'number' ? res.expAwarded : 5;
       if (awarded > 0 && auth.user) {
@@ -780,6 +828,7 @@ watch(
 
 onMounted(() => window.addEventListener('scroll', onScroll, { passive: true }));
 onUnmounted(() => {
+  ++loadSeq;
   window.removeEventListener('scroll', onScroll);
   if (scrollRafId) {
     cancelAnimationFrame(scrollRafId);
@@ -1127,6 +1176,7 @@ onUnmounted(() => {
                 type="button"
                 class="ds-btn ds-btn--sm tabular-nums"
                 :style="post.liked ? { color: 'var(--ds-color-danger)', borderColor: 'var(--ds-color-danger)' } : undefined"
+                :aria-pressed="Boolean(post.liked)"
                 @click="onLike"
               >
                 <Transition name="ds-icon-swap" mode="out-in">
@@ -1138,6 +1188,7 @@ onUnmounted(() => {
                 type="button"
                 class="ds-btn ds-btn--sm"
                 :style="post.bookmarked ? { color: 'var(--ds-color-brand-text)', borderColor: 'var(--ds-color-brand)' } : undefined"
+                :aria-pressed="Boolean(post.bookmarked)"
                 @click="onBookmark"
               >
                 <Transition name="ds-icon-swap" mode="out-in">
@@ -1181,8 +1232,8 @@ onUnmounted(() => {
         </article>
 
         <!-- Comments Section -->
-        <section id="comments" class="ds-card p-4 sm:p-5 flex flex-col gap-4">
-          <h2 class="text-[1rem] font-semibold tabular-nums">全部评论（{{ post.commentCount ?? comments.length }}）</h2>
+        <section id="comments" ref="commentsEl" class="ds-card scroll-mt-[72px] p-4 sm:p-5 flex flex-col gap-4">
+          <h2 class="text-[1rem] font-semibold tabular-nums">全部评论<span v-if="post.commentCount != null || (!commentsError && !commentsLoading)">（{{ post.commentCount ?? comments.length }}）</span></h2>
 
           <!-- Comment Composer -->
           <form class="flex flex-col gap-2.5" @submit.prevent="submitComment">
@@ -1213,7 +1264,7 @@ onUnmounted(() => {
               <button
                 type="submit"
                 class="ds-btn ds-btn--primary ds-btn--sm"
-                :disabled="commentSubmitting || !commentInput.trim()"
+                :disabled="commentsLoading || commentSubmitting || !commentInput.trim()"
               >
                 <IconSvg name="send" :size="14" />
                 {{ commentSubmitting ? '发送中…' : '发表评论' }}
@@ -1222,7 +1273,12 @@ onUnmounted(() => {
           </form>
 
           <Transition name="ds-fade" mode="out-in">
-            <div v-if="!comments.length" key="comments-empty" class="py-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
+            <div v-if="commentsLoading" key="comments-loading" role="status" class="py-6 text-center text-sm">加载中…</div>
+            <div v-else-if="commentsError" key="comments-error" class="py-5 text-center">
+              <p role="alert" class="text-sm mb-3 text-[var(--ds-color-danger)]">{{ commentsError }}</p>
+              <button type="button" class="ds-btn ds-btn--sm" @click="loadComments()">重试</button>
+            </div>
+            <div v-else-if="!comments.length" key="comments-empty" class="py-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
               暂无评论
             </div>
 
@@ -1240,6 +1296,8 @@ onUnmounted(() => {
                   c.id,
                   c.content,
                   c.replies?.length ?? 0,
+                  c.nextReplyOffset,
+                  loadingReplies.has(c.id),
                   activeReplyRootId === c.id,
                   activeReplyRootId === c.id ? replyTarget?.id : '',
                   activeReplyRootId === c.id ? replyInput : '',
@@ -1369,6 +1427,14 @@ onUnmounted(() => {
                     </div>
                   </div>
                 </div>
+
+                <button
+                  v-if="c.nextReplyOffset != null"
+                  type="button"
+                  class="ds-btn ds-btn--ghost ds-btn--sm self-start ml-4 sm:ml-9"
+                  :disabled="loadingReplies.has(c.id)"
+                  @click="loadMoreReplies(c)"
+                >{{ loadingReplies.has(c.id) ? '加载中…' : '加载更多回复' }}</button>
 
                 <!-- Reply Composer -->
                 <form

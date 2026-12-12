@@ -211,11 +211,6 @@ function closeMore() {
   moreOpen.value = false;
 }
 
-/* The FAB would cover the chat / DM send buttons and the reading area, so it only shows on list pages. */
-const showComposeFab = computed(
-  () => !/^\/(compose|chat|messages|post|setup|admin|toys)/.test(route.path)
-);
-
 const themeIcon = computed<IconName>(() => (prefs.themePref === 'dark' ? 'sun' : 'moon'));
 const themeLabel = computed(() =>
   prefs.themePref === 'dark' ? '切换到浅色模式' : '切换到深色模式'
@@ -262,10 +257,6 @@ function submitSearch() {
 }
 
 function onSearchEsc() {
-  if (searchText.value) {
-    searchText.value = '';
-    return;
-  }
   clearSearch();
 }
 
@@ -392,6 +383,7 @@ watch(
   { flush: 'post' }
 );
 
+watch(searchOpen, () => void nextTick(updateNavIndicators));
 watch(isMobile, () => {
   moreOpen.value = false;
   void nextTick(updateNavIndicators);
@@ -484,10 +476,10 @@ onUnmounted(() => {
       class="ds-topbar-glass sticky top-0 z-40 h-14 px-4 sm:px-5 flex items-center justify-between gap-3 transition-shadow duration-200"
       :style="isScrolled ? { boxShadow: '0 2px 16px rgba(0, 0, 0, 0.06)' } : undefined"
     >
-      <div class="flex items-center gap-4 sm:gap-5 min-w-0">
-        <RouterLink to="/" class="flex items-center gap-2 min-w-0 no-underline text-[var(--ds-color-text)]">
+      <div class="flex items-center gap-3 lg:gap-5 min-w-0">
+        <RouterLink to="/" :aria-label="site.config.siteName" class="flex items-center gap-2 min-w-0 no-underline text-[var(--ds-color-text)]">
           <img src="/logo.svg" alt="" width="28" height="28" class="rounded-[7px] shrink-0" />
-          <span class="text-[1rem] font-semibold tracking-[-0.015em] truncate max-w-[116px] sm:max-w-none">
+          <span class="text-[1rem] font-semibold tracking-[-0.015em] truncate max-w-[116px] sm:max-w-none max-[360px]:hidden">
             {{ site.config.siteName }}
           </span>
         </RouterLink>
@@ -495,7 +487,7 @@ onUnmounted(() => {
         <nav
           ref="topNavRef"
           class="hidden md:inline-flex ds-toptab-group"
-          :class="{ 'has-indicator': toptabIndicator.visible }"
+          :class="{ 'has-indicator': toptabIndicator.visible, 'search-active': searchOpen }"
           aria-label="顶部导航"
         >
           <div
@@ -542,7 +534,7 @@ onUnmounted(() => {
             <input
               ref="searchInput"
               v-model="searchText"
-              type="search"
+              type="search" maxlength="100"
               aria-label="搜索文章"
               placeholder="搜索文章…"
               class="flex-1 min-w-0 bg-transparent border-0 outline-none text-[0.8125rem] max-sm:text-[16px] text-[var(--ds-color-text)]"
@@ -679,8 +671,9 @@ onUnmounted(() => {
         </button>
 
         <RouterLink
+          v-if="!isMobile || (['/', '/articles', '/saved', '/boards'].includes(route.path) && !searchOpen)"
           to="/compose"
-          class="ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0 no-underline !hidden md:!inline-flex"
+          class="ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0 no-underline max-md:!text-[var(--ds-color-brand-text)]"
           title="发帖"
           aria-label="发帖"
         >
@@ -888,26 +881,12 @@ onUnmounted(() => {
       </main>
     </div>
 
-    <!-- Floating Circular '+' Compose FAB (Mobile Only; Desktop uses Topbar) -->
-    <Transition name="ds-pop">
-      <RouterLink
-        v-if="showComposeFab"
-        to="/compose"
-        class="fab-compose md:!hidden"
-        title="发帖"
-        aria-label="发帖"
-      >
-        <IconSvg name="plus" :size="24" />
-      </RouterLink>
-    </Transition>
-
     <!-- Back to Top Button (Appears after scrolling down) -->
     <Transition name="ds-pop">
       <button
-        v-if="showBackTop"
+        v-if="showBackTop && !isMobile"
         type="button"
         class="ds-glass back-top fixed right-4 sm:right-5 z-30 w-10 h-10 rounded-full inline-flex items-center justify-center cursor-pointer transition-all hover:-translate-y-0.5 active:scale-95"
-        :class="route.path === '/compose' ? 'back-top--compose' : ''"
         style="color: var(--ds-color-text-2)"
         title="回到顶部"
         aria-label="回到顶部"
@@ -928,15 +907,12 @@ onUnmounted(() => {
 .back-top {
   bottom: 28px;
 }
-@media (max-width: 767px) {
-  .back-top {
-    bottom: calc(var(--ds-tabbar, 60px) + 72px + env(safe-area-inset-bottom));
-  }
-  .back-top--compose {
-    bottom: calc(var(--ds-tabbar, 60px) + 12px + env(safe-area-inset-bottom));
-  }
+@media (max-width: 1099px) {
+  .ds-toptab-group.search-active { display: none; }
 }
-
+@media (min-width: 768px) and (max-width: 919px) {
+  .ds-toptab-group .ds-toptab { padding-inline: 8px; }
+}
 .ds-toptab-group {
   position: relative;
 }

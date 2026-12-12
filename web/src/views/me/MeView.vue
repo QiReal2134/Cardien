@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { usePageEnd } from '@web/composables/usePageEnd';
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { api, ApiError, uploadFileToPresignedUrl, type PostItem } from '@web/api/client';
@@ -19,6 +20,7 @@ import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
 import VerifiedBadges from '@web/components/VerifiedBadges.vue';
 import IconSvg from '@web/components/IconSvg.vue';
 
+const UserProfileModal = defineAsyncComponent(() => import('@web/components/UserProfileModal.vue'));
 const InviteCodesPanel = defineAsyncComponent(() => import('@web/components/InviteCodesPanel.vue'));
 
 type SpaceTab = 'home' | 'posts' | 'saved' | 'liked' | 'settings';
@@ -56,8 +58,7 @@ const tabListRef = ref<HTMLElement | null>(null);
 const tabIndicator = ref({ left: 0, width: 0, ready: false, animated: false });
 let loadSeq = 0;
 let statsSeq = 0;
-const loadSentinel = ref<HTMLElement | null>(null);
-let observer: IntersectionObserver | null = null;
+const { loadSentinel, moreError } = usePageEnd(() => void loadList(false));
 
 // Settings: Profile form
 const profileNickname = ref('');
@@ -79,10 +80,8 @@ const visibleTabs = computed(() => {
     { key: 'posts', label: '文章', icon: 'article', count: postCount.value },
     { key: 'saved', label: '收藏', icon: 'bookmark' },
     { key: 'liked', label: '点赞', icon: 'heart' },
+    { key: 'settings', label: '设置', icon: 'settings' },
   ];
-  if (!visitorPreview.value) {
-    base.push({ key: 'settings', label: '设置', icon: 'settings' });
-  }
   return base;
 });
 
@@ -159,34 +158,19 @@ const pinnedPost = computed(() =>
   activeTab.value === 'home' ? items.value.find((p) => p.isPinned) ?? null : null
 );
 
-const filteredSortedItems = computed(() => {
-  const q = searchText.value.trim().toLowerCase();
-  let list = items.value;
-  if (q) {
-    list = list.filter((p) => {
-      const title = (p.title ?? '').toLowerCase();
-      const content = (p.content ?? '').toLowerCase();
-      const block = (p.blockName ?? '').toLowerCase();
-      return title.includes(q) || content.includes(q) || block.includes(q);
-    });
-  }
-  const sorted = [...list];
-  if (sortMode.value === 'likes') {
-    sorted.sort((a, b) => (b.likeCount ?? 0) - (a.likeCount ?? 0));
-  } else if (sortMode.value === 'views') {
-    sorted.sort((a, b) => (b.viewCount ?? 0) - (a.viewCount ?? 0));
-  } else {
-    const tsById = new Map<string, number>();
-    for (const p of sorted) {
-      tsById.set(p.id, Date.parse(p.createdAt) || 0);
-    }
-    sorted.sort((a, b) => (tsById.get(b.id) ?? 0) - (tsById.get(a.id) ?? 0));
-  }
-  if (activeTab.value === 'home') {
-    return sorted.slice(0, 6);
-  }
-  return sorted;
+const visibleItems = computed(() =>
+  activeTab.value === 'home' ? items.value.slice(0, 6) : items.value
+);
+
+let searchTimer: number | undefined;
+watch(searchText, () => {
+  ++loadSeq;
+  loading.value = true;
+  errorMsg.value = '';
+  window.clearTimeout(searchTimer);
+  searchTimer = window.setTimeout(() => void loadList(), 300);
 });
+watch(sortMode, () => void loadList());
 
 function updateIndicator() {
   const container = tabListRef.value;
@@ -207,18 +191,12 @@ function updateIndicator() {
 
 function selectTab(tab: SpaceTab) {
   if (tab === activeTab.value) return;
+  ++loadSeq;
+  window.clearTimeout(searchTimer);
   activeTab.value = tab;
   if (tab === 'settings') {
     syncProfileInputs();
   } else {
-    void loadList(true);
-  }
-}
-
-function toggleVisitorPreview() {
-  visitorPreview.value = !visitorPreview.value;
-  if (visitorPreview.value && activeTab.value === 'settings') {
-    activeTab.value = 'home';
     void loadList(true);
   }
 }
@@ -254,10 +232,7 @@ async function loadStats() {
     followerCount.value = res.followerCount ?? res.stats?.followerCount ?? 0;
     followingCount.value = res.followingCount ?? res.stats?.followingCount ?? 0;
     userBio.value = res.user?.bio ?? null;
-    const recent = res.recentPosts || res.posts;
-    if (recent && myTotalViews.value === 0) {
-      myTotalViews.value = recent.reduce((acc, p) => acc + Number(p.viewCount ?? 0), 0);
-    }
+    myTotalViews.value = res.totalViews ?? 0;
   } catch {
     // Silent fallback to local counts
   } finally {
@@ -268,9 +243,11 @@ async function loadStats() {
 async function loadList(reset = true) {
   if (!auth.isLoggedIn || activeTab.value === 'settings') return;
   if (!reset && (loading.value || loadingMore.value || !hasMore.value)) return;
+  moreError.value = '';
 
   const seq = ++loadSeq;
   if (reset) {
+    window.clearTimeout(searchTimer);
     loading.value = true;
     loadingMore.value = false;
     errorMsg.value = '';
@@ -287,20 +264,21 @@ async function loadList(reset = true) {
         : activeTab.value === 'liked'
           ? { liked: 1, limit: 30, offset }
           : { mine: 1, limit: 30, offset };
-    const res = await api.listPosts(query);
+    const res = await api.listPosts({
+      ...query, q: searchText.value.trim() || undefined, sort: sortMode.value,
+    });
     if (seq !== loadSeq) return;
     const fetched = res.items || res.posts || [];
     const nextItems = reset ? fetched : appendUniquePosts(items.value, fetched);
     const added = reset ? nextItems.length : nextItems.length - items.value.length;
     items.value = nextItems;
-    if (activeTab.value === 'home' || activeTab.value === 'posts') {
-      myTotalViews.value = nextItems.reduce((acc, p) => acc + Number(p.viewCount ?? 0), 0);
-    }
     nextOffset.value = res.nextOffset ?? null;
     hasMore.value = Boolean(res.hasMore && res.nextOffset !== null && fetched.length > 0 && added > 0);
   } catch (err) {
     if (seq !== loadSeq) return;
-    errorMsg.value = err instanceof ApiError ? err.message : '加载失败';
+    const message = err instanceof ApiError ? err.message : '加载失败';
+    if (reset) errorMsg.value = message;
+    else moreError.value = message;
   } finally {
     if (seq === loadSeq) {
       loading.value = false;
@@ -446,7 +424,10 @@ function onTabKeydown(e: KeyboardEvent) {
   const idx = tabs.findIndex((t) => t.key === activeTab.value);
   const nextIdx = (idx + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
   const nextTab = tabs[nextIdx];
-  if (nextTab) selectTab(nextTab.key);
+  if (nextTab) {
+    selectTab(nextTab.key);
+    void nextTick(() => tabListRef.value?.querySelector<HTMLButtonElement>('[aria-selected="true"]')?.focus());
+  }
 }
 
 function postCoverUrl(post: PostItem): string | null {
@@ -455,21 +436,24 @@ function postCoverUrl(post: PostItem): string | null {
 }
 
 watch(
-  () => auth.isLoggedIn,
+  () => auth.isLoggedIn ? auth.currentUid : null,
   (loggedIn) => {
+    visitorPreview.value = false;
+    ++loadSeq;
+    ++statsSeq;
+    window.clearTimeout(searchTimer);
+    items.value = [];
     if (loggedIn) {
       syncProfileInputs();
       void loadStats();
       void loadList(true);
-    } else {
-      items.value = [];
     }
   },
   { immediate: true }
 );
 
 watch(
-  () => [activeTab.value, visitorPreview.value, auth.isLoggedIn],
+  () => [activeTab.value, auth.isLoggedIn],
   () => {
     void nextTick(() => updateIndicator());
   },
@@ -479,27 +463,11 @@ watch(
 onMounted(() => {
   void nextTick(() => updateIndicator());
   window.addEventListener('resize', updateIndicator, { passive: true });
-  if (typeof IntersectionObserver !== 'undefined') {
-    observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting) && hasMore.value && !loading.value && !loadingMore.value) {
-          void loadList(false);
-        }
-      },
-      { rootMargin: '240px' }
-    );
-    if (loadSentinel.value) observer.observe(loadSentinel.value);
-  }
-});
-
-watch(loadSentinel, (el) => {
-  observer?.disconnect();
-  if (el) observer?.observe(el);
 });
 
 onUnmounted(() => {
+  window.clearTimeout(searchTimer);
   window.removeEventListener('resize', updateIndicator);
-  observer?.disconnect();
 });
 </script>
 
@@ -568,7 +536,7 @@ onUnmounted(() => {
                   <span>@{{ auth.user.username || '—' }}</span>
                   <span v-if="userBio" class="truncate max-w-[360px]">· {{ userBio }}</span>
                   <button
-                    v-else-if="!visitorPreview"
+                    v-else
                     type="button"
                     class="me-hero-pill border border-white/30 py-1 px-2.5 rounded-full text-[0.8125rem] text-white cursor-pointer transition-colors"
                     @click="selectTab('settings')"
@@ -584,10 +552,10 @@ onUnmounted(() => {
               <button
                 type="button"
                 class="me-hero-pill h-9 sm:h-8 px-3 rounded-[var(--ds-radius-md)] text-[0.8125rem] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors border border-white/30 text-white"
-                @click="toggleVisitorPreview"
+                @click="visitorPreview = true"
               >
-                <IconSvg :name="visitorPreview ? 'eye' : 'user'" :size="14" />
-                <span>视角：{{ visitorPreview ? '访客' : '我自己' }}</span>
+                <IconSvg name="eye" :size="14" />
+                <span>访客视角</span>
               </button>
             </div>
           </div>
@@ -610,6 +578,7 @@ onUnmounted(() => {
                 type="button"
                 role="tab"
                 :aria-selected="activeTab === tab.key"
+                :tabindex="activeTab === tab.key ? 0 : -1"
                 class="relative py-3.5 px-0.5 inline-flex items-center gap-1.5 text-[0.875rem] border-0 bg-transparent cursor-pointer whitespace-nowrap transition-colors duration-200"
                 :class="activeTab === tab.key ? 'font-semibold text-[var(--ds-color-brand-text)]' : 'font-normal text-[var(--ds-color-text-2)] hover:text-[var(--ds-color-text)]'"
                 @click="selectTab(tab.key)"
@@ -643,7 +612,7 @@ onUnmounted(() => {
               class="flex items-center h-9 sm:h-8 px-3 rounded-full border border-[var(--ds-color-border)] bg-[var(--ds-color-surface-soft)] focus-within:border-[var(--ds-color-brand)] transition-colors w-full sm:w-auto"
             >
               <input
-                v-model="searchText"
+                v-model="searchText" maxlength="100"
                 type="search"
                 placeholder="搜索文章"
                 aria-label="搜索文章"
@@ -688,7 +657,7 @@ onUnmounted(() => {
         <!-- Left Main Column -->
         <div class="min-w-0 flex flex-col gap-4">
           <!-- Settings Tab -->
-          <template v-if="activeTab === 'settings' && !visitorPreview">
+          <template v-if="activeTab === 'settings'">
             <section class="ds-card p-4 sm:p-6 flex flex-col gap-5">
               <div class="flex items-center justify-between gap-3 flex-wrap">
                 <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)]">基本资料</h2>
@@ -885,7 +854,7 @@ onUnmounted(() => {
                   <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)] flex items-center gap-1.5">
                     <span>{{ activeTab === 'saved' ? '收藏' : activeTab === 'liked' ? '点赞' : '文章' }}</span>
                     <span class="text-[0.8125rem] font-normal text-[var(--ds-color-text-3)] tabular-nums">
-                      · {{ filteredSortedItems.length }}
+                      · {{ visibleItems.length }}
                     </span>
                   </h2>
 
@@ -899,6 +868,7 @@ onUnmounted(() => {
                       :key="s.key"
                       type="button"
                       class="h-9 sm:h-7 px-3 sm:px-2.5 rounded-[var(--ds-radius-sm)] text-[0.75rem] font-medium border-0 cursor-pointer transition-colors"
+                      :aria-pressed="sortMode === s.key"
                       :class="sortMode === s.key
                         ? 'bg-[var(--ds-color-brand)] text-white'
                         : 'bg-[var(--ds-color-surface-soft)] text-[var(--ds-color-text-2)] hover:text-[var(--ds-color-text)]'"
@@ -910,7 +880,7 @@ onUnmounted(() => {
                 </div>
 
                 <button
-                  v-if="activeTab === 'home' && items.length > 6"
+                  v-if="activeTab === 'home' && (items.length > 6 || hasMore)"
                   type="button"
                   class="h-9 sm:h-7 px-3 sm:px-2.5 rounded-[var(--ds-radius-sm)] border border-[var(--ds-color-border)] bg-transparent text-[0.75rem] text-[var(--ds-color-text-2)] hover:text-[var(--ds-color-text)] inline-flex items-center gap-1 cursor-pointer transition-colors"
                   @click="selectTab('posts')"
@@ -940,12 +910,12 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <div v-else-if="!filteredSortedItems.length" class="p-10 text-center flex flex-col items-center gap-3">
+              <div v-else-if="!visibleItems.length" class="p-10 text-center flex flex-col items-center gap-3">
                 <p class="text-[0.9375rem] text-[var(--ds-color-text-3)]">
                   {{ searchText.trim() ? '无匹配文章' : activeTab === 'saved' ? '暂无收藏' : activeTab === 'liked' ? '暂无点赞' : '暂无文章' }}
                 </p>
                 <RouterLink
-                  v-if="!searchText.trim() && (activeTab === 'home' || activeTab === 'posts') && !visitorPreview"
+                  v-if="!searchText.trim() && (activeTab === 'home' || activeTab === 'posts')"
                   to="/compose"
                   class="ds-btn ds-btn--primary ds-btn--sm no-underline"
                 >
@@ -955,7 +925,7 @@ onUnmounted(() => {
 
               <div v-else class="p-4 sm:p-5 grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <article
-                  v-for="post in filteredSortedItems"
+                  v-for="post in visibleItems"
                   :key="post.id"
                   v-memo="[post.title, post.content, post.blockName, post.status, post.likeCount, post.commentCount, post.viewCount, post.createdAt]"
                   class="ds-cv-card group relative rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] bg-[var(--ds-color-surface)] overflow-hidden flex flex-col transition-[border-color,box-shadow] duration-200 hover:border-[var(--ds-color-brand)] hover:shadow-[var(--ds-shadow-card-hover)] focus-within:ring-2 focus-within:ring-[var(--ds-color-focus)]"
@@ -1018,9 +988,11 @@ onUnmounted(() => {
                 </article>
               </div>
 
-              <div v-if="activeTab !== 'home'" ref="loadSentinel" class="h-1" />
-              <div v-if="loadingMore" class="py-3 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
-                加载中…
+              <div v-if="activeTab !== 'home' && !loading && !errorMsg && hasMore" ref="loadSentinel" class="py-3 text-center">
+                <p v-if="moreError" class="text-sm text-[var(--ds-color-danger)] mb-2" role="alert">{{ moreError }}</p>
+                <button type="button" class="ds-btn ds-btn--sm" :disabled="loadingMore" @click="loadList(false)">
+                  {{ loadingMore ? '加载中…' : moreError ? '重试' : '加载更多' }}
+                </button>
               </div>
             </section>
           </template>
@@ -1054,7 +1026,7 @@ onUnmounted(() => {
           </section>
 
           <!-- Creation Center Card -->
-          <section v-if="!visitorPreview" class="ds-card p-4 sm:p-5 flex flex-col gap-3">
+          <section class="ds-card p-4 sm:p-5 flex flex-col gap-3">
             <h2 class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)] flex items-center gap-1.5">
               <IconSvg name="pen" :size="15" class="text-[var(--ds-color-brand-text)]" />
               <span>创作中心</span>
@@ -1109,6 +1081,7 @@ onUnmounted(() => {
           </section>
         </aside>
       </div>
+      <UserProfileModal v-if="visitorPreview" open preview :user-id="auth.currentUid" @close="visitorPreview = false" />
     </template>
   </div>
 </template>
