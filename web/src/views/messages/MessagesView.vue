@@ -478,10 +478,11 @@ onUnmounted(() => {
 
 <template>
   <div class="max-w-[var(--ds-workspace-width)] mx-auto">
-    <div v-if="showGuestWall" class="message-workspace ds-card flex flex-col">
-      <h1 class="h-14 px-4 flex items-center text-lg font-semibold border-b border-[var(--ds-color-border)]">私信</h1>
-      <div class="flex flex-1 items-center justify-center">
-        <button type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">登录后查看私信</button>
+    <div v-if="showGuestWall" class="message-workspace flex flex-col">
+      <h1 class="sr-only">私信</h1>
+      <div class="flex flex-1 flex-col items-center justify-center gap-4 pb-16">
+        <IconSvg name="mail" :size="36" class="text-[var(--ds-color-muted)]" />
+        <button type="button" class="ds-btn" @click="auth.openAuthModal('login')">登录后查看私信</button>
       </div>
     </div>
 

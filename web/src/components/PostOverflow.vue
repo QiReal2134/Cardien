@@ -103,7 +103,7 @@ function onTab(event: KeyboardEvent) {
 
 <style scoped>
 .post-overflow > :deep(:is(button, a)) {
-  display: flex;
+  display: var(--post-menu-display, flex);
   align-items: center;
   gap: 10px;
   width: 100%;

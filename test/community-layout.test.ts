@@ -4,6 +4,7 @@ import { createApp, h, type App } from 'vue';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import CommunityLayout from '@web/components/CommunityLayout.vue';
 import PlayLinks from '@web/components/PlayLinks.vue';
+import FeedTabs from '@web/components/FeedTabs.vue';
 
 vi.mock('@web/stores/site', () => ({
   useSiteStore: () => ({
@@ -22,7 +23,10 @@ async function mount(path: string, wide = true) {
       .map(name => ({ name, path: name === 'feed' ? '/' : '/' + name, component: { render: () => null } })),
   });
   await router.push(path);
-  app = createApp({ render: () => h(CommunityLayout, null, () => h(PlayLinks)) });
+  app = createApp({ render: () => h(CommunityLayout, null, () =>
+    router.currentRoute.value.name === 'boards'
+      ? h(PlayLinks)
+      : h(FeedTabs, { hot: router.currentRoute.value.name === 'feed' || router.currentRoute.value.query.sort === 'hot' })) });
   app.use(router);
   app.mount(document.body.appendChild(document.createElement('div')));
   return router;
@@ -55,10 +59,25 @@ it('avoids a second directory and keeps direct access to each toy on desktop', a
     .toEqual(['/toys', '/game', '/toys/transfer', '/toys/quiz', '/toys/ama']);
 });
 
-it('retains check-in and the two mobile links without mounting the desktop tools', async () => {
+it('keeps the desktop feed focused on reading and the board rail', async () => {
+  const router = await mount('/');
+  const active = () => Array.from(document.querySelectorAll('nav[aria-label="帖子排序"] [aria-current="page"]'), a => a.textContent);
+  expect(active()).toEqual(['热门']);
+  expect(document.querySelector('aside a[href="/articles"]')).toBeNull();
+  expect(document.querySelector('aside a[href="/boards"]')).not.toBeNull();
+  expect(document.querySelector('aside a[href="/game"]')).toBeNull();
+  await router.push('/articles');
+  expect(active()).toEqual(['最新']);
+  await router.push('/articles?sort=hot');
+  expect(active()).toEqual(['热门']);
+});
+
+it('retains check-in on the mobile feed and puts play shortcuts on the directory', async () => {
   const router = await mount('/', false);
   expect(document.querySelector('aside')?.textContent).toContain('打卡');
   expect(document.querySelector('aside nav')).toBeNull();
+  expect(document.querySelector('nav[aria-label="游戏与玩具"]')).toBeNull();
+  await router.push('/boards');
   expect(Array.from(document.querySelectorAll('nav[aria-label="游戏与玩具"] a'), a => a.getAttribute('href')))
     .toEqual(['/game', '/toys']);
   await router.push('/?q=music');

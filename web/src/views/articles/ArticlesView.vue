@@ -12,6 +12,7 @@ import { onBeforeRouteLeave, RouterLink, useRoute, useRouter } from 'vue-router'
 import { api, ApiError, type PostItem } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
+import FeedTabs from '@web/components/FeedTabs.vue';
 import PostListRow from '@web/components/PostListRow.vue';
 import IconSvg from '@web/components/IconSvg.vue';
 
@@ -352,7 +353,7 @@ watch(
 );
 
 watch(
-  () => [activeBlock.value, site.blocks.length],
+  () => [activeBlock.value, searchQuery.value, site.blocks.length],
   () => {
     void nextTick(() => updateBlockIndicator());
   },
@@ -378,12 +379,15 @@ onUnmounted(() => {
 
 <template>
   <div class="min-w-0">
-    <section class="ds-card ds-mobile-flat overflow-hidden">
-      <!-- Page Header -->
-      <div class="flex items-start justify-between gap-3 px-4 md:px-6 pt-4 pb-2 xl:pb-4 xl:border-b xl:border-[var(--ds-color-border)]">
+    <section class="reading-list ds-mobile-flat">
+      <div v-if="!activeBlock && !searchQuery" class="reading-list-bar">
+        <h1 class="sr-only">全部帖子</h1>
+        <FeedTabs :hot="sortBy === 'hot'" />
+      </div>
+      <div v-else class="reading-list-bar py-2">
         <div class="min-w-0">
           <h1 class="text-[1.125rem] font-semibold [overflow-wrap:anywhere]">
-            {{ activeBlockInfo ? activeBlockInfo.name : '全部帖子' }}
+            {{ activeBlockInfo?.name || (searchQuery ? '搜索结果' : '全部帖子') }}
           </h1>
           <p v-if="activeBlockInfo?.description" class="mt-1 text-sm text-[var(--ds-color-text-3)] [overflow-wrap:anywhere]">
             {{ activeBlockInfo.description }}
@@ -424,7 +428,7 @@ onUnmounted(() => {
       </div>
 
       <!-- Wide screens use CommunityLayout for board selection. -->
-      <div class="xl:hidden px-4 md:px-6 border-b border-[var(--ds-color-border)]">
+      <div v-if="activeBlock || searchQuery" class="lg:hidden px-4 md:px-6 border-b border-[var(--ds-color-border)]">
         <div ref="blockListRef" class="relative flex items-center gap-5 overflow-x-auto no-scrollbar max-w-full">
           <button
             type="button"

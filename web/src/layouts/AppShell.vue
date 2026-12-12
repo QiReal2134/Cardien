@@ -198,8 +198,7 @@ function prefetchGameEntry() {
 const isMobile = useMediaQuery('(max-width: 767px)');
 
 const mobileTabItems: NavItem[] = [
-  { id: 'feed', label: '首页', to: '/', icon: 'home', match: (p) => p === '/' },
-  { id: 'articles', label: '帖子', to: '/articles', icon: 'article', match: (p) => p === '/articles' || p.startsWith('/post/') },
+  { id: 'feed', label: '首页', to: '/', icon: 'home', match: (p) => p === '/' || p === '/articles' || p.startsWith('/post/') },
   { id: 'boards', label: '板块', to: '/boards', icon: 'grid', match: (p) => p === '/boards' },
   { id: 'messages', label: '私信', to: '/messages', icon: 'mail', match: (p) => p.startsWith('/messages') },
   { id: 'me', label: '我的', to: '/me', icon: 'user', match: (p) => p === '/me' },
@@ -216,11 +215,8 @@ const communityPage = computed(() => ['feed', 'boards', 'articles', 'post-detail
 const flatPage = computed(() => communityPage.value || route.path.startsWith('/toys/') || ['compose', 'me', 'messages', 'toys', 'privacy', 'guidelines'].includes(String(route.name)));
 
 const moreLinks = computed<NavItem[]>(() => {
-  // Preserve access from mobile pages that don't have inline shortcuts.
-  const inlinePlay = !shouldBlockByWall.value &&
-    (route.name === 'boards' || (route.name === 'feed' && !String(route.query.q ?? '').trim()));
   const list: NavItem[] = [
-    ...(isMobile.value && !inlinePlay ? playLinks : []),
+    ...playLinks,
     { id: 'saved', label: '收藏', to: '/saved', icon: 'bookmark', match: (p) => p === '/saved' },
     { id: 'credits', label: '鸣谢', to: '/credits', icon: 'award', match: (p) => p === '/credits' },
   ];
@@ -438,7 +434,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="min-h-dvh flex flex-col">
+  <div class="min-h-dvh flex flex-col" :class="{ 'reading-shell': communityPage || route.name === 'messages' }">
     <header v-if="!ownHeader" class="site-header sticky top-0 z-40 h-14 flex items-center justify-between gap-3 border-b border-[var(--ds-color-border)] bg-[var(--ds-color-surface)]">
       <div class="flex items-center gap-3 lg:gap-5 min-w-0">
         <RouterLink to="/" :aria-label="site.config.siteName" class="flex items-center gap-2 min-w-0 no-underline text-[var(--ds-color-text)]">
@@ -469,18 +465,6 @@ onUnmounted(() => {
             >
               {{ unreadMessages > 99 ? '99+' : unreadMessages }}
             </span>
-          </RouterLink>
-          <span class="play-divider" aria-hidden="true" />
-          <RouterLink
-            v-for="link in playLinks"
-            :key="link.id"
-            :to="link.to"
-            class="ds-toptab play-tab"
-            :aria-current="link.match(route.path) ? 'page' : undefined"
-            @pointerenter="link.id === 'game' && prefetchGameEntry()"
-            @focus="link.id === 'game' && prefetchGameEntry()"
-          >
-            {{ link.label }}
           </RouterLink>
         </nav>
       </div>
@@ -527,7 +511,7 @@ onUnmounted(() => {
           </button>
         </Transition>
 
-        <div ref="notifRef" class="relative">
+        <div v-if="auth.isLoggedIn" ref="notifRef" class="relative">
           <button
             ref="notifBtnRef"
             type="button"
@@ -712,7 +696,7 @@ onUnmounted(() => {
       </div>
     </header>
 
-    <!-- Mobile Bottom TabBar (5 tabs max; desktop uses single Topbar nav) -->
+    <!-- Mobile navigation -->
     <nav v-if="isMobile" class="rail" aria-label="主要导航">
       <RouterLink
         v-for="item in mobileTabItems"
@@ -825,6 +809,10 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.reading-shell {
+  --ds-workspace-width: 1080px;
+  background: var(--ds-color-surface);
+}
 .site-header {
   padding-inline: max(12px, (100% - var(--ds-workspace-width)) / 2);
 }
@@ -835,18 +823,6 @@ onUnmounted(() => {
 }
 .back-top {
   bottom: 28px;
-}
-.play-divider {
-  height: 16px;
-  margin-inline: 6px;
-  border-left: 1px solid var(--ds-color-border-hover);
-}
-.play-tab {
-  font-size: var(--ds-text-sm);
-  padding-inline: 11px;
-}
-.play-tab:not(:hover):not([aria-current]) {
-  color: var(--ds-color-muted);
 }
 .more-menu {
   max-height: calc(100dvh - 76px - env(safe-area-inset-bottom));

@@ -34,39 +34,12 @@ function openPost(event: MouseEvent) {
 <template>
   <article
     :data-article="post.id"
-    class="post-row ds-cv-row relative min-w-0 cursor-pointer px-4 md:px-6 pt-3 pb-1.5 md:pt-3.5 md:pb-1"
+    class="post-row ds-cv-row relative min-w-0 cursor-pointer px-4 md:px-6 pt-4 pb-2 md:pt-5 md:pb-2.5"
     @click="openPost"
   >
-    <header class="flex items-center gap-2 min-h-11 md:min-h-9">
-      <component
-        :is="authorId ? 'button' : 'span'"
-        :type="authorId ? 'button' : undefined"
-        class="inline-flex items-center min-w-0 gap-2.5 min-h-11 md:min-h-9 text-left"
-        :class="{ 'cursor-pointer hover:text-[var(--ds-color-brand-text)]': authorId }"
-        @click="authorId && emit('author', authorId)"
-      >
-        <AvatarBadge
-          :name="post.authorName"
-          :avatar-url="post.isAnonymous ? null : post.authorAvatarUrl"
-          :anonymous="Boolean(post.isAnonymous)"
-          size="md"
-        />
-        <span class="truncate text-[0.9375rem] font-medium">{{ displayAuthorName(post) }}</span>
-        <VerifiedBadges
-          v-if="!post.isAnonymous"
-          :role="post.authorRole"
-          :is-verified="post.authorIsVerified"
-          size="xs"
-        />
-      </component>
-      <time :datetime="post.createdAt" class="ml-auto shrink-0 text-[0.8125rem] text-[var(--ds-color-muted)]">
-        {{ formatRelativeTime(post.createdAt) }}
-      </time>
-    </header>
-
-    <div class="flex items-start gap-3 md:gap-5 mt-1.5 md:mt-2">
+    <div class="flex items-start gap-3 md:gap-5">
       <div class="min-w-0 flex-1">
-        <h3 class="text-[1.0625rem] font-semibold leading-[1.5] [overflow-wrap:anywhere]">
+        <h3 class="text-[1.0625rem] md:text-lg font-semibold leading-[1.45] [overflow-wrap:anywhere]">
           <span v-if="post.isPinned" role="img" class="inline-flex align-middle mr-1 text-[var(--ds-color-accent-text)]" title="置顶" aria-label="置顶">
             <IconSvg name="pin" :size="15" />
           </span>
@@ -83,7 +56,7 @@ function openPost(event: MouseEvent) {
         </h3>
         <p
           v-if="excerpt"
-          class="mt-1 max-w-[42em] text-[1rem] leading-[1.625] text-[var(--ds-color-text-2)] line-clamp-3 md:line-clamp-2 [overflow-wrap:anywhere]"
+          class="mt-1.5 max-w-[46em] text-[0.9375rem] leading-[1.6] text-[var(--ds-color-text-2)] line-clamp-2 [overflow-wrap:anywhere]"
           v-html="excerpt"
         />
       </div>
@@ -98,16 +71,40 @@ function openPost(event: MouseEvent) {
       </button>
     </div>
 
-    <footer class="flex items-center mt-1 -mr-2 md:mt-0.5 text-[0.875rem] text-[var(--ds-color-muted)]">
+    <div class="post-meta flex items-center gap-2 mt-1 -mr-2 text-[0.8125rem] text-[var(--ds-color-muted)]">
+      <header class="min-w-0">
+        <component
+          :is="authorId ? 'button' : 'span'"
+          :type="authorId ? 'button' : undefined"
+          class="inline-flex items-center min-w-0 max-w-full gap-1.5 min-h-11 text-left align-middle"
+          :class="{ 'cursor-pointer hover:text-[var(--ds-color-brand-text)]': authorId }"
+          @click="authorId && emit('author', authorId)"
+        >
+          <AvatarBadge
+            :name="post.authorName"
+            :avatar-url="post.isAnonymous ? null : post.authorAvatarUrl"
+            :anonymous="Boolean(post.isAnonymous)"
+            size="sm"
+          />
+          <span class="truncate text-[var(--ds-color-text-2)]">{{ displayAuthorName(post) }}</span>
+          <VerifiedBadges
+            v-if="!post.isAnonymous"
+            :role="post.authorRole"
+            :is-verified="post.authorIsVerified"
+            size="xs"
+          />
+        </component>
+      </header>
+      <time :datetime="post.createdAt" class="shrink-0">{{ formatRelativeTime(post.createdAt) }}</time>
       <button
         v-if="post.blockName"
         type="button"
-        class="min-w-0 min-h-11 text-left truncate cursor-pointer hover:text-[var(--ds-color-brand-text)]"
+        class="post-board min-w-0 min-h-11 truncate text-left cursor-pointer hover:text-[var(--ds-color-brand-text)]"
         @click="emit('block')"
       >
         {{ post.blockName }}
       </button>
-      <div class="flex items-center ml-auto pl-2 gap-1 tabular-nums">
+      <div class="flex items-center ml-auto shrink-0 tabular-nums">
         <button
           type="button"
           class="post-action"
@@ -122,13 +119,34 @@ function openPost(event: MouseEvent) {
           <IconSvg name="comment" :size="17" />
           <span v-if="post.commentCount">{{ post.commentCount }}</span>
         </RouterLink>
-        <PostOverflow :bookmarked="post.bookmarked" @bookmark="emit('bookmark')" @report="emit('report')" />
+        <PostOverflow :bookmarked="post.bookmarked" @bookmark="emit('bookmark')" @report="emit('report')">
+          <button v-if="post.blockName" type="button" class="board-shortcut" @click="emit('block')">
+            <IconSvg name="grid" :size="17" />
+            <span class="max-w-40 truncate">{{ post.blockName }}</span>
+          </button>
+        </PostOverflow>
       </div>
-    </footer>
+    </div>
   </article>
 </template>
 
 <style scoped>
+.post-board {
+  max-width: 24%;
+  padding-inline: 6px;
+}
+@media (min-width: 461px) {
+  .board-shortcut { --post-menu-display: none; }
+}
+@media (max-width: 460px) {
+  .post-board { display: none; }
+}
+@media (max-width: 360px) {
+  .post-meta time { display: none; }
+}
+@media (hover: hover) and (min-width: 768px) {
+  .post-row:hover { background: var(--ds-color-surface-soft); }
+}
 .post-row + .post-row::before {
   content: '';
   position: absolute;
@@ -142,10 +160,10 @@ function openPost(event: MouseEvent) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 44px;
   min-height: 44px;
-  padding-inline: 6px;
+  padding-inline: 7px;
   text-decoration: none;
   cursor: pointer;
 }

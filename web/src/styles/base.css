@@ -124,9 +124,9 @@ body {
   position: absolute;
   bottom: 0;
   width: 2em;
-  height: 3px;
+  height: 2px;
   border-radius: 2px 2px 0 0;
-  background: var(--ds-color-indicator);
+  background: currentColor;
 }
 
 /* ---------- Surfaces ---------- */
@@ -139,6 +139,26 @@ body {
 
 .ds-card-interactive:hover {
   border-color: var(--ds-color-border-hover);
+}
+
+/* The list is the reading surface, not a card on top of it. */
+.reading-list {
+  background: var(--ds-color-surface);
+}
+@media (min-width: 768px) {
+  .reading-list { margin-inline: -24px; }
+}
+.reading-list-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 52px;
+  margin-inline: 16px;
+  border-bottom: 1px solid var(--ds-color-border);
+}
+@media (min-width: 768px) {
+  .reading-list-bar { margin-inline: 24px; }
 }
 
 /* ---------- Buttons ---------- */

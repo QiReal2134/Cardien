@@ -6,6 +6,7 @@ import { api, ApiError, type PostItem } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import PostListRow from '@web/components/PostListRow.vue';
+import FeedTabs from '@web/components/FeedTabs.vue';
 import PlayLinks from '@web/components/PlayLinks.vue';
 
 import IconSvg from '@web/components/IconSvg.vue';
@@ -296,7 +297,7 @@ watch(
   <div class="min-w-0">
     <!-- 板块与未登录的收藏页 -->
     <Transition name="ds-fade" mode="out-in">
-      <div v-if="mode === 'boards'" key="mode-boards" class="ds-card ds-mobile-flat px-4 md:px-6">
+      <div v-if="mode === 'boards'" key="mode-boards" class="reading-list ds-mobile-flat px-4 md:px-6">
         <div class="min-h-14 flex items-center justify-between gap-2 border-b border-[var(--ds-color-border)]">
           <h1 class="text-[1.125rem] font-semibold">板块</h1>
           <PlayLinks />
@@ -352,10 +353,11 @@ watch(
     <Transition name="ds-fade">
       <div v-if="mode !== 'boards' && (mode === 'feed' || auth.isLoggedIn)" class="min-w-0">
         <h1 v-if="mode === 'feed'" class="sr-only">三初校园墙 · 西安高新区第三初级中学校园墙与表白墙</h1>
-        <section class="ds-card ds-mobile-flat overflow-hidden min-w-0">
-          <div class="px-4 md:px-6 min-h-14 border-b border-[var(--ds-color-border)] flex items-center justify-between gap-3">
-            <h2 class="shrink-0 text-[1.125rem] font-semibold">
-              {{ mode === 'saved' ? '收藏' : searchQuery ? '搜索结果' : '热门帖子' }}
+        <section class="reading-list ds-mobile-flat min-w-0">
+          <div class="reading-list-bar">
+            <FeedTabs v-if="mode === 'feed' && !searchQuery" hot />
+            <h2 v-else class="shrink-0 text-[1.125rem] font-semibold">
+              {{ mode === 'saved' ? '收藏' : '搜索结果' }}
             </h2>
             <button
               v-if="searchQuery"
@@ -367,7 +369,6 @@ watch(
               <span class="truncate">“{{ searchQuery }}”</span>
               <IconSvg name="x" :size="16" />
             </button>
-            <PlayLinks v-else-if="mode === 'feed'" />
           </div>
 
           <!-- Error / Loading / Empty / List -->
