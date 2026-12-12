@@ -17,3 +17,4 @@ export * from './admin';
 export * from './messages';
 export * from './follows';
 export * from './toys';
+export * from './game';

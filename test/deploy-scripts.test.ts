@@ -79,6 +79,50 @@ describe('deploy/* static security & reliability invariants', () => {
 });
 
 describe.skipIf(!BASH)('deploy/*.sh bash execution tests', () => {
+  it('pins the release commit and restores the old lockfile after a later download failure', async () => {
+    const src = readFileSync(resolve(DEPLOY_DIR, 'update.sh'), 'utf8').replace(/\r/g, '');
+    const dir = await makeTempDir('cardien-release-');
+    const mockScript = join(dir, 'simulate.sh');
+    await writeFile(mockScript, `
+      set -eu
+      cd "$SANDBOX"
+      export APP_DIR="$PWD" ENV_FILE="$PWD/fixture" RELEASE_TAG=v2.1.0 UPDATE_STATUS_FILE=""
+      mkdir .git web
+      touch fixture package-lock.json
+      git() {
+        echo "git $*" >> trace
+        case "$1" in
+          rev-parse)
+            case "$*" in
+              *FETCH_HEAD*|*newcommit*) echo newcommit ;;
+              *) echo oldcommit ;;
+            esac ;;
+          show) echo '{"version":"2.1.0"}' ;;
+        esac
+      }
+      npm() { echo "npm $*" >> trace; }
+      curl() { echo "curl $*" >> trace; return 1; }
+      resolve_steps_paths() { :; }
+      steps_snapshot_state() { :; }
+      steps_discard_snapshot() { :; }
+      run_update_steps() { :; }
+      (
+        ${src.slice(0, src.indexOf('STEPS_LIB='))}
+        ${src.slice(src.indexOf('on_exit() {'))}
+      )
+    `, 'utf8');
+    const result = spawnSync(BASH!, [toBashPath(mockScript)], {
+      cwd: dir, encoding: 'utf8', env: { ...process.env, SANDBOX: toBashPath(dir) },
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('下载失败');
+    const trace = readFileSync(join(dir, 'trace'), 'utf8');
+    expect(trace).toContain('git fetch --no-tags origin refs/tags/v2.1.0');
+    expect(trace).toContain('git reset --hard newcommit');
+    expect(trace).toContain('download/v2.1.0/cardien-web-dist-v2.1.0.tar.gz');
+    expect(trace).toMatch(/reset --hard oldcommit\s+npm --prefix .* ci --omit=dev/);
+  });
+
   it('all deploy/*.sh scripts pass bash -n syntax check', () => {
     for (const name of ['update.sh', 'update-runner.sh', 'update-steps.sh', 'install-update-units.sh']) {
       const p = toBashPath(resolve(DEPLOY_DIR, name));

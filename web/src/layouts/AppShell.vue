@@ -120,7 +120,10 @@ async function openNotification(n: { id: string; link: string | null; isRead: bo
 const softAllowedRoute = computed(
   () =>
     site.config.loginWall === 'soft' &&
-    (route.path.startsWith('/post/') || route.path.startsWith('/messages') || route.path.startsWith('/toys'))
+    (route.path.startsWith('/post/') ||
+      route.path.startsWith('/messages') ||
+      route.path.startsWith('/toys') ||
+      route.path.startsWith('/game'))
 );
 
 const shouldBlockByWall = computed(
@@ -171,6 +174,7 @@ const topLinks: Array<{ id?: string; label: string; to: string; match: (p: strin
   { label: '板块', to: '/boards', match: (p) => p === '/boards' },
   { id: 'messages', label: '私信', to: '/messages', match: (p) => p.startsWith('/messages') },
   { label: '玩具', to: '/toys', match: (p) => p.startsWith('/toys') },
+  { label: '游戏', to: '/game', match: (p) => p.startsWith('/game') },
   { label: '鸣谢', to: '/credits', match: (p) => p === '/credits' },
 ];
 
@@ -188,6 +192,7 @@ const mobileTabItems: NavItem[] = [
 const moreLinks = computed<NavItem[]>(() => {
   const list: NavItem[] = [
     { id: 'toys', label: '玩具', to: '/toys', icon: 'sparkles', match: (p) => p.startsWith('/toys') },
+    { id: 'game', label: '游戏', to: '/game', icon: 'gamepad', match: (p) => p.startsWith('/game') },
     { id: 'saved', label: '收藏', to: '/saved', icon: 'bookmark', match: (p) => p === '/saved' },
     { id: 'credits', label: '鸣谢', to: '/credits', icon: 'award', match: (p) => p === '/credits' },
   ];

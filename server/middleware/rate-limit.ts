@@ -567,7 +567,7 @@ export interface IpRateLimitMiddlewareDeps {
 
 export function createIpRateLimitMiddleware(deps: IpRateLimitMiddlewareDeps): MiddlewareHandler {
   return async (c, next) => {
-    if (c.req.method === 'OPTIONS') {
+    if (c.req.method === 'OPTIONS' || c.req.path === '/api/game/match/sync') {
       await next();
       return;
     }

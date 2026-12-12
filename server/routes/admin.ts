@@ -111,11 +111,7 @@ import {
 import { randomId } from '../services/password';
 import { validateNicknameWithRules } from '../services/profile';
 import { checkForUpdate } from '../services/update-check';
-import {
-  exportDatabaseBackup,
-  formatBackupFilename,
-  serializeBackupJson,
-} from '../services/backup';
+import { formatBackupFilename, streamDatabaseBackup } from '../services/backup';
 import {
   isUpdateDirWritable,
   isValidUpdateTargetTag,
@@ -2340,31 +2336,28 @@ export function createAdminRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.RATE_LIMITED, '备份下载过于频繁，请稍后再试', 429);
       }
 
-      const payload = await exportDatabaseBackup(
-        db,
-        { id: user.id, name: user.name },
-        { now: () => nowMs }
-      );
       const filename = formatBackupFilename(nowMs);
-      const body = serializeBackupJson(payload);
-
-      await writeAudit(
-        db,
-        { id: user.id, name: user.name },
-        'download_backup',
-        'system',
-        'backup',
-        {
-          message: `下载全站数据备份（${filename}）`,
-          filename,
-          counts: payload.counts,
-        },
+      const actor = { id: user.id, name: user.name };
+      // 首字节发送前记录请求；中断的下载也可追溯，不计为已生成。
+      const auditId = await writeAudit(
+        db, actor, 'download_backup', 'system', 'backup',
+        { message: `请求下载全站数据备份（${filename}）`, filename },
         new Date(nowMs)
       );
-
+      const body = await streamDatabaseBackup(db, actor, {
+        now: () => nowMs,
+        signal: c.req.raw.signal,
+        excludeAuditId: auditId,
+        async onComplete(counts) {
+          await db.update(auditLogs).set({
+            detail: { message: `下载全站数据备份（${filename}）`, filename, counts },
+          }).where(eq(auditLogs.id, auditId));
+        },
+      });
       c.header('Content-Type', 'application/json; charset=utf-8');
       c.header('Content-Disposition', `attachment; filename="${filename}"`);
       c.header('Cache-Control', 'no-store');
+      c.header('X-Accel-Buffering', 'no');
       c.header('X-Content-Type-Options', 'nosniff');
       return c.body(body, 200);
     });

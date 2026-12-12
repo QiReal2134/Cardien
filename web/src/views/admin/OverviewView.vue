@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import ResponsiveTable from './ResponsiveTable.vue';
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue';
 import {
   api,
   ApiError,
@@ -13,6 +13,7 @@ import { confirmAction } from '@web/composables/useConfirm';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { formatShanghaiFull } from '@web/utils/format';
+import { formatBytes } from '@web/utils/image-compress';
 import { sanitizeUrl } from '@web/utils/text';
 
 const auth = useAuthStore();
@@ -53,35 +54,42 @@ let isUnmounted = false;
 const MAX_POLL_ERRORS = 30;
 
 /* 数据备份：仅站长（DEV）可见 */
-const backupDownloading = ref(false);
+const backupController = shallowRef<AbortController | null>(null);
+const backupBytes = ref(0);
 const backupError = ref('');
-const lastBackupAt = ref('');
-const lastBackupFilename = ref('');
+const lastBackup = ref<{ at: string; filename: string; size: number } | null>(null);
 
 async function downloadBackup() {
-  if (!canCheckUpdate.value || backupDownloading.value || isUnmounted) return;
-  backupDownloading.value = true;
+  if (!canCheckUpdate.value || backupController.value || isUnmounted) return;
+  const controller = new AbortController();
+  backupController.value = controller;
+  backupBytes.value = 0;
   backupError.value = '';
   try {
-    const { blob, filename } = await api.adminDownloadBackup();
-    if (isUnmounted) return;
+    const { blob, filename } = await api.adminDownloadBackup({
+      signal: controller.signal,
+      onProgress: (bytes) => { backupBytes.value = bytes; },
+    });
+    if (controller.signal.aborted) return;
     const objectUrl = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = objectUrl;
     link.download = filename;
     document.body.appendChild(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-    lastBackupAt.value = new Date().toISOString();
-    lastBackupFilename.value = filename;
+    try {
+      link.click();
+    } finally {
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    }
+    lastBackup.value = { at: new Date().toISOString(), filename, size: blob.size };
     site.notify('备份已下载', 'success');
   } catch (err) {
-    if (!isUnmounted) {
+    if (!controller.signal.aborted) {
       backupError.value = err instanceof ApiError ? err.message : '备份下载失败';
     }
   } finally {
-    if (!isUnmounted) backupDownloading.value = false;
+    backupController.value = null;
   }
 }
 
@@ -302,6 +310,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   isUnmounted = true;
+  backupController.value?.abort();
   stopUpdatePolling();
 });
 </script>
@@ -415,13 +424,11 @@ onUnmounted(() => {
     <!-- 数据备份（站长专属） -->
     <t-card v-if="canCheckUpdate" title="数据备份" :bordered="true">
       <template #actions>
-        <t-button
-          size="small"
-          theme="primary"
-          :loading="backupDownloading"
-          @click="downloadBackup"
-        >
-          一键下载
+        <t-button v-if="backupController" size="small" variant="outline" @click="backupController.abort()">
+          取消
+        </t-button>
+        <t-button v-else size="small" theme="primary" @click="downloadBackup">
+          下载备份
         </t-button>
       </template>
 
@@ -430,15 +437,18 @@ onUnmounted(() => {
           格式
           <span class="text-[var(--ds-color-text)] font-semibold">JSON</span>
         </span>
-        <template v-if="lastBackupAt">
+        <span v-if="backupController" class="text-[var(--ds-color-brand-text)] tabular-nums">
+          {{ backupBytes ? `已接收 ${formatBytes(backupBytes)}` : '正在生成…' }}
+        </span>
+        <template v-else-if="lastBackup">
           <span class="text-[var(--ds-color-text-3)]">
             最近下载
             <span class="text-[var(--ds-color-text)] tabular-nums">
-              {{ formatShanghaiFull(lastBackupAt) }}
+              {{ formatShanghaiFull(lastBackup.at) }}
             </span>
           </span>
-          <span v-if="lastBackupFilename" class="text-[0.75rem] text-[var(--ds-color-text-3)]">
-            {{ lastBackupFilename }}
+          <span class="text-[0.75rem] text-[var(--ds-color-text-3)] break-all">
+            {{ lastBackup.filename }} · {{ formatBytes(lastBackup.size) }}
           </span>
         </template>
       </div>

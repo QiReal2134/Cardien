@@ -37,6 +37,7 @@ import {
   createCheckinRoutes,
   createFeedbackRoutes,
   createFollowRoutes,
+  createGameRoutes,
   createMessageRoutes,
   createPostRoutes,
   createRecommendRoutes,
@@ -217,7 +218,8 @@ export function createApp(options: CreateAppOptions) {
         path.startsWith('/api/auth/') ||
         path.startsWith('/api/admin/') ||
         path.startsWith('/api/upload/private/') ||
-        path.startsWith('/api/messages/')
+        path.startsWith('/api/messages/') ||
+        path === '/api/game/match/stream'
       ) {
         await next();
         return;
@@ -239,6 +241,7 @@ export function createApp(options: CreateAppOptions) {
     .route('/api', createFeedbackRoutes(deps))
     .route('/api', createMessageRoutes(deps))
     .route('/api/toys', createToysRoutes(deps))
+    .route('/api/game', createGameRoutes(deps))
     .route('/api/admin', createAdminRoutes(deps))
     .route('/', createSitemapRoutes(deps));
 

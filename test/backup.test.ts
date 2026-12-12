@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { createPgliteDb } from '../server/db/client';
-import { toyChallenges, toyQuizzes, toyTransfers, users } from '../server/db/schema';
+import { postLikes, toyChallenges, toyQuizzes, toyTransfers, users } from '../server/db/schema';
 import {
   exportDatabaseBackup,
   formatBackupFilename,
   serializeBackupJson,
+  streamDatabaseBackup,
   type BackupPayload,
 } from '../server/services/backup';
 import { hashPassword } from '../server/services/password';
@@ -94,6 +95,53 @@ describe('backup service', () => {
       expect(payload.tables.toy_quiz_attempts).toEqual([]);
       expect(payload.tables.toy_challenge_questions).toEqual([]);
       expect(payload.tables.toy_transfers).toBeUndefined();
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it('streams the same v1 data across single and composite key boundaries', async () => {
+    const handle = await createPgliteDb({ applySchema: true });
+    try {
+      const actor = { id: 'u1', name: '站长 "甲"\n🌱' };
+      const opts = { now: () => 12345, appVersion: 'test' };
+      await handle.db.insert(users).values(['u3', 'u1', 'u2'].map((id) => ({
+        id, username: id, name: actor.name, passwordHash: 'excluded',
+      })));
+      const keys = [
+        ['u1', 'comment', 't1'], ['u1', 'comment', 't2'],
+        ['u1', 'comment', 't3'], ['u1', 'post', 't1'],
+        ['u2', 'comment', 't1'], ['u2', 'post', 't1'],
+      ];
+      await handle.db.insert(postLikes).values(keys.map(([userId, targetType, targetId]) => ({
+        userId, targetType, targetId,
+      })).reverse());
+
+      const expected = await exportDatabaseBackup(handle.db, actor, opts);
+      const stream = await streamDatabaseBackup(handle.db, actor, { ...opts, pageSize: 2 });
+      const result = await new Response(stream).json();
+      expect(result).toEqual(JSON.parse(serializeBackupJson(expected)));
+      expect(result.counts.post_likes).toBe(keys.length);
+      expect(result.tables.post_likes).toEqual(keys.map(([userId, targetType, targetId]) =>
+        expect.objectContaining({ userId, targetType, targetId })));
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it('interrupts a stalled stream when the request is aborted', async () => {
+    const handle = await createPgliteDb({ applySchema: true });
+    try {
+      const request = new AbortController();
+      const stream = await streamDatabaseBackup(handle.db, { id: 'u1', name: 'U1' }, {
+        signal: request.signal,
+      });
+      const reader = stream.getReader();
+      await reader.read(); // metadata
+      await reader.read(); // first page in the snapshot
+      request.abort();
+      await expect(reader.closed).rejects.toMatchObject({ name: 'AbortError' });
+      expect(await handle.db.select().from(users)).toEqual([]);
     } finally {
       await handle.close();
     }

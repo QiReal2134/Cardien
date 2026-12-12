@@ -122,8 +122,8 @@ npm run release -- --version 2.10.0 --clean-build
 服务器**只允许**执行以下动作，顺序不可调换：
 
 ```bash
-# 1. 拉取代码（不触发编译）
-git fetch --prune origin main && git reset --hard origin/main
+# 1. 按与前端产物相同的 Release 标签拉取代码（不触发编译）
+git fetch --no-tags origin "refs/tags/v<版本号>" && git switch --detach 'FETCH_HEAD^{commit}'
 
 # 2. 装运行时依赖（跳过 devDependencies，省掉 vite/tsc/vitest）
 npm ci --omit=dev --no-audit --no-fund

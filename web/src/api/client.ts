@@ -845,21 +845,29 @@ function parseFilenameFromDisposition(header: string | null, fallback: string): 
   return fallback;
 }
 
+interface DownloadOptions {
+  signal?: AbortSignal;
+  onProgress?: (receivedBytes: number) => void;
+}
+
 async function downloadFileRequest(
   path: string,
   fallbackFilename: string,
+  { signal, onProgress }: DownloadOptions = {},
 ): Promise<{ blob: Blob; filename: string }> {
   const url = buildUrl(path);
   let response: Response;
   try {
     response = await fetch(url, {
       method: 'GET',
+      signal,
       credentials: 'include',
       headers: {
         Accept: 'application/json',
       },
     });
-  } catch {
+  } catch (err) {
+    if (signal?.aborted) throw err;
     throw new ApiError('网络异常，请检查网络连接', { status: 0, code: 'NETWORK_ERROR' });
   }
 
@@ -906,7 +914,22 @@ async function downloadFileRequest(
     response.headers.get('Content-Disposition'),
     fallbackFilename,
   );
-  const blob = await response.blob();
+  let download = response;
+  if (onProgress && response.body && typeof TransformStream !== 'undefined') {
+    let received = 0;
+    const progress = new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        received += chunk.byteLength;
+        onProgress(received);
+        controller.enqueue(chunk);
+      },
+    });
+    download = new Response(response.body.pipeThrough(progress, { signal }), {
+      headers: response.headers,
+    });
+  }
+  const blob = await download.blob();
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
   return { blob, filename };
 }
 
@@ -1290,8 +1313,8 @@ export const api = {
 
   // Admin
   adminOverview: () => apiRequest<AdminOverviewData>('/api/admin/overview'),
-  adminDownloadBackup: () =>
-    downloadFileRequest('/api/admin/backup', 'cardien-backup.json'),
+  adminDownloadBackup: (options?: DownloadOptions) =>
+    downloadFileRequest('/api/admin/backup', 'cardien-backup.json', options),
   adminCheckUpdate: () => apiRequest<UpdateCheckResult>('/api/admin/update-check', { fresh: true }),
   adminUpdateStatus: () =>
     apiRequest<UpdateStatusResponse>('/api/admin/update-status', { fresh: true }),
@@ -1660,5 +1683,152 @@ export const api = {
     apiRequest<{ deleted: boolean }>('/api/toys/ama/question', {
       method: 'DELETE',
       query: { id },
+    }),
+
+  /* -------- Game: Level Devil Leaderboard & Online 2P Matchmaking -------- */
+  getGameLeaderboard: (mode: 'campaign' | 'versus' = 'campaign', limit = 30) =>
+    apiRequest<{
+      mode: 'campaign' | 'versus';
+      totalLevels: number;
+      items: Array<{
+        rank: number;
+        userId: string;
+        name: string;
+        avatarUrl: string | null;
+        role: UserRole;
+        level: number;
+        nameColor: string;
+        isVerified: boolean;
+        completedCount: number;
+        keysCount: number;
+        totalDeaths: number;
+        playSeconds: number;
+        versusWins: number;
+        versusLosses: number;
+        versusRating: number;
+        updatedAt: string;
+      }>;
+      myStats: {
+        rank: number | null;
+        completedCount: number;
+        keysCount: number;
+        totalDeaths: number;
+        playSeconds: number;
+        versusWins: number;
+        versusLosses: number;
+        versusRating: number;
+      } | null;
+      lobby: {
+        queuedCount: number;
+        activeMatches: number;
+        waitingRooms: number;
+      };
+    }>('/api/game/leaderboard', { query: { mode, limit }, fresh: true }),
+
+  getGameLobby: () =>
+    apiRequest<{
+      queuedCount: number;
+      activeMatches: number;
+      waitingRooms: number;
+      recentMatches: Array<{
+        id: string;
+        p1UserId: string;
+        p1Name: string;
+        p2UserId: string;
+        p2Name: string;
+        p1Score: number;
+        p2Score: number;
+        winnerUserId: string | null;
+        finishReason: string;
+        createdAt: string;
+      }>;
+    }>('/api/game/lobby', { fresh: true }),
+
+  getGameProgress: () =>
+    apiRequest<{
+      completed: number[];
+      keys: string[];
+      totalDeaths: number;
+      playSeconds: number;
+      versusWins: number;
+      versusLosses: number;
+      versusRating: number;
+    }>('/api/game/progress', { fresh: true }),
+
+  syncGameProgress: (payload: {
+    completed: number[];
+    keys: string[];
+    totalDeaths: number;
+    playSeconds: number;
+  }) =>
+    apiRequest<{
+      completed: number[];
+      keys: string[];
+      completedCount: number;
+      keysCount: number;
+      totalDeaths: number;
+      playSeconds: number;
+    }>('/api/game/progress', { method: 'POST', body: payload }),
+
+  joinGameQueue: () =>
+    apiRequest<{
+      status: 'matched' | 'queued';
+      queuedCount: number;
+      match?: {
+        matchId: string;
+        mySlot: 0 | 1;
+        p1: { userId: string; name: string; avatarUrl: string | null; rating: number };
+        p2: { userId: string; name: string; avatarUrl: string | null; rating: number };
+        scores: { p1: number; p2: number };
+        round: number;
+        levelIdx: number;
+        winScore: number;
+      };
+    }>('/api/game/match/queue', { method: 'POST', body: {} }),
+
+  cancelGameQueue: () =>
+    apiRequest<{ cancelled: boolean }>('/api/game/match/queue/cancel', { method: 'POST', body: {} }),
+
+  createGameRoom: () =>
+    apiRequest<{ code: string }>('/api/game/match/room', { method: 'POST', body: {} }),
+
+  joinGameRoom: (code: string) =>
+    apiRequest<{
+      match: {
+        matchId: string;
+        mySlot: 0 | 1;
+        p1: { userId: string; name: string; avatarUrl: string | null; rating: number };
+        p2: { userId: string; name: string; avatarUrl: string | null; rating: number };
+        scores: { p1: number; p2: number };
+        round: number;
+        levelIdx: number;
+        winScore: number;
+      };
+    }>('/api/game/match/room/join', { method: 'POST', body: { code } }),
+
+  syncGameMatchState: (payload: {
+    matchId: string;
+    round: number;
+    x: number;
+    y: number;
+    vx: number;
+    vy: number;
+    facing: -1 | 1;
+    dead: boolean;
+    respawnDelay: number;
+    inputs: { left: boolean; right: boolean; jump: boolean; down: boolean };
+  }) =>
+    apiRequest<{ ok: boolean }>('/api/game/match/sync', { method: 'POST', body: payload }),
+
+  claimGameRoundWin: (payload: { matchId: string; round: number }) =>
+    apiRequest<{ accepted: boolean; finished?: boolean }>('/api/game/match/round-win', {
+      method: 'POST',
+      body: payload,
+    }),
+
+  leaveGameMatch: (matchId?: string) =>
+    apiRequest<{ forfeited: boolean }>('/api/game/match/leave', {
+      method: 'POST',
+      body: matchId ? { matchId } : {},
     }),
 };

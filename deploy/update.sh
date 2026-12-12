@@ -6,19 +6,18 @@
 #   sudo -u cardien /var/www/cardien/deploy/update.sh
 #   或在后台管理页触发（见 README「一键更新」）
 #
-# 流程：拉取最新代码 → 装运行时依赖(--omit=dev) → 下载并校验 Release 预编译产物
+# 流程：按 Release Tag 拉取对应提交 → 装运行时依赖(--omit=dev) → 下载并校验 Release 预编译产物
 #       → 原子替换 web/dist → 运行时幂等迁移（安全解析 api.env，绝不 shell source）
-#       → 清理旧产物 → 重启 API
+#       → 重启 API → 清理旧产物
 #
 # 失败回滚保证：
-#   - 任意步骤失败时自动回滚 git HEAD 至 PREV_SHA，并恢复 web/dist（保留旧产物
-#     直至数据库迁移成功），防止代码/前端/数据库状态撕裂或重试时被静默跳过。
+#   - 脚本执行失败时尝试恢复代码、依赖、旧前端与步骤状态。已提交的数据库迁移
+#     不自动降级，跨版本迁移必须兼容上一版。外部 runner 的重启不属于此脚本事务。
 # =============================================================================
 
 set -Eeuo pipefail
 
 APP_DIR="${APP_DIR:-/var/www/cardien}"
-BRANCH="${BRANCH:-main}"
 SERVICE="${SERVICE:-cardien-api}"
 ENV_FILE="${ENV_FILE:-/etc/cardien/api.env}"
 REPO="${REPO:-QiReal2134/Cardien}"
@@ -139,7 +138,7 @@ on_exit() {
       git -C "$APP_DIR" reset --hard "$PREV_SHA" >/dev/null 2>&1 || true
     fi
     if [ "$DEPS_ATTEMPTED" -eq 1 ]; then
-      log "检测到依赖安装中断，尝试恢复运行时依赖（npm ci --omit=dev）…"
+      log "按回滚后的锁文件恢复运行时依赖（npm ci --omit=dev）…"
       npm --prefix "$APP_DIR" ci --omit=dev --no-audit --no-fund >/dev/null 2>&1 \
         || log "[WARN] 运行时依赖恢复失败，请人工执行：cd $APP_DIR && npm ci --omit=dev"
     fi
@@ -191,21 +190,36 @@ if ! validate_repo "$REPO"; then
   fail "非法的 REPO 格式：$REPO"
 fi
 
-if [ -n "$RELEASE_TAG" ]; then
-  validate_semver_tag "$RELEASE_TAG" || fail "非法的 RELEASE_TAG 格式：$RELEASE_TAG"
+EXPLICIT_TAG="$RELEASE_TAG"
+status_step "fetch" "解析发布版本"
+if [ -z "$RELEASE_TAG" ]; then
+  log "查询 $REPO 最新 release …"
+  RELEASE_JSON=""
+  if RELEASE_JSON="$(curl -fsSL --connect-timeout 15 --max-time 300 "https://api.github.com/repos/$REPO/releases/latest")"; then
+    RELEASE_TAG="$(printf '%s' "$RELEASE_JSON" | node -e '
+        const fs = require("fs");
+        try {
+          const data = JSON.parse(fs.readFileSync(0, "utf8"));
+          if (data && typeof data.tag_name === "string") process.stdout.write(data.tag_name.trim());
+        } catch {}
+      ' || true)"
+  fi
 fi
+[ -n "$RELEASE_TAG" ] || fail "无法确定 release tag，请显式传入 RELEASE_TAG=vX.Y.Z"
+validate_semver_tag "$RELEASE_TAG" || fail "非法的 release tag：$RELEASE_TAG"
 
 PREV_SHA="$(git rev-parse HEAD)"
 PREV_SHORT="$(git rev-parse --short HEAD)"
 
-# ---- 1. 拉取最新代码 --------------------------------------------------------
-status_step "fetch" "拉取最新代码"
-log "拉取 origin/$BRANCH …"
-git fetch --prune origin "$BRANCH"
-TARGET_SHA="$(git rev-parse "origin/$BRANCH")"
-TARGET_SHORT="$(git rev-parse --short "origin/$BRANCH")"
+# ---- 1. 后端代码、迁移与前端产物必须来自同一个 Release --------------------
+log "拉取 origin 的发布标签 $RELEASE_TAG …"
+git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
+TARGET_SHA="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
+TARGET_SHORT="$(git rev-parse --short "$TARGET_SHA")"
+TAG_VERSION="$(git show "$TARGET_SHA:package.json" | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).version")"
+[ "$TAG_VERSION" = "${RELEASE_TAG#v}" ] || fail "发布标签与 package.json 版本不一致"
 
-if [ "$PREV_SHA" = "$TARGET_SHA" ] && [ "$FORCE_UPDATE" != "1" ] && [ -z "$RELEASE_TAG" ] && [ ! -f "$INCOMPLETE_MARKER" ]; then
+if [ "$PREV_SHA" = "$TARGET_SHA" ] && [ "$FORCE_UPDATE" != "1" ] && [ -z "$EXPLICIT_TAG" ] && [ ! -f "$INCOMPLETE_MARKER" ]; then
   log "已是最新版本（$PREV_SHORT），无需更新"
   exit 0
 fi
@@ -215,7 +229,7 @@ fi
 
 if [ "$PREV_SHA" != "$TARGET_SHA" ]; then
   log "发现新版本：$PREV_SHORT -> $TARGET_SHORT"
-  git reset --hard "origin/$BRANCH"
+  git reset --hard "$TARGET_SHA"
   GIT_UPDATED=1
 else
   log "代码已在最新提交（$PREV_SHORT），继续执行依赖、产物与迁移校验"
@@ -239,27 +253,10 @@ log "安装运行时依赖（--omit=dev）…"
 start_heartbeat "deps" "安装运行时依赖（进行中）"
 DEPS_ATTEMPTED=1
 npm ci --omit=dev --no-audit --no-fund
-DEPS_ATTEMPTED=0
 stop_heartbeat
 
 # ---- 3. 下载 Release 预编译前端产物、校验完整性与安全条目、原子替换 ---------
 status_step "dist" "下载并替换前端产物"
-if [ -z "$RELEASE_TAG" ]; then
-  log "查询 $REPO 最新 release …"
-  RELEASE_JSON=""
-  if RELEASE_JSON="$(curl -fsSL --connect-timeout 15 --max-time 300 "https://api.github.com/repos/$REPO/releases/latest")"; then
-    RELEASE_TAG="$(printf '%s' "$RELEASE_JSON" | node -e '
-        const fs = require("fs");
-        try {
-          const data = JSON.parse(fs.readFileSync(0, "utf8"));
-          if (data && typeof data.tag_name === "string") process.stdout.write(data.tag_name.trim());
-        } catch {}
-      ' || true)"
-  fi
-fi
-[ -n "$RELEASE_TAG" ] || fail "无法确定 release tag，请显式传入 RELEASE_TAG=vX.Y.Z"
-validate_semver_tag "$RELEASE_TAG" || fail "非法的 release tag：$RELEASE_TAG"
-
 VERSION="${RELEASE_TAG#v}"
 ASSET_NAME="${ASSET_TEMPLATE//%s/$VERSION}"
 ASSET_URL="https://github.com/$REPO/releases/download/$RELEASE_TAG/$ASSET_NAME"
@@ -356,14 +353,6 @@ npx --no-install tsx scripts/migrate-runtime.ts --env-file "$ENV_FILE" \
   || fail "数据库迁移失败，正在回滚且不重启 API。请查看上方日志后处理"
 stop_heartbeat
 
-# 迁移已成功：清理旧产物备份（保留 INCOMPLETE_MARKER 直至 post 步骤与重启全部完成）
-if [ -n "$OLD_DIR" ] && [ -d "$OLD_DIR" ]; then
-  rm -rf "$OLD_DIR"
-fi
-DIST_SWAPPED=0
-GIT_UPDATED=0
-steps_discard_snapshot
-
 # ---- 4.5 声明式更新步骤：post 阶段（迁移成功后、重启前）--------------------
 run_update_steps "post"
 
@@ -382,6 +371,13 @@ else
 fi
 
 rm -f "$INCOMPLETE_MARKER"
+DEPS_ATTEMPTED=0
+DIST_SWAPPED=0
+GIT_UPDATED=0
+steps_discard_snapshot
+if [ -n "$OLD_DIR" ] && [ -d "$OLD_DIR" ]; then
+  rm -rf "$OLD_DIR" || log "[WARN] 清理旧产物失败：$OLD_DIR"
+fi
 
 if [ "$STEPS_MANUAL_COUNT" -gt 0 ]; then
   log "[MANUAL] 本次有 $STEPS_MANUAL_COUNT 条步骤需要 root 人工执行，详见上方 [MANUAL] 日志"

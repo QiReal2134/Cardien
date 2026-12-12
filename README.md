@@ -86,13 +86,14 @@ sudo mkdir -p /var/www/cardien /etc/cardien
 ### 2. 部署代码与依赖
 
 ```bash
-sudo git clone https://github.com/QiReal2134/Cardien.git /var/www/cardien
+# 首次安装也固定到同一个发布标签
+TAG="$(curl -fsSL https://api.github.com/repos/QiReal2134/Cardien/releases/latest \
+  | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(d.tag_name)')"
+sudo git clone --branch "$TAG" https://github.com/QiReal2134/Cardien.git /var/www/cardien
 cd /var/www/cardien
 sudo npm ci --omit=dev      # 仅运行时依赖，不需要 vite / tsc / vitest
 
-# 前端产物不在服务器编译：按最新 Release tag 下载预编译包并校验 SHA-256
-TAG="$(curl -fsSL https://api.github.com/repos/QiReal2134/Cardien/releases/latest \
-  | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(d.tag_name)')"
+# 下载同一标签的预编译包并校验 SHA-256
 VER="${TAG#v}"
 ASSET="cardien-web-dist-v${VER}.tar.gz"
 sudo mkdir -p /tmp/dist-new
@@ -171,7 +172,7 @@ sudo nginx -t && sudo systemctl reload nginx
 sudo -u cardien /var/www/cardien/deploy/update.sh
 ```
 
-脚本依次执行：拉取 `origin/main` → `npm ci --omit=dev` → 从 GitHub Release 下载**预编译**前端产物并校验 `.sha256` 与归档条目 → 原子替换 `web/dist` → 应用数据库迁移（`scripts/migrate-runtime.ts --env-file /etc/cardien/api.env`）→ 清理旧产物并重启 `cardien-api`（任意步骤失败自动回滚代码与前端产物）。
+脚本先解析最新 Release（或指定的 `RELEASE_TAG`），按同一标签检出代码、安装运行时依赖、校验并替换前端产物、应用迁移，最后重启 API。脚本失败时尝试恢复原代码、依赖和前端产物；已提交的迁移不会自动撤销。后台更新由 runner 另行重启 API。
 
 **服务器不编译前端**：产物由发布方在本地/CI 编译后随 Release 上传（`cardien-web-dist-v<版本>.tar.gz` 及配套 `.sha256`，顶层目录 `dist/`）。
 前端构建依赖（`vue` / `tdesign-vue-next` / `vite` / `tsc` / `vitest`）均位于 `devDependencies`，`--omit=dev` 后服务器仅保留最小后端运行时依赖；且 `cardien-api.service` 的 `MemoryMax=1G` 撑不住 Vite 编译峰值。

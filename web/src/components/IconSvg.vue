@@ -52,7 +52,8 @@ export type IconName =
   | 'trophy'
   | 'copy'
   | 'arrow-right'
-  | 'arrow-up';
+  | 'arrow-up'
+  | 'gamepad';
 
 withDefaults(defineProps<{ name: IconName; size?: number }>(), {
   size: 18,
@@ -292,6 +293,12 @@ withDefaults(defineProps<{ name: IconName; size?: number }>(), {
     <template v-else-if="name === 'arrow-up'">
       <path d="M12 19V5" />
       <path d="m5 12 7-7 7 7" />
+    </template>
+    <template v-else-if="name === 'gamepad'">
+      <rect x="2" y="6" width="20" height="12" rx="4" />
+      <path d="M6 12h4M8 10v4" />
+      <circle cx="15.5" cy="11" r="1" fill="currentColor" stroke="none" />
+      <circle cx="17.5" cy="13" r="1" fill="currentColor" stroke="none" />
     </template>
   </svg>
 </template>

@@ -10,6 +10,7 @@ export * from './report';
 export * from './feedback';
 export * from './admin';
 export * from './toys';
+export * from './game';
 
 export interface ApiErrorBody {
   code: string;

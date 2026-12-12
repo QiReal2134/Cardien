@@ -944,6 +944,62 @@ export type ToyChallengeRow = InferSelectModel<typeof toyChallenges>;
 export type ToyChallengeQuestionRow = InferSelectModel<typeof toyChallengeQuestions>;
 
 /* --------------------------------------------------------------------------
+   34-35. 游戏板块：Level Devil 排行榜与双人在线对战记录
+   -------------------------------------------------------------------------- */
+
+export const gameLevelDevilStats = pgTable(
+  'game_level_devil_stats',
+  {
+    userId: varchar('user_id', { length: 64 })
+      .primaryKey()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    completedCount: integer('completed_count').notNull().default(0),
+    keysCount: integer('keys_count').notNull().default(0),
+    totalDeaths: integer('total_deaths').notNull().default(0),
+    playSeconds: integer('play_seconds').notNull().default(0),
+    completedLevelsJson: jsonb('completed_levels_json').$type<number[]>().notNull().default(sql`'[]'::jsonb`),
+    collectedKeysJson: jsonb('collected_keys_json').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+    versusWins: integer('versus_wins').notNull().default(0),
+    versusLosses: integer('versus_losses').notNull().default(0),
+    versusRating: integer('versus_rating').notNull().default(1000),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_game_ld_stats_campaign').on(t.completedCount, t.keysCount, t.totalDeaths, t.playSeconds, t.updatedAt),
+    index('idx_game_ld_stats_versus').on(t.versusRating, t.versusWins, t.versusLosses, t.updatedAt),
+    check(
+      'chk_game_ld_stats_nonneg',
+      sql`${t.completedCount} >= 0 AND ${t.keysCount} >= 0 AND ${t.totalDeaths} >= 0 AND ${t.playSeconds} >= 0 AND ${t.versusWins} >= 0 AND ${t.versusLosses} >= 0`,
+    ),
+  ],
+);
+
+export const gameLevelDevilMatches = pgTable(
+  'game_level_devil_matches',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    p1UserId: varchar('p1_user_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    p2UserId: varchar('p2_user_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    p1Score: integer('p1_score').notNull().default(0),
+    p2Score: integer('p2_score').notNull().default(0),
+    winnerUserId: varchar('winner_user_id', { length: 64 }).references(() => users.id, { onDelete: 'set null' }),
+    finishReason: varchar('finish_reason', { length: 24 }).notNull().default('score'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_game_ld_matches_created_at').on(t.createdAt),
+    check('chk_game_ld_matches_scores_nonneg', sql`${t.p1Score} >= 0 AND ${t.p2Score} >= 0`),
+  ],
+);
+
+export type GameLevelDevilStatsRow = InferSelectModel<typeof gameLevelDevilStats>;
+export type GameLevelDevilMatchRow = InferSelectModel<typeof gameLevelDevilMatches>;
+
+/* --------------------------------------------------------------------------
    Schema Registry & Inferred Row Types
    -------------------------------------------------------------------------- */
 
@@ -981,6 +1037,8 @@ export const schema = {
   toyQuizAttempts,
   toyChallenges,
   toyChallengeQuestions,
+  gameLevelDevilStats,
+  gameLevelDevilMatches,
 };
 
 export type Schema = typeof schema;

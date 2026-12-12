@@ -88,6 +88,12 @@ const routes: RouteRecordRaw[] = [
     meta: { layout: 'app', title: '真心话挑战' },
   },
   {
+    path: '/game',
+    name: 'game',
+    component: () => import('@web/views/game/GameView.vue'),
+    meta: { layout: 'app', title: '游戏' },
+  },
+  {
     path: '/credits',
     name: 'credits',
     component: () => import('@web/views/credits/CreditsView.vue'),

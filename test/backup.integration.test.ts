@@ -146,6 +146,19 @@ describe('GET /api/admin/backup integration', () => {
     expect(adminWithoutCap.status).toBe(403);
   });
 
+  it('releases the snapshot on cancel without marking a partial export complete', async () => {
+    const { dbHandle, request, ownerCookie } = await createHarness();
+    const res = await request('/api/admin/backup', { cookie: ownerCookie });
+    const reader = res.body!.getReader();
+    const header = await reader.read();
+    expect(new TextDecoder().decode(header.value)).toContain('cardien-backup-v1');
+    expect((await reader.read()).done).toBe(false);
+    await reader.cancel();
+    const logs = await dbHandle.db.select().from(auditLogs).where(eq(auditLogs.action, 'download_backup'));
+    expect(logs).toHaveLength(1);
+    expect(logs[0].detail).not.toHaveProperty('counts');
+  });
+
   it('exports sanitized backup JSON, sets download/security headers, writes audit log, and rate limits', async () => {
     const { dbHandle, request, ownerCookie } = await createHarness();
 
@@ -195,11 +208,14 @@ describe('GET /api/admin/backup integration', () => {
       .where(eq(auditLogs.action, 'download_backup'));
     expect(logs.length).toBe(1);
     expect(logs[0]?.targetId).toBe('backup');
+    expect(logs[0]?.detail).toMatchObject({ counts: payload.counts });
+    expect(payload.tables.audit_logs).not.toContainEqual(expect.objectContaining({ id: logs[0].id }));
 
     // Rate limit: 5 allowed per 300s, 6th returns 429 with Retry-After
     for (let i = 0; i < 4; i += 1) {
       const okRes = await request('/api/admin/backup', { cookie: ownerCookie });
       expect(okRes.status).toBe(200);
+      await okRes.body?.cancel();
     }
     const limited = await request('/api/admin/backup', { cookie: ownerCookie });
     expect(limited.status).toBe(429);

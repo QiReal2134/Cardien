@@ -191,9 +191,10 @@ export async function writeAudit(
   targetId: string | null,
   detail: Record<string, unknown> | string,
   now: Date = new Date()
-): Promise<void> {
+): Promise<string> {
+  const id = randomId('log');
   await db.insert(auditLogs).values({
-    id: randomId('log'),
+    id,
     actorId: actor?.id ?? null,
     actorName: actor?.name || '系统',
     action,
@@ -202,6 +203,7 @@ export async function writeAudit(
     detail: typeof detail === 'string' ? { message: detail } : detail,
     createdAt: now,
   });
+  return id;
 }
 
 export async function writeAuditSafe(
