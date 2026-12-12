@@ -254,4 +254,77 @@ describe('Game (Level Devil) leaderboard & online 2P matchmaking APIs', () => {
     expect(lobby.data?.recentMatches[0]?.winnerUserId).toBe('u_rm_2');
     expect(lobby.data?.recentMatches[0]?.finishReason).toBe('forfeit');
   });
+
+  it('streams SSE match_found, peer_state, and round_start events without ETag buffering deadlock', async () => {
+    const cookie1 = await h.createAndLoginUser('u_sse_1', 'sse_p1', '实时玩家1');
+    const cookie2 = await h.createAndLoginUser('u_sse_2', 'sse_p2', '实时玩家2');
+
+    const stream1Res = await h.req('/api/game/match/stream', { cookie: cookie1 });
+    expect(stream1Res.status).toBe(200);
+    expect(stream1Res.headers.get('content-type')).toContain('text/event-stream');
+    expect(stream1Res.body).toBeTruthy();
+
+    const stream2Res = await h.req('/api/game/match/stream', { cookie: cookie2 });
+    expect(stream2Res.status).toBe(200);
+    expect(stream2Res.body).toBeTruthy();
+
+    const reader1 = stream1Res.body!.getReader();
+    const reader2 = stream2Res.body!.getReader();
+    const decoder = new TextDecoder();
+
+    const readChunk = async (reader: ReadableStreamDefaultReader<Uint8Array>) => {
+      const { value, done } = await reader.read();
+      expect(done).toBe(false);
+      return decoder.decode(value);
+    };
+
+    // 1. Initial connected event flushes immediately (not buffered by ETag)
+    expect(await readChunk(reader1)).toContain('event: connected');
+    expect(await readChunk(reader2)).toContain('event: connected');
+
+    // 2. P1 queues, P2 queues -> P1 immediately receives match_found via SSE
+    await h.req('/api/game/match/queue', { cookie: cookie1, body: {} });
+    const q2Res = await h.req('/api/game/match/queue', { cookie: cookie2, body: {} });
+    const q2Body = (await q2Res.json()) as Envelope<{ match: { matchId: string } }>;
+    const matchId = q2Body.data!.match.matchId;
+
+    const p1Matched = await readChunk(reader1);
+    expect(p1Matched).toContain('event: match_found');
+    expect(p1Matched).toContain(matchId);
+
+    const p2Matched = await readChunk(reader2);
+    expect(p2Matched).toContain('event: match_found');
+    expect(p2Matched).toContain(matchId);
+
+    // 3. P1 syncs position -> P2 immediately receives peer_state via SSE
+    await h.req('/api/game/match/sync', {
+      cookie: cookie1,
+      body: {
+        matchId,
+        round: 1,
+        x: 123.5,
+        y: 210,
+        vx: 80,
+        vy: -120,
+        facing: 1,
+        dead: false,
+        respawnDelay: 0,
+        inputs: { left: false, right: true, jump: true, down: false },
+      },
+    });
+    const peerChunk = await readChunk(reader2);
+    expect(peerChunk).toContain('event: peer_state');
+    expect(peerChunk).toContain('"x":123.5');
+
+    // 4. P1 wins round 1 -> both receive round_start via SSE
+    await h.req('/api/game/match/round-win', {
+      cookie: cookie1,
+      body: { matchId, round: 1 },
+    });
+    expect(await readChunk(reader1)).toContain('event: round_start');
+    expect(await readChunk(reader2)).toContain('event: round_start');
+
+    await reader1.cancel();
+    await reader2.cancel();
+  });
 });

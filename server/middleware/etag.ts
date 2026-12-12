@@ -53,6 +53,7 @@ const NO_STORE_CACHE_PREFIXES = [
   '/api/checkin/status',
   '/api/notifications',
   '/api/user/profile',
+  '/api/game/match/',
 ];
 const NO_STORE_CACHE_EXACT: ReadonlySet<string> = new Set([
   '/api/bootstrap',
@@ -93,6 +94,10 @@ export function createEtagMiddleware(): MiddlewareHandler {
     }
 
     const res = c.res;
+    const contentType = res.headers.get('content-type') || '';
+    if (contentType.toLowerCase().includes('text/event-stream')) {
+      return;
+    }
     const existingCacheControl = res.headers.get('cache-control') || '';
     if (res.headers.has('set-cookie') || /\bno-store\b/i.test(existingCacheControl)) {
       return;

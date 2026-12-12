@@ -62,6 +62,7 @@ const gameState = ref<ControllerStateSnapshot>({
   paused: false,
   muted: false,
   gridMode: false,
+  loadingLevel: false,
   versusScore: { p1: 0, p2: 0 },
   completedCount: 0,
   totalLevels: 254,
@@ -241,11 +242,18 @@ async function handleOnlineRoundWin(matchId: string, round: number) {
 }
 
 function enterOnlineMatch(match: ActiveOnlineMatch) {
+  if (
+    activeMatch.value &&
+    activeMatch.value.matchId === match.matchId &&
+    activeMatch.value.round === match.round
+  ) {
+    return;
+  }
   activeMatch.value = match;
   matchStatus.value = 'playing';
   waitingRoomCode.value = '';
   lastMatchSummary.value = null;
-  controller?.startOnlineMatch({
+  void controller?.startOnlineMatch({
     matchId: match.matchId,
     mySlot: match.mySlot,
     round: match.round,
@@ -618,6 +626,7 @@ onUnmounted(() => {
         <div v-else-if="runtimeError" class="game-overlay text-[var(--ds-color-danger)]">
           {{ runtimeError }}
         </div>
+        <div v-else-if="gameState.loadingLevel" class="game-overlay">关卡加载中…</div>
         <canvas
           ref="canvasRef"
           width="854"

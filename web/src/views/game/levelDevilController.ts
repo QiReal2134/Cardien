@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Level Devil Canvas Controller · 封装原生引擎、本地/云端存档与在线双人同步
+   Level Devil Canvas Controller · 并行极速启动 + 章节按需懒加载 + 在线双人同步
    ========================================================================== */
 
 export interface LevelDevilSave {
@@ -46,6 +46,7 @@ export interface ControllerStateSnapshot {
   paused: boolean;
   muted: boolean;
   gridMode: boolean;
+  loadingLevel: boolean;
   versusScore: { p1: number; p2: number };
   completedCount: number;
   totalLevels: number;
@@ -62,23 +63,25 @@ export interface LevelDevilControllerCallbacks {
   onRequestOnlineMatch?: () => void;
 }
 
+interface LevelDef {
+  fid: string;
+  world: number;
+  chapter?: number;
+  objects: Array<{ props?: { OBJECT?: { collision_effect?: string; sprite?: string } } }>;
+}
+
 interface LevelDevilGlobal {
   ASSET_BASE?: string;
   CANVAS_W: number;
   CANVAS_H: number;
   GAME_OFF_X: number;
   GAME_SCALE: number;
-  LEVELS: Array<{
-    fid: string;
-    world: number;
-    chapter?: number;
-    objects: Array<{ props?: { OBJECT?: { collision_effect?: string; sprite?: string } } }>;
-  }>;
+  LEVEL_COUNT: number;
+  KEY_LEVEL_FIDS: string[];
+  CHAPTER_RANGES: Record<string, { start: number; end: number }>;
+  LEVELS: Array<LevelDef | undefined>;
   WORLDS: Array<{ id: number; chapter: number; portal: number; startIdx: number; stages: number }>;
-  VERSUS_LEVELS: Array<{
-    fid?: string;
-    objects: Array<{ props?: { OBJECT?: { sprite?: string } } }>;
-  }>;
+  VERSUS_LEVELS: LevelDef[];
   UI_RECTS: Record<string, { x: number; y: number; w: number; h: number }>;
   sfx: {
     ensureContext: () => void;
@@ -124,6 +127,7 @@ interface LevelDevilGlobal {
       dead: boolean;
       respawnDelay: number;
       spawnTimer: number;
+      enabled: boolean;
     }>;
     setTwoPlayer: (enabled: boolean) => void;
     loadLevel: (def: unknown, idx: number, playSfx: boolean) => void;
@@ -135,14 +139,17 @@ interface LevelDevilGlobal {
 }
 
 const STORAGE_KEY = 'level_devil_poki_exact_v3';
-const SCRIPT_LIST = [
+const CORE_SCRIPTS = [
   '/game/js/audio.js',
-  '/game/js/levels.js',
+  '/game/js/worlds.js',
+  '/game/js/sprites-inline.js',
   '/game/js/engine.js',
   '/game/js/renderer.js',
 ];
 
 let runtimePromise: Promise<LevelDevilGlobal> | null = null;
+const chapterPromises = new Map<number, Promise<void>>();
+let versusPromise: Promise<void> | null = null;
 
 function loadScriptOnce(src: string): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -151,9 +158,14 @@ function loadScriptOnce(src: string): Promise<void> {
       resolve();
       return;
     }
+    if (existing) {
+      existing.addEventListener('load', () => resolve(), { once: true });
+      existing.addEventListener('error', () => reject(new Error(`加载游戏脚本失败：${src}`)), { once: true });
+      return;
+    }
     const script = document.createElement('script');
     script.src = src;
-    script.async = false;
+    script.async = true;
     script.dataset.ldSrc = src;
     script.onload = () => {
       script.dataset.ldLoaded = '1';
@@ -169,15 +181,62 @@ export function loadLevelDevilRuntime(): Promise<LevelDevilGlobal> {
   runtimePromise = (async () => {
     const win = window as unknown as { LevelDevil?: Partial<LevelDevilGlobal> };
     win.LevelDevil = { ...(win.LevelDevil || {}), ASSET_BASE: '/game/' };
-    for (const src of SCRIPT_LIST) {
-      await loadScriptOnce(src);
-    }
+    await Promise.all(CORE_SCRIPTS.map((src) => loadScriptOnce(src)));
     return win.LevelDevil as LevelDevilGlobal;
   })().catch((err) => {
     runtimePromise = null;
     throw err;
   });
   return runtimePromise;
+}
+
+export function prefetchLevelDevilRuntime(): void {
+  if (typeof window === 'undefined') return;
+  void loadLevelDevilRuntime().catch(() => {});
+}
+
+function chapterForLevelIdx(ld: LevelDevilGlobal, idx: number): number {
+  for (const [chKey, range] of Object.entries(ld.CHAPTER_RANGES || {})) {
+    if (idx >= range.start && idx <= range.end) return Number(chKey);
+  }
+  return 1;
+}
+
+function ensureChapterLoaded(ld: LevelDevilGlobal, chapter: number): Promise<void> {
+  const ch = chapter === 2 || chapter === 3 ? chapter : 1;
+  const existing = chapterPromises.get(ch);
+  if (existing) return existing;
+
+  const p = (async () => {
+    const res = await fetch(`/game/data/ch${ch}.json`, { credentials: 'same-origin' });
+    if (!res.ok) throw new Error(`加载第 ${ch} 章关卡失败`);
+    const levels = (await res.json()) as LevelDef[];
+    const range = ld.CHAPTER_RANGES?.[String(ch)];
+    const start = range ? range.start : 0;
+    for (let i = 0; i < levels.length; i += 1) {
+      ld.LEVELS[start + i] = levels[i];
+    }
+  })().catch((err) => {
+    chapterPromises.delete(ch);
+    throw err;
+  });
+
+  chapterPromises.set(ch, p);
+  return p;
+}
+
+function ensureVersusLoaded(ld: LevelDevilGlobal): Promise<void> {
+  if (versusPromise) return versusPromise;
+  versusPromise = (async () => {
+    const res = await fetch('/game/data/versus.json', { credentials: 'same-origin' });
+    if (!res.ok) throw new Error('加载双人对战关卡失败');
+    const levels = (await res.json()) as LevelDef[];
+    ld.VERSUS_LEVELS = levels;
+  })().catch((err) => {
+    versusPromise = null;
+    throw err;
+  });
+  return versusPromise;
 }
 
 const KEY_MAP: Record<string, 'left' | 'right' | 'jump' | 'down'> = {
@@ -211,11 +270,12 @@ export class LevelDevilController {
   private readonly callbacks: LevelDevilControllerCallbacks;
   private readonly renderer: InstanceType<LevelDevilGlobal['Renderer']>;
   private readonly engine: InstanceType<LevelDevilGlobal['GameEngine']>;
-  private readonly podiums: LevelDevilGlobal['VERSUS_LEVELS'];
-  private readonly raceLevels: LevelDevilGlobal['VERSUS_LEVELS'];
   private readonly keyLevels: Set<string>;
+  private podiums: LevelDef[] = [];
+  private raceLevels: LevelDef[] = [];
   private save: LevelDevilSave;
   private readFailed = false;
+  private loadingLevel = false;
 
   private uiState = {
     screen: 'map' as 'start' | 'map' | 'playing' | 'victory' | 'versus_victory',
@@ -259,15 +319,10 @@ export class LevelDevilController {
     this.canvas = canvas;
     this.callbacks = callbacks;
 
-    this.podiums = ld.VERSUS_LEVELS.filter((l) =>
-      l.objects.some((o) => o.props?.OBJECT?.sprite === '2p-trophy')
-    );
-    this.raceLevels = ld.VERSUS_LEVELS.filter((l) => !this.podiums.includes(l));
-    this.keyLevels = new Set(
-      ld.LEVELS.filter((l) =>
-        l.objects.some((o) => o.props?.OBJECT?.collision_effect === 'key')
-      ).map((l) => l.fid)
-    );
+    this.keyLevels = new Set(ld.KEY_LEVEL_FIDS || []);
+    if (ld.VERSUS_LEVELS?.length) {
+      this.syncVersusPools();
+    }
 
     this.save = this.loadSave();
     this.ld.sfx.setMuted(this.save.muted);
@@ -299,6 +354,31 @@ export class LevelDevilController {
     this.bindEvents();
     this.emitState(true);
     this.rafId = window.requestAnimationFrame(this.frame);
+
+    // Background prefetch Chapter 1 (31KB gz) & Versus (12.8KB gz) right after map renders
+    const prefetchInitial = () => {
+      if (this.destroyed) return;
+      void ensureChapterLoaded(this.ld, 1).catch(() => {});
+      void ensureVersusLoaded(this.ld)
+        .then(() => this.syncVersusPools())
+        .catch(() => {});
+    };
+    const win = window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number };
+    if (typeof win.requestIdleCallback === 'function') {
+      win.requestIdleCallback(prefetchInitial, { timeout: 500 });
+    } else {
+      window.setTimeout(prefetchInitial, 120);
+    }
+  }
+
+  private get totalLevels(): number {
+    return this.ld.LEVEL_COUNT || this.ld.LEVELS.length || 254;
+  }
+
+  private syncVersusPools(): void {
+    const all = this.ld.VERSUS_LEVELS || [];
+    this.podiums = all.filter((l) => l.objects.some((o) => o.props?.OBJECT?.sprite === '2p-trophy'));
+    this.raceLevels = all.filter((l) => !this.podiums.includes(l));
   }
 
   private loadSave(): LevelDevilSave {
@@ -316,15 +396,14 @@ export class LevelDevilController {
     const clean = <T,>(arr: unknown, valid: (item: unknown) => item is T): T[] =>
       Array.isArray(arr) ? [...new Set(arr.filter(valid))] : [];
     const count = (n: unknown) => (typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : 0);
+    const total = this.totalLevels;
     return {
       version: 4,
       unlockAll:
-        parsed.unlockAll === true ||
-        (!parsed.version && parsed.unlocked === this.ld.LEVELS.length - 1),
+        parsed.unlockAll === true || (!parsed.version && parsed.unlocked === total - 1),
       completed: clean(
         parsed.completed,
-        (n): n is number =>
-          typeof n === 'number' && Number.isInteger(n) && n >= 0 && n < this.ld.LEVELS.length
+        (n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n < total
       ),
       keys: clean(
         parsed.keys,
@@ -359,9 +438,10 @@ export class LevelDevilController {
     totalDeaths: number;
     playSeconds: number;
   }): LevelDevilSave {
+    const total = this.totalLevels;
     const completedSet = new Set<number>(this.save.completed);
     for (const idx of cloud.completed) {
-      if (Number.isInteger(idx) && idx >= 0 && idx < this.ld.LEVELS.length) {
+      if (Number.isInteger(idx) && idx >= 0 && idx < total) {
         completedSet.add(idx);
       }
     }
@@ -392,9 +472,10 @@ export class LevelDevilController {
       paused: this.uiState.paused,
       muted: this.save.muted,
       gridMode: this.uiState.screen === 'playing' && Boolean(this.engine.player?.soko),
+      loadingLevel: this.loadingLevel,
       versusScore: { ...this.uiState.versusScore },
       completedCount: this.save.completed.length,
-      totalLevels: this.ld.LEVELS.length,
+      totalLevels: this.totalLevels,
       keysCount: this.save.keys.length,
       totalDeaths: this.save.totalDeaths,
       playSeconds: Math.floor(this.save.playSeconds),
@@ -452,7 +533,22 @@ export class LevelDevilController {
     return this.uiState.versusDeck.pop() ?? 0;
   }
 
-  startLocalVersus(): void {
+  private async readyVersus(): Promise<boolean> {
+    if (this.raceLevels.length > 0) return true;
+    this.loadingLevel = true;
+    this.emitState(true);
+    try {
+      await ensureVersusLoaded(this.ld);
+      this.syncVersusPools();
+      return this.raceLevels.length > 0;
+    } finally {
+      this.loadingLevel = false;
+      this.emitState(true);
+    }
+  }
+
+  async startLocalVersus(): Promise<void> {
+    if (!(await this.readyVersus()) || this.destroyed) return;
     this.onlineSession = null;
     this.uiState.quickPlay = false;
     this.uiState.twoPlayer = true;
@@ -474,7 +570,8 @@ export class LevelDevilController {
     this.emitState(true);
   }
 
-  startOnlineMatch(session: OnlineMatchSession): void {
+  async startOnlineMatch(session: OnlineMatchSession): Promise<void> {
+    if (!(await this.readyVersus()) || this.destroyed) return;
     this.onlineSession = { ...session, scores: { ...session.scores } };
     this.onlineWinReportedRound = 0;
     this.uiState.quickPlay = false;
@@ -493,7 +590,7 @@ export class LevelDevilController {
   }
 
   advanceOnlineRound(round: number, levelIdx: number, scores: { p1: number; p2: number }): void {
-    if (!this.onlineSession) return;
+    if (!this.onlineSession || !this.raceLevels.length) return;
     this.onlineSession.round = round;
     this.onlineSession.levelIdx = levelIdx;
     this.onlineSession.scores = { ...scores };
@@ -537,7 +634,6 @@ export class LevelDevilController {
     const remoteSlot = this.onlineSession.mySlot === 0 ? 1 : 0;
     if (peer.slot !== remoteSlot) return;
 
-    // Mirror remote inputs so 60Hz local physics predicts smoothly between updates
     this.engine.setInputState('left', peer.inputs.left, remoteSlot);
     this.engine.setInputState('right', peer.inputs.right, remoteSlot);
     this.engine.setInputState('jump', peer.inputs.jump, remoteSlot);
@@ -550,11 +646,9 @@ export class LevelDevilController {
     const dy = peer.y - p.y;
     const distSq = dx * dx + dy * dy;
     if (distSq > 400) {
-      // Snap on large delta (respawn / teleport)
       p.x = peer.x;
       p.y = peer.y;
     } else if (distSq > 4) {
-      // Smooth blend
       p.x += dx * 0.55;
       p.y += dy * 0.55;
     }
@@ -567,6 +661,8 @@ export class LevelDevilController {
     } else if (!peer.dead && p.dead) {
       p.dead = false;
       p.respawnDelay = 0;
+      p.spawnTimer = 0;
+      p.enabled = true;
       p.x = peer.x;
       p.y = peer.y;
     }
@@ -575,7 +671,7 @@ export class LevelDevilController {
   private emitLocalOnlineState(force = false): void {
     if (!this.onlineSession || this.uiState.screen !== 'playing') return;
     const now = performance.now();
-    if (!force && now - this.lastSyncSentAt < 75) return;
+    if (!force && now - this.lastSyncSentAt < 50) return;
     const me = this.engine.players[this.onlineSession.mySlot];
     if (!me) return;
     this.lastSyncSentAt = now;
@@ -640,24 +736,33 @@ export class LevelDevilController {
     this.persistSave();
     this.emitProgressMilestone();
 
-    const curWorld = this.ld.LEVELS[idx]?.world;
-    const nextLvl = this.ld.LEVELS[idx + 1];
-    if (nextLvl && nextLvl.world === curWorld) {
-      this.runCurtainTransition(() => this.startLevel(idx + 1));
-    } else if (nextLvl) {
+    const curLvl = this.ld.LEVELS[idx];
+    const nextIdx = idx + 1;
+    if (nextIdx >= this.totalLevels) {
       this.runCurtainTransition(() => {
-        const nextWIdx = this.ld.WORLDS.findIndex((w) => w.id === nextLvl.world);
-        this.uiState.selectedWorldIdx = nextWIdx >= 0 ? nextWIdx : 0;
-        this.uiState.selectedChapter = nextLvl.chapter || 1;
-        this.uiState.screen = 'map';
+        this.uiState.screen = 'victory';
         this.uiState.paused = false;
         this.engine.paused = true;
         this.ld.sfx.playMusic('theme');
         this.emitState(true);
       });
-    } else {
+      return;
+    }
+
+    const nextWorldObj = this.ld.WORLDS.find(
+      (w) => nextIdx >= w.startIdx && nextIdx < w.startIdx + w.stages
+    );
+    if (curLvl && nextWorldObj && nextWorldObj.id === curLvl.world) {
       this.runCurtainTransition(() => {
-        this.uiState.screen = 'victory';
+        void this.startLevel(nextIdx);
+      });
+    } else if (nextWorldObj) {
+      const nextWIdx = this.ld.WORLDS.indexOf(nextWorldObj);
+      this.runCurtainTransition(() => {
+        this.uiState.selectedWorldIdx = nextWIdx >= 0 ? nextWIdx : 0;
+        this.uiState.selectedChapter = nextWorldObj.chapter || 1;
+        void ensureChapterLoaded(this.ld, this.uiState.selectedChapter).catch(() => {});
+        this.uiState.screen = 'map';
         this.uiState.paused = false;
         this.engine.paused = true;
         this.ld.sfx.playMusic('theme');
@@ -699,17 +804,31 @@ export class LevelDevilController {
         break;
       }
     }
-    this.startLevel(target);
+    void this.startLevel(target);
   }
 
-  private startLevel(idx: number, quickPlay = false): void {
+  private async startLevel(idx: number, quickPlay = false): Promise<void> {
+    const clamped = Math.max(0, Math.min(this.totalLevels - 1, idx));
+    const ch = chapterForLevelIdx(this.ld, clamped);
+    if (!this.ld.LEVELS[clamped]) {
+      this.loadingLevel = true;
+      this.emitState(true);
+      try {
+        await ensureChapterLoaded(this.ld, ch);
+      } finally {
+        this.loadingLevel = false;
+        this.emitState(true);
+      }
+    }
+    const levelDef = this.ld.LEVELS[clamped];
+    if (!levelDef || this.destroyed) return;
+
     this.onlineSession = null;
     this.uiState.quickPlay = quickPlay;
     this.engine.savedKeys = new Set(this.save.keys);
-    const clamped = Math.max(0, Math.min(this.ld.LEVELS.length - 1, idx));
     this.uiState.twoPlayer = false;
     this.engine.setTwoPlayer(false);
-    this.engine.loadLevel(this.ld.LEVELS[clamped], clamped, true);
+    this.engine.loadLevel(levelDef, clamped, true);
     this.clearInputs();
     this.uiState.screen = 'playing';
     this.uiState.paused = false;
@@ -727,6 +846,7 @@ export class LevelDevilController {
 
   private blocked(): boolean {
     return (
+      this.loadingLevel ||
       this.curtain.phase === 'closing' ||
       (this.uiState.screen === 'playing' && Boolean(this.engine.winDoor))
     );
@@ -848,7 +968,7 @@ export class LevelDevilController {
       } else if (this.pointInRect(x, y, R.start2P!)) {
         this.uiState.selectedStartCard = 1;
         this.ld.sfx.transition();
-        this.startLocalVersus();
+        void this.startLocalVersus();
       }
       return;
     }
@@ -861,14 +981,14 @@ export class LevelDevilController {
         return;
       }
       if (this.pointInRect(x, y, R.mapRandom!)) {
-        const randIdx = Math.floor(Math.random() * this.ld.LEVELS.length);
+        const randIdx = Math.floor(Math.random() * this.totalLevels);
         this.ld.sfx.transition();
-        this.startLevel(randIdx, true);
+        void this.startLevel(randIdx, true);
         return;
       }
       if (this.pointInRect(x, y, R.mapMode!)) {
         this.ld.sfx.transition();
-        this.startLocalVersus();
+        void this.startLocalVersus();
         return;
       }
       if (this.pointInRect(x, y, R.mapSound!)) {
@@ -879,6 +999,7 @@ export class LevelDevilController {
       const { nextBtn, prevBtn } = this.renderer.getChapterButtons(this.uiState.selectedChapter);
       if (nextBtn && this.pointInRect(x, y, nextBtn)) {
         this.uiState.selectedChapter = nextBtn.target;
+        void ensureChapterLoaded(this.ld, this.uiState.selectedChapter).catch(() => {});
         const firstW = this.ld.WORLDS.findIndex((w) => w.chapter === this.uiState.selectedChapter);
         if (firstW >= 0) this.uiState.selectedWorldIdx = firstW;
         this.ld.sfx.transition();
@@ -886,6 +1007,7 @@ export class LevelDevilController {
       }
       if (prevBtn && this.pointInRect(x, y, prevBtn)) {
         this.uiState.selectedChapter = prevBtn.target;
+        void ensureChapterLoaded(this.ld, this.uiState.selectedChapter).catch(() => {});
         const firstW = this.ld.WORLDS.findIndex((w) => w.chapter === this.uiState.selectedChapter);
         if (firstW >= 0) this.uiState.selectedWorldIdx = firstW;
         this.ld.sfx.transition();
@@ -906,10 +1028,7 @@ export class LevelDevilController {
     }
 
     if (this.uiState.screen === 'playing') {
-      if (this.onlineSession) {
-        // Online match cannot be paused locally; allow exit only via UI button
-        return;
-      }
+      if (this.onlineSession) return;
       if (this.uiState.paused) {
         if (this.pointInRect(x, y, R.pauseResume!)) {
           this.uiState.paused = false;
@@ -954,7 +1073,7 @@ export class LevelDevilController {
     if (this.uiState.screen === 'victory') {
       if (this.pointInRect(x, y, R.victoryReplay!)) {
         this.ld.sfx.transition();
-        this.startLevel(0);
+        void this.startLevel(0);
       } else if (this.pointInRect(x, y, R.victoryMap!)) {
         this.ld.sfx.uiClick();
         this.uiState.screen = 'map';
@@ -966,7 +1085,7 @@ export class LevelDevilController {
     if (this.uiState.screen === 'versus_victory') {
       if (this.pointInRect(x, y, R.victoryReplay!)) {
         this.ld.sfx.transition();
-        this.startLocalVersus();
+        void this.startLocalVersus();
       } else if (this.pointInRect(x, y, R.victoryMap!)) {
         this.ld.sfx.uiClick();
         this.returnToMap();
@@ -997,7 +1116,7 @@ export class LevelDevilController {
         this.ld.sfx.ensureContext();
         if (this.uiState.selectedStartCard === 1) {
           this.ld.sfx.transition();
-          this.startLocalVersus();
+          void this.startLocalVersus();
         } else {
           this.uiState.twoPlayer = false;
           this.uiState.screen = 'map';
@@ -1016,7 +1135,7 @@ export class LevelDevilController {
         this.returnToMap();
       } else if (code === 'Space' || code === 'Enter') {
         this.ld.sfx.transition();
-        this.startLocalVersus();
+        void this.startLocalVersus();
       }
       e.preventDefault();
       return;
@@ -1031,6 +1150,7 @@ export class LevelDevilController {
           if (!this.isWorldUnlocked(this.ld.WORLDS[next])) continue;
           this.uiState.selectedWorldIdx = next;
           this.uiState.selectedChapter = this.ld.WORLDS[next]!.chapter;
+          void ensureChapterLoaded(this.ld, this.uiState.selectedChapter).catch(() => {});
           this.ld.sfx.uiClick();
           break;
         }

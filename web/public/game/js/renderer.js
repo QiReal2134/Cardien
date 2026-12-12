@@ -243,13 +243,9 @@
     'nameplate_c1', 'nameplate_c2', 'nameplate_c3',
     'settings_icon', 'two_player_icon', 'creator_icon', 'banner_button',
   ];
-  const ASSET_BASE = LD.ASSET_BASE || '';
   const UI_IMGS = {};
-  for (const name of UI_ASSET_NAMES) {
-    const img = new Image();
-    img.src = `${ASSET_BASE}assets/ui/${name}.png`;
-    UI_IMGS[name] = img;
-  }
+  const SPRITE_IMGS = {};
+  let imagesInitialized = false;
 
   // Official gameplay sprites extracted 1:1 from Poki Level Devil 1.5.0 tile.texturec
   const GAME_SPRITE_NAMES = [
@@ -260,15 +256,28 @@
     'boss_eyes', 'boss_eyes_laugh', 'revolve_anchor', 'revolve_follower',
     'launcher',
   ];
-  const SPRITE_IMGS = {};
-  for (const name of GAME_SPRITE_NAMES) {
-    const img = new Image();
-    img.src = `${ASSET_BASE}assets/sprites/${name}.png`;
-    SPRITE_IMGS[name] = img;
+
+  function ensureImages() {
+    if (imagesInitialized) return;
+    imagesInitialized = true;
+    const base = LD.ASSET_BASE || '';
+    const inlineUi = LD.INLINE_UI || {};
+    const inlineSprites = LD.INLINE_SPRITES || {};
+    for (const name of UI_ASSET_NAMES) {
+      const img = new Image();
+      img.src = inlineUi[name] || `${base}assets/ui/${name}.png`;
+      UI_IMGS[name] = img;
+    }
+    for (const name of GAME_SPRITE_NAMES) {
+      const img = new Image();
+      img.src = inlineSprites[name] || `${base}assets/sprites/${name}.png`;
+      SPRITE_IMGS[name] = img;
+    }
   }
 
   const TINT_CACHE = new Map();
   function getTintedFrom(imgMap, prefix, key, color) {
+    ensureImages();
     const img = imgMap[key];
     if (!img || !img.complete || img.naturalWidth === 0) return null;
     if (!color) return img;

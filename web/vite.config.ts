@@ -30,7 +30,7 @@ const baseTDesignResolver = TDesignResolver({
   esm: false,
 });
 
-const GZIP_EXTS = new Set(['.js', '.css', '.html', '.svg', '.webmanifest']);
+const GZIP_EXTS = new Set(['.js', '.css', '.html', '.svg', '.webmanifest', '.json']);
 
 function gzipStaticPlugin(): Plugin {
   let outDir: string;

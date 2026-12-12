@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
+import { prefetchRouteByName } from '@web/router';
 import { api } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { usePrefsStore } from '@web/stores/prefs';
@@ -166,6 +167,27 @@ interface NavItem {
   to: string;
   icon: IconName;
   match: (path: string) => boolean;
+}
+
+let gamePrefetched = false;
+function prefetchGameEntry() {
+  prefetchRouteByName('game');
+  if (gamePrefetched || typeof document === 'undefined') return;
+  gamePrefetched = true;
+  for (const href of [
+    '/game/js/audio.js',
+    '/game/js/worlds.js',
+    '/game/js/sprites-inline.js',
+    '/game/js/engine.js',
+    '/game/js/renderer.js',
+  ]) {
+    if (document.querySelector(`link[rel="preload"][href="${href}"]`)) continue;
+    const link = document.createElement('link');
+    link.rel = 'preload';
+    link.as = 'script';
+    link.href = href;
+    document.head.appendChild(link);
+  }
 }
 
 const topLinks: Array<{ id?: string; label: string; to: string; match: (p: string) => boolean }> = [
@@ -410,6 +432,8 @@ onUnmounted(() => {
             class="ds-toptab gap-1.5"
             :aria-current="link.match(route.path) ? 'page' : undefined"
             :aria-label="link.id === 'messages' && unreadMessages > 0 ? `私信（${unreadMessages} 条未读）` : undefined"
+            @pointerenter="link.to === '/game' && prefetchGameEntry()"
+            @focus="link.to === '/game' && prefetchGameEntry()"
           >
             <span>{{ link.label }}</span>
             <span
