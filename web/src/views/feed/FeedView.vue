@@ -4,15 +4,10 @@ import { computed, defineAsyncComponent, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { api, ApiError, type PostItem } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
-import { resolveUserTitles } from '@shared/levels';
 import { useSiteStore } from '@web/stores/site';
-import { extractPlainExcerpt, highlightSearchHtml } from '@web/utils/text';
-import { formatRelativeTime, resolveAdaptiveNameColor, displayAuthorName } from '@web/utils/format';
+import PostListRow from '@web/components/PostListRow.vue';
 import PosterCarousel from '@web/components/PosterCarousel.vue';
 import CheckinHeroWidget from '@web/components/CheckinHeroWidget.vue';
-import AvatarBadge from '@web/components/AvatarBadge.vue';
-import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
-import VerifiedBadges from '@web/components/VerifiedBadges.vue';
 import IconSvg from '@web/components/IconSvg.vue';
 
 const ReportModal = defineAsyncComponent(() => import('@web/components/ReportModal.vue'));
@@ -124,25 +119,6 @@ const blockSlugByName = computed(() => {
   const map = new Map<string, string>();
   for (const b of site.blocks) {
     map.set(b.name, b.slug);
-  }
-  return map;
-});
-
-const renderedRowMap = computed(() => {
-  const q = searchQuery.value;
-  const map = new Map<string, { titleHtml: string; excerptHtml: string; specialTitle: string | null }>();
-  for (const post of visibleItems.value) {
-    map.set(post.id, {
-      titleHtml: highlightSearchHtml(post.title || '无标题', q),
-      excerptHtml: post.content ? highlightSearchHtml(extractPlainExcerpt(post.content, 150), q) : '',
-      specialTitle: post.isAnonymous
-        ? null
-        : resolveUserTitles({
-            level: post.authorLevel ?? 1,
-            role: post.authorRole ?? 'user',
-            specialTitle: post.authorSpecialTitle ?? null,
-          }).specialTitle,
-    });
   }
   return map;
 });
@@ -303,13 +279,6 @@ function openReport(postId: string) {
   reportOpen.value = true;
 }
 
-function onRowClick(e: MouseEvent, postId: string) {
-  const target = e.target as HTMLElement | null;
-  if (target?.closest('a, button, input, textarea, select')) return;
-  if (window.getSelection?.()?.toString().trim()) return;
-  void router.push(`/post/${postId}`);
-}
-
 let wasAuthInitialized = auth.initialized;
 
 watch(
@@ -333,12 +302,12 @@ watch(
 
 <template>
   <div
-    class="mx-auto flex flex-col gap-3 sm:gap-5"
-    :class="showSidebar ? 'max-w-[1160px] lg:grid lg:grid-cols-[minmax(0,1fr)_310px] lg:items-start' : 'max-w-[920px]'"
+    class="mx-auto flex flex-col gap-3 md:gap-6"
+    :class="showSidebar ? 'max-w-[1160px] lg:grid lg:grid-cols-[minmax(0,1fr)_280px] lg:items-start' : 'max-w-[840px]'"
   >
     <!-- 板块与未登录的收藏页 -->
     <Transition name="ds-fade" mode="out-in">
-      <div v-if="mode === 'boards'" key="mode-boards" class="ds-card px-4 sm:px-6">
+      <div v-if="mode === 'boards'" key="mode-boards" class="ds-card ds-mobile-flat px-4 md:px-6">
         <h1 class="py-3.5 border-b border-[var(--ds-color-border)] text-[1.0625rem] font-semibold">板块</h1>
 
         <Transition name="ds-fade" mode="out-in">
@@ -382,20 +351,112 @@ watch(
       </div>
 
       <!-- Mode: Saved (/saved) -->
-      <div v-else-if="mode === 'saved' && !auth.isLoggedIn" key="mode-saved-guest" class="ds-card p-8 text-center flex flex-col items-center gap-3">
+      <div v-else-if="mode === 'saved' && !auth.isLoggedIn" key="mode-saved-guest" class="ds-card ds-mobile-flat p-8 text-center flex flex-col items-center gap-3">
         <p class="text-[0.875rem] text-[var(--ds-color-text-3)]">请先登录</p>
         <button type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">登录</button>
       </div>
     </Transition>
 
-    <!-- 小屏先显示打卡，海报排在帖子之后。 -->
-    <aside v-if="showSidebar" class="contents lg:flex lg:flex-col lg:gap-4 lg:col-start-2 lg:row-start-1 min-w-0">
-      <CheckinHeroWidget />
-      <PosterCarousel
-        v-if="showHeroPoster"
-        class="order-last lg:order-none min-w-0"
-        :slides="site.config.posterSlides"
-      />
+    <Transition name="ds-fade">
+      <div v-if="mode !== 'boards' && (mode === 'feed' || auth.isLoggedIn)" class="min-w-0">
+        <h1 v-if="mode === 'feed'" class="sr-only">三初校园墙 · 西安高新区第三初级中学校园墙与表白墙</h1>
+        <section class="ds-card ds-mobile-flat overflow-hidden min-w-0">
+          <div class="px-4 md:px-6 min-h-14 border-b border-[var(--ds-color-border)] flex items-center justify-between gap-3">
+            <h2 class="shrink-0 text-[1.125rem] font-semibold">
+              {{ mode === 'saved' ? '收藏' : searchQuery ? '搜索结果' : '热门帖子' }}
+            </h2>
+            <button
+              v-if="searchQuery"
+              type="button"
+              class="flex items-center min-w-0 min-h-11 gap-2 cursor-pointer text-sm text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)]"
+              aria-label="清除搜索"
+              @click="clearSearch"
+            >
+              <span class="truncate">“{{ searchQuery }}”</span>
+              <IconSvg name="x" :size="16" />
+            </button>
+          </div>
+
+          <!-- Error / Loading / Empty / List -->
+          <Transition name="ds-fade" mode="out-in">
+            <div v-if="errorMsg" key="error" class="p-8 text-center flex flex-col items-center gap-3">
+              <p class="text-[0.875rem] text-[var(--ds-color-danger)]">{{ errorMsg }}</p>
+              <button type="button" class="ds-btn ds-btn--sm" @click="loadFeed(true)">
+                <IconSvg name="refresh" :size="14" /> 重试
+              </button>
+            </div>
+
+            <div v-else-if="loading" key="loading" class="px-4 md:px-6 py-2">
+              <div v-for="i in 4" :key="i" class="py-5 animate-pulse flex flex-col gap-2.5 border-b border-[var(--ds-color-border)] last:border-b-0">
+                <div class="h-4.5 w-2/5 rounded" style="background: var(--ds-color-surface-sink)" />
+                <div class="h-3.5 w-4/5 rounded" style="background: var(--ds-color-surface-soft)" />
+                <div class="h-3 w-1/4 rounded" style="background: var(--ds-color-surface-soft)" />
+              </div>
+            </div>
+
+            <div v-else-if="!visibleItems.length" key="empty" class="p-10 text-center flex flex-col items-center gap-3">
+              <p class="text-[0.9375rem] text-[var(--ds-color-text-3)]">
+                {{ searchQuery ? '未找到帖子' : mode === 'saved' ? '暂无收藏' : '暂无帖子' }}
+              </p>
+              <RouterLink v-if="!searchQuery" :to="mode === 'saved' ? '/articles' : '/compose'" class="ds-btn ds-btn--primary ds-btn--sm no-underline">
+                {{ mode === 'saved' ? '浏览帖子' : '发帖' }}
+              </RouterLink>
+            </div>
+
+            <div v-else key="list">
+              <TransitionGroup name="ds-list" tag="div" class="relative">
+                <PostListRow
+                  v-for="post in visibleItems"
+                  :key="post.id"
+                  :post="post"
+                  :query="searchQuery"
+                  @author="openUserProfile"
+                  @preview="openLightbox"
+                  @block="selectBlock(post.blockSlug || blockSlugByName.get(post.blockName || '') || '')"
+                  @like="onLike(post)"
+                  @bookmark="onBookmark(post)"
+                  @report="openReport(post.id)"
+                />
+              </TransitionGroup>
+
+              <!-- Footer -->
+              <Transition name="ds-fade">
+                <div
+                  v-if="visibleItems.length"
+                  ref="loadSentinel"
+                  class="px-4 sm:px-5 py-1.5 border-t border-[var(--ds-color-border)] flex justify-center"
+                >
+                  <span v-if="moreError" role="alert" class="self-center text-sm text-[var(--ds-color-danger)] mr-3">{{ moreError }}</span>
+                  <Transition name="ds-fade" mode="out-in">
+                    <RouterLink
+                      v-if="mode === 'feed' && !searchQuery"
+                      key="footer-all"
+                      to="/articles"
+                      class="inline-flex min-h-11 items-center gap-1 text-sm text-[var(--ds-color-brand-text)] hover:underline"
+                    >
+                      全部帖子 <IconSvg name="arrow-right" :size="15" />
+                    </RouterLink>
+                    <button
+                      v-else-if="hasMore"
+                      key="footer-more"
+                      type="button"
+                      class="ds-btn ds-btn--sm"
+                      :disabled="loadingMore"
+                      @click="loadFeed(false)"
+                    >
+                      {{ loadingMore ? '加载中…' : moreError ? '重试' : '加载更多' }}
+                    </button>
+                    <span v-else key="footer-end" class="text-[0.8125rem] text-[var(--ds-color-muted)]">已显示全部</span>
+                  </Transition>
+                </div>
+              </Transition>
+            </div>
+          </Transition>
+        </section>
+      </div>
+    </Transition>
+
+    <aside v-if="showSidebar" class="flex flex-col gap-4 min-w-0 px-1 md:px-0">
       <nav v-if="site.blocks.length" aria-label="校园板块" class="hidden lg:block px-1">
         <RouterLink to="/boards" class="flex items-center justify-between py-2 font-semibold">
           校园板块 <IconSvg name="chevron-right" :size="16" />
@@ -408,325 +469,12 @@ watch(
         >
           <span class="truncate">{{ b.name }}</span>
           <IconSvg v-if="b.isPrivate" name="lock" :size="13" />
-          <span v-if="b.postCount != null" class="ml-auto text-xs tabular-nums text-[var(--ds-color-text-3)]">{{ b.postCount }} 帖</span>
+          <span v-if="b.postCount != null" class="ml-auto text-[0.8125rem] tabular-nums text-[var(--ds-color-text-3)]">{{ b.postCount }} 帖</span>
         </RouterLink>
       </nav>
+      <CheckinHeroWidget />
+      <PosterCarousel v-if="showHeroPoster" :slides="site.config.posterSlides" />
     </aside>
-
-    <Transition name="ds-fade">
-      <div v-if="mode !== 'boards' && (mode === 'feed' || auth.isLoggedIn)" class="min-w-0 lg:col-start-1 lg:row-start-1">
-      <h1 v-if="mode === 'feed'" class="sr-only">三初校园墙 · 西安高新区第三初级中学校园墙与表白墙</h1>
-      <section class="ds-card overflow-hidden min-w-0">
-      <!-- Header -->
-      <div class="px-4 sm:px-6 border-b border-[var(--ds-color-border)] flex items-center justify-between gap-3 flex-wrap">
-        <div v-if="mode === 'feed'" class="py-3.5 flex items-baseline gap-2.5">
-          <h2 class="text-[1.125rem] font-semibold tracking-[-0.02em] text-[var(--ds-color-text)]">
-            {{ searchQuery ? '搜索结果' : '热门帖子' }}
-          </h2>
-        </div>
-
-        <h2 v-else class="py-3.5 text-[1.125rem] font-semibold tracking-[-0.02em]">
-          收藏
-          <span class="ml-1.5 text-[0.8125rem] font-normal text-[var(--ds-color-muted)] tabular-nums">{{ visibleItems.length }}</span>
-        </h2>
-
-        <div class="flex min-w-0 max-w-full items-center gap-2 ml-auto py-2">
-          <RouterLink
-            v-if="mode === 'feed' && !searchQuery"
-            to="/articles"
-            class="text-[0.875rem] font-medium text-[var(--ds-color-brand-text)] hover:underline no-underline"
-          >
-            全部帖子
-          </RouterLink>
-          <Transition name="ds-pop">
-            <div
-              v-if="searchQuery"
-              class="inline-flex max-w-full min-w-0 items-center gap-1 pl-3 pr-1 h-8 rounded-[var(--ds-radius-sm)] text-[0.75rem]"
-              style="background: var(--ds-color-surface-soft); border: 1px solid var(--ds-color-border)"
-            >
-              <span class="truncate">“{{ searchQuery }}”</span><span>{{ visibleItems.length }}</span>
-              <button
-                type="button"
-                class="w-8 h-8 shrink-0 rounded-full inline-flex items-center justify-center border-0 bg-transparent p-0 text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-sink)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
-                aria-label="清除搜索"
-                @click="clearSearch"
-              >
-                <IconSvg name="x" :size="12" />
-              </button>
-            </div>
-          </Transition>
-        </div>
-      </div>
-
-      <!-- Error / Loading / Empty / List -->
-      <Transition name="ds-fade" mode="out-in">
-        <div v-if="errorMsg" key="error" class="p-8 text-center flex flex-col items-center gap-3">
-          <p class="text-[0.875rem] text-[var(--ds-color-danger)]">{{ errorMsg }}</p>
-          <button type="button" class="ds-btn ds-btn--sm" @click="loadFeed(true)">
-            <IconSvg name="refresh" :size="14" /> 重试
-          </button>
-        </div>
-
-        <div v-else-if="loading" key="loading" class="px-4 sm:px-6 py-2">
-          <div v-for="i in 4" :key="i" class="py-5 animate-pulse flex flex-col gap-2.5 border-b border-[var(--ds-color-border)] last:border-b-0">
-            <div class="h-4.5 w-2/5 rounded" style="background: var(--ds-color-surface-sink)" />
-            <div class="h-3.5 w-4/5 rounded" style="background: var(--ds-color-surface-soft)" />
-            <div class="h-3 w-1/4 rounded" style="background: var(--ds-color-surface-soft)" />
-          </div>
-        </div>
-
-        <div v-else-if="!visibleItems.length" key="empty" class="p-10 text-center flex flex-col items-center gap-3">
-          <p class="text-[0.9375rem] text-[var(--ds-color-text-3)]">
-            {{ searchQuery ? '未找到帖子' : mode === 'saved' ? '暂无收藏' : '暂无帖子' }}
-          </p>
-          <RouterLink v-if="!searchQuery" to="/compose" class="ds-btn ds-btn--primary ds-btn--sm no-underline">
-            发帖
-          </RouterLink>
-        </div>
-
-        <!-- Editorial Article Rows (Strict Left Alignment, Inset Dividers, Quiet Meta) -->
-        <div v-else key="list">
-          <TransitionGroup name="ds-list" tag="div" class="relative">
-        <article
-          v-for="(post, idx) in visibleItems"
-          :key="post.id"
-          v-memo="[
-            post.liked,
-            post.likeCount,
-            post.bookmarked,
-            post.commentCount,
-            post.viewCount,
-            post.isPinned,
-            post.status,
-            post.title,
-            post.content,
-            post.blockName,
-            post.media?.[0]?.url,
-            searchQuery,
-            idx,
-          ]"
-          :class="{ 'has-thumbnail': post.media?.[0]?.url }"
-          class="group/row ds-cv-row relative px-4 sm:px-6 py-3 sm:py-4 flex items-start justify-between gap-3 sm:gap-5 cursor-pointer transition-colors hover:bg-[var(--td-bg-color-container-hover)]"
-          @click="onRowClick($event, post.id)"
-        >
-          <div
-            v-if="idx > 0"
-            aria-hidden="true"
-            class="pointer-events-none absolute top-0 left-4 right-4 sm:left-6 sm:right-6 h-px"
-            style="background: var(--ds-color-border)"
-          />
-          <div class="flex-1 min-w-0 flex flex-col">
-            <!-- Title Row (Strictly Left-Aligned) -->
-            <div class="article-heading flex items-baseline gap-2 flex-wrap">
-              <span v-if="post.isPinned" class="inline-flex items-center text-[var(--ds-color-accent-text)] shrink-0 translate-y-[1px]" title="置顶" aria-label="置顶">
-                <IconSvg name="pin" :size="14" />
-              </span>
-              <RouterLink
-                :to="`/post/${post.id}`"
-                class="min-w-0 text-[1rem] sm:text-[1.0625rem] font-semibold leading-[1.42] tracking-[-0.015em] text-[var(--ds-color-text)] hover:text-[var(--ds-color-brand-text)] no-underline break-words transition-colors"
-                v-html="renderedRowMap.get(post.id)?.titleHtml || ''"
-              />
-              <span v-if="post.status === 'pending'" class="ds-badge ds-badge--accent shrink-0">审核中</span>
-              <span v-else-if="post.status === 'folded'" class="ds-badge ds-badge--danger shrink-0">已折叠</span>
-              <span v-if="post.poll?.options?.length" class="inline-flex items-center text-[var(--ds-color-muted)] shrink-0" title="含投票" aria-label="含投票">
-                <IconSvg name="poll" :size="13" />
-              </span>
-            </div>
-
-            <!-- Concise Snippet -->
-            <p
-              v-if="post.content"
-              class="article-excerpt mt-1.5 text-[0.9375rem] leading-[1.6] text-[var(--ds-color-text-2)] line-clamp-2 break-words max-w-[68ch]"
-              v-html="renderedRowMap.get(post.id)?.excerptHtml || ''"
-            />
-
-            <!-- Quiet Author + Board Meta + Compact Actions -->
-            <div class="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[0.8125rem] text-[var(--ds-color-muted)]">
-              <div class="flex items-center gap-1.5 flex-wrap min-w-0">
-                <button
-                  v-if="!post.isAnonymous && post.authorId"
-                  type="button"
-                  class="inline-flex items-center gap-1.5 min-w-0 border-0 bg-transparent p-0 cursor-pointer text-left group/author"
-                  @click="openUserProfile(post.authorId, post.isAnonymous)"
-                >
-                  <AvatarBadge
-                    :name="post.authorName"
-                    :avatar-url="post.authorAvatarUrl"
-                    :role="post.authorRole"
-                    :level="post.authorLevel"
-                    :name-color="post.authorNameColor"
-                    size="xs"
-                  />
-                  <span
-                    class="font-medium truncate max-w-[9em] sm:max-w-none text-[var(--ds-color-text-2)] group-hover/author:underline"
-                    :style="post.authorNameColor ? { color: resolveAdaptiveNameColor(post.authorNameColor, post.authorRole, post.authorLevel) } : undefined"
-                  >
-                    {{ displayAuthorName(post) }}
-                  </span>
-                </button>
-                <template v-else>
-                  <AvatarBadge
-                    :name="post.isAnonymous ? '匿名同学' : post.authorName"
-                    :avatar-url="post.isAnonymous ? null : post.authorAvatarUrl"
-                    :role="post.authorRole"
-                    :level="post.authorLevel"
-                    :name-color="post.authorNameColor"
-                    :anonymous="Boolean(post.isAnonymous)"
-                    size="xs"
-                  />
-                  <span
-                    class="font-medium truncate max-w-[9em] sm:max-w-none text-[var(--ds-color-text-2)]"
-                    :style="!post.isAnonymous && post.authorNameColor ? { color: resolveAdaptiveNameColor(post.authorNameColor, post.authorRole, post.authorLevel) } : undefined"
-                  >
-                    {{ displayAuthorName(post) }}
-                  </span>
-                </template>
-                <VerifiedBadges
-                  v-if="!post.isAnonymous"
-                  :role="post.authorRole"
-                  :is-verified="post.authorIsVerified"
-                  size="xs"
-                />
-                <span v-if="!post.isAnonymous && post.authorLevel" class="hidden sm:inline text-[0.75rem] opacity-75 tabular-nums">
-                  Lv{{ post.authorLevel }}
-                </span>
-                <CustomTitleBadges
-                  v-if="!post.isAnonymous"
-                  :titles="post.authorCustomTitles"
-                  size="sm"
-                />
-                <span aria-hidden="true" class="opacity-40">·</span>
-                <span class="tabular-nums">{{ formatRelativeTime(post.createdAt) }}</span>
-                <template v-if="post.blockName">
-                  <span aria-hidden="true" class="opacity-40">·</span>
-                  <button
-                    type="button"
-                    class="border-0 bg-transparent p-0 text-[0.8125rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-brand-text)] cursor-pointer transition-colors"
-                    @click="selectBlock(post.blockSlug || blockSlugByName.get(post.blockName) || '')"
-                  >
-                    {{ post.blockName }}
-                  </button>
-                </template>
-              </div>
-
-              <div class="article-actions flex flex-wrap items-center gap-1 ml-auto -mr-1.5 sm:mr-0">
-                <span
-                  v-if="(post.viewCount ?? 0) > 0"
-                  class="hidden sm:inline-flex items-center gap-1 px-1.5 text-[0.8125rem] text-[var(--ds-color-muted)] tabular-nums"
-                  title="浏览"
-                >
-                  <IconSvg name="eye" :size="13" /> {{ post.viewCount }}
-                </span>
-                <button
-                  type="button"
-                  class="ds-btn ds-btn--ghost ds-btn--sm !h-8 sm:!h-7 !px-2 tabular-nums"
-                  :style="post.liked ? { color: 'var(--ds-color-danger)' } : undefined"
-                  aria-label="点赞" :aria-pressed="Boolean(post.liked)"
-                  @click="onLike(post)"
-                >
-                  <Transition name="ds-icon-swap" mode="out-in">
-                    <IconSvg
-                      :key="post.liked ? 'liked' : 'unliked'"
-                      :name="post.liked ? 'heart-filled' : 'heart'"
-                      :size="14"
-                    />
-                  </Transition>
-                  <span>{{ post.likeCount ?? 0 }}</span>
-                </button>
-                <RouterLink
-                  :to="`/post/${post.id}#comments`"
-                  class="ds-btn ds-btn--ghost ds-btn--sm !h-8 sm:!h-7 !px-2 tabular-nums no-underline"
-                  aria-label="评论"
-                >
-                  <IconSvg name="comment" :size="14" />
-                  <span>{{ post.commentCount ?? 0 }}</span>
-                </RouterLink>
-                <button
-                  type="button"
-                  class="ds-btn ds-btn--ghost ds-btn--sm !h-8 sm:!h-7 !px-2"
-                  :style="post.bookmarked ? { color: 'var(--ds-color-brand-text)' } : undefined"
-                  aria-label="收藏" :aria-pressed="Boolean(post.bookmarked)"
-                  @click="onBookmark(post)"
-                >
-                  <Transition name="ds-icon-swap" mode="out-in">
-                    <IconSvg
-                      :key="post.bookmarked ? 'saved' : 'unsaved'"
-                      :name="post.bookmarked ? 'bookmark-filled' : 'bookmark'"
-                      :size="14"
-                    />
-                  </Transition>
-                </button>
-                <button
-                  type="button"
-                  class="ds-btn ds-btn--ghost ds-btn--sm !h-8 sm:!h-7 !px-1.5 sm:opacity-55 sm:group-hover/row:opacity-100 sm:group-focus-within/row:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
-                  aria-label="举报"
-                  title="举报"
-                  @click="openReport(post.id)"
-                >
-                  <IconSvg name="flag" :size="13" />
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <!-- Optional Right Thumbnail -->
-          <button
-            v-if="post.media?.[0]?.url"
-            type="button"
-            aria-label="预览图片"
-            class="article-thumbnail block w-[84px] h-[58px] sm:w-[120px] sm:h-[80px] shrink-0 rounded-[var(--ds-radius-md)] overflow-hidden border border-[var(--ds-color-border)] p-0 bg-[var(--ds-color-surface-soft)] cursor-zoom-in"
-            @click="openLightbox(post.media[0].url)"
-          >
-            <img
-              :src="post.media[0].url"
-              alt=""
-              width="120"
-              height="80"
-              loading="lazy"
-              decoding="async"
-              referrerpolicy="no-referrer"
-              class="w-full h-full object-cover block transition-transform duration-300 ease-out group-hover/row:scale-[1.03]"
-            />
-          </button>
-        </article>
-          </TransitionGroup>
-
-      <!-- Footer -->
-      <Transition name="ds-fade">
-        <div
-          v-if="visibleItems.length"
-          ref="loadSentinel"
-          class="px-4 sm:px-5 py-4 border-t border-[var(--ds-color-border)] flex justify-center"
-        >
-          <span v-if="moreError" role="alert" class="self-center text-sm text-[var(--ds-color-danger)] mr-3">{{ moreError }}</span>
-          <Transition name="ds-fade" mode="out-in">
-            <RouterLink
-              v-if="mode === 'feed' && !searchQuery"
-              key="footer-all"
-              to="/articles"
-              class="text-sm text-[var(--ds-color-brand-text)] hover:underline"
-            >
-              全部帖子
-            </RouterLink>
-            <button
-              v-else-if="hasMore"
-              key="footer-more"
-              type="button"
-              class="ds-btn ds-btn--sm"
-              :disabled="loadingMore"
-              @click="loadFeed(false)"
-            >
-              {{ loadingMore ? '加载中…' : moreError ? '重试' : '加载更多' }}
-            </button>
-            <span v-else key="footer-end" class="text-[0.8125rem] text-[var(--ds-color-muted)]">已显示全部</span>
-          </Transition>
-        </div>
-      </Transition>
-        </div>
-      </Transition>
-      </section>
-    </div>
-    </Transition>
 
     <ReportModal
       v-if="reportMounted"

@@ -1,9 +1,4 @@
-/* ==========================================================================
-   Cardien v2.0 Design Tokens · 三层令牌体系（--td-* 原始/语义 -> --ds-* 站内语义 -> 组件）
-   保留高新一中天青蓝（#0093D6 / #0077B6）与校徽金（#F9C020 / #FFC82D）品牌基因，
-   严格遵循 4px/8px 栅格、400/600 双字重、4 档圆角与 WCAG AA/AAA 对比度，
-   彻底取代 442KB 全量 tdesign.min.css。
-   ========================================================================== */
+/* 校园墙 · 色阶、主题与界面语义 */
 
 :root {
   --td-screen-xs: 320px;
@@ -128,17 +123,18 @@
 :root[data-theme='light'] {
   color-scheme: light;
 
-  /* 克制克莱因/苹果墨蓝 1–10（替代高饱和青蓝，避免 AI 模板感） */
-  --td-brand-color-1: #edf5ff;
-  --td-brand-color-2: #d6e9ff;
-  --td-brand-color-3: #adcfff;
-  --td-brand-color-4: #7ab3ff;
-  --td-brand-color-5: #4594ff;
-  --td-brand-color-6: #1a7eff;
-  --td-brand-color-7: #0071e3;
-  --td-brand-color-8: #0066cc;
-  --td-brand-color-9: #0051a8;
-  --td-brand-color-10: #003a7a;
+  /* 高新一中：天青蓝用于标记，深蓝用于白字按钮与链接。 */
+  --td-brand-color-1: #edf7fc;
+  --td-brand-color-2: #d4ecfa;
+  --td-brand-color-3: #a5d7f3;
+  --td-brand-color-4: #68c1eb;
+  --td-brand-color-5: #1fa4e6;
+  --td-brand-color-6: #0093d6;
+  --td-brand-color-7: #376bb3;
+  --td-brand-color-8: #275b9f;
+  --td-brand-color-9: #184881;
+  --td-brand-color-10: #12355d;
+  --ds-color-indicator: var(--td-brand-color-6);
 
   /* 校徽金 / 琥珀金 1–10 */
   --td-warning-color-1: #fff9e6;
@@ -176,17 +172,17 @@
   --td-success-color-9: #003b23;
   --td-success-color-10: #002515;
 
-  /* Neutral Gray 1–14（Apple 纸感中性灰 #F5F5F7 画布 + 深炭墨文字 #1D1D1F） */
-  --td-gray-color-1: #f5f5f7;
+  /* 内容区中性色 */
+  --td-gray-color-1: #f4f5f7;
   --td-gray-color-2: #ebebef;
   --td-gray-color-3: #e4e4e9;
   --td-gray-color-4: #d2d2d7;
   --td-gray-color-5: #c2c2c7;
   --td-gray-color-6: #aeaeb2;
   --td-gray-color-7: #86868b;
-  --td-gray-color-8: #6e6e73;
+  --td-gray-color-8: #656f7a;
   --td-gray-color-9: #515154;
-  --td-gray-color-10: #424245;
+  --td-gray-color-10: #39434d;
   --td-gray-color-11: #323236;
   --td-gray-color-12: #262629;
   --td-gray-color-13: #1c1c1e;
@@ -196,8 +192,8 @@
   --td-font-white-2: rgba(245, 245, 247, 0.68);
   --td-font-white-3: rgba(245, 245, 247, 0.48);
   --td-font-white-4: rgba(245, 245, 247, 0.28);
-  --td-font-gray-1: #1d1d1f;
-  --td-font-gray-2: #6e6e73;
+  --td-font-gray-1: #1c252e;
+  --td-font-gray-2: #656f7a;
   --td-font-gray-3: #86868b;
   --td-font-gray-4: #aeaeb2;
 
@@ -222,10 +218,10 @@
   --td-mask-active: rgba(0, 0, 0, 0.56);
   --td-bg-color-page: var(--td-gray-color-1);
   --td-bg-color-container: #ffffff;
-  --td-bg-color-container-hover: #f7f7fa;
+  --td-bg-color-container-hover: #f7f9fb;
   --td-bg-color-container-active: #ececf1;
   --td-bg-color-container-select: #ffffff;
-  --td-bg-color-secondarycontainer: #f5f5f7;
+  --td-bg-color-secondarycontainer: var(--td-gray-color-1);
   --td-bg-color-secondarycontainer-hover: #ececf1;
   --td-bg-color-component: #e8e8ed;
   --td-bg-color-component-hover: #dedee5;
@@ -237,8 +233,8 @@
   --td-text-color-placeholder: var(--td-font-gray-2);
   --td-text-color-disabled: var(--td-font-gray-4);
   --td-text-color-anti: #ffffff;
-  --td-text-color-brand: #0066cc;
-  --td-text-color-link: #0066cc;
+  --td-text-color-brand: var(--td-brand-color-7);
+  --td-text-color-link: var(--td-brand-color-7);
 
   --td-border-level-1-color: var(--td-gray-color-3);
   --td-component-stroke: var(--td-gray-color-3);
@@ -255,12 +251,12 @@
   --ds-color-brand: var(--td-brand-color-7);
   --ds-color-brand-hover: var(--td-brand-color-8);
   --ds-color-brand-strong: var(--td-brand-color-9);
-  --ds-color-brand-text: #0066cc;
+  --ds-color-brand-text: var(--td-brand-color-7);
   --ds-color-on-brand: var(--td-text-color-anti);
-  --ds-color-brand-soft: rgba(0, 113, 227, 0.08);
+  --ds-color-brand-soft: rgba(0, 147, 214, 0.08);
 
-  --ds-color-accent: var(--td-warning-color-5);
-  --ds-color-accent-hover: var(--td-warning-color-4);
+  --ds-color-accent: var(--td-warning-color-4);
+  --ds-color-accent-hover: var(--td-warning-color-5);
   --ds-color-accent-text: var(--td-warning-color-6);
   --ds-color-on-accent: var(--td-gray-color-14);
   --ds-color-accent-soft: var(--td-warning-color-1);
@@ -273,11 +269,11 @@
   --ds-color-surface-elevated: var(--td-bg-color-container);
   --ds-color-surface-soft: var(--td-bg-color-secondarycontainer);
   --ds-color-surface-sink: var(--td-bg-color-component);
-  --ds-color-border: rgba(60, 60, 67, 0.12);
+  --ds-color-border: rgba(26, 55, 82, 0.10);
   --ds-color-border-hover: rgba(60, 60, 67, 0.22);
   --ds-color-backdrop: var(--td-mask-active);
   --ds-glass-bg: rgba(255, 255, 255, 0.72);
-  --ds-glass-border: rgba(60, 60, 67, 0.12);
+  --ds-glass-border: rgba(26, 55, 82, 0.10);
   --ds-glass-highlight: rgba(255, 255, 255, 0.78);
   --ds-glass-blur: 24px;
   --ds-glass-blur-clear: 14px;
@@ -349,16 +345,17 @@
 :root[data-theme='dark'] {
   color-scheme: dark;
 
-  --td-brand-color-1: #10253d;
-  --td-brand-color-2: #143254;
-  --td-brand-color-3: #184170;
-  --td-brand-color-4: #175291;
-  --td-brand-color-5: #1266ba;
-  --td-brand-color-6: #0a74e0;
-  --td-brand-color-7: #0a84ff;
-  --td-brand-color-8: #2997ff;
-  --td-brand-color-9: #5eb0ff;
-  --td-brand-color-10: #99cdff;
+  --td-brand-color-1: #132c3a;
+  --td-brand-color-2: #193949;
+  --td-brand-color-3: #1e465e;
+  --td-brand-color-4: #215573;
+  --td-brand-color-5: #275b9f;
+  --td-brand-color-6: #376bb3;
+  --td-brand-color-7: #0093d6;
+  --td-brand-color-8: #79cafa;
+  --td-brand-color-9: #acdfff;
+  --td-brand-color-10: #d4efff;
+  --ds-color-indicator: var(--td-brand-color-8);
 
   --td-warning-color-1: #3a2e10;
   --td-warning-color-2: #4a3a14;
@@ -449,11 +446,11 @@
   --td-scrollbar-hover-color: rgba(255, 255, 255, 0.3);
 
   --ds-color-brand: var(--td-brand-color-6);
-  --ds-color-brand-hover: var(--td-brand-color-7);
+  --ds-color-brand-hover: var(--td-brand-color-5);
   --ds-color-brand-strong: var(--td-brand-color-9);
   --ds-color-brand-text: var(--td-brand-color-8);
   --ds-color-on-brand: var(--td-text-color-anti);
-  --ds-color-brand-soft: rgba(10, 132, 255, 0.14);
+  --ds-color-brand-soft: rgba(0, 147, 214, 0.16);
 
   --ds-color-accent: var(--td-warning-color-5);
   --ds-color-accent-hover: var(--td-warning-color-6);

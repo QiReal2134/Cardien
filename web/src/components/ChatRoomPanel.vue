@@ -7,9 +7,8 @@ import { mergeMessages, pageCursor, type MessageCursor } from '@web/utils/messag
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { confirmAction } from '@web/composables/useConfirm';
-import { formatShanghaiTime, resolveAdaptiveNameColor } from '@web/utils/format';
+import { formatShanghaiTime } from '@web/utils/format';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
-import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
 import VerifiedBadges from '@web/components/VerifiedBadges.vue';
 import IconSvg from '@web/components/IconSvg.vue';
 
@@ -57,6 +56,18 @@ function openUserProfile(uid: string | null | undefined) {
 const streamEl = ref<HTMLElement | null>(null);
 const chatInputEl = ref<HTMLInputElement | null>(null);
 const showJumpBottom = ref(false);
+const actionId = ref<string | null>(null);
+
+function dismissOutside(event: Event) {
+  if (actionId.value && !(event.target instanceof Element && event.target.closest('[data-chat-actions]'))) {
+    actionId.value = null;
+  }
+}
+
+function closeActions(event: KeyboardEvent) {
+  actionId.value = null;
+  (event.currentTarget as HTMLElement).querySelector('button')?.focus();
+}
 
 function setReplyTarget(msg: ChatMessageItem) {
   replyTarget.value = msg;
@@ -73,6 +84,7 @@ function openReport(msgId: string) {
 }
 
 function onStreamScroll() {
+  actionId.value = null;
   showJumpBottom.value = !isNearBottom();
 }
 
@@ -422,7 +434,9 @@ async function sendMessage() {
     auth.openAuthModal('login');
     return;
   }
-  const text = draftText.value.trim();
+  const draft = draftText.value;
+  const reply = replyTarget.value;
+  const text = draft.trim();
   if (!text || sending.value) return;
 
   sending.value = true;
@@ -433,8 +447,10 @@ async function sendMessage() {
       replyToId: replyTarget.value?.id || null,
     });
     if (isUnmounted) return;
-    draftText.value = '';
-    replyTarget.value = null;
+    if (draftText.value === draft && replyTarget.value === reply) {
+      draftText.value = '';
+      replyTarget.value = null;
+    }
     if (res.message) {
       if (browsingHistory.value) await loadInitialMessages();
       else {
@@ -501,6 +517,8 @@ watch(
 
 onMounted(() => {
   document.addEventListener('visibilitychange', onVisibilityChange);
+  document.addEventListener('pointerdown', dismissOutside, true);
+  document.addEventListener('focusin', dismissOutside);
   void (async () => {
     await loadInitialMessages();
     if (isUnmounted) return;
@@ -513,6 +531,8 @@ onUnmounted(() => {
   transportGen += 1;
   loadSeq += 1;
   document.removeEventListener('visibilitychange', onVisibilityChange);
+  document.removeEventListener('pointerdown', dismissOutside, true);
+  document.removeEventListener('focusin', dismissOutside);
   stopPolling();
   void disconnectRealtime();
 });
@@ -520,175 +540,118 @@ onUnmounted(() => {
 
 <template>
   <div class="flex flex-col flex-1 min-h-0">
-    <div class="px-4 py-3 border-b border-[var(--ds-color-border)] flex items-center justify-between gap-2 min-h-[49px]">
-      <div class="flex items-center gap-2 min-w-0">
-        <button
-          v-if="props.showBack"
-          type="button"
-          class="md:hidden ds-btn ds-btn--ghost ds-btn--sm !px-1.5"
-          aria-label="返回会话列表"
-          @click="emit('back')"
-        >
-          <IconSvg name="back" :size="16" />
-        </button>
-        <span
-          class="w-7 h-7 rounded-full inline-flex items-center justify-center shrink-0"
-          style="background: var(--ds-color-brand-soft); color: var(--ds-color-brand-text)"
-          aria-hidden="true"
-        >
-          <IconSvg name="chat" :size="15" />
-        </span>
-        <h2 class="text-[0.9375rem] font-semibold tracking-[-0.015em] truncate">{{ site.config.chatRoomName }}</h2>
-      </div>
-      <span class="inline-flex items-center gap-1.5 text-[0.75rem] text-[var(--ds-color-text-3)] shrink-0">
-        <span
-          class="w-2 h-2 rounded-full shrink-0 transition-colors duration-300"
-          :style="{
-            background: isReadOnlyGuest
-              ? 'var(--ds-color-muted)'
-              : transportMode === 'realtime'
-                ? 'var(--ds-color-success)'
-                : 'var(--ds-color-brand)',
-          }"
-          aria-hidden="true"
-        />
-        <Transition name="ds-fade" mode="out-in">
-          <span :key="isReadOnlyGuest ? 'readonly' : transportMode">
-            {{ isReadOnlyGuest ? '只读' : transportMode === 'realtime' ? '实时连接' : '同步中' }}
-          </span>
-        </Transition>
+    <div class="h-14 shrink-0 px-4 md:px-5 border-b border-[var(--ds-color-border)] flex items-center gap-2.5">
+      <button
+        v-if="props.showBack"
+        type="button"
+        class="flex items-center justify-center w-11 h-11 -ml-3 -mr-2 shrink-0 cursor-pointer"
+        aria-label="返回会话列表"
+        @click="emit('back')"
+      >
+        <IconSvg name="chevron-left" :size="23" />
+      </button>
+      <h2 class="text-base font-semibold truncate">{{ site.config.chatRoomName }}</h2>
+      <span class="text-xs text-[var(--ds-color-text-3)] shrink-0 ml-auto" :class="{ 'sr-only': !isReadOnlyGuest }">
+        {{ isReadOnlyGuest ? '只读' : transportMode === 'realtime' ? '实时连接' : '同步中' }}
       </span>
     </div>
 
     <div class="relative flex-1 min-h-0 flex flex-col">
-      <div ref="streamEl" class="flex-1 overflow-y-auto px-4 py-3 flex flex-col gap-3" @scroll.passive="onStreamScroll">
-        <Transition name="ds-fade">
-          <div v-if="hasMoreOlder" class="flex justify-center">
-            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" :disabled="loadingOlder || loadingNewer" @click="loadOlderMessages">
-              {{ loadingOlder ? '加载中…' : '更早消息' }}
-            </button>
-          </div>
-        </Transition>
+      <div ref="streamEl" class="flex-1 overflow-y-auto overscroll-contain px-4 py-5 md:px-6 flex flex-col gap-4" @scroll.passive="onStreamScroll">
+        <div v-if="hasMoreOlder" class="flex justify-center">
+          <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" :disabled="loadingOlder || loadingNewer" @click="loadOlderMessages">
+            {{ loadingOlder ? '加载中…' : '更早消息' }}
+          </button>
+        </div>
 
-        <Transition name="ds-fade" mode="out-in">
-          <div v-if="loading" key="chat-loading" class="py-12 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
-            加载中…
-          </div>
+        <div v-if="loading" class="py-12 text-center text-sm text-[var(--ds-color-text-3)]">
+          加载中…
+        </div>
+        <div v-else-if="loadError && !messages.length" class="py-12 text-center flex flex-col items-center gap-2.5">
+          <span class="text-sm text-[var(--ds-color-danger)]">{{ loadError }}</span>
+          <button type="button" class="ds-btn ds-btn--sm" @click="loadInitialMessages">重试</button>
+        </div>
+        <div v-else-if="!messages.length" class="py-12 text-center text-sm text-[var(--ds-color-text-3)]">
+          暂无消息
+        </div>
 
-          <div v-else-if="loadError && !messages.length" key="chat-error" class="py-12 text-center flex flex-col items-center gap-2.5">
-            <span class="text-[0.8125rem] text-[var(--ds-color-danger)]">{{ loadError }}</span>
-            <button type="button" class="ds-btn ds-btn--sm" @click="loadInitialMessages">重试</button>
-          </div>
-
-          <div v-else-if="!messages.length" key="chat-empty" class="py-12 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
-            暂无消息
-          </div>
-
-          <TransitionGroup v-else key="chat-list" name="ds-list" tag="div" class="flex flex-col gap-3 relative">
-            <div
-              v-for="msg in messages"
-              :key="msg.id"
-              data-chat-row
-              v-memo="[msg.id, msg.isDeleted, msg.content, canRecall(msg)]"
-              class="group flex items-start gap-2.5"
+        <TransitionGroup v-else name="ds-list" tag="div" class="flex flex-col gap-5 relative">
+          <div
+            v-for="msg in messages"
+            :key="msg.id"
+            data-chat-row
+            v-memo="[msg, canRecall(msg), actionId === msg.id]"
+            class="group flex items-start gap-3"
+          >
+            <button
+              v-if="msg.authorId"
+              type="button"
+              class="cursor-pointer shrink-0 inline-flex"
+              :aria-label="`查看${msg.authorName || '同学'}的资料`"
+              @click="openUserProfile(msg.authorId)"
             >
-              <button
-                v-if="msg.authorId"
-                type="button"
-                class="border-0 bg-transparent p-0 cursor-pointer shrink-0"
-                aria-label="查看用户资料"
-                @click="openUserProfile(msg.authorId)"
-              >
-                <AvatarBadge
-                  :name="msg.authorName"
-                  :avatar-url="msg.authorAvatarUrl"
-                  :role="msg.authorRole"
-                  :level="msg.authorLevel"
-                  :name-color="msg.authorNameColor"
-                  size="sm"
-                  show-level
-                />
-              </button>
-              <AvatarBadge
-                v-else
-                :name="msg.authorName"
-                :avatar-url="msg.authorAvatarUrl"
-                :role="msg.authorRole"
-                :level="msg.authorLevel"
-                :name-color="msg.authorNameColor"
-                size="sm"
-                show-level
-              />
+              <AvatarBadge :name="msg.authorName" :avatar-url="msg.authorAvatarUrl" size="xl" />
+            </button>
+            <AvatarBadge v-else :name="msg.authorName" :avatar-url="msg.authorAvatarUrl" size="xl" />
 
-              <div class="flex-1 min-w-0">
-                <div class="flex items-center gap-2 flex-wrap">
+            <div class="flex-1 min-w-0">
+              <div class="flex items-center gap-1.5 min-h-6">
+                <button
+                  v-if="msg.authorId"
+                  type="button"
+                  class="font-medium text-sm leading-6 text-[var(--ds-color-text-2)] truncate cursor-pointer hover:underline"
+                  @click="openUserProfile(msg.authorId)"
+                >
+                  {{ msg.authorName || '同学' }}
+                </button>
+                <span v-else class="font-medium text-sm leading-6 text-[var(--ds-color-text-2)] truncate">{{ msg.authorName || '同学' }}</span>
+                <VerifiedBadges :role="msg.authorRole" :is-verified="msg.authorIsVerified" size="xs" />
+                <time :datetime="msg.createdAt" class="text-xs text-[var(--ds-color-text-3)] tabular-nums shrink-0">
+                  {{ formatShanghaiTime(msg.createdAt) }}
+                </time>
+                <div
+                  v-if="!msg.isDeleted"
+                  data-chat-actions
+                  class="relative shrink-0 ml-auto -my-2.5 -mr-2.5"
+                  @keydown.esc="closeActions($event)"
+                >
                   <button
-                    v-if="msg.authorId"
                     type="button"
-                    class="text-[0.8125rem] font-semibold border-0 bg-transparent p-0 cursor-pointer hover:underline"
-                    :style="msg.authorNameColor ? { color: resolveAdaptiveNameColor(msg.authorNameColor, msg.authorRole, msg.authorLevel) } : undefined"
-                    @click="openUserProfile(msg.authorId)"
+                    class="chat-more w-11 h-11 flex items-center justify-center text-[var(--ds-color-text-3)] cursor-pointer"
+                    :aria-expanded="actionId === msg.id"
+                    aria-label="消息操作"
+                    @click="actionId = actionId === msg.id ? null : msg.id"
                   >
-                    {{ msg.authorName || '同学' }}
+                    <IconSvg name="more" :size="18" />
                   </button>
-                  <span
-                    v-else
-                    class="text-[0.8125rem] font-semibold"
-                    :style="msg.authorNameColor ? { color: resolveAdaptiveNameColor(msg.authorNameColor, msg.authorRole, msg.authorLevel) } : undefined"
+                  <div
+                    v-if="actionId === msg.id"
+                    class="ds-popover absolute z-10 top-0 right-full flex items-center rounded-[var(--ds-radius-md)]"
+                    role="group"
+                    aria-label="消息操作"
+                    @click="actionId = null"
                   >
-                    {{ msg.authorName || '同学' }}
-                  </span>
-                  <VerifiedBadges :role="msg.authorRole" :is-verified="msg.authorIsVerified" size="xs" />
-                  <CustomTitleBadges :titles="msg.authorCustomTitles" size="sm" />
-                  <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
-                    {{ formatShanghaiTime(msg.createdAt) }}
-                  </span>
-
-                  <div v-if="!msg.isDeleted" class="opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100 flex items-center gap-1 w-full sm:w-auto justify-end sm:justify-start sm:ml-auto transition-opacity">
-                    <button
-                      type="button"
-                      class="text-[0.75rem] min-h-[28px] px-2 py-1 rounded border-0 bg-transparent text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-brand-text)] cursor-pointer inline-flex items-center gap-1"
-                      @click="setReplyTarget(msg)"
-                    >
-                      <IconSvg name="reply" :size="12" /> 引用
-                    </button>
-                    <button
-                      v-if="canRecall(msg)"
-                      type="button"
-                      class="text-[0.75rem] min-h-[28px] px-2 py-1 rounded border-0 bg-transparent text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] cursor-pointer inline-flex items-center"
-                      @click="recallMessage(msg)"
-                    >
-                      撤回
-                    </button>
-                    <button
-                      v-else
-                      type="button"
-                      class="text-[0.75rem] min-h-[28px] px-2 py-1 rounded border-0 bg-transparent text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] cursor-pointer inline-flex items-center"
-                      @click="openReport(msg.id)"
-                    >
-                      举报
-                    </button>
+                    <button type="button" class="chat-action" @click="setReplyTarget(msg)">引用</button>
+                    <button v-if="canRecall(msg)" type="button" class="chat-action text-[var(--ds-color-danger)]" @click="recallMessage(msg)">撤回</button>
+                    <button v-else type="button" class="chat-action text-[var(--ds-color-danger)]" @click="openReport(msg.id)">举报</button>
                   </div>
                 </div>
-
-                <div
-                  v-if="msg.replyPreview && !msg.isDeleted"
-                  class="mt-1 mb-1 px-2.5 py-1 rounded-[var(--ds-radius-sm)] border-l-2 text-[0.75rem] text-[var(--ds-color-text-3)] truncate"
-                  style="background: var(--ds-color-surface-soft); border-left-color: var(--ds-color-brand)"
-                >
-                  {{ msg.replyPreview.authorName || '同学' }}：{{ msg.replyPreview.content }}
-                </div>
-
-                <p
-                  class="text-[0.875rem] leading-relaxed break-words whitespace-pre-wrap mt-0.5"
-                  :class="msg.isDeleted ? 'italic text-[var(--ds-color-text-3)] text-[0.8125rem]' : 'text-[var(--ds-color-text-2)]'"
-                >
-                  {{ msg.isDeleted ? '消息已撤回' : msg.content }}
-                </p>
               </div>
+
+              <div
+                v-if="msg.replyPreview && !msg.isDeleted"
+                class="mt-1 mb-1.5 px-2.5 py-1.5 rounded-[var(--ds-radius-sm)] text-sm text-[var(--ds-color-text-3)] truncate bg-[var(--ds-color-surface-soft)]"
+              >
+                {{ msg.replyPreview.authorName || '同学' }}：{{ msg.replyPreview.content }}
+              </div>
+
+              <p
+                class="break-words whitespace-pre-wrap mt-0.5 leading-relaxed"
+                :class="msg.isDeleted ? 'text-sm text-[var(--ds-color-text-3)]' : 'text-base'"
+              >{{ msg.isDeleted ? '消息已撤回' : msg.content }}</p>
             </div>
-          </TransitionGroup>
-        </Transition>
+          </div>
+        </TransitionGroup>
         <div v-if="browsingHistory" class="flex justify-center gap-2 shrink-0">
           <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" :disabled="loadingOlder || loadingNewer" @click="loadNewerMessages">较新消息</button>
           <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="loadInitialMessages">回到最新</button>
@@ -697,34 +660,34 @@ onUnmounted(() => {
 
       <Transition name="ds-pop">
         <button
-          v-if="showJumpBottom"
+          v-if="showJumpBottom && !browsingHistory"
           type="button"
-          class="ds-glass absolute right-4 bottom-3 z-10 h-8 px-3 rounded-full text-[0.75rem] font-medium cursor-pointer inline-flex items-center gap-1 transition-all hover:-translate-y-0.5 active:scale-95"
+          class="ds-popover absolute right-4 bottom-3 z-10 h-11 px-4 rounded-full text-sm font-medium cursor-pointer inline-flex items-center gap-1"
           style="color: var(--ds-color-text-2)"
           @click="scrollToBottom(); showJumpBottom = false"
         >
-          ↓ 回到底部
+          回到底部
         </button>
       </Transition>
     </div>
 
-    <div class="p-3 border-t border-[var(--ds-color-border)] flex flex-col gap-2" style="background: var(--ds-color-surface-soft)">
+    <div class="p-3 md:px-5 border-t border-[var(--ds-color-border)] flex flex-col gap-2">
       <Transition name="ds-expand">
         <div
           v-if="replyTarget"
-          class="pl-3 pr-1.5 py-1.5 rounded-[var(--ds-radius-sm)] flex items-center justify-between gap-2 text-[0.75rem]"
-          style="background: var(--ds-color-surface); border: 1px solid var(--ds-color-border)"
+          class="pl-3 rounded-[var(--ds-radius-sm)] flex items-center justify-between gap-2 text-sm"
+          style="background: var(--ds-color-surface-soft)"
         >
           <span class="truncate text-[var(--ds-color-text-3)]">
             <strong class="text-[var(--ds-color-text)]">{{ replyTarget.authorName }}</strong>：{{ replyTarget.content }}
           </span>
           <button
             type="button"
-            class="w-8 h-8 rounded-full inline-flex items-center justify-center border-0 bg-transparent cursor-pointer text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-soft)] hover:text-[var(--ds-color-text)] transition-colors"
+            class="w-11 h-11 shrink-0 rounded-full inline-flex items-center justify-center border-0 bg-transparent cursor-pointer text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-soft)] hover:text-[var(--ds-color-text)] transition-colors"
             aria-label="取消引用"
             @click="replyTarget = null"
           >
-            <IconSvg name="x" :size="13" />
+            <IconSvg name="x" :size="16" />
           </button>
         </div>
       </Transition>
@@ -735,9 +698,9 @@ onUnmounted(() => {
           v-model="draftText"
           type="text"
           :maxlength="CHAT_MAX_MESSAGE_LENGTH"
-          class="ds-input flex-1"
+          class="ds-input flex-1 min-w-0 min-h-11"
           aria-label="聊天消息"
-          :placeholder="auth.isLoggedIn ? '说点什么…' : '登录后发言'"
+          :placeholder="auth.isLoggedIn ? '输入消息' : '登录后发言'"
           @keydown.esc="replyTarget = null"
         />
         <Transition name="ds-fade">
@@ -751,12 +714,11 @@ onUnmounted(() => {
         </Transition>
         <button
           type="submit"
-          class="ds-btn ds-btn--primary shrink-0"
+          class="ds-btn ds-btn--primary min-h-11 shrink-0"
           :disabled="sending || !draftText.trim()"
           aria-label="发送"
         >
-          <IconSvg name="send" :size="15" />
-          <span class="hidden sm:inline">发送</span>
+          发送
         </button>
       </form>
     </div>
@@ -776,3 +738,25 @@ onUnmounted(() => {
     />
   </div>
 </template>
+
+<style scoped>
+.chat-action {
+  min-height: 44px;
+  padding: 0 14px;
+  font-size: var(--ds-text-sm);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.chat-action:hover {
+  background: var(--ds-color-surface-soft);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .chat-more {
+    transition: opacity var(--dur-fast) var(--ds-ease);
+  }
+  [data-chat-row]:not(:hover):not(:focus-within) .chat-more[aria-expanded="false"] {
+    opacity: 0;
+  }
+}
+</style>

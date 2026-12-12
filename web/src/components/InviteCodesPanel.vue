@@ -19,6 +19,7 @@ interface InviteItem {
 const site = useSiteStore();
 
 const loading = ref(false);
+const loaded = ref(false);
 const creating = ref(false);
 const revokingIds = ref<Set<string>>(new Set());
 const quota = ref<number | null>(null);
@@ -43,7 +44,7 @@ const allocatable = computed(() =>
     ? null
     : Math.max(0, remaining.value - activeAllocated.value)
 );
-const canCreate = computed(() => isUnlimited.value || (allocatable.value ?? 0) > 0);
+const canCreate = computed(() => loaded.value && !loading.value && (isUnlimited.value || (allocatable.value ?? 0) > 0));
 const maxAllowedInput = computed(() => (isUnlimited.value ? 100000 : Math.max(1, allocatable.value ?? 1)));
 
 function syncMaxUsesInput() {
@@ -57,6 +58,8 @@ async function loadInvites() {
   errorMsg.value = '';
   try {
     const res = await api.listInvites();
+    if (!Array.isArray(res?.codes)) throw new Error('Invalid invite list');
+    loaded.value = true;
     quota.value = res.quota;
     usedCount.value = res.usedCount;
     remaining.value = res.remaining;
@@ -70,7 +73,7 @@ async function loadInvites() {
 }
 
 async function handleCreate() {
-  if (creating.value) return;
+  if (creating.value || !canCreate.value) return;
   errorMsg.value = '';
   const count = Math.floor(Number(maxUses.value) || 1);
   if (count < 1) {
@@ -172,8 +175,8 @@ onMounted(() => {
   <section class="ds-card p-4 sm:p-5 flex flex-col gap-4">
     <div class="flex items-start justify-between gap-3 flex-wrap">
       <div>
-        <h2 class="text-[0.95rem] font-semibold">我的邀请码</h2>
-        <p class="text-[0.8125rem] text-[var(--ds-color-text-3)] mt-0.5 tabular-nums">
+        <h2 class="text-base font-semibold">我的邀请码</h2>
+        <p v-if="loaded" class="text-[0.8125rem] text-[var(--ds-color-text-3)] mt-0.5 tabular-nums">
           <template v-if="isUnlimited">
             已邀请 {{ usedCount }} 人
           </template>
@@ -189,7 +192,7 @@ onMounted(() => {
 
     <form class="grid grid-cols-1 sm:grid-cols-[130px_1fr_auto] gap-2.5 items-end" @submit.prevent="handleCreate">
       <div class="flex flex-col gap-1">
-        <label class="text-[0.75rem] font-medium text-[var(--ds-color-text-2)]" for="inv-max-uses">
+        <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="inv-max-uses">
           有效人数
         </label>
         <input
@@ -205,7 +208,7 @@ onMounted(() => {
       </div>
 
       <div class="flex flex-col gap-1">
-        <label class="text-[0.75rem] font-medium text-[var(--ds-color-text-2)]" for="inv-note">
+        <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="inv-note">
           备注
         </label>
         <input
@@ -236,7 +239,7 @@ onMounted(() => {
     </Transition>
 
     <Transition name="ds-fade" mode="out-in">
-      <div v-if="codes.length === 0 && !loading" key="inv-empty" class="text-[0.8125rem] text-[var(--ds-color-text-3)] py-2">
+      <div v-if="loaded && codes.length === 0 && !loading && !errorMsg" key="inv-empty" class="text-[0.8125rem] text-[var(--ds-color-text-3)] py-2">
         暂未生成邀请码
       </div>
 

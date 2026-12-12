@@ -30,6 +30,7 @@ const errorMsg = ref('');
 const inviteRequired = computed(() => site.config.requireInviteCode === true);
 const dialogRef = ref<HTMLElement | null>(null);
 const accountInputEl = ref<HTMLInputElement | null>(null);
+const phoneInputEl = ref<HTMLInputElement | null>(null);
 const nicknameInputEl = ref<HTMLInputElement | null>(null);
 let smsTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -53,6 +54,7 @@ watch(
       }
       nextTick(() => {
         if (tab === 'register') nicknameInputEl.value?.focus();
+        else if (tab === 'reset') phoneInputEl.value?.focus();
         else accountInputEl.value?.focus();
       });
     }
@@ -239,7 +241,7 @@ async function submit() {
           <div class="flex items-center gap-2.5">
             <img src="/logo.svg" alt="" width="28" height="28" class="rounded-[6px]" />
             <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)] leading-tight">
-              {{ auth.authModalTab === 'login' ? '登录' : auth.authModalTab === 'reset' ? '重置密码' : '注册' }}
+              {{ auth.authModalTab === 'reset' ? '重置密码' : site.config.siteName }}
             </h2>
           </div>
           <button
@@ -282,7 +284,7 @@ async function submit() {
             type="button"
             role="tab"
             :aria-selected="auth.authModalTab === 'login'"
-            class="relative z-10 h-9 rounded-[8px] text-[0.8125rem] font-semibold border-0 bg-transparent cursor-pointer transition-colors"
+            class="relative z-10 h-11 md:h-10 rounded-[6px] text-[0.9375rem] font-medium border-0 bg-transparent cursor-pointer transition-colors"
             :style="{
               color: auth.authModalTab === 'login' ? 'var(--ds-color-text)' : 'var(--ds-color-text-3)',
             }"
@@ -294,20 +296,20 @@ async function submit() {
             type="button"
             role="tab"
             :aria-selected="auth.authModalTab === 'register'"
-            class="relative z-10 h-9 rounded-[8px] text-[0.8125rem] font-semibold border-0 bg-transparent cursor-pointer transition-colors"
+            class="relative z-10 h-11 md:h-10 rounded-[6px] text-[0.9375rem] font-medium border-0 bg-transparent cursor-pointer transition-colors"
             :style="{
               color: auth.authModalTab === 'register' ? 'var(--ds-color-text)' : 'var(--ds-color-text-3)',
             }"
             @click="auth.authModalTab = 'register'; errorMsg = ''"
           >
-            注册新号
+            注册
           </button>
         </div>
 
         <form class="flex flex-col gap-3.5" @submit.prevent="submit">
           <Transition name="ds-expand">
             <div v-if="auth.authModalTab === 'register'" class="flex flex-col gap-1.5">
-              <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-nickname">昵称</label>
+              <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-nickname">昵称</label>
               <input
                 id="auth-nickname"
                 ref="nicknameInputEl"
@@ -324,7 +326,7 @@ async function submit() {
 
           <Transition name="ds-expand">
             <div v-if="auth.authModalTab === 'login'" class="flex flex-col gap-1.5">
-              <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-account">手机号 / @ 名称</label>
+              <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-account">手机号或用户名</label>
               <input
                 id="auth-account"
                 ref="accountInputEl"
@@ -333,7 +335,7 @@ async function submit() {
                 maxlength="64"
                 autocomplete="username"
                 class="ds-input"
-                placeholder="手机号或 @ 名称"
+                placeholder="手机号或 @用户名"
                 required
               />
             </div>
@@ -341,9 +343,9 @@ async function submit() {
 
           <Transition name="ds-expand">
             <div v-if="auth.authModalTab === 'register' || auth.authModalTab === 'reset'" class="flex flex-col gap-1.5">
-              <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-phone">手机号</label>
+              <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-phone">手机号</label>
               <input
-                id="auth-phone"
+                id="auth-phone" ref="phoneInputEl"
                 v-model="phone"
                 type="tel"
                 inputmode="numeric"
@@ -358,7 +360,7 @@ async function submit() {
 
           <Transition name="ds-expand">
             <div v-if="auth.authModalTab === 'register' || auth.authModalTab === 'reset'" class="flex flex-col gap-1.5">
-              <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-sms-code">短信验证码</label>
+              <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-sms-code">短信验证码</label>
               <div class="flex items-center gap-2">
                 <input
                   id="auth-sms-code"
@@ -384,7 +386,7 @@ async function submit() {
           </Transition>
 
           <div class="flex flex-col gap-1.5">
-            <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-password">
+            <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-password">
               {{ auth.authModalTab === 'reset' ? '新密码' : '密码' }}
             </label>
             <div class="relative flex items-center">
@@ -413,7 +415,7 @@ async function submit() {
 
           <Transition name="ds-expand">
             <div v-if="auth.authModalTab === 'register'" class="flex flex-col gap-1.5">
-              <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="auth-invite">
+              <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-invite">
                 邀请码 <span v-if="inviteRequired" class="font-normal text-[var(--ds-color-danger)]">*</span>
               </label>
               <input
@@ -508,7 +510,7 @@ async function submit() {
   border: 0;
   background: transparent;
   font: inherit;
-  color: var(--ds-color-brand);
+  color: var(--ds-color-brand-text);
   cursor: pointer;
 }
 

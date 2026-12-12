@@ -69,7 +69,7 @@ onMounted(() => {
 <template>
   <div class="mx-auto max-w-[960px]">
     <h1 class="sr-only">玩具</h1>
-    <section class="ds-card flex flex-wrap items-center justify-between gap-4 px-4 py-4 sm:px-6 sm:py-5">
+    <section class="ds-card ds-mobile-flat flex flex-wrap items-center justify-between gap-4 px-4 py-4 sm:px-6 sm:py-5">
       <div class="flex items-center justify-between gap-4 w-full sm:w-auto">
         <h2 class="flex items-center gap-2 text-[1.0625rem] font-semibold">
           <IconSvg name="upload" :size="19" /> 机房快传

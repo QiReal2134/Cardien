@@ -16,6 +16,8 @@ import { useSiteStore } from '@web/stores/site';
 import { renderSafeMarkdown } from '@web/utils/markdown';
 import { compressImageForUpload, formatBytes } from '@web/utils/image-compress';
 import { formatShanghaiTime } from '@web/utils/format';
+import { useMediaQuery } from '@web/composables/useMediaQuery';
+import { useFieldError } from '@web/composables/useFieldError';
 import { useUnsavedChanges } from '@web/composables/useUnsavedChanges';
 import { confirmAction } from '@web/composables/useConfirm';
 import IconSvg from '@web/components/IconSvg.vue';
@@ -60,13 +62,18 @@ let nextPollKey = 2;
 const pollOptionKeys = ref<number[]>([0, 1]);
 
 const editorMode = ref<'write' | 'preview' | 'split'>('write');
+const formatOpen = ref(false);
+const canSplit = useMediaQuery('(min-width: 768px)');
+watch(canSplit, (wide) => {
+  if (!wide && editorMode.value === 'split') editorMode.value = 'write';
+});
 const textareaEl = ref<HTMLTextAreaElement | null>(null);
 const fileInputEl = ref<HTMLInputElement | null>(null);
 
 const images = ref<UploadedImageEntry[]>([]);
 const draftSavedAt = ref<number | null>(null);
 const submitting = ref(false);
-const submitError = ref('');
+const { error: submitError, invalidId, field, fail, clearError } = useFieldError('compose-error');
 const careNotice = ref('');
 const pendingSubmittedWithCare = ref(false);
 
@@ -222,6 +229,8 @@ function resetComposeFields() {
     }
   }
   images.value = [];
+  formatOpen.value = false;
+  editorMode.value = 'write';
   blockId.value = postableBlocks.value[0]?.id || '';
   title.value = '';
   content.value = '';
@@ -434,7 +443,7 @@ function removeImage(localId: string) {
 
 async function submitPost() {
   if (submitting.value || !editReady.value || loadingEdit.value) return;
-  submitError.value = '';
+  clearError();
   careNotice.value = '';
   pendingSubmittedWithCare.value = false;
 
@@ -446,11 +455,12 @@ async function submitPost() {
   const trimmedTitle = title.value.trim();
   const trimmedContent = content.value.trim();
   if (!trimmedTitle) {
-    submitError.value = '请填写帖子标题';
+    fail('compose-title', '请填写帖子标题');
     return;
   }
   if (!trimmedContent) {
-    submitError.value = '请填写正文';
+    if (editorMode.value === 'preview') editorMode.value = 'write';
+    fail('compose-body', '请填写正文');
     return;
   }
   if (hasUploadingImage.value) {
@@ -466,7 +476,7 @@ async function submitPost() {
     return;
   }
   if (!blockId.value) {
-    submitError.value = '暂无可用板块';
+    fail('compose-block', '暂无可用板块');
     return;
   }
 
@@ -475,7 +485,7 @@ async function submitPost() {
   if (!isEditMode && pollEnabled.value) {
     validPollOptions = pollOptions.value.map((o) => o.trim()).filter(Boolean);
     if (validPollOptions.length < MIN_POLL_OPTIONS) {
-      submitError.value = `投票至少需要 ${MIN_POLL_OPTIONS} 个非空选项`;
+      fail('compose-option-' + pollOptions.value.findIndex(o => !o.trim()), '投票至少需要 ' + MIN_POLL_OPTIONS + ' 个非空选项');
       return;
     }
     if (validPollOptions.length > MAX_POLL_OPTIONS) {
@@ -501,7 +511,7 @@ async function submitPost() {
       : undefined;
 
   if (visibility.value === 'selected' && (!allowedUserIds || allowedUserIds.length === 0)) {
-    submitError.value = '请填写至少一位用户的手机号、昵称或 ID';
+    fail('compose-allow', '请填写至少一位用户的手机号、昵称或 ID');
     return;
   }
 
@@ -624,6 +634,15 @@ watch(postableBlocks, list => {
   if (!blockId.value && list.length > 0) blockId.value = list[0]!.id;
 });
 
+function focusInvalidBody() {
+  if (invalidId.value === 'compose-body') {
+    textareaEl.value?.focus();
+    textareaEl.value?.scrollIntoView?.({ block: 'center' });
+  }
+}
+
+watch([visibility, pollEnabled], clearError);
+
 function onEditorKeydown(e: KeyboardEvent) {
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
     e.preventDefault();
@@ -635,7 +654,7 @@ async function loadEditPost() {
   if (!editPostId) return;
   const seq = ++editSeq;
   loadingEdit.value = true;
-  submitError.value = '';
+  clearError();
   try {
     const res = await api.getPost(editPostId);
     if (seq !== editSeq || isUnmounted) return;
@@ -702,50 +721,36 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div v-if="!auth.currentUid" class="ds-card max-w-[920px] mx-auto p-8 text-center">
+  <div v-if="!auth.currentUid" class="ds-card ds-mobile-flat max-w-[800px] mx-auto p-8 text-center">
     <p v-if="!auth.initialized && site.loading" role="status">加载中…</p>
     <button v-else-if="!auth.initialized && !site.bootstrapped" type="button" class="ds-btn" @click="site.loadBootstrap()">重试</button>
     <button v-else type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">登录后发帖</button>
   </div>
-  <div v-else class="max-w-[920px] mx-auto flex flex-col gap-4">
-    <div class="ds-card p-4 sm:p-6 flex flex-col gap-5">
-      <!-- Header + Draft Status Pill -->
-      <div class="flex items-center justify-between gap-3 flex-wrap">
-        <div class="flex items-center gap-2">
-          <button
-            type="button"
-            class="ds-btn ds-btn--ghost ds-btn--sm !px-2"
-            aria-label="返回"
-            @click="cancelCompose"
-          >
-            <IconSvg name="back" :size="16" />
-          </button>
-          <h1 class="text-[1.25rem] font-semibold tracking-[-0.02em]">
-            {{ isEditMode ? '编辑帖子' : '发帖' }}
-          </h1>
-        </div>
+  <div v-else class="max-w-[800px] mx-auto">
+    <div class="ds-card ds-mobile-flat px-4 pb-5 md:px-8 md:py-6 flex flex-col gap-3">
+      <header class="grid grid-cols-[1fr_auto_1fr] items-center min-h-14 border-b border-[var(--ds-color-border)] max-md:sticky max-md:top-0 max-md:z-10 max-md:-mx-4 max-md:px-4 max-md:bg-[var(--ds-color-surface)] md:pb-4">
+        <button type="button" class="compose-tool justify-self-start" @click="cancelCompose">
+          取消
+        </button>
+        <h1 class="text-lg font-semibold">{{ isEditMode ? '编辑帖子' : '发帖' }}</h1>
+        <button
+          type="button" class="ds-btn ds-btn--primary justify-self-end min-h-11 md:min-h-10"
+          :disabled="submitting || hasUploadingImage || loadingEdit || !editReady"
+          @click="submitPost"
+        >
+          {{ submitting ? (isEditMode ? '保存中…' : '发布中…') : isEditMode ? '保存' : '发布' }}
+        </button>
+      </header>
 
-        <div v-if="!isEditMode" class="flex items-center gap-2">
-          <Transition name="ds-fade">
-            <span
-              v-if="draftStatus" role="status"
-              class="ds-badge ds-badge--brand tabular-nums"
-            >
-              {{ draftStatus }}
-            </span>
-          </Transition>
-          <Transition name="ds-fade">
-            <button
-              v-if="hasDraftContent() || images.length"
-              type="button"
-              class="ds-btn ds-btn--ghost ds-btn--sm"
-              @click="discardDraft"
-            >
-              清空草稿
-            </button>
-          </Transition>
-        </div>
-      </div>
+      <Transition name="ds-expand">
+        <p
+          v-if="submitError && !invalidId" role="alert"
+          class="px-3.5 py-2.5 rounded-[var(--ds-radius-sm)] text-[0.8125rem]"
+          style="background: var(--ds-color-danger-soft); color: var(--ds-color-danger)"
+        >
+          {{ submitError }}
+        </p>
+      </Transition>
 
       <!-- Auth Banner -->
       <Transition name="ds-expand">
@@ -780,124 +785,23 @@ onUnmounted(() => {
       </Transition>
 
       <div v-if="isEditMode && loadingEdit" role="status">加载中…</div>
-      <fieldset v-if="editReady" class="flex flex-col gap-5 min-w-0 border-0 p-0 m-0" :disabled="submitting">
-      <!-- Block & Title Row -->
-      <div class="grid grid-cols-1 sm:grid-cols-[200px_minmax(0,1fr)] gap-3.5">
-        <div class="flex flex-col gap-1.5">
-          <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="compose-block">选择板块</label>
-          <select id="compose-block" v-model="blockId" class="ds-select" :disabled="isEditMode">
-            <option v-if="!postableBlocks.length" value="" disabled>暂无可用板块</option>
-            <option v-for="b in postableBlocks" :key="b.id" :value="b.id">
-              {{ b.name }}{{ b.isPrivate ? '（私密）' : '' }}
-            </option>
-          </select>
-        </div>
-
-        <div class="flex flex-col gap-1.5">
-          <label class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]" for="compose-title">
-            帖子标题 <span class="font-normal text-[var(--ds-color-text-3)]">({{ title.length }}/80)</span>
-          </label>
+      <fieldset v-if="editReady" class="flex flex-col min-w-0 border-0 p-0 m-0" :disabled="submitting">
+        <div class="flex items-center gap-3">
           <input
-            id="compose-title"
+            v-bind="field('compose-title')"
             v-model="title"
             type="text"
             maxlength="80"
-            class="ds-input"
+            class="compose-title min-w-0 flex-1"
+            aria-label="帖子标题"
             placeholder="标题"
           />
+          <span v-if="title.length" class="text-[0.8125rem] text-[var(--ds-color-text-3)] tabular-nums">{{ title.length }}/80</span>
         </div>
-      </div>
+        <p v-if="invalidId === 'compose-title'" id="compose-error" role="alert" class="ds-field-error">{{ submitError }}</p>
 
-      <!-- Visibility & Anonymous Options -->
-      <div class="flex flex-col gap-3">
-        <div class="flex items-center justify-between gap-3 flex-wrap">
-          <div class="grid grid-cols-1 sm:flex sm:items-center sm:flex-wrap gap-2 w-full sm:w-auto">
-            <span class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]">可见范围：</span>
-            <label
-              v-for="opt in [
-                { val: 'public', label: '全校公开' },
-                { val: 'private', label: '仅自己可见' },
-                { val: 'selected', label: '指定同学可见' },
-              ] as const"
-              :key="opt.val"
-              class="inline-flex items-center gap-1.5 px-3 py-2 sm:py-1.5 rounded-[var(--ds-radius-md)] border text-[0.8125rem] cursor-pointer transition-colors"
-              :style="
-                visibility === opt.val
-                  ? { background: 'var(--ds-color-brand-soft)', borderColor: 'var(--ds-color-brand)', color: 'var(--ds-color-brand-text)' }
-                  : { background: 'var(--ds-color-surface)', borderColor: 'var(--ds-color-border)', color: 'var(--ds-color-text-2)' }
-              "
-            >
-              <input v-model="visibility" type="radio" :value="opt.val" class="accent-[var(--ds-color-brand)]" />
-              {{ opt.label }}
-            </label>
-          </div>
-
-          <label
-            v-if="!isEditMode && site.config.allowAnonymous"
-            class="inline-flex items-center gap-2 text-[0.8125rem] text-[var(--ds-color-text-2)] cursor-pointer select-none"
-          >
-            <input v-model="isAnonymous" type="checkbox" class="accent-[var(--ds-color-brand)]" />
-            匿名发布
-          </label>
-        </div>
-
-        <Transition name="ds-expand">
-          <div v-if="visibility === 'selected'" class="flex flex-col gap-1">
-            <label class="text-[0.75rem] text-[var(--ds-color-text-3)]" for="compose-allow">
-              可见用户
-            </label>
-            <input
-              id="compose-allow"
-              v-model="allowedUserIdsText"
-              type="text"
-              class="ds-input"
-              placeholder="手机号 / 昵称 / 用户 ID"
-            />
-          </div>
-        </Transition>
-      </div>
-
-      <!-- Markdown Editor + Live Sanitized Preview -->
-      <div class="flex flex-col gap-2">
-        <div class="flex items-center justify-between gap-2 flex-wrap">
-          <div class="flex items-center gap-1 overflow-x-auto no-scrollbar sm:flex-wrap max-w-full">
-            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" aria-label="加粗" title="加粗" @click="insertMarkdown('**', '**', '加粗文本')"><strong>B</strong></button>
-            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" aria-label="斜体" title="斜体" @click="insertMarkdown('*', '*', '斜体文本')"><em>I</em></button>
-            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" aria-label="二级标题" title="二级标题" @click="insertMarkdown('\n## ', '', '小标题')">H2</button>
-            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" aria-label="引用" title="引用" @click="insertMarkdown('\n> ', '', '引用内容')">引用</button>
-            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" aria-label="行内代码" title="行内代码" @click="insertMarkdown('`', '`', '代码')">代码</button>
-            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" aria-label="无序列表" title="无序列表" @click="insertMarkdown('\n- ', '', '列表项')">列表</button>
-          </div>
-
-          <div class="flex items-center gap-2.5">
-            <span class="text-[0.75rem] text-[var(--ds-color-muted)] tabular-nums">
-              {{ content.length }} 字
-            </span>
-            <div class="inline-flex p-0.5 rounded-[9px] gap-0.5" style="background: var(--ds-color-surface-sink)">
-              <button
-                v-for="m in [
-                  { key: 'write', label: '编辑' },
-                  { key: 'preview', label: '预览' },
-                  { key: 'split', label: '分栏' },
-                ] as const"
-                :key="m.key"
-                type="button"
-                class="h-7 px-3 rounded-[7px] text-[0.75rem] border-0 cursor-pointer transition-all"
-                :class="m.key === 'split' ? 'hidden md:inline-flex items-center' : ''"
-                :style="
-                  editorMode === m.key
-                    ? { background: 'var(--ds-color-surface)', color: 'var(--ds-color-text)', fontWeight: 500, boxShadow: '0 1px 2px rgba(0,0,0,0.06)' }
-                    : { background: 'transparent', color: 'var(--ds-color-text-3)' }
-                "
-                @click="editorMode = m.key"
-              >
-                {{ m.label }}
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <Transition name="ds-fade" mode="out-in">
+        <p v-if="invalidId === 'compose-body'" id="compose-error" role="alert" class="ds-field-error">{{ submitError }}</p>
+        <Transition name="ds-fade" mode="out-in" @after-enter="focusInvalidBody">
           <div
             :key="editorMode"
             class="grid gap-3"
@@ -905,11 +809,11 @@ onUnmounted(() => {
           >
             <textarea
               v-if="editorMode !== 'preview'"
-              ref="textareaEl"
+              ref="textareaEl" v-bind="field('compose-body')"
               v-model="content"
-              rows="11"
+              rows="7"
               maxlength="20000"
-              class="ds-textarea font-mono text-[0.875rem] leading-relaxed min-h-[200px] sm:min-h-[260px]"
+              class="compose-body"
               aria-label="帖子正文"
               placeholder="正文…"
               @keydown="onEditorKeydown"
@@ -917,8 +821,8 @@ onUnmounted(() => {
 
             <div
               v-if="editorMode !== 'write'"
-              class="min-h-[200px] sm:min-h-[260px] max-h-[420px] overflow-y-auto p-4 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)]"
-              style="background: var(--ds-color-surface-soft)"
+              class="compose-preview"
+              :class="{ 'border-l border-[var(--ds-color-border)] pl-4': editorMode === 'split' }"
             >
               <Transition name="ds-fade" mode="out-in">
                 <div v-if="content.trim()" key="preview-body" class="md-prose" v-html="renderedPreview" />
@@ -927,13 +831,84 @@ onUnmounted(() => {
             </div>
           </div>
         </Transition>
-      </div>
 
-      <!-- R2 Presigned Image Uploader -->
-      <div class="flex flex-col gap-2.5">
-        <span class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]">
-          图片（{{ images.length }}/{{ MAX_IMAGES_PER_POST }}）
-        </span>
+        <div class="flex items-center justify-between flex-wrap gap-x-3 border-b border-[var(--ds-color-border)]">
+          <div class="flex items-center gap-1">
+            <button v-if="editorMode !== 'preview'" type="button" class="compose-tool"
+              :aria-expanded="formatOpen" aria-controls="compose-format" @click="formatOpen = !formatOpen">
+              格式
+            </button>
+            <span class="px-1 text-[0.8125rem] text-[var(--ds-color-muted)] tabular-nums">{{ content.length }} 字</span>
+          </div>
+          <div class="flex items-center gap-2">
+            <button
+              v-for="m in [
+                { key: 'write', label: '编辑' },
+                { key: 'preview', label: '预览' },
+                { key: 'split', label: '分栏' },
+              ] as const"
+              v-show="m.key !== 'split' || canSplit"
+              :key="m.key"
+              type="button"
+              class="compose-tool mode-option"
+              :aria-pressed="editorMode === m.key"
+              @click="editorMode = m.key"
+            >{{ m.label }}</button>
+          </div>
+        </div>
+        <div v-show="formatOpen && editorMode !== 'preview'" id="compose-format"
+          class="flex flex-wrap gap-1 py-1 border-b border-[var(--ds-color-border)]">
+            <button type="button" class="compose-tool" aria-label="加粗" title="加粗" @click="insertMarkdown('**', '**', '加粗文本')"><strong>B</strong></button>
+            <button type="button" class="compose-tool" aria-label="斜体" title="斜体" @click="insertMarkdown('*', '*', '斜体文本')"><em>I</em></button>
+            <button type="button" class="compose-tool" aria-label="二级标题" title="二级标题" @click="insertMarkdown('\n## ', '', '小标题')">H2</button>
+            <button type="button" class="compose-tool" aria-label="引用" title="引用" @click="insertMarkdown('\n> ', '', '引用内容')">引用</button>
+            <button type="button" class="compose-tool" aria-label="行内代码" title="行内代码" @click="insertMarkdown('`', '`', '代码')">代码</button>
+            <button type="button" class="compose-tool" aria-label="无序列表" title="无序列表" @click="insertMarkdown('\n- ', '', '列表项')">列表</button>
+        </div>
+
+        <div class="flex flex-wrap gap-x-3 items-center justify-between pt-2">
+          <div class="flex min-w-0 flex-1 gap-3 items-center">
+            <label for="compose-block" class="shrink-0 text-sm text-[var(--ds-color-text-3)]">板块</label>
+            <select v-bind="field('compose-block')" v-model="blockId" class="compose-board" :disabled="isEditMode">
+              <option v-if="!postableBlocks.length" value="" disabled>暂无可用板块</option>
+              <option v-for="b in postableBlocks" :key="b.id" :value="b.id">
+                {{ b.name }}{{ b.isPrivate ? '（私密）' : '' }}
+              </option>
+            </select>
+          </div>
+          <label v-if="!isEditMode && site.config.allowAnonymous" class="compose-choice">
+            <input v-model="isAnonymous" type="checkbox" /> 匿名发布
+          </label>
+        </div>
+        <p v-if="invalidId === 'compose-block'" id="compose-error" role="alert" class="ds-field-error">{{ submitError }}</p>
+        <div class="flex flex-wrap items-center gap-x-4" role="radiogroup" aria-label="可见范围">
+          <label
+            v-for="opt in [
+              { val: 'public', label: '全校公开' },
+              { val: 'private', label: '仅自己' },
+              { val: 'selected', label: '指定同学' },
+            ] as const"
+            :key="opt.val" class="compose-choice"
+          >
+            <input v-model="visibility" type="radio" name="visibility" :value="opt.val" />
+            {{ opt.label }}
+          </label>
+        </div>
+        <Transition name="ds-expand">
+          <div v-if="visibility === 'selected'" class="flex flex-col gap-1">
+            <label class="text-[0.75rem] text-[var(--ds-color-text-3)]" for="compose-allow">
+              可见用户
+            </label>
+            <input
+              v-bind="field('compose-allow')"
+              v-model="allowedUserIdsText"
+              type="text"
+              class="ds-input"
+              placeholder="手机号 / 昵称 / 用户 ID"
+            />
+            <p v-if="invalidId === 'compose-allow'" id="compose-error" role="alert" class="ds-field-error">{{ submitError }}</p>
+          </div>
+        </Transition>
 
         <input
           ref="fileInputEl"
@@ -944,7 +919,17 @@ onUnmounted(() => {
           @change="handleFilesSelected"
         />
 
-        <TransitionGroup name="ds-list" tag="div" class="flex flex-wrap gap-3 relative">
+        <div class="flex flex-wrap gap-x-5 items-center border-t border-[var(--ds-color-border)] mt-2 py-1">
+          <button type="button" class="compose-tool" :disabled="images.length >= MAX_IMAGES_PER_POST" @click="fileInputEl?.click()">
+            <IconSvg name="image" :size="18" /> 添加图片
+            <span v-if="images.length" class="tabular-nums text-[0.8125rem]">{{ images.length }}/{{ MAX_IMAGES_PER_POST }}</span>
+          </button>
+          <label v-if="!isEditMode" class="compose-choice">
+            <input v-model="pollEnabled" type="checkbox" />
+            <IconSvg name="poll" :size="17" /> 添加投票
+          </label>
+        </div>
+        <TransitionGroup v-if="images.length" name="ds-list" tag="div" class="flex flex-wrap gap-3 relative pb-3">
           <div
             v-for="img in images"
             :key="img.localId"
@@ -959,11 +944,11 @@ onUnmounted(() => {
               >
                 <Transition name="ds-fade" mode="out-in">
                   <span v-if="img.status === 'compressing'" key="compressing">压缩中 {{ img.progress }}%</span>
-                  <span v-else-if="img.status === 'uploading'" key="uploading">直传中 {{ img.progress }}%</span>
-                  <span v-else-if="img.status === 'checking'" key="checking">安全机审中…</span>
+                  <span v-else-if="img.status === 'uploading'" key="uploading">上传中 {{ img.progress }}%</span>
+                  <span v-else-if="img.status === 'checking'" key="checking">审核中…</span>
                   <span v-else-if="img.status === 'error'" key="error" class="text-red-300 leading-tight">{{ img.errorText }}</span>
                   <span v-else-if="img.visibility !== requiredMediaVisibility" key="mismatch" class="text-amber-300 font-semibold leading-tight">可见性不匹配，请移除重传</span>
-                  <span v-else-if="img.status === 'review'" key="review" class="text-amber-300 font-semibold">待人工审</span>
+                  <span v-else-if="img.status === 'review'" key="review" class="text-amber-300 font-semibold">待人工审核</span>
                 </Transition>
               </div>
             </Transition>
@@ -977,28 +962,11 @@ onUnmounted(() => {
             </button>
           </div>
 
-          <button
-            v-if="images.length < MAX_IMAGES_PER_POST"
-            key="add-image-btn"
-            type="button"
-            class="w-28 h-28 rounded-[var(--ds-radius-md)] border border-dashed border-[var(--ds-color-border-hover)] flex flex-col items-center justify-center gap-1.5 text-[0.75rem] text-[var(--ds-color-text-3)] hover:border-[var(--ds-color-brand)] hover:text-[var(--ds-color-brand-text)] bg-transparent cursor-pointer transition-colors"
-            @click="fileInputEl?.click()"
-          >
-            <IconSvg name="image" :size="22" />
-            <span>添加图片</span>
-          </button>
         </TransitionGroup>
-      </div>
 
-      <!-- Poll Builder -->
-      <div v-if="!isEditMode" class="p-4 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] flex flex-col gap-3" style="background: var(--ds-color-surface-soft)">
-        <div class="flex items-center justify-between gap-3 flex-wrap">
-          <label class="inline-flex items-center gap-2 text-[0.8125rem] font-semibold cursor-pointer select-none">
-            <input v-model="pollEnabled" type="checkbox" class="accent-[var(--ds-color-brand)]" />
-            <IconSvg name="poll" :size="15" /> 添加投票
-          </label>
-          <div v-if="pollEnabled" class="flex items-center gap-3 flex-wrap">
-            <label class="inline-flex items-center gap-1.5 text-[0.8125rem] text-[var(--ds-color-text-2)] cursor-pointer select-none">
+        <div v-if="!isEditMode && pollEnabled" class="flex flex-col gap-2">
+          <div class="flex items-center gap-4 flex-wrap">
+            <label class="compose-choice">
               <input v-model="pollMultiple" type="checkbox" class="accent-[var(--ds-color-brand)]" />
               多选
             </label>
@@ -1010,14 +978,12 @@ onUnmounted(() => {
               <option value="720">30 天</option>
             </select>
           </div>
-        </div>
-
-        <Transition name="ds-expand">
-          <div v-if="pollEnabled" class="flex flex-col gap-2">
+          <div class="flex flex-col gap-2">
+            <p v-if="invalidId.startsWith('compose-option-')" id="compose-error" role="alert" class="ds-field-error">{{ submitError }}</p>
             <TransitionGroup name="ds-list" tag="div" class="flex flex-col gap-2 relative">
               <div v-for="(_, idx) in pollOptions" :key="pollOptionKeys[idx] ?? idx" class="flex items-center gap-2">
                 <input
-                  v-model="pollOptions[idx]"
+                  v-model="pollOptions[idx]" v-bind="field('compose-option-' + idx)"
                   type="text"
                   maxlength="60"
                   class="ds-input"
@@ -1049,32 +1015,92 @@ onUnmounted(() => {
               </button>
             </Transition>
           </div>
-        </Transition>
-      </div>
-
+        </div>
       </fieldset>
-      <!-- Submit Footer -->
-      <Transition name="ds-expand">
-        <p
-          v-if="submitError"
-          class="px-3.5 py-2.5 rounded-[var(--ds-radius-sm)] text-[0.8125rem]"
-          style="background: var(--ds-color-danger-soft); color: var(--ds-color-danger)"
+      <div v-if="!isEditMode && draftStatus" class="flex flex-wrap justify-between items-center gap-2">
+        <span
+          role="status"
+          class="text-[0.8125rem] tabular-nums text-[var(--ds-color-text-3)]"
+          :class="{ '!text-[var(--ds-color-danger)]': saveFailed }"
         >
-          {{ submitError }}
-        </p>
-      </Transition>
-
-      <div class="pt-3 border-t border-[var(--ds-color-border)] flex items-center justify-end gap-2">
-        <button type="button" class="ds-btn" @click="cancelCompose">取消</button>
-        <button
-          type="button"
-          class="ds-btn ds-btn--primary ds-btn--lg"
-          :disabled="submitting || hasUploadingImage || loadingEdit || !editReady"
-          @click="submitPost"
-        >
-          {{ submitting ? (isEditMode ? '保存中…' : '发布中…') : isEditMode ? '保存' : '发布' }}
+          {{ draftStatus }}
+        </span>
+        <button type="button" class="compose-tool" :disabled="submitting" @click="discardDraft">
+          清空草稿
         </button>
       </div>
     </div>
   </div>
 </template>
+
+<style scoped>
+.compose-title,
+.compose-body,
+.compose-board {
+  background: transparent;
+  color: var(--ds-color-text);
+  border: 0;
+}
+.compose-title {
+  min-height: 48px;
+  font-size: 1.25rem;
+  font-weight: 600;
+}
+.compose-title::placeholder,
+.compose-body::placeholder { color: var(--td-text-color-placeholder); }
+.compose-title:focus:not([aria-invalid]),
+.compose-body:focus:not([aria-invalid]) {
+  outline: 2px solid transparent;
+  box-shadow: inset 0 -1px var(--ds-color-brand);
+}
+.compose-body,
+.compose-preview {
+  width: 100%;
+  min-height: 200px;
+  font-size: 1rem;
+  line-height: 1.75;
+  padding-block: 8px;
+}
+.compose-body { resize: vertical; }
+.compose-preview {
+  max-height: 440px;
+  overflow-y: auto;
+}
+.compose-board {
+  min-width: 0;
+  max-width: min(70%, 240px);
+  min-height: 44px;
+  font-size: 1rem;
+  cursor: pointer;
+}
+.compose-board option { background: var(--ds-color-surface); }
+.compose-choice,
+.compose-tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 44px;
+  min-width: 44px;
+  font-size: 0.875rem;
+  color: var(--ds-color-text-2);
+  cursor: pointer;
+}
+.compose-choice input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--ds-color-brand);
+}
+.compose-tool:disabled { opacity: 0.5; cursor: default; }
+.compose-tool:hover:not(:disabled),
+.mode-option[aria-pressed="true"] { color: var(--ds-color-brand-text); }
+.mode-option[aria-pressed="true"] {
+  font-weight: 600;
+  box-shadow: inset 0 -2px currentColor;
+}
+@media (min-width: 768px) {
+  .compose-title { font-size: 1.5rem; }
+  .compose-body,
+  .compose-preview { min-height: 280px; }
+}
+</style>

@@ -1,17 +1,16 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api, ApiError, type CommentItem, type PollData, type PostItem } from '@web/api/client';
 import type { PostVisibility } from '@shared/constants';
 import { PERM } from '@shared/permissions';
-import { resolveUserTitles } from '@shared/levels';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { confirmAction } from '@web/composables/useConfirm';
 import { renderSafeMarkdown } from '@web/utils/markdown';
-import { formatRelativeTime, formatShanghaiFull, isValidPostId, resolveAdaptiveNameColor, displayAuthorName } from '@web/utils/format';
+import { formatRelativeTime, formatShanghaiFull, isValidPostId, displayAuthorName } from '@web/utils/format';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
-import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
+import PostOverflow from '@web/components/PostOverflow.vue';
 import VerifiedBadges from '@web/components/VerifiedBadges.vue';
 import IconSvg from '@web/components/IconSvg.vue';
 
@@ -29,6 +28,7 @@ const comments = ref<CommentItem[]>([]);
 const commentsLoading = ref(false);
 const commentsError = ref('');
 const commentsEl = ref<HTMLElement | null>(null);
+const commentEditor = ref<HTMLTextAreaElement | null>(null);
 let anchorPending = route.hash === '#comments';
 
 watch(() => route.hash, hash => {
@@ -63,7 +63,8 @@ const commentsHasMore = ref(false);
 const commentsNextOffset = ref<number | null>(null);
 const loadingMoreComments = ref(false);
 const replyTarget = ref<{ id: string; name: string } | null>(null);
-const replyInput = ref('');
+const replyDrafts = ref(new Map<string, { text: string; anonymous: boolean }>());
+const replyDraft = computed(() => replyDrafts.value.get(replyTarget.value?.id ?? ''));
 const replySubmitting = ref(false);
 const isOwner = ref(false);
 const visPanelOpen = ref(false);
@@ -236,16 +237,6 @@ const lightboxImages = computed<string[]>(() => {
   }
   return urls;
 });
-
-const authorTitles = computed(() =>
-  post.value && !post.value.isAnonymous
-    ? resolveUserTitles({
-        level: post.value.authorLevel ?? 1,
-        role: post.value.authorRole ?? 'user',
-        specialTitle: post.value.authorSpecialTitle ?? null,
-      })
-    : null
-);
 
 const canPin = computed(() => serverCanPin.value || auth.can(PERM.PIN_POST));
 
@@ -510,7 +501,8 @@ async function submitComment() {
     auth.openAuthModal('login', '请先登录');
     return;
   }
-  const text = commentInput.value.trim();
+  const draft = commentInput.value;
+  const text = draft.trim();
   if (!text) return;
 
   const targetPostId = post.value.id;
@@ -522,7 +514,7 @@ async function submitComment() {
       isAnonymous: commentAnon.value,
     });
     if (post.value?.id !== targetPostId) return;
-    commentInput.value = '';
+    if (commentInput.value === draft) commentInput.value = '';
     if (res.status === 'pending') {
       site.notify('评论已提交，审核通过后展示', 'info');
     } else {
@@ -557,12 +549,15 @@ function openReply(c: CommentItem) {
     return;
   }
   replyTarget.value = { id: c.id, name: commentDisplayName(c) };
-  replyInput.value = '';
+  if (!replyDrafts.value.has(c.id)) {
+    replyDrafts.value.set(c.id, { text: '', anonymous: false });
+  }
+  void nextTick(() => commentsEl.value?.querySelector<HTMLTextAreaElement>('textarea[data-reply]')?.focus());
 }
 
 function cancelReply() {
+  if (replyTarget.value) replyDrafts.value.delete(replyTarget.value.id);
   replyTarget.value = null;
-  replyInput.value = '';
 }
 
 function isReplyingTo(c: CommentItem): boolean {
@@ -587,7 +582,12 @@ function appendReplyToTree(comment: CommentItem) {
 
 async function submitReply() {
   if (!post.value || !replyTarget.value || replySubmitting.value) return;
-  const text = replyInput.value.trim();
+  const targetId = replyTarget.value.id;
+  const draft = replyDraft.value;
+  if (!draft) return;
+  const sentText = draft.text;
+  const sentAnon = draft.anonymous;
+  const text = sentText.trim();
   if (!text) return;
 
   const targetPostId = post.value.id;
@@ -596,8 +596,8 @@ async function submitReply() {
     const res = await api.createComment({
       postId: targetPostId,
       content: text,
-      isAnonymous: commentAnon.value,
-      replyToId: replyTarget.value.id,
+      isAnonymous: sentAnon,
+      replyToId: targetId,
     });
     if (post.value?.id !== targetPostId) return;
     if (res.status === 'pending') {
@@ -613,7 +613,10 @@ async function submitReply() {
     } else {
       await loadPostAndComments();
     }
-    cancelReply();
+    if (replyDrafts.value.get(targetId) === draft && draft.text === sentText && draft.anonymous === sentAnon) {
+      replyDrafts.value.delete(targetId);
+      if (replyTarget.value?.id === targetId) replyTarget.value = null;
+    }
   } catch (err) {
     if (post.value?.id === targetPostId) {
       site.notify(err instanceof ApiError ? err.message : '发布回复失败', 'error');
@@ -791,7 +794,7 @@ watch(
     commentAnon.value = false;
     commentSubmitting.value = false;
     replyTarget.value = null;
-    replyInput.value = '';
+    replyDrafts.value.clear();
     replySubmitting.value = false;
     isOwner.value = false;
     visPanelOpen.value = false;
@@ -840,70 +843,51 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="max-w-[1120px] mx-auto">
+  <div class="max-w-[800px] mx-auto">
     <!-- Reading Progress Bar -->
     <div
       ref="progressBarRef"
       class="fixed top-14 left-0 right-0 h-[2px] z-20 origin-left pointer-events-none"
-      style="background: var(--ds-color-brand); transform: scaleX(0)"
+      style="background: var(--ds-color-indicator); transform: scaleX(0)"
     />
 
-    <div class="mb-4 flex items-center justify-between gap-2">
-      <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="goBack">
-        <IconSvg name="back" :size="16" /> 返回
+    <div class="flex min-h-12 items-center justify-between md:mb-2 max-md:sticky max-md:top-0 max-md:z-10 max-md:min-h-14 max-md:-mx-3 max-md:px-3 max-md:bg-[var(--ds-color-surface)] max-md:border-b max-md:border-[var(--ds-color-border)]">
+      <button type="button" class="post-action" @click="goBack">
+        <IconSvg name="back" :size="18" /> 返回
       </button>
-      <div class="flex items-center gap-1.5 flex-wrap justify-end">
-        <button
-          type="button"
-          class="ds-btn ds-btn--ghost ds-btn--sm"
-          :style="shareCopied ? { color: 'var(--ds-color-success)' } : undefined"
-          @click="copyShareLink"
-        >
-          <Transition name="ds-icon-swap" mode="out-in">
-            <IconSvg :key="shareCopied ? 'copied' : 'share'" :name="shareCopied ? 'check' : 'share'" :size="15" />
-          </Transition>
-          <span>{{ shareCopied ? '已复制' : '分享' }}</span>
+      <div v-if="post && !loading && !errorMsg" class="flex items-center gap-2">
+        <button type="button" class="post-action" @click="copyShareLink">
+          <IconSvg :name="shareCopied ? 'check' : 'share'" :size="17" />
+          {{ shareCopied ? '已复制' : '分享' }}
         </button>
-        <Transition name="ds-pop">
-          <button
-            v-if="post && canPin"
-            type="button"
-            class="ds-btn ds-btn--sm"
-            @click="onPin"
+        <PostOverflow direction="down" @report="openReport('post', post.id)">
+          <RouterLink v-if="isOwner" :to="`/compose?edit=${encodeURIComponent(post.id)}`">
+            <IconSvg name="pen" :size="17" /> 编辑
+          </RouterLink>
+          <RouterLink
+            v-if="auth.isLoggedIn && !post.isAnonymous && post.authorId && post.authorId !== auth.user?.id"
+            :to="`/messages?peer=${encodeURIComponent(post.authorId)}`"
           >
-            <IconSvg name="pin" :size="14" /> {{ post.isPinned ? '取消置顶' : '置顶' }}
+            <IconSvg name="mail" :size="17" /> 私信作者
+          </RouterLink>
+          <button v-if="canPin" type="button" @click="onPin">
+            <IconSvg name="pin" :size="17" /> {{ post.isPinned ? '取消置顶' : '置顶' }}
           </button>
-        </Transition>
-        <template v-if="post && isOwner">
-          <button type="button" class="ds-btn ds-btn--sm" @click="openVisibilityPanel">
-            <IconSvg name="lock" :size="14" /> 可见范围
+          <button v-if="isOwner" type="button" @click="openVisibilityPanel">
+            <IconSvg name="lock" :size="17" /> 可见范围
           </button>
-          <button
-            type="button"
-            class="ds-btn ds-btn--sm"
-            :style="{ color: 'var(--ds-color-danger)', borderColor: 'var(--ds-color-danger)' }"
-            :disabled="deleting"
-            @click="onDeletePost"
-          >
-            <IconSvg name="trash" :size="14" /> {{ deleting ? '删除中…' : '删除' }}
+          <button v-if="showAdminHide" type="button" :disabled="hiding" @click="onAdminHide">
+            <IconSvg name="eye-off" :size="17" /> {{ hiding ? '处理中…' : '隐藏并送审' }}
           </button>
-        </template>
-        <button
-          v-if="post && showAdminHide"
-          type="button"
-          class="ds-btn ds-btn--sm"
-          :style="{ color: 'var(--ds-color-danger)', borderColor: 'var(--ds-color-danger)' }"
-          :disabled="hiding"
-          @click="onAdminHide"
-        >
-          <IconSvg name="eye-off" :size="14" /> {{ hiding ? '处理中…' : '隐藏并送审' }}
-        </button>
+          <button v-if="isOwner" type="button" :disabled="deleting" class="!text-[var(--ds-color-danger)]" @click="onDeletePost">
+            <IconSvg name="trash" :size="17" /> {{ deleting ? '删除中…' : '删除' }}
+          </button>
+        </PostOverflow>
       </div>
     </div>
 
-    <Transition name="ds-fade" mode="out-in">
-      <div v-if="loading" key="loading" class="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_280px] gap-5 items-start">
-        <div class="ds-card p-6 animate-pulse flex flex-col gap-4">
+    <Transition name="ds-fade" type="transition" mode="out-in">
+      <div v-if="loading" key="loading" class="ds-card ds-mobile-flat p-4 md:p-8 animate-pulse flex flex-col gap-4">
           <div class="flex items-center gap-3">
             <div class="w-10 h-10 rounded-full" style="background: var(--ds-color-surface-sink)" />
             <div class="flex flex-col gap-1.5 flex-1">
@@ -917,25 +901,52 @@ onUnmounted(() => {
             <div class="h-4 w-11/12 rounded" style="background: var(--ds-color-surface-soft)" />
             <div class="h-4 w-2/3 rounded" style="background: var(--ds-color-surface-soft)" />
           </div>
-        </div>
-        <div class="hidden lg:block ds-card p-4 animate-pulse">
-          <div class="h-4 w-20 rounded mb-3" style="background: var(--ds-color-surface-sink)" />
-          <div class="flex flex-col gap-2.5">
-            <div class="h-3.5 w-full rounded" style="background: var(--ds-color-surface-soft)" />
-            <div class="h-3.5 w-full rounded" style="background: var(--ds-color-surface-soft)" />
-          </div>
-        </div>
       </div>
 
-      <div v-else-if="errorMsg || !post" key="error" class="ds-card p-8 text-center flex flex-col items-center gap-3">
+      <div v-else-if="errorMsg || !post" key="error" class="ds-card ds-mobile-flat p-8 text-center flex flex-col items-center gap-3">
         <p class="text-[0.9375rem] text-[var(--ds-color-danger)]">{{ errorMsg || '帖子不存在或无权查看' }}</p>
         <button type="button" class="ds-btn ds-btn--sm" @click="router.push('/')">返回首页</button>
       </div>
 
-      <div v-else key="content" class="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_280px] gap-5 items-start">
-      <!-- Main Article + Comments -->
-      <div class="min-w-0 flex flex-col gap-4">
-        <article class="ds-card p-4 sm:p-6 flex flex-col gap-4">
+      <div v-else key="content" class="ds-card ds-mobile-flat px-4 md:px-8">
+        <article class="flex min-w-0 flex-col gap-4 pt-2 md:pt-7 pb-3">
+          <!-- Visibility Editor (author only) -->
+          <div
+            v-if="visPanelOpen && isOwner"
+            class="p-3.5 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] flex flex-col gap-2.5"
+            style="background: var(--ds-color-surface-soft)"
+          >
+            <div class="flex flex-wrap items-center gap-2">
+              <label
+                v-for="opt in [
+                  { val: 'public', label: '全校公开' },
+                  { val: 'private', label: '仅自己可见' },
+                  { val: 'selected', label: '指定同学可见' },
+                ] as const"
+                :key="opt.val"
+                class="inline-flex items-center gap-1.5 min-h-11 text-sm cursor-pointer"
+              >
+                <input v-model="visDraft" type="radio" :value="opt.val" class="accent-[var(--ds-color-brand)]" />
+                {{ opt.label }}
+              </label>
+            </div>
+            <input
+              v-if="visDraft === 'selected'"
+              v-model="visAllowedText"
+              type="text"
+              class="ds-input"
+              aria-label="指定可见用户"
+              placeholder="手机号 / 昵称 / 用户 ID"
+            />
+            <p v-if="visError" class="text-[0.75rem] text-[var(--ds-color-danger)]">{{ visError }}</p>
+            <div class="flex items-center justify-end gap-2">
+              <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="visPanelOpen = false">取消</button>
+              <button type="button" class="ds-btn ds-btn--primary ds-btn--sm" :disabled="visSaving" @click="saveVisibility">
+                {{ visSaving ? '保存中…' : '保存' }}
+              </button>
+            </div>
+          </div>
+
           <div
             v-if="post.status && post.status !== 'published'"
             class="px-3.5 py-2 rounded-[var(--ds-radius-md)] text-[0.8125rem]"
@@ -951,7 +962,7 @@ onUnmounted(() => {
           </div>
 
           <div class="flex items-center justify-between gap-3 flex-wrap">
-            <div class="flex items-center gap-2.5">
+            <div class="flex items-center gap-3 min-w-0">
               <button
                 v-if="!post.isAnonymous && post.authorId"
                 type="button"
@@ -964,9 +975,7 @@ onUnmounted(() => {
                   :avatar-url="post.authorAvatarUrl"
                   :role="post.authorRole"
                   :level="post.authorLevel"
-                  :name-color="post.authorNameColor"
                   size="lg"
-                  show-level
                 />
               </button>
               <AvatarBadge
@@ -975,55 +984,50 @@ onUnmounted(() => {
                 :avatar-url="post.isAnonymous ? null : post.authorAvatarUrl"
                 :role="post.authorRole"
                 :level="post.authorLevel"
-                :name-color="post.authorNameColor"
                 :anonymous="Boolean(post.isAnonymous)"
                 size="lg"
-                :show-level="!post.isAnonymous"
               />
-              <div>
+              <div class="min-w-0">
                 <div class="flex items-center gap-1.5 flex-wrap">
                   <button
                     v-if="!post.isAnonymous && post.authorId"
                     type="button"
-                    class="text-[0.9375rem] font-semibold border-0 bg-transparent p-0 cursor-pointer hover:underline"
-                    :style="post.authorNameColor ? { color: resolveAdaptiveNameColor(post.authorNameColor, post.authorRole, post.authorLevel) } : undefined"
+                    class="text-base font-semibold text-left [overflow-wrap:anywhere] cursor-pointer hover:underline"
                     @click="openUserProfile(post.authorId, post.isAnonymous)"
                   >
                     {{ displayAuthorName(post) }}
                   </button>
                   <span
                     v-else
-                    class="text-[0.9375rem] font-semibold"
-                    :style="!post.isAnonymous && post.authorNameColor ? { color: resolveAdaptiveNameColor(post.authorNameColor, post.authorRole, post.authorLevel) } : undefined"
+                    class="text-base font-semibold [overflow-wrap:anywhere]"
                   >
                     {{ displayAuthorName(post) }}
                   </span>
-                  <span v-if="post.isAnonymous" class="ds-badge">匿名</span>
                   <VerifiedBadges
                     v-if="!post.isAnonymous"
                     :role="post.authorRole"
                     :is-verified="post.authorIsVerified"
                     size="sm"
                   />
-                  <CustomTitleBadges v-if="!post.isAnonymous" :titles="post.authorCustomTitles" />
                 </div>
-                <div class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
-                  发布于 {{ formatShanghaiFull(post.createdAt) }}
+                <div class="flex flex-wrap items-center gap-x-2 text-[0.8125rem] text-[var(--ds-color-text-3)]">
+                  <time class="tabular-nums">{{ formatShanghaiFull(post.createdAt) }}</time>
+                  <span v-if="post.viewCount != null" class="min-[420px]:hidden tabular-nums">{{ post.viewCount }} 次浏览</span>
+                  <span v-if="post.blockName" class="[overflow-wrap:anywhere]">{{ post.blockName }}</span>
                 </div>
               </div>
             </div>
 
-            <div class="flex items-center gap-2 flex-wrap">
+            <div v-if="post.isPinned || post.visibility === 'private' || post.visibility === 'selected'" class="flex items-center gap-2 flex-wrap">
               <Transition name="ds-pop">
-                <span v-if="post.isPinned" class="inline-flex items-center text-[var(--ds-color-accent-text)]" title="置顶" aria-label="置顶">
+                <span v-if="post.isPinned" class="inline-flex items-center text-[var(--ds-color-accent-text)]" role="img" title="置顶" aria-label="置顶">
                   <IconSvg name="pin" :size="15" />
                 </span>
               </Transition>
               <span v-if="post.visibility === 'private'" class="inline-flex items-center text-[var(--ds-color-text-3)]" title="仅自己可见" aria-label="仅自己可见">
                 <IconSvg name="lock" :size="14" />
               </span>
-              <span v-else-if="post.visibility === 'selected'" class="ds-badge ds-badge--brand">指定可见</span>
-              <span v-if="post.blockName" class="ds-badge">{{ post.blockName }}</span>
+              <span v-else-if="post.visibility === 'selected'" class="text-[0.8125rem] text-[var(--ds-color-text-3)]">指定可见</span>
             </div>
           </div>
 
@@ -1032,12 +1036,13 @@ onUnmounted(() => {
           </h1>
 
           <!-- Sanitized Markdown Body (Editorial Reading Experience) -->
-          <div class="md-prose !text-[0.96875rem] !leading-[1.82] py-1" v-html="sanitizedBody" />
+          <div class="md-prose !text-base !leading-[1.8]" v-html="sanitizedBody" />
 
           <!-- Post Images -->
           <div
             v-if="post.media && post.media.length"
-            class="grid grid-cols-1 sm:grid-cols-2 gap-3"
+            class="grid grid-cols-1 gap-2"
+            :class="{ 'sm:grid-cols-2': post.media.length > 1 }"
           >
             <div
               v-for="img in post.media"
@@ -1057,7 +1062,8 @@ onUnmounted(() => {
                   loading="lazy"
                   decoding="async"
                   referrerpolicy="no-referrer"
-                  class="w-full aspect-[16/10] max-h-[420px] object-cover block"
+                  class="w-full block"
+                  :class="post.media.length === 1 ? 'max-h-[66vh] object-contain' : 'aspect-[16/10] max-h-[420px] object-cover'"
                 />
               </button>
               <div v-else class="min-h-[160px] flex items-center justify-center p-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
@@ -1069,11 +1075,10 @@ onUnmounted(() => {
           <!-- Embedded Poll -->
           <div
             v-if="post.poll && post.poll.options?.length"
-            class="p-4 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] flex flex-col gap-2.5"
-            style="background: var(--ds-color-surface-soft)"
+            class="flex flex-col gap-2.5"
           >
             <div class="flex items-center justify-between text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums flex-wrap gap-2">
-              <span class="font-semibold text-[var(--ds-color-text)] inline-flex items-center gap-1.5">
+              <span class="text-base font-semibold text-[var(--ds-color-text)] inline-flex items-center gap-1.5 [overflow-wrap:anywhere]">
                 <IconSvg name="poll" :size="15" /> {{ post.poll.question || post.poll.title || '帖子投票' }}
                 <span v-if="post.poll.multiple" class="ds-badge !h-[18px] !text-[0.6875rem]">多选</span>
               </span>
@@ -1087,7 +1092,7 @@ onUnmounted(() => {
               v-for="(opt, idx) in post.poll.options"
               :key="idx"
               type="button"
-              class="relative w-full min-h-[40px] px-3.5 py-2 rounded-[var(--ds-radius-sm)] border text-left flex items-center justify-between gap-2 overflow-hidden cursor-pointer disabled:cursor-default transition-colors duration-200"
+              class="relative w-full min-h-[44px] px-3.5 py-2 rounded-[var(--ds-radius-sm)] border text-left flex items-center justify-between gap-2 overflow-hidden cursor-pointer disabled:cursor-default transition-colors duration-200"
               :style="{
                 background: 'var(--ds-color-surface)',
                 borderColor: isOptionSelected(idx) ? 'var(--ds-color-brand)' : 'var(--ds-color-border)',
@@ -1127,132 +1132,56 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <!-- Visibility Editor (author only) -->
-          <div
-            v-if="visPanelOpen"
-            class="p-3.5 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] flex flex-col gap-2.5"
-            style="background: var(--ds-color-surface-soft)"
-          >
-            <div class="flex flex-wrap items-center gap-2">
-              <label
-                v-for="opt in [
-                  { val: 'public', label: '全校公开' },
-                  { val: 'private', label: '仅自己可见' },
-                  { val: 'selected', label: '指定同学可见' },
-                ] as const"
-                :key="opt.val"
-                class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[var(--ds-radius-md)] border text-[0.8125rem] cursor-pointer"
-                :style="
-                  visDraft === opt.val
-                    ? { background: 'var(--ds-color-brand-soft)', borderColor: 'var(--ds-color-brand)', color: 'var(--ds-color-brand-text)' }
-                    : { background: 'var(--ds-color-surface)', borderColor: 'var(--ds-color-border)', color: 'var(--ds-color-text-2)' }
-                "
-              >
-                <input v-model="visDraft" type="radio" :value="opt.val" class="accent-[var(--ds-color-brand)]" />
-                {{ opt.label }}
-              </label>
-            </div>
-            <input
-              v-if="visDraft === 'selected'"
-              v-model="visAllowedText"
-              type="text"
-              class="ds-input"
-              aria-label="指定可见用户"
-              placeholder="手机号 / 昵称 / 用户 ID"
-            />
-            <p v-if="visError" class="text-[0.75rem] text-[var(--ds-color-danger)]">{{ visError }}</p>
-            <div class="flex items-center justify-end gap-2">
-              <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="visPanelOpen = false">取消</button>
-              <button type="button" class="ds-btn ds-btn--primary ds-btn--sm" :disabled="visSaving" @click="saveVisibility">
-                {{ visSaving ? '保存中…' : '保存' }}
-              </button>
-            </div>
-          </div>
-
-          <!-- Action Footer -->
-          <div class="flex items-center justify-between pt-3 border-t border-[var(--ds-color-border)] flex-wrap gap-2">
-            <div class="flex items-center gap-2">
-              <button
-                type="button"
-                class="ds-btn ds-btn--sm tabular-nums"
-                :style="post.liked ? { color: 'var(--ds-color-danger)', borderColor: 'var(--ds-color-danger)' } : undefined"
-                :aria-pressed="Boolean(post.liked)"
-                @click="onLike"
-              >
-                <Transition name="ds-icon-swap" mode="out-in">
-                  <IconSvg :key="post.liked ? 'liked' : 'unliked'" :name="post.liked ? 'heart-filled' : 'heart'" :size="15" />
-                </Transition>
-                赞 {{ post.likeCount ?? 0 }}
-              </button>
-              <button
-                type="button"
-                class="ds-btn ds-btn--sm"
-                :style="post.bookmarked ? { color: 'var(--ds-color-brand-text)', borderColor: 'var(--ds-color-brand)' } : undefined"
-                :aria-pressed="Boolean(post.bookmarked)"
-                @click="onBookmark"
-              >
-                <Transition name="ds-icon-swap" mode="out-in">
-                  <IconSvg :key="post.bookmarked ? 'saved' : 'unsaved'" :name="post.bookmarked ? 'bookmark-filled' : 'bookmark'" :size="15" />
-                </Transition>
-                {{ post.bookmarked ? '已收藏' : '收藏' }}
-              </button>
-            </div>
-
-            <div class="flex items-center gap-1.5 flex-wrap">
-              <RouterLink
-                v-if="isOwner"
-                :to="`/compose?edit=${encodeURIComponent(post.id)}`"
-                class="ds-btn ds-btn--sm no-underline"
-              >
-                <IconSvg name="pen" :size="14" /> 编辑
-              </RouterLink>
-              <button
-                type="button"
-                class="ds-btn ds-btn--ghost ds-btn--sm"
-                @click="copyShareLink"
-              >
-                <IconSvg name="share" :size="14" /> 分享
-              </button>
-              <RouterLink
-                v-if="auth.isLoggedIn && !post.isAnonymous && post.authorId && post.authorId !== auth.user?.id"
-                :to="`/messages?peer=${encodeURIComponent(post.authorId)}`"
-                class="lg:hidden ds-btn ds-btn--sm no-underline"
-              >
-                <IconSvg name="mail" :size="14" /> 私信作者
-              </RouterLink>
-              <button
-                type="button"
-                class="ds-btn ds-btn--ghost ds-btn--sm"
-                @click="openReport('post', post.id)"
-              >
-                <IconSvg name="flag" :size="15" /> 举报帖子
-              </button>
-            </div>
+          <div class="flex items-center flex-wrap gap-x-3 max-[420px]:justify-between text-[var(--ds-color-text-3)]">
+            <span v-if="post.viewCount != null" class="mr-auto text-[0.8125rem] tabular-nums max-[420px]:hidden">{{ post.viewCount }} 次浏览</span>
+            <button type="button" class="post-action" @click="commentEditor?.focus()">
+              <IconSvg name="comment" /> 评论
+            </button>
+            <button
+              type="button" class="post-action tabular-nums"
+              :class="{ '!text-[var(--ds-color-danger)]': post.liked }"
+              :aria-pressed="Boolean(post.liked)"
+              @click="onLike"
+            >
+              <IconSvg :name="post.liked ? 'heart-filled' : 'heart'" /> 赞 {{ post.likeCount ?? 0 }}
+            </button>
+            <button
+              type="button" class="post-action"
+              :class="{ '!text-[var(--ds-color-brand-text)]': post.bookmarked }"
+              :aria-pressed="Boolean(post.bookmarked)"
+              @click="onBookmark"
+            >
+              <IconSvg :name="post.bookmarked ? 'bookmark-filled' : 'bookmark'" />
+              {{ post.bookmarked ? '已收藏' : '收藏' }}
+            </button>
           </div>
         </article>
 
-        <!-- Comments Section -->
-        <section id="comments" ref="commentsEl" class="ds-card scroll-mt-[72px] p-4 sm:p-5 flex flex-col gap-4">
-          <h2 class="text-[1rem] font-semibold tabular-nums">全部评论<span v-if="post.commentCount != null || (!commentsError && !commentsLoading)">（{{ post.commentCount ?? comments.length }}）</span></h2>
+        <section id="comments" ref="commentsEl" class="scroll-mt-[72px] border-t border-[var(--ds-color-border)] py-5 flex flex-col gap-4">
+          <h2 class="text-base font-semibold">
+            评论
+            <span v-if="post.commentCount != null || (!commentsError && !commentsLoading)" class="ml-1 text-sm font-normal tabular-nums text-[var(--ds-color-text-3)]">{{ post.commentCount ?? comments.length }}</span>
+          </h2>
 
           <!-- Comment Composer -->
           <form class="flex flex-col gap-2.5" @submit.prevent="submitComment">
             <textarea
+              ref="commentEditor"
               v-model="commentInput"
-              rows="3"
+              rows="2"
               maxlength="1000"
-              class="ds-textarea"
+              class="ds-textarea !text-base !leading-relaxed"
               aria-label="评论内容"
-              :placeholder="auth.isLoggedIn ? '写下你的想法…' : '登录后评论'"
+              :placeholder="auth.isLoggedIn ? '写评论…' : '登录后评论'"
               @keydown="onCommentKeydown"
             />
             <div class="flex items-center justify-between gap-2 flex-wrap">
               <div class="flex items-center gap-3">
                 <label
                   v-if="site.config.allowAnonymous"
-                  class="inline-flex items-center gap-1.5 text-[0.8125rem] text-[var(--ds-color-text-3)] cursor-pointer select-none"
+                  class="inline-flex items-center gap-1.5 min-h-11 text-sm text-[var(--ds-color-text-3)] cursor-pointer select-none"
                 >
-                  <input v-model="commentAnon" type="checkbox" class="accent-[var(--ds-color-brand)]" />
+                  <input v-model="commentAnon" type="checkbox" class="size-4 accent-[var(--ds-color-brand)]" />
                   匿名评论
                 </label>
                 <Transition name="ds-fade">
@@ -1266,8 +1195,7 @@ onUnmounted(() => {
                 class="ds-btn ds-btn--primary ds-btn--sm"
                 :disabled="commentsLoading || commentSubmitting || !commentInput.trim()"
               >
-                <IconSvg name="send" :size="14" />
-                {{ commentSubmitting ? '发送中…' : '发表评论' }}
+                {{ commentSubmitting ? '发送中…' : '发送' }}
               </button>
             </div>
           </form>
@@ -1300,11 +1228,11 @@ onUnmounted(() => {
                   loadingReplies.has(c.id),
                   activeReplyRootId === c.id,
                   activeReplyRootId === c.id ? replyTarget?.id : '',
-                  activeReplyRootId === c.id ? replyInput : '',
-                  activeReplyRootId === c.id ? commentAnon : false,
+                  activeReplyRootId === c.id ? replyDraft?.text : '',
+                  activeReplyRootId === c.id ? replyDraft?.anonymous : false,
                   activeReplyRootId === c.id ? replySubmitting : false,
                 ]"
-                class="group/c ds-cv-comment py-3.5 first:pt-1 last:pb-1 flex flex-col gap-2.5"
+                class="ds-cv-comment py-4 first:pt-1 last:pb-1 flex flex-col gap-3"
               >
                 <div class="flex gap-3">
                   <AvatarBadge
@@ -1312,118 +1240,64 @@ onUnmounted(() => {
                     :avatar-url="c.isAnonymous ? null : c.authorAvatarUrl"
                     :role="c.authorRole"
                     :level="c.authorLevel"
-                    :name-color="c.authorNameColor"
                     :anonymous="Boolean(c.isAnonymous)"
-                    size="sm"
-                    :show-level="!c.isAnonymous"
+                    size="md"
                   />
                   <div class="flex-1 min-w-0 flex flex-col gap-1">
-                    <div class="flex items-center justify-between gap-2 flex-wrap">
-                      <div class="flex items-center gap-1.5">
-                        <button
-                          v-if="!c.isAnonymous && c.authorId"
-                          type="button"
-                          class="text-[0.8125rem] font-semibold border-0 bg-transparent p-0 cursor-pointer hover:underline"
-                          :style="c.authorNameColor ? { color: resolveAdaptiveNameColor(c.authorNameColor, c.authorRole, c.authorLevel) } : undefined"
-                          @click="openUserProfile(c.authorId, c.isAnonymous)"
-                        >
-                          {{ commentDisplayName(c) }}
-                        </button>
-                        <span
-                          v-else
-                          class="text-[0.8125rem] font-semibold"
-                          :style="!c.isAnonymous && c.authorNameColor ? { color: resolveAdaptiveNameColor(c.authorNameColor, c.authorRole, c.authorLevel) } : undefined"
-                        >
-                          {{ commentDisplayName(c) }}
-                        </span>
-                        <VerifiedBadges
-                          v-if="!c.isAnonymous"
-                          :role="c.authorRole"
-                          :is-verified="c.authorIsVerified"
-                          size="xs"
-                        />
-                        <CustomTitleBadges v-if="!c.isAnonymous" :titles="c.authorCustomTitles" size="sm" />
-                        <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
-                          {{ formatRelativeTime(c.createdAt) }}
-                        </span>
-                      </div>
-                      <div class="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          class="min-h-[28px] sm:min-h-[24px] px-1.5 inline-flex items-center text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-brand-text)] border-0 bg-transparent cursor-pointer sm:opacity-55 sm:group-hover/c:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
-                          @click="openReply(c)"
-                        >
-                          回复
-                        </button>
-                        <button
-                          type="button"
-                          class="min-h-[28px] sm:min-h-[24px] px-1.5 inline-flex items-center text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] border-0 bg-transparent cursor-pointer sm:opacity-55 sm:group-hover/c:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
-                          @click="openReport('comment', c.id)"
-                        >
-                          举报
-                        </button>
-                      </div>
+                    <div class="flex flex-wrap items-center gap-1.5 text-[0.9375rem] font-semibold">
+                      <button
+                        v-if="!c.isAnonymous && c.authorId"
+                        type="button"
+                        class="cursor-pointer text-left [overflow-wrap:anywhere] hover:underline"
+                        @click="openUserProfile(c.authorId, c.isAnonymous)"
+                      >
+                        {{ commentDisplayName(c) }}
+                      </button>
+                      <span v-else class="[overflow-wrap:anywhere]">{{ commentDisplayName(c) }}</span>
+                      <VerifiedBadges v-if="!c.isAnonymous" :role="c.authorRole" :is-verified="c.authorIsVerified" size="xs" />
                     </div>
-                    <div class="md-prose !text-[0.875rem]" v-html="renderedCommentHtml[c.id] || ''" />
+                    <div class="md-prose !text-base" v-html="renderedCommentHtml[c.id] || ''" />
+                    <div class="comment-actions">
+                      <time>{{ formatRelativeTime(c.createdAt) }}</time>
+                      <button type="button" class="post-action" @click="openReply(c)">回复</button>
+                      <PostOverflow @report="openReport('comment', c.id)" />
+                    </div>
                   </div>
                 </div>
 
                 <!-- Replies -->
                 <div
                   v-if="c.replies && c.replies.length"
-                  class="ml-4 pl-3 sm:ml-9 sm:pl-4 border-l border-[var(--ds-color-border)] flex flex-col gap-3"
+                  class="ml-11 flex flex-col gap-3"
                 >
-                  <div v-for="r in c.replies" :key="r.id" class="group/r flex gap-2.5">
+                  <div v-for="r in c.replies" :key="r.id" class="flex gap-2.5">
                     <AvatarBadge
                       :name="r.isAnonymous ? '匿名同学' : r.authorName"
                       :avatar-url="r.isAnonymous ? null : r.authorAvatarUrl"
                       :role="r.authorRole"
                       :level="r.authorLevel"
-                      :name-color="r.authorNameColor"
                       :anonymous="Boolean(r.isAnonymous)"
-                      size="xs"
+                      size="sm"
                     />
                     <div class="flex-1 min-w-0 flex flex-col gap-1">
-                      <div class="flex items-center justify-between gap-2 flex-wrap">
-                        <div class="flex items-center gap-1.5 flex-wrap">
-                          <span
-                            class="text-[0.8125rem] font-semibold"
-                            :style="!r.isAnonymous && r.authorNameColor ? { color: resolveAdaptiveNameColor(r.authorNameColor, r.authorRole, r.authorLevel) } : undefined"
-                          >
-                            {{ commentDisplayName(r) }}
-                          </span>
-                          <span v-if="r.replyToName" class="text-[0.75rem] text-[var(--ds-color-text-3)]">
-                            回复 @{{ r.replyToName }}
-                          </span>
-                          <VerifiedBadges
-                            v-if="!r.isAnonymous"
-                            :role="r.authorRole"
-                            :is-verified="r.authorIsVerified"
-                            size="xs"
-                          />
-                          <CustomTitleBadges v-if="!r.isAnonymous" :titles="r.authorCustomTitles" size="sm" />
-                          <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
-                            {{ formatRelativeTime(r.createdAt) }}
-                          </span>
-                        </div>
-                        <div class="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            class="min-h-[28px] sm:min-h-[24px] px-1.5 inline-flex items-center text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-brand-text)] border-0 bg-transparent cursor-pointer sm:opacity-55 sm:group-hover/r:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
-                            @click="openReply(r)"
-                          >
-                            回复
-                          </button>
-                          <button
-                            type="button"
-                            class="min-h-[28px] sm:min-h-[24px] px-1.5 inline-flex items-center text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] border-0 bg-transparent cursor-pointer sm:opacity-55 sm:group-hover/r:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
-                            @click="openReport('comment', r.id)"
-                          >
-                            举报
-                          </button>
-                        </div>
+                      <div class="flex items-center gap-1.5 flex-wrap text-sm [overflow-wrap:anywhere]">
+                        <button
+                          v-if="!r.isAnonymous && r.authorId" type="button"
+                          class="font-semibold cursor-pointer text-left hover:underline"
+                          @click="openUserProfile(r.authorId, r.isAnonymous)"
+                        >
+                          {{ commentDisplayName(r) }}
+                        </button>
+                        <span v-else class="font-semibold">{{ commentDisplayName(r) }}</span>
+                        <VerifiedBadges v-if="!r.isAnonymous" :role="r.authorRole" :is-verified="r.authorIsVerified" size="xs" />
+                        <span v-if="r.replyToName" class="text-[var(--ds-color-text-3)]">回复 @{{ r.replyToName }}</span>
                       </div>
-                      <div class="md-prose !text-[0.8125rem]" v-html="renderedCommentHtml[r.id] || ''" />
+                      <div class="md-prose !text-[0.9375rem]" v-html="renderedCommentHtml[r.id] || ''" />
+                      <div class="comment-actions">
+                        <time>{{ formatRelativeTime(r.createdAt) }}</time>
+                        <button type="button" class="post-action" @click="openReply(r)">回复</button>
+                        <PostOverflow @report="openReport('comment', r.id)" />
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -1438,15 +1312,15 @@ onUnmounted(() => {
 
                 <!-- Reply Composer -->
                 <form
-                  v-if="isReplyingTo(c)"
-                  class="ml-4 pl-3 sm:ml-9 sm:pl-4 flex flex-col gap-2"
+                  v-if="isReplyingTo(c) && replyDraft"
+                  class="sm:ml-11 flex flex-col gap-2"
                   @submit.prevent="submitReply"
                 >
                   <textarea
-                    v-model="replyInput"
+                    v-model="replyDraft.text" data-reply
                     rows="2"
                     maxlength="1000"
-                    class="ds-textarea"
+                    class="ds-textarea !text-base !leading-relaxed"
                     :aria-label="`回复 ${replyTarget?.name || ''}`"
                     :placeholder="`回复 @${replyTarget?.name || ''}…`"
                     @keydown="onReplyKeydown"
@@ -1454,9 +1328,9 @@ onUnmounted(() => {
                   <div class="flex items-center justify-between gap-2 flex-wrap">
                     <label
                       v-if="site.config.allowAnonymous"
-                      class="inline-flex items-center gap-1.5 text-[0.75rem] text-[var(--ds-color-text-3)] cursor-pointer select-none"
+                      class="inline-flex items-center gap-1.5 min-h-11 text-sm text-[var(--ds-color-text-3)] cursor-pointer select-none"
                     >
-                      <input v-model="commentAnon" type="checkbox" class="accent-[var(--ds-color-brand)]" />
+                      <input v-model="replyDraft.anonymous" type="checkbox" class="size-4 accent-[var(--ds-color-brand)]" />
                       匿名回复
                     </label>
                     <div class="flex items-center gap-2 ml-auto">
@@ -1464,9 +1338,9 @@ onUnmounted(() => {
                       <button
                         type="submit"
                         class="ds-btn ds-btn--primary ds-btn--sm"
-                        :disabled="replySubmitting || !replyInput.trim()"
+                        :disabled="replySubmitting || !replyDraft.text.trim()"
                       >
-                        <IconSvg name="send" :size="14" /> {{ replySubmitting ? '发送中…' : '发送回复' }}
+                        {{ replySubmitting ? '发送中…' : '发送' }}
                       </button>
                     </div>
                   </div>
@@ -1488,41 +1362,6 @@ onUnmounted(() => {
             </div>
           </Transition>
         </section>
-      </div>
-
-      <!-- Right Meta Sidebar -->
-      <aside class="hidden lg:flex flex-col gap-4 sticky top-[76px]">
-        <div class="ds-card p-4 flex flex-col gap-3">
-          <h3 class="text-[0.875rem] font-semibold">帖子信息</h3>
-          <div class="flex flex-col gap-2 text-[0.8125rem] text-[var(--ds-color-text-3)]">
-            <div class="flex justify-between gap-2">
-              <span>所属板块</span>
-              <strong class="text-[var(--ds-color-text)]">{{ post.blockName || '校园广场' }}</strong>
-            </div>
-            <div class="flex justify-between gap-2">
-              <span>可见范围</span>
-              <strong class="text-[var(--ds-color-text)]">
-                {{ post.visibility === 'private' ? '仅自己' : post.visibility === 'selected' ? '指定同学' : '全校公开' }}
-              </strong>
-            </div>
-            <div class="flex justify-between gap-2 tabular-nums">
-              <span>浏览</span>
-              <strong class="text-[var(--ds-color-text)]">{{ post.viewCount ?? 0 }}</strong>
-            </div>
-            <div class="flex justify-between gap-2 tabular-nums">
-              <span>点赞 / 评论</span>
-              <strong class="text-[var(--ds-color-text)]">{{ post.likeCount ?? 0 }} / {{ post.commentCount ?? comments.length }}</strong>
-            </div>
-          </div>
-          <RouterLink
-            v-if="auth.isLoggedIn && !post.isAnonymous && post.authorId && post.authorId !== auth.user?.id"
-            :to="`/messages?peer=${encodeURIComponent(post.authorId)}`"
-            class="ds-btn ds-btn--sm w-full no-underline mt-1"
-          >
-            <IconSvg name="mail" :size="14" /> 私信作者
-          </RouterLink>
-        </div>
-      </aside>
       </div>
     </Transition>
 
@@ -1547,3 +1386,31 @@ onUnmounted(() => {
     />
   </div>
 </template>
+
+<style scoped>
+.post-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 4px;
+  font-size: 0.875rem;
+  color: var(--ds-color-text-2);
+  cursor: pointer;
+}
+.post-action:hover { color: var(--ds-color-brand-text); }
+.comment-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-block: -4px;
+  font-size: 0.8125rem;
+  color: var(--ds-color-text-3);
+}
+.comment-actions time { margin-right: auto; }
+@media (min-width: 768px) {
+  .post-action { min-height: 34px; }
+}
+</style>

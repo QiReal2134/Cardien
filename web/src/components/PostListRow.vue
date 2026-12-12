@@ -1,0 +1,154 @@
+<script setup lang="ts">
+import { computed } from 'vue';
+import { RouterLink, useRouter } from 'vue-router';
+import type { PostItem } from '@web/api/client';
+import { displayAuthorName, formatRelativeTime } from '@web/utils/format';
+import { extractPlainExcerpt, highlightSearchHtml } from '@web/utils/text';
+import AvatarBadge from './AvatarBadge.vue';
+import IconSvg from './IconSvg.vue';
+import VerifiedBadges from './VerifiedBadges.vue';
+import PostOverflow from './PostOverflow.vue';
+
+const props = defineProps<{ post: PostItem; query: string }>();
+const emit = defineEmits<{
+  author: [uid: string];
+  preview: [url: string];
+  block: [];
+  like: [];
+  bookmark: [];
+  report: [];
+}>();
+
+const router = useRouter();
+const title = computed(() => highlightSearchHtml(props.post.title || '无标题', props.query));
+const excerpt = computed(() => highlightSearchHtml(extractPlainExcerpt(props.post.content, 160), props.query));
+const authorId = computed(() => props.post.isAnonymous ? null : props.post.authorId);
+const thumbnail = computed(() => props.post.media?.[0]?.url);
+
+function openPost(event: MouseEvent) {
+  if ((event.target as Element)?.closest('a, button') || window.getSelection()?.toString().trim()) return;
+  void router.push('/post/' + props.post.id);
+}
+</script>
+
+<template>
+  <article
+    :data-article="post.id"
+    class="post-row ds-cv-row relative min-w-0 cursor-pointer px-4 md:px-6 pt-3 pb-1.5 md:pt-3.5 md:pb-1"
+    @click="openPost"
+  >
+    <header class="flex items-center gap-2 min-h-11 md:min-h-9">
+      <component
+        :is="authorId ? 'button' : 'span'"
+        :type="authorId ? 'button' : undefined"
+        class="inline-flex items-center min-w-0 gap-2.5 min-h-11 md:min-h-9 text-left"
+        :class="{ 'cursor-pointer hover:text-[var(--ds-color-brand-text)]': authorId }"
+        @click="authorId && emit('author', authorId)"
+      >
+        <AvatarBadge
+          :name="post.authorName"
+          :avatar-url="post.isAnonymous ? null : post.authorAvatarUrl"
+          :anonymous="Boolean(post.isAnonymous)"
+          size="md"
+        />
+        <span class="truncate text-[0.9375rem] font-medium">{{ displayAuthorName(post) }}</span>
+        <VerifiedBadges
+          v-if="!post.isAnonymous"
+          :role="post.authorRole"
+          :is-verified="post.authorIsVerified"
+          size="xs"
+        />
+      </component>
+      <time :datetime="post.createdAt" class="ml-auto shrink-0 text-[0.8125rem] text-[var(--ds-color-muted)]">
+        {{ formatRelativeTime(post.createdAt) }}
+      </time>
+    </header>
+
+    <div class="flex items-start gap-3 md:gap-5 mt-1.5 md:mt-2">
+      <div class="min-w-0 flex-1">
+        <h3 class="text-[1.0625rem] font-semibold leading-[1.5] [overflow-wrap:anywhere]">
+          <span v-if="post.isPinned" role="img" class="inline-flex align-middle mr-1 text-[var(--ds-color-accent-text)]" title="置顶" aria-label="置顶">
+            <IconSvg name="pin" :size="15" />
+          </span>
+          <RouterLink
+            :to="`/post/${post.id}`"
+            class="hover:text-[var(--ds-color-brand-text)] no-underline"
+            v-html="title"
+          />
+          <span v-if="post.status === 'pending'" class="ds-badge ds-badge--accent ml-1">审核中</span>
+          <span v-else-if="post.status === 'folded'" class="ds-badge ds-badge--danger ml-1">已折叠</span>
+          <span v-if="post.poll?.options?.length" role="img" class="inline-flex align-middle ml-1 text-[var(--ds-color-muted)]" title="含投票" aria-label="含投票">
+            <IconSvg name="poll" :size="15" />
+          </span>
+        </h3>
+        <p
+          v-if="excerpt"
+          class="mt-1 max-w-[42em] text-[1rem] leading-[1.625] text-[var(--ds-color-text-2)] line-clamp-3 md:line-clamp-2 [overflow-wrap:anywhere]"
+          v-html="excerpt"
+        />
+      </div>
+      <button
+        v-if="thumbnail"
+        type="button"
+        aria-label="预览图片"
+        class="w-[24%] max-w-32 aspect-square md:aspect-[3/2] shrink-0 overflow-hidden rounded-[var(--ds-radius-sm)] bg-[var(--ds-color-surface-soft)] cursor-zoom-in"
+        @click="emit('preview', thumbnail)"
+      >
+        <img :src="thumbnail" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" class="w-full h-full object-cover" />
+      </button>
+    </div>
+
+    <footer class="flex items-center mt-1 -mr-2 md:mt-0.5 text-[0.875rem] text-[var(--ds-color-muted)]">
+      <button
+        v-if="post.blockName"
+        type="button"
+        class="min-w-0 min-h-11 text-left truncate cursor-pointer hover:text-[var(--ds-color-brand-text)]"
+        @click="emit('block')"
+      >
+        {{ post.blockName }}
+      </button>
+      <div class="flex items-center ml-auto pl-2 gap-1 tabular-nums">
+        <button
+          type="button"
+          class="post-action"
+          aria-label="点赞"
+          :aria-pressed="Boolean(post.liked)"
+          @click="emit('like')"
+        >
+          <IconSvg :name="post.liked ? 'heart-filled' : 'heart'" :size="17" />
+          <span v-if="post.likeCount">{{ post.likeCount }}</span>
+        </button>
+        <RouterLink :to="`/post/${post.id}#comments`" class="post-action" aria-label="评论">
+          <IconSvg name="comment" :size="17" />
+          <span v-if="post.commentCount">{{ post.commentCount }}</span>
+        </RouterLink>
+        <PostOverflow :bookmarked="post.bookmarked" @bookmark="emit('bookmark')" @report="emit('report')" />
+      </div>
+    </footer>
+  </article>
+</template>
+
+<style scoped>
+.post-row + .post-row::before {
+  content: '';
+  position: absolute;
+  inset: 0 16px auto;
+  border-top: 1px solid var(--ds-color-border);
+}
+@media (min-width: 768px) {
+  .post-row + .post-row::before { inset-inline: 24px; }
+}
+.post-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 44px;
+  min-height: 44px;
+  padding-inline: 6px;
+  text-decoration: none;
+  cursor: pointer;
+}
+.post-action:hover { color: var(--ds-color-text); }
+.post-action[aria-pressed='true'] { color: var(--ds-color-danger); }
+</style>

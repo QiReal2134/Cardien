@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { usePageEnd } from '@web/composables/usePageEnd';
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { api, ApiError, uploadFileToPresignedUrl, type PostItem } from '@web/api/client';
 import { compressImageForUpload } from '@web/utils/image-compress';
 import { useAuthStore } from '@web/stores/auth';
 import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
-import { computeLevelInfo, resolveUserTitles } from '@shared/levels';
+import { computeLevelInfo } from '@shared/levels';
 import { extractPlainExcerpt } from '@web/utils/text';
 import { formatRelativeTime } from '@web/utils/format';
 import {
@@ -23,7 +23,7 @@ import IconSvg from '@web/components/IconSvg.vue';
 const UserProfileModal = defineAsyncComponent(() => import('@web/components/UserProfileModal.vue'));
 const InviteCodesPanel = defineAsyncComponent(() => import('@web/components/InviteCodesPanel.vue'));
 
-type SpaceTab = 'home' | 'posts' | 'saved' | 'liked' | 'settings';
+type SpaceTab = 'posts' | 'saved' | 'liked' | 'settings';
 type SortMode = 'latest' | 'likes' | 'views';
 
 const DEFAULT_ME_BANNER_URL = '/me-bg-default.jpg';
@@ -33,7 +33,7 @@ const auth = useAuthStore();
 const prefs = usePrefsStore();
 const site = useSiteStore();
 
-const activeTab = ref<SpaceTab>('home');
+const activeTab = ref<SpaceTab>('posts');
 const sortMode = ref<SortMode>('latest');
 const searchText = ref('');
 const visitorPreview = ref(false);
@@ -55,7 +55,6 @@ const userBio = ref<string | null>(null);
 
 // Tab indicator
 const tabListRef = ref<HTMLElement | null>(null);
-const tabIndicator = ref({ left: 0, width: 0, ready: false, animated: false });
 let loadSeq = 0;
 let statsSeq = 0;
 const { loadSentinel, moreError } = usePageEnd(() => void loadList(false));
@@ -74,16 +73,19 @@ const newPassword = ref('');
 const pwdError = ref('');
 const pwdSubmitting = ref(false);
 
-const visibleTabs = computed(() => {
-  const base: Array<{ key: SpaceTab; label: string; icon: 'home' | 'article' | 'bookmark' | 'heart' | 'settings'; count?: number }> = [
-    { key: 'home', label: '主页', icon: 'home' },
-    { key: 'posts', label: '帖子', icon: 'article', count: postCount.value },
-    { key: 'saved', label: '收藏', icon: 'bookmark' },
-    { key: 'liked', label: '点赞', icon: 'heart' },
-    { key: 'settings', label: '设置', icon: 'settings' },
-  ];
-  return base;
-});
+const visibleTabs = [
+  { key: 'posts', label: '帖子' },
+  { key: 'saved', label: '收藏' },
+  { key: 'liked', label: '点赞' },
+  { key: 'settings', label: '设置' },
+] as const;
+
+const profileStats = computed(() => [
+  { label: '关注', count: followingCount.value },
+  { label: '粉丝', count: followerCount.value },
+  { label: '获赞', count: likeCount.value },
+  { label: '已发布', count: postCount.value },
+]);
 
 const perfLabel = computed(() => {
   const tierMap = { high: '高', balanced: '均衡', low: '流畅' } as const;
@@ -129,16 +131,6 @@ async function toggleSystemNotification() {
   prefs.setSystemNotificationEnabled(nextEnabled);
 }
 
-const userTitles = computed(() =>
-  auth.user
-    ? resolveUserTitles({
-        level: auth.user.level,
-        role: auth.user.role,
-        specialTitle: auth.user.specialTitle ?? null,
-      })
-    : null
-);
-
 const levelInfo = computed(() =>
   auth.user ? computeLevelInfo(auth.user.exp ?? 0, auth.user.level ?? 1) : null
 );
@@ -154,13 +146,11 @@ const usernameCooldownDays = computed(() => {
 
 const myTotalViews = ref(0);
 
-const pinnedPost = computed(() =>
-  activeTab.value === 'home' ? items.value.find((p) => p.isPinned) ?? null : null
-);
-
-const visibleItems = computed(() =>
-  activeTab.value === 'home' ? items.value.slice(0, 6) : items.value
-);
+const visibleItems = computed(() => {
+  // Show pinned posts once, ahead of the timeline only in its default order.
+  if (activeTab.value !== 'posts' || sortMode.value !== 'latest' || searchText.value.trim()) return items.value;
+  return [...items.value.filter(p => p.isPinned), ...items.value.filter(p => !p.isPinned)];
+});
 
 let searchTimer: number | undefined;
 watch(searchText, () => {
@@ -172,28 +162,13 @@ watch(searchText, () => {
 });
 watch(sortMode, () => void loadList());
 
-function updateIndicator() {
-  const container = tabListRef.value;
-  if (!container) return;
-  const activeEl = container.querySelector<HTMLElement>('[aria-selected="true"]');
-  if (!activeEl) {
-    tabIndicator.value = { left: 0, width: 0, ready: false, animated: false };
-    return;
-  }
-  const wasReady = tabIndicator.value.ready;
-  tabIndicator.value = {
-    left: activeEl.offsetLeft,
-    width: activeEl.offsetWidth,
-    ready: true,
-    animated: wasReady,
-  };
-}
-
 function selectTab(tab: SpaceTab) {
   if (tab === activeTab.value) return;
   ++loadSeq;
   window.clearTimeout(searchTimer);
   activeTab.value = tab;
+  void nextTick(() => tabListRef.value?.querySelector('[aria-selected="true"]')
+    ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }));
   if (tab === 'settings') {
     syncProfileInputs();
   } else {
@@ -418,8 +393,7 @@ async function handleLogout() {
 
 function onTabKeydown(e: KeyboardEvent) {
   if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
-  const tabs = visibleTabs.value;
-  if (!tabs.length) return;
+  const tabs = visibleTabs;
   e.preventDefault();
   const idx = tabs.findIndex((t) => t.key === activeTab.value);
   const nextIdx = (idx + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
@@ -452,29 +426,15 @@ watch(
   { immediate: true }
 );
 
-watch(
-  () => [activeTab.value, auth.isLoggedIn],
-  () => {
-    void nextTick(() => updateIndicator());
-  },
-  { immediate: true }
-);
-
-onMounted(() => {
-  void nextTick(() => updateIndicator());
-  window.addEventListener('resize', updateIndicator, { passive: true });
-});
-
 onUnmounted(() => {
   window.clearTimeout(searchTimer);
-  window.removeEventListener('resize', updateIndicator);
 });
 </script>
 
 <template>
-  <div class="max-w-[1160px] mx-auto flex flex-col gap-4">
+  <div class="profile max-w-[1160px] mx-auto flex flex-col md:gap-4">
     <!-- Guest State -->
-    <div v-if="!auth.isLoggedIn || !auth.user" class="ds-card p-10 text-center flex flex-col items-center gap-3">
+    <div v-if="!auth.isLoggedIn || !auth.user" class="ds-card ds-mobile-flat p-10 text-center flex flex-col items-center gap-3">
       <AvatarBadge ghost size="xl" />
       <h2 class="text-[1rem] font-semibold">未登录</h2>
       <button type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">
@@ -485,10 +445,10 @@ onUnmounted(() => {
     <!-- Authenticated Space -->
     <template v-else>
       <!-- Top Space Header Card (Banner + Sub-Navigation + Stats Strip) -->
-      <section class="ds-card overflow-hidden">
+      <section class="profile-summary ds-card ds-mobile-flat overflow-hidden">
         <!-- Hero Banner -->
         <div
-          class="me-hero-banner relative min-h-[172px] sm:min-h-[212px] px-4 sm:px-6 py-4 sm:py-5 flex flex-col justify-end overflow-hidden bg-[var(--ds-color-surface-sink)] border-b border-[var(--ds-color-border)]"
+          class="me-hero-banner relative min-h-[152px] md:min-h-[184px] px-4 sm:px-6 py-4 sm:py-5 flex flex-col justify-end overflow-hidden bg-[var(--ds-color-surface-sink)] border-b border-[var(--ds-color-border)]"
         >
           <img
             :src="DEFAULT_ME_BANNER_URL"
@@ -504,7 +464,7 @@ onUnmounted(() => {
             <div class="flex items-center gap-3.5 sm:gap-4 min-w-0">
               <button
                 type="button"
-                class="relative rounded-full p-0 border-0 bg-transparent cursor-pointer group shrink-0 ring-2 ring-white/85 shadow-sm"
+                class="profile-avatar relative rounded-full p-0 border-0 bg-[var(--ds-color-surface)] cursor-pointer inline-flex shrink-0 ring-2 ring-white/85"
                 aria-label="头像设置"
                 @click="selectTab('settings')"
               >
@@ -534,7 +494,7 @@ onUnmounted(() => {
 
                 <p class="mt-1 text-[0.8125rem] text-white/90 flex items-center gap-x-2.5 gap-y-0.5 flex-wrap">
                   <span>@{{ auth.user.username || '—' }}</span>
-                  <span v-if="userBio" class="truncate max-w-[360px]">· {{ userBio }}</span>
+                  <span v-if="userBio" class="truncate max-w-full sm:max-w-[360px]">· {{ userBio }}</span>
                   <button
                     v-else
                     type="button"
@@ -548,7 +508,7 @@ onUnmounted(() => {
             </div>
 
             <!-- Right: Perspective Control -->
-            <div class="flex items-center gap-2 ml-auto">
+            <div class="flex items-center gap-2 ml-auto max-md:order-first max-md:w-full max-md:justify-end">
               <button
                 type="button"
                 class="me-hero-pill h-9 sm:h-8 px-3 rounded-[var(--ds-radius-md)] text-[0.8125rem] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors border border-white/30 text-white"
@@ -561,104 +521,40 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- Sub-Navigation + Search + Stats Strip -->
-        <div class="px-4 sm:px-6 flex items-center justify-between gap-4 flex-wrap bg-[var(--ds-color-surface)]">
-          <!-- Left: Tabs + Inline Search -->
-          <div class="flex items-center gap-4 sm:gap-6 min-w-0 flex-wrap">
-            <div
-              ref="tabListRef"
-              role="tablist"
-              aria-label="个人空间导航"
-              class="relative flex items-center gap-4 sm:gap-6 overflow-x-auto no-scrollbar"
-              @keydown="onTabKeydown"
-            >
-              <button
-                v-for="tab in visibleTabs"
-                :key="tab.key"
-                type="button"
-                role="tab"
-                :aria-selected="activeTab === tab.key"
-                :tabindex="activeTab === tab.key ? 0 : -1"
-                class="relative py-3.5 px-0.5 inline-flex items-center gap-1.5 text-[0.875rem] border-0 bg-transparent cursor-pointer whitespace-nowrap transition-colors duration-200"
-                :class="activeTab === tab.key ? 'font-semibold text-[var(--ds-color-brand-text)]' : 'font-normal text-[var(--ds-color-text-2)] hover:text-[var(--ds-color-text)]'"
-                @click="selectTab(tab.key)"
-              >
-                <IconSvg :name="tab.icon" :size="15" />
-                <span>{{ tab.label }}</span>
-                <span
-                  v-if="typeof tab.count === 'number'"
-                  class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums"
-                >
-                  {{ tab.count }}
-                </span>
-              </button>
-              <span
-                aria-hidden="true"
-                class="pointer-events-none absolute left-0 bottom-0 h-[2.5px] rounded-full will-change-transform"
-                :style="{
-                  background: 'var(--ds-color-brand)',
-                  width: `${tabIndicator.width}px`,
-                  transform: `translate3d(${tabIndicator.left}px, 0, 0)`,
-                  opacity: tabIndicator.ready ? 1 : 0,
-                  transition: tabIndicator.animated
-                    ? 'transform 260ms var(--ds-ease), width 260ms var(--ds-ease), opacity 150ms var(--ds-ease)'
-                    : 'none',
-                }"
-              />
-            </div>
-
-            <div
-              v-if="activeTab !== 'settings'"
-              class="flex items-center h-9 sm:h-8 px-3 rounded-[var(--ds-radius-sm)] border border-[var(--ds-color-border)] bg-[var(--ds-color-surface-soft)] focus-within:border-[var(--ds-color-brand)] transition-colors w-full sm:w-auto"
-            >
-              <input
-                v-model="searchText" maxlength="100"
-                type="search"
-                placeholder="搜索帖子"
-                aria-label="搜索帖子"
-                class="w-full sm:w-36 bg-transparent border-0 outline-none text-[0.8125rem] text-[var(--ds-color-text)] placeholder:text-[var(--ds-color-text-3)]"
-              />
-              <IconSvg name="search" :size="14" class="text-[var(--ds-color-text-3)] shrink-0" />
-            </div>
+        <dl class="profile-stats grid grid-cols-4 items-start gap-y-3 text-center px-3 py-4 md:px-6 md:py-5">
+          <div v-for="stat in profileStats" :key="stat.label" class="flex flex-col-reverse items-center gap-0.5 wrap-anywhere">
+            <dt class="text-[0.8125rem] text-[var(--ds-color-muted)]">{{ stat.label }}</dt>
+            <dd class="font-semibold text-[1.0625rem] tabular-nums">{{ statsLoading ? '—' : stat.count }}</dd>
           </div>
-
-          <!-- Right: 4-Column Numeric Stats -->
-          <div class="flex items-center justify-around sm:justify-end gap-4 sm:gap-5 py-2.5 w-full sm:w-auto border-t sm:border-t-0 border-[var(--ds-color-border)] ml-auto">
-            <div class="text-center min-w-[44px]">
-              <div class="text-[0.75rem] text-[var(--ds-color-text-3)] leading-tight">关注</div>
-              <div class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)] tabular-nums mt-0.5">
-                {{ statsLoading ? '—' : followingCount }}
-              </div>
-            </div>
-            <div class="text-center min-w-[44px]">
-              <div class="text-[0.75rem] text-[var(--ds-color-text-3)] leading-tight">粉丝</div>
-              <div class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)] tabular-nums mt-0.5">
-                {{ statsLoading ? '—' : followerCount }}
-              </div>
-            </div>
-            <div class="text-center min-w-[44px]">
-              <div class="text-[0.75rem] text-[var(--ds-color-text-3)] leading-tight">获赞</div>
-              <div class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)] tabular-nums mt-0.5">
-                {{ statsLoading ? '—' : likeCount }}
-              </div>
-            </div>
-            <div class="text-center min-w-[44px]">
-              <div class="text-[0.75rem] text-[var(--ds-color-text-3)] leading-tight">帖子</div>
-              <div class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)] tabular-nums mt-0.5">
-                {{ statsLoading ? '—' : postCount }}
-              </div>
-            </div>
-          </div>
-        </div>
+        </dl>
       </section>
 
       <!-- Two-Column Body -->
       <div class="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_300px] gap-4 items-start">
         <!-- Left Main Column -->
-        <div class="min-w-0 flex flex-col gap-4">
+        <div class="profile-main min-w-0 flex flex-col">
+          <div
+            ref="tabListRef"
+            role="tablist"
+            aria-label="个人空间导航"
+            class="profile-tabs ds-mobile-flat grid grid-cols-4 items-center px-1 md:flex md:gap-8 md:px-6"
+            @keydown="onTabKeydown"
+          >
+            <button
+              v-for="tab in visibleTabs"
+              :key="tab.key"
+              type="button"
+              role="tab"
+              :aria-selected="activeTab === tab.key"
+              :tabindex="activeTab === tab.key ? 0 : -1"
+              class="relative min-w-11 min-h-12 text-[1rem] cursor-pointer"
+              @click="selectTab(tab.key)"
+            >{{ tab.label }}</button>
+          </div>
+
           <!-- Settings Tab -->
           <template v-if="activeTab === 'settings'">
-            <section class="ds-card p-4 sm:p-6 flex flex-col gap-5">
+            <section class="ds-card ds-mobile-flat p-4 sm:p-6 flex flex-col gap-5">
               <div class="flex items-center justify-between gap-3 flex-wrap">
                 <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)]">基本资料</h2>
                 <input
@@ -730,7 +626,7 @@ onUnmounted(() => {
               </form>
             </section>
 
-            <section class="ds-card p-4 sm:p-6 flex flex-col gap-4">
+            <section class="ds-card ds-mobile-flat p-4 sm:p-6 flex flex-col gap-4">
               <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)]">账号与安全</h2>
               <form class="grid grid-cols-1 sm:grid-cols-2 gap-3" @submit.prevent="handleChangePassword">
                 <div class="flex flex-col gap-1.5">
@@ -792,102 +688,28 @@ onUnmounted(() => {
               </div>
             </section>
 
-            <InviteCodesPanel />
+            <InviteCodesPanel class="ds-mobile-flat" />
           </template>
 
-          <!-- Content Tabs (主页 / 帖子 / 收藏 / 点赞) -->
           <template v-else>
-            <!-- Pinned Highlight on Home Tab -->
-            <article
-              v-if="pinnedPost && !loading"
-              class="group relative ds-card p-4 sm:p-5 transition-colors hover:bg-[var(--td-bg-color-container-hover)] focus-within:ring-2 focus-within:ring-[var(--ds-color-focus)]"
-            >
-              <div class="flex items-center gap-2 mb-2">
-                <span class="ds-badge ds-badge--brand">
-                  <IconSvg name="pin" :size="12" /> 置顶
-                </span>
-                <span v-if="pinnedPost.blockName" class="text-[0.75rem] text-[var(--ds-color-text-3)]">
-                  {{ pinnedPost.blockName }}
-                </span>
-              </div>
-              <div class="flex items-start justify-between gap-4">
-                <div class="min-w-0 flex-1">
-                  <h3 class="text-[1rem] font-semibold text-[var(--ds-color-text)] truncate">
-                    <RouterLink
-                      :to="`/post/${pinnedPost.id}`"
-                      class="text-inherit no-underline after:absolute after:inset-0 focus:outline-none group-hover:text-[var(--ds-color-brand-text)]"
-                    >
-                      {{ pinnedPost.title || '无标题' }}
-                    </RouterLink>
-                  </h3>
-                  <p class="mt-1 text-[0.875rem] text-[var(--ds-color-text-2)] line-clamp-2">
-                    {{ extractPlainExcerpt(pinnedPost.content, 120) }}
-                  </p>
-                  <div class="mt-2.5 flex items-center gap-4 text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
-                    <span>{{ formatRelativeTime(pinnedPost.createdAt) }}</span>
-                    <span class="inline-flex items-center gap-1">
-                      <IconSvg name="heart" :size="13" /> {{ pinnedPost.likeCount ?? 0 }}
-                    </span>
-                    <span class="inline-flex items-center gap-1">
-                      <IconSvg name="comment" :size="13" /> {{ pinnedPost.commentCount ?? 0 }}
-                    </span>
-                    <span class="inline-flex items-center gap-1">
-                      <IconSvg name="eye" :size="13" /> {{ pinnedPost.viewCount ?? 0 }}
-                    </span>
-                  </div>
-                </div>
-                <img
-                  v-if="postCoverUrl(pinnedPost)"
-                  :src="postCoverUrl(pinnedPost)!"
-                  alt=""
-                  class="w-28 h-20 object-cover rounded-[var(--ds-radius-md)] shrink-0 border border-[var(--ds-color-border)]"
-                  loading="lazy"
-                />
-              </div>
-            </article>
-
-            <!-- Posts Grid / List Card -->
-            <section class="ds-card overflow-hidden">
-              <!-- Section Header + Sort Pills -->
-              <div class="px-4 sm:px-5 py-3.5 border-b border-[var(--ds-color-border)] flex items-center justify-between gap-3 flex-wrap">
-                <div class="flex items-center gap-3 flex-wrap">
-                  <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)] flex items-center gap-1.5">
-                    <span>{{ activeTab === 'saved' ? '收藏' : activeTab === 'liked' ? '点赞' : '帖子' }}</span>
-                    <span class="text-[0.8125rem] font-normal text-[var(--ds-color-text-3)] tabular-nums">
-                      · {{ visibleItems.length }}
-                    </span>
-                  </h2>
-
-                  <div class="flex items-center gap-2 sm:gap-1.5">
-                    <button
-                      v-for="s in ([
-                        { key: 'latest', label: '最新发布' },
-                        { key: 'likes', label: '最多点赞' },
-                        { key: 'views', label: '最多浏览' },
-                      ] as const)"
-                      :key="s.key"
-                      type="button"
-                      class="h-9 sm:h-7 px-3 sm:px-2.5 rounded-[var(--ds-radius-sm)] text-[0.75rem] font-medium border-0 cursor-pointer transition-colors"
-                      :aria-pressed="sortMode === s.key"
-                      :class="sortMode === s.key
-                        ? 'bg-[var(--ds-color-brand)] text-white'
-                        : 'bg-[var(--ds-color-surface-soft)] text-[var(--ds-color-text-2)] hover:text-[var(--ds-color-text)]'"
-                      @click="sortMode = s.key"
-                    >
-                      {{ s.label }}
-                    </button>
-                  </div>
-                </div>
-
-                <button
-                  v-if="activeTab === 'home' && (items.length > 6 || hasMore)"
-                  type="button"
-                  class="h-9 sm:h-7 px-3 sm:px-2.5 rounded-[var(--ds-radius-sm)] border border-[var(--ds-color-border)] bg-transparent text-[0.75rem] text-[var(--ds-color-text-2)] hover:text-[var(--ds-color-text)] inline-flex items-center gap-1 cursor-pointer transition-colors"
-                  @click="selectTab('posts')"
-                >
-                  <span>查看更多</span>
-                  <IconSvg name="chevron-right" :size="13" />
-                </button>
+            <section class="ds-card ds-mobile-flat overflow-hidden">
+              <div class="flex items-center gap-4 mx-4 md:mx-6 py-2 border-b border-[var(--ds-color-border)]">
+                <label class="flex items-center gap-2 flex-1 min-w-0 text-[var(--ds-color-muted)]">
+                  <IconSvg name="search" :size="17" class="shrink-0" />
+                  <input
+                    v-model="searchText"
+                    type="search"
+                    maxlength="100"
+                    placeholder="搜索当前列表"
+                    aria-label="搜索当前列表"
+                    class="w-full min-w-0 h-11 md:h-9 md:text-sm text-[var(--ds-color-text)] placeholder:text-[var(--ds-color-muted)]"
+                  />
+                </label>
+                <select v-model="sortMode" aria-label="排序方式" class="text-sm text-[var(--ds-color-text-2)] bg-[var(--ds-color-surface)] h-11 md:h-9 cursor-pointer">
+                  <option value="latest">最新发布</option>
+                  <option value="likes">最多点赞</option>
+                  <option value="views">最多浏览</option>
+                </select>
               </div>
 
               <!-- Error / Loading / Empty / Grid -->
@@ -898,7 +720,7 @@ onUnmounted(() => {
                 </button>
               </div>
 
-              <div v-else-if="loading" class="px-4 sm:px-5 divide-y divide-[var(--ds-color-border)]">
+              <div v-else-if="loading" class="px-4 md:px-6 divide-y divide-[var(--ds-color-border)]">
                 <div
                   v-for="i in 4"
                   :key="i"
@@ -914,8 +736,11 @@ onUnmounted(() => {
                 <p class="text-[0.9375rem] text-[var(--ds-color-text-3)]">
                   {{ searchText.trim() ? '未找到帖子' : activeTab === 'saved' ? '暂无收藏' : activeTab === 'liked' ? '暂无点赞' : '暂无帖子' }}
                 </p>
+                <RouterLink v-if="!searchText.trim() && activeTab === 'saved'" to="/articles" class="ds-btn ds-btn--primary ds-btn--sm no-underline">
+                  浏览帖子
+                </RouterLink>
                 <RouterLink
-                  v-if="!searchText.trim() && (activeTab === 'home' || activeTab === 'posts')"
+                  v-else-if="!searchText.trim() && activeTab === 'posts'"
                   to="/compose"
                   class="ds-btn ds-btn--primary ds-btn--sm no-underline"
                 >
@@ -923,11 +748,11 @@ onUnmounted(() => {
                 </RouterLink>
               </div>
 
-              <div v-else class="px-4 sm:px-5 divide-y divide-[var(--ds-color-border)]">
+              <div v-else class="px-4 md:px-6 divide-y divide-[var(--ds-color-border)]">
                 <article
                   v-for="post in visibleItems"
                   :key="post.id"
-                  v-memo="[post.title, post.content, post.blockName, post.status, post.likeCount, post.commentCount, post.viewCount, post.createdAt, postCoverUrl(post)]"
+                  v-memo="[post.title, post.content, post.blockName, post.status, post.isPinned, post.likeCount, post.commentCount, post.viewCount, post.createdAt, postCoverUrl(post)]"
                   class="ds-cv-row group relative py-4 flex items-start gap-3 focus-within:outline-2 focus-within:outline-[var(--ds-color-focus)]"
                 >
                   <img
@@ -938,13 +763,14 @@ onUnmounted(() => {
                     loading="lazy"
                   />
                   <div class="min-w-0 flex-1 flex flex-col gap-1.5">
-                    <div v-if="post.blockName || post.status === 'pending'" class="flex items-center gap-2 text-[0.8125rem] text-[var(--ds-color-text-3)]">
+                    <div v-if="post.isPinned || post.blockName || post.status === 'pending'" class="flex items-center gap-2 text-[0.8125rem] text-[var(--ds-color-text-3)]">
+                      <span v-if="post.isPinned" class="text-[var(--ds-color-accent-text)]">置顶</span>
                       <span v-if="post.blockName" class="truncate">{{ post.blockName }}</span>
                       <span v-if="post.status === 'pending'" class="ds-badge ds-badge--accent shrink-0">
                         审核中
                       </span>
                     </div>
-                    <h3 class="text-base font-semibold truncate group-hover:text-[var(--ds-color-brand-text)] transition-colors">
+                    <h3 class="text-[1.0625rem] font-semibold line-clamp-2 break-words group-hover:text-[var(--ds-color-brand-text)] transition-colors">
                       <RouterLink
                         :to="`/post/${post.id}`"
                         class="text-inherit no-underline after:absolute after:inset-0 focus:outline-none"
@@ -952,7 +778,7 @@ onUnmounted(() => {
                         {{ post.title || '无标题' }}
                       </RouterLink>
                     </h3>
-                    <p class="text-[0.8125rem] text-[var(--ds-color-text-3)] line-clamp-2 leading-relaxed">
+                    <p class="text-[0.9375rem] text-[var(--ds-color-text-2)] line-clamp-2 leading-relaxed">
                       {{ extractPlainExcerpt(post.content, 90) }}
                     </p>
                     <div
@@ -969,7 +795,7 @@ onUnmounted(() => {
                 </article>
               </div>
 
-              <div v-if="activeTab !== 'home' && !loading && !errorMsg && hasMore" ref="loadSentinel" class="py-3 text-center">
+              <div v-if="!loading && !errorMsg && hasMore" ref="loadSentinel" class="py-3 text-center">
                 <p v-if="moreError" class="text-sm text-[var(--ds-color-danger)] mb-2" role="alert">{{ moreError }}</p>
                 <button type="button" class="ds-btn ds-btn--sm" :disabled="loadingMore" @click="loadList(false)">
                   {{ loadingMore ? '加载中…' : moreError ? '重试' : '加载更多' }}
@@ -980,9 +806,9 @@ onUnmounted(() => {
         </div>
 
         <!-- Right Sidebar -->
-        <aside class="flex flex-col gap-4">
+        <aside class="profile-aside min-w-0 flex flex-col">
           <!-- Level & Check-in Card -->
-          <section class="ds-card p-4 sm:p-5 flex flex-col gap-3">
+          <section class="ds-card ds-mobile-flat p-4 sm:p-5 flex flex-col gap-3">
             <div class="flex items-center justify-between gap-2">
               <h2 class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)]">等级与打卡</h2>
               <span class="text-[0.75rem] font-medium text-[var(--ds-color-brand-text)] tabular-nums">
@@ -1006,43 +832,8 @@ onUnmounted(() => {
             </div>
           </section>
 
-          <!-- Creation Center Card -->
-          <section class="ds-card p-4 sm:p-5 flex flex-col gap-3">
-            <h2 class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)] flex items-center gap-1.5">
-              <IconSvg name="pen" :size="15" class="text-[var(--ds-color-brand-text)]" />
-              <span>创作中心</span>
-            </h2>
-
-            <div class="grid grid-cols-2 gap-2">
-              <RouterLink to="/compose" class="ds-btn ds-btn--sm justify-center no-underline">
-                <IconSvg name="pen" :size="14" /> 发帖
-              </RouterLink>
-              <RouterLink to="/messages" class="ds-btn ds-btn--sm justify-center no-underline">
-                <IconSvg name="mail" :size="14" /> 我的私信
-              </RouterLink>
-              <button type="button" class="ds-btn ds-btn--sm justify-center" @click="selectTab('saved')">
-                <IconSvg name="bookmark" :size="14" /> 我的收藏
-              </button>
-              <RouterLink
-                v-if="auth.canAdmin('overview')"
-                to="/admin"
-                class="ds-btn ds-btn--sm justify-center no-underline"
-              >
-                <IconSvg name="shield" :size="14" /> 管理后台
-              </RouterLink>
-              <button
-                v-else
-                type="button"
-                class="ds-btn ds-btn--sm justify-center"
-                @click="selectTab('settings')"
-              >
-                <IconSvg name="settings" :size="14" /> 资料设置
-              </button>
-            </div>
-          </section>
-
           <!-- Space Summary Card -->
-          <section class="ds-card p-4 sm:p-5 flex flex-col gap-2.5">
+          <section class="ds-card ds-mobile-flat p-4 sm:p-5 flex flex-col gap-2.5">
             <h2 class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)]">空间概览</h2>
             <div class="flex items-center justify-between text-[0.8125rem]">
               <span class="text-[var(--ds-color-text-3)]">累计阅读</span>
@@ -1056,7 +847,7 @@ onUnmounted(() => {
               <span class="text-[var(--ds-color-text-3)]">身份</span>
               <span class="text-[var(--ds-color-text)] font-medium inline-flex items-center gap-1.5">
                 <VerifiedBadges :role="auth.user.role" :is-verified="auth.user.isVerified" size="xs" />
-                {{ auth.user.role === 'super_admin' ? '站长 (SuperAdmin)' : auth.user.role === 'admin' ? '管理员 (Admin)' : auth.user.isVerified ? '已认证同学' : '普通用户 (User)' }}
+                {{ auth.user.role === 'super_admin' ? '站长' : auth.user.role === 'admin' ? '管理员' : auth.user.isVerified ? '已认证同学' : '普通用户' }}
               </span>
             </div>
           </section>
@@ -1068,6 +859,46 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.profile-summary { container-type: inline-size; }
+@container (max-width: 14rem) {
+  .profile-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.profile-tabs, .profile-main, .profile-aside { background: var(--ds-color-surface); }
+.profile-tabs {
+  border-block: 1px solid var(--ds-color-border);
+  color: var(--ds-color-text-2);
+}
+.profile-tabs [aria-selected="true"] {
+  color: var(--ds-color-brand-text);
+  font-weight: 600;
+}
+.profile-tabs [aria-selected="true"]::after {
+  content: '';
+  position: absolute;
+  inset: auto 50% 0;
+  width: 2em;
+  transform: translateX(-50%);
+  height: 3px;
+  background: var(--ds-color-indicator);
+  border-radius: 2px 2px 0 0;
+}
+.profile-avatar :deep(.av) { --av-size: 56px; }
+.profile-main > .ds-card, .profile-aside > .ds-card { border: none; border-radius: 0; }
+.profile-main > .ds-card + .ds-card, .profile-aside > .ds-card + .ds-card {
+  border-top: 1px solid var(--ds-color-border);
+}
+@media (min-width: 768px) {
+  .profile-main, .profile-aside {
+    border-radius: var(--ds-radius-md);
+    border: 1px solid var(--ds-color-border);
+    overflow: hidden;
+  }
+  .profile-tabs { border-top: none; }
+}
+@media (max-width: 767px) {
+  .profile-aside { border-top: 1px solid var(--ds-color-border); }
+}
+
 .me-hero-scrim {
   background: linear-gradient(
     to top,

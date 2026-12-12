@@ -51,7 +51,7 @@ const initialChar = computed(() => {
 });
 
 const toneColor = computed(() => {
-  if (props.ghost || props.anonymous) return null;
+  if (props.ghost || props.anonymous || !props.showLevel) return null;
   return resolveAdaptiveNameColor(props.nameColor, props.role, safeLevel.value) ?? null;
 });
 </script>

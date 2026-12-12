@@ -12,9 +12,9 @@ const hasEntries = computed(() => entries.value.some((c) => String(c?.name || ''
 </script>
 
 <template>
-  <div class="max-w-[720px] mx-auto">
+  <div class="max-w-[720px] mx-auto max-md:py-4">
     <CreditsSection v-if="enabled && hasEntries" :title="title" :entries="entries" />
-    <div v-else class="ds-card p-10 text-center text-[0.9375rem] text-[var(--ds-color-text-3)]">
+    <div v-else class="ds-card ds-mobile-flat p-10 text-center text-[0.9375rem] text-[var(--ds-color-text-3)]">
       暂无鸣谢
     </div>
   </div>

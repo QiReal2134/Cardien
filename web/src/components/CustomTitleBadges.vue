@@ -23,13 +23,3 @@ withDefaults(
     </span>
   </template>
 </template>
-
-<style scoped>
-.custom-title-badge {
-  color: var(--title-color);
-  background-color: var(--ds-color-surface-soft);
-  background-color: color-mix(in srgb, var(--title-color) 14%, transparent);
-  border-color: var(--ds-color-border);
-  border-color: color-mix(in srgb, var(--title-color) 36%, transparent);
-}
-</style>

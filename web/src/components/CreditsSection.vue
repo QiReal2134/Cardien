@@ -44,12 +44,11 @@ const safeEntries = computed<SafeCredit[]>(() =>
       </h2>
     </header>
 
-    <ul class="flex flex-col gap-3 sm:gap-4">
+    <ul class="ds-card ds-mobile-flat flex flex-col px-4 md:px-8 divide-y divide-[var(--ds-color-border)]">
       <li
         v-for="(credit, idx) in safeEntries"
         :key="`${credit.name}-${idx}`"
-        class="ds-card px-6 py-6 sm:px-8 sm:py-7 flex flex-col-reverse sm:flex-row sm:items-center gap-5 sm:gap-10"
-        style="background: var(--ds-color-surface-soft)"
+        class="py-5 md:py-6 flex items-start md:items-center gap-4 md:gap-8"
       >
         <!-- 文本块：姓名与说明共用同一条左对齐轴 -->
         <div class="min-w-0 flex-1">
@@ -72,7 +71,7 @@ const safeEntries = computed<SafeCredit[]>(() =>
 
         <!-- 头像：圆角方形；与卡片同底色，靠白/黑描边区分（亮色白边、暗色黑边） -->
         <div
-          class="w-[88px] h-[88px] sm:w-[112px] sm:h-[112px] shrink-0 rounded-[var(--ds-radius-xl)] overflow-hidden border-2 border-[var(--ds-color-surface)]"
+          class="order-first size-14 md:size-20 shrink-0 rounded-[var(--ds-radius-xl)] overflow-hidden border-2 border-[var(--ds-color-surface)]"
           style="background: var(--ds-color-surface-soft)"
         >
           <img
@@ -86,7 +85,7 @@ const safeEntries = computed<SafeCredit[]>(() =>
           <div
             v-else
             aria-hidden="true"
-            class="w-full h-full flex items-center justify-center text-[1.75rem] sm:text-[2rem] font-semibold leading-none text-[var(--ds-color-text-3)] select-none"
+            class="w-full h-full flex items-center justify-center text-xl md:text-2xl font-semibold leading-none text-[var(--ds-color-text-3)] select-none"
           >
             {{ credit.initial }}
           </div>

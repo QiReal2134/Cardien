@@ -86,6 +86,7 @@ async function toggleNotifications() {
     auth.openAuthModal('login');
     return;
   }
+  closeMore();
   notifOpen.value = !notifOpen.value;
   if (notifOpen.value) {
     await loadNotifications();
@@ -136,11 +137,12 @@ const shouldBlockByWall = computed(
 );
 
 watch(
-  () => route.query.q,
-  (val) => {
+  () => [route.path, route.query.q] as const,
+  ([path, val]) => {
     const q = typeof val === 'string' ? val : '';
     searchText.value = q;
-    if (q) searchOpen.value = true;
+    searchOpen.value = Boolean(q) && (path === '/' || path === '/articles');
+    shouldFocusSearch.value = false;
   }
 );
 
@@ -190,17 +192,6 @@ function prefetchGameEntry() {
   }
 }
 
-const topLinks: Array<{ id?: string; label: string; to: string; match: (p: string) => boolean }> = [
-  { label: '首页', to: '/', match: (p) => p === '/' },
-  { label: '帖子', to: '/articles', match: (p) => p === '/articles' || p.startsWith('/post/') },
-  { label: '板块', to: '/boards', match: (p) => p === '/boards' },
-  { id: 'messages', label: '私信', to: '/messages', match: (p) => p.startsWith('/messages') },
-  { label: '玩具', to: '/toys', match: (p) => p.startsWith('/toys') },
-  { label: '游戏', to: '/game', match: (p) => p.startsWith('/game') },
-  { label: '鸣谢', to: '/credits', match: (p) => p === '/credits' },
-];
-
-/* Phone layout: bottom tab bar is capped at 5 destinations; everything else lives in the topbar "more" sheet. */
 const isMobile = useMediaQuery('(max-width: 767px)');
 
 const mobileTabItems: NavItem[] = [
@@ -210,6 +201,15 @@ const mobileTabItems: NavItem[] = [
   { id: 'messages', label: '私信', to: '/messages', icon: 'mail', match: (p) => p.startsWith('/messages') },
   { id: 'me', label: '我的', to: '/me', icon: 'user', match: (p) => p === '/me' },
 ];
+
+const topLinks = mobileTabItems.filter(item => item.id !== 'me');
+const mobileChat = computed(() => isMobile.value && route.name === 'messages' && !shouldBlockByWall.value);
+// On phones conversation, reading and writing views own their top action bar.
+const ownHeader = computed(() => mobileChat.value || (
+  isMobile.value && !shouldBlockByWall.value &&
+  (route.name === 'post-detail' || (route.name === 'compose' && auth.isLoggedIn))
+));
+const flatPage = computed(() => ['feed', 'boards', 'articles', 'post-detail', 'compose', 'saved', 'me', 'messages', 'credits', 'toys'].includes(String(route.name)));
 
 const moreLinks = computed<NavItem[]>(() => {
   const list: NavItem[] = [
@@ -233,6 +233,22 @@ const moreLinks = computed<NavItem[]>(() => {
 const moreOpen = ref(false);
 const moreRef = ref<HTMLElement | null>(null);
 const moreBtnRef = ref<HTMLButtonElement | null>(null);
+
+async function toggleMore() {
+  notifOpen.value = false;
+  moreOpen.value = !moreOpen.value;
+  if (!moreOpen.value) return;
+  await nextTick();
+  moreRef.value?.querySelector<HTMLElement>('[role=menuitem]')?.focus({ preventScroll: true });
+}
+
+function moveMenuFocus(event: KeyboardEvent) {
+  const items = moreRef.value?.querySelectorAll<HTMLElement>('[role=menuitem]');
+  if (!items?.length) return;
+  const index = Array.from(items).findIndex(item => item === document.activeElement);
+  const increment = event.key === 'ArrowDown' ? 1 : -1;
+  items[(index + increment + items.length) % items.length]?.focus();
+}
 
 function closeMore() {
   moreOpen.value = false;
@@ -260,6 +276,9 @@ function scrollToTop() {
 const shouldFocusSearch = ref(false);
 
 function openSearch() {
+  if (ownHeader.value) return;
+  closeMore();
+  notifOpen.value = false;
   shouldFocusSearch.value = true;
   if (searchOpen.value) {
     searchInput.value?.focus();
@@ -278,6 +297,7 @@ function onSearchAfterEnter() {
 
 function submitSearch() {
   const q = searchText.value.trim();
+  searchOpen.value = Boolean(q);
   router.push({ path: '/articles', query: q ? { q } : {} });
 }
 
@@ -303,7 +323,7 @@ function onGlobalKeydown(e: KeyboardEvent) {
     void nextTick(() => returnTo?.focus());
     return;
   }
-  if (document.querySelector('[aria-modal="true"]')) {
+  if (ownHeader.value || document.querySelector('[aria-modal="true"]')) {
     return;
   }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -328,7 +348,7 @@ function onGlobalKeydown(e: KeyboardEvent) {
   }
 }
 
-function onGlobalPointerDown(e: PointerEvent) {
+function onOutsideInteraction(e: Event) {
   const target = e.target as Node;
   if (notifOpen.value && notifRef.value && !notifRef.value.contains(target)) {
     notifOpen.value = false;
@@ -376,7 +396,8 @@ watch(
 
 onMounted(() => {
   window.addEventListener('keydown', onGlobalKeydown);
-  window.addEventListener('pointerdown', onGlobalPointerDown);
+  window.addEventListener('pointerdown', onOutsideInteraction);
+  window.addEventListener('focusin', onOutsideInteraction);
   window.addEventListener('scroll', onWindowScroll, { passive: true });
   document.addEventListener('visibilitychange', dm.onVisibilityChange);
   onWindowScroll();
@@ -397,7 +418,8 @@ onMounted(() => {
 });
 onUnmounted(() => {
   window.removeEventListener('keydown', onGlobalKeydown);
-  window.removeEventListener('pointerdown', onGlobalPointerDown);
+  window.removeEventListener('pointerdown', onOutsideInteraction);
+  window.removeEventListener('focusin', onOutsideInteraction);
   window.removeEventListener('scroll', onWindowScroll);
   document.removeEventListener('visibilitychange', dm.onVisibilityChange);
   stopAutoPermission?.();
@@ -411,18 +433,17 @@ onUnmounted(() => {
 
 <template>
   <div class="min-h-dvh flex flex-col">
-    <header class="site-header sticky top-0 z-40 h-14 flex items-center justify-between gap-3 border-b border-[var(--ds-color-border)] bg-[var(--ds-color-surface)]">
+    <header v-if="!ownHeader" class="site-header sticky top-0 z-40 h-14 flex items-center justify-between gap-3 border-b border-[var(--ds-color-border)] bg-[var(--ds-color-surface)]">
       <div class="flex items-center gap-3 lg:gap-5 min-w-0">
         <RouterLink to="/" :aria-label="site.config.siteName" class="flex items-center gap-2 min-w-0 no-underline text-[var(--ds-color-text)]">
           <img src="/logo.svg" alt="" width="28" height="28" class="rounded-[7px] shrink-0" />
-          <span class="text-[1rem] font-semibold tracking-[-0.015em] truncate max-w-[116px] sm:max-w-none max-[360px]:hidden">
+          <span class="text-[1rem] font-semibold tracking-[-0.015em] truncate max-w-[116px] sm:max-w-none max-[340px]:hidden">
             {{ site.config.siteName }}
           </span>
         </RouterLink>
 
         <nav
           class="hidden md:inline-flex ds-toptab-group"
-          :class="{ 'search-active': searchOpen }"
           aria-label="顶部导航"
         >
           <RouterLink
@@ -432,8 +453,6 @@ onUnmounted(() => {
             class="ds-toptab gap-1.5"
             :aria-current="link.match(route.path) ? 'page' : undefined"
             :aria-label="link.id === 'messages' && unreadMessages > 0 ? `私信（${unreadMessages} 条未读）` : undefined"
-            @pointerenter="link.to === '/game' && prefetchGameEntry()"
-            @focus="link.to === '/game' && prefetchGameEntry()"
           >
             <span>{{ link.label }}</span>
             <span
@@ -449,12 +468,12 @@ onUnmounted(() => {
       </div>
 
       <!-- Right Minimal Utility Icons -->
-      <div class="flex items-center gap-1 sm:gap-1.5 shrink-0">
+      <div class="site-actions flex items-center gap-1 sm:gap-1.5 shrink-0">
         <Transition name="ds-pop" mode="out-in" @after-enter="onSearchAfterEnter">
           <form
             v-if="searchOpen"
             key="search-form"
-            class="flex items-center gap-1.5 h-9 pl-3 pr-1.5 rounded-[var(--ds-radius-sm)] border border-[var(--ds-color-border)] max-sm:fixed max-sm:inset-x-3 max-sm:top-2 max-sm:z-50 max-sm:h-10 sm:w-[232px] focus-within:border-[var(--ds-color-focus)] focus-within:ring-2 focus-within:ring-[var(--ds-color-focus-ring)] transition-shadow"
+            class="header-search flex items-center gap-1.5 h-9 pl-3 pr-1.5 rounded-[var(--ds-radius-sm)] border border-[var(--ds-color-border)] max-sm:fixed max-sm:inset-x-3 max-sm:top-2 max-sm:z-50 max-sm:h-10 sm:w-[232px] focus-within:border-[var(--ds-color-focus)] focus-within:ring-2 focus-within:ring-[var(--ds-color-focus-ring)] transition-shadow"
             style="background: var(--ds-color-surface)"
             @submit.prevent="submitSearch"
           >
@@ -486,18 +505,9 @@ onUnmounted(() => {
             aria-label="搜索"
             @click="openSearch"
           >
-            <IconSvg name="search" :size="18" />
+            <IconSvg name="search" :size="20" />
           </button>
         </Transition>
-
-        <RouterLink
-          to="/saved"
-          class="ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0 no-underline !hidden md:!inline-flex"
-          title="收藏"
-          aria-label="收藏"
-        >
-          <IconSvg name="bookmark" :size="18" />
-        </RouterLink>
 
         <div ref="notifRef" class="relative">
           <button
@@ -511,7 +521,7 @@ onUnmounted(() => {
             aria-controls="topbar-notif-menu"
             @click="toggleNotifications"
           >
-            <IconSvg name="bell" :size="18" />
+            <IconSvg name="bell" :size="20" />
             <Transition name="ds-pop">
               <span
                 v-if="unreadNotifications > 0"
@@ -576,53 +586,19 @@ onUnmounted(() => {
           </Transition>
         </div>
 
-        <button
-          type="button"
-          class="ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0 !hidden md:!inline-flex"
-          :title="themeLabel"
-          :aria-label="themeLabel"
-          @click="prefs.cycleTheme($event)"
-        >
-          <Transition name="ds-icon-swap" mode="out-in">
-            <IconSvg :key="themeIcon" :name="themeIcon" :size="18" />
-          </Transition>
-        </button>
-
-        <button
-          type="button"
-          class="ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0 !hidden md:!inline-flex"
-          title="反馈问题"
-          aria-label="反馈问题"
-          @click="openFeedback"
-        >
-          <IconSvg name="bug" :size="18" />
-        </button>
-
         <RouterLink
-          v-if="!isMobile || (['/', '/articles', '/saved', '/boards'].includes(route.path) && !searchOpen)"
+          v-if="route.name !== 'compose' && (!isMobile || (['/', '/articles', '/saved', '/boards', '/me'].includes(route.path) && !searchOpen))"
           to="/compose"
-          class="ds-btn ds-btn--sm no-underline max-lg:!w-9 max-lg:!h-9 max-lg:!p-0 max-lg:!border-transparent max-lg:!text-[var(--ds-color-brand-text)]"
+          class="compose-link ds-btn no-underline"
+          :class="isMobile ? 'ds-btn--ghost' : 'ds-btn--primary'"
           title="发帖"
           aria-label="发帖"
         >
-          <IconSvg name="pen" :size="16" />
-          <span class="hidden lg:inline">发帖</span>
+          <IconSvg name="pen" :size="isMobile ? 20 : 16" />
+          <span class="hidden md:inline">发帖</span>
         </RouterLink>
 
-        <Transition name="ds-pop">
-          <RouterLink
-            v-if="auth.canAdmin('overview')"
-            to="/admin"
-            class="ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0 no-underline !hidden md:!inline-flex"
-            title="管理后台"
-            aria-label="管理后台"
-          >
-            <IconSvg name="shield" :size="18" />
-          </RouterLink>
-        </Transition>
-
-        <!-- Mobile-only "more" sheet: everything that used to crowd the phone topbar / tab bar -->
-        <div ref="moreRef" class="relative md:!hidden">
+        <div ref="moreRef" class="relative">
           <button
             ref="moreBtnRef"
             type="button"
@@ -632,18 +608,20 @@ onUnmounted(() => {
             :aria-expanded="moreOpen"
             aria-haspopup="menu"
             aria-controls="topbar-more-menu"
-            @click="moreOpen = !moreOpen"
+            @click="toggleMore"
           >
-            <IconSvg name="more" :size="18" />
+            <IconSvg name="more" :size="20" />
           </button>
 
           <Transition name="ds-pop">
             <div
               v-if="moreOpen"
               id="topbar-more-menu"
+              @keydown.down.prevent="moveMenuFocus"
+              @keydown.up.prevent="moveMenuFocus"
               role="menu"
               aria-label="更多"
-              class="ds-popover absolute right-0 mt-2 w-[216px] max-w-[calc(100vw-24px)] rounded-[var(--ds-radius-lg)] overflow-hidden z-50 py-1"
+              class="ds-popover more-menu absolute right-0 mt-2 w-[216px] max-w-[calc(100vw-24px)] rounded-[var(--ds-radius-lg)] overflow-hidden z-50 py-1"
             >
               <RouterLink
                 v-for="item in moreLinks"
@@ -652,6 +630,8 @@ onUnmounted(() => {
                 role="menuitem"
                 class="flex items-center gap-2.5 px-3.5 py-2.5 text-[0.875rem] no-underline text-[var(--ds-color-text)] hover:bg-[var(--ds-color-surface-soft)] transition-colors"
                 :aria-current="item.match(route.path) ? 'page' : undefined"
+                @pointerenter="item.id === 'game' && prefetchGameEntry()"
+                @focus="item.id === 'game' && prefetchGameEntry()"
                 @click="closeMore"
               >
                 <IconSvg :name="item.icon" :size="18" class="text-[var(--ds-color-text-3)]" />
@@ -667,7 +647,7 @@ onUnmounted(() => {
                 @click="closeMore(); prefs.cycleTheme($event)"
               >
                 <IconSvg :name="themeIcon" :size="18" class="text-[var(--ds-color-text-3)]" />
-                <span>切换主题</span>
+                <span>{{ themeLabel }}</span>
               </button>
               <button
                 type="button"
@@ -682,7 +662,7 @@ onUnmounted(() => {
           </Transition>
         </div>
 
-        <Transition name="ds-fade" mode="out-in">
+        <Transition v-if="!isMobile || !auth.isLoggedIn" name="ds-fade" mode="out-in">
           <RouterLink
             v-if="auth.isLoggedIn && auth.user"
             key="topbar-avatar"
@@ -705,7 +685,7 @@ onUnmounted(() => {
             v-else
             key="topbar-login"
             type="button"
-            class="ml-1 ds-btn ds-btn--primary ds-btn--sm"
+            class="ml-1 ds-btn ds-btn--sm" :class="isMobile || route.name !== 'compose' ? 'ds-btn--ghost' : 'ds-btn--primary'"
             @click="auth.openAuthModal('login')"
           >
             登录
@@ -722,7 +702,7 @@ onUnmounted(() => {
         :to="item.to"
         class="rail-btn"
         :title="item.label"
-        :aria-label="item.label"
+        :aria-label="item.id === 'messages' && unreadMessages ? '私信，' + unreadMessages + ' 条未读' : item.label"
         :aria-current="item.match(route.path) ? 'page' : undefined"
       >
         <IconSvg :name="item.icon" :size="22" />
@@ -737,7 +717,7 @@ onUnmounted(() => {
     </nav>
 
     <!-- Main Workspace -->
-    <div class="app-page flex-1">
+    <div class="app-page flex-1" :class="{ 'app-page--flat': flatPage, 'min-h-dvh!': ownHeader }">
       <Transition name="ds-expand">
         <div
           v-if="site.setupRequired && route.path !== '/setup'"
@@ -755,10 +735,10 @@ onUnmounted(() => {
         </div>
       </Transition>
 
-      <main class="px-3 sm:px-6 py-4 sm:py-5">
+      <main :class="mobileChat ? '' : flatPage ? 'px-3 md:px-6 md:py-5' : 'px-3 py-4 sm:px-6 sm:py-5'">
         <Transition name="ds-expand">
           <div
-            v-if="softAllowedRoute && !auth.isLoggedIn"
+            v-if="softAllowedRoute && !auth.isLoggedIn && route.name !== 'messages'"
             class="max-w-[1160px] mx-auto mb-4 px-4 py-2.5 rounded-[var(--ds-radius-md)] border flex items-center justify-between gap-3 flex-wrap text-[0.8125rem]"
             style="background: var(--ds-color-brand-soft); border-color: color-mix(in srgb, var(--ds-color-brand) 30%, transparent)"
           >
@@ -773,7 +753,7 @@ onUnmounted(() => {
           <div
             v-if="shouldBlockByWall"
             key="login-wall"
-            class="max-w-[440px] mx-auto my-10 ds-card p-6 sm:p-8 text-center flex flex-col items-center gap-4"
+            class="max-w-[440px] mx-auto my-10 ds-card ds-mobile-guest p-6 sm:p-8 text-center flex flex-col items-center gap-4"
           >
             <img src="/logo.svg" alt="" width="48" height="48" class="rounded-[10px]" />
             <h1 class="text-[1.25rem] font-semibold">{{ site.config.siteName }}</h1>
@@ -802,7 +782,7 @@ onUnmounted(() => {
       <button
         v-if="showBackTop && !isMobile"
         type="button"
-        class="ds-glass back-top fixed right-4 sm:right-5 z-30 w-10 h-10 rounded-full inline-flex items-center justify-center cursor-pointer transition-all hover:-translate-y-0.5 active:scale-95"
+        class="ds-popover back-top fixed right-4 sm:right-5 z-30 w-10 h-10 rounded-full inline-flex items-center justify-center cursor-pointer transition-transform active:scale-95"
         style="color: var(--ds-color-text-2)"
         title="回到顶部"
         aria-label="回到顶部"
@@ -831,8 +811,42 @@ onUnmounted(() => {
 .back-top {
   bottom: 28px;
 }
-@media (max-width: 1099px) {
-  .ds-toptab-group.search-active { display: none; }
+.more-menu {
+  max-height: calc(100dvh - 76px - env(safe-area-inset-bottom));
+  overflow-y: auto;
+}
+.more-menu [aria-current="page"] {
+  color: var(--ds-color-brand-text);
+  background: var(--ds-color-brand-soft);
+}
+@media (min-width: 768px) {
+  .compose-link { order: 1; margin-inline: 6px 2px; height: 34px; font-size: 14px; }
+  .site-actions > :last-child { order: 2; }
+}
+@media (min-width: 768px) and (max-width: 1099px) {
+  .header-search {
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 24px;
+    box-shadow: 0 4px 16px #12203522;
+  }
+}
+@media (max-width: 767px) {
+  .site-header { gap: 6px; height: 56px; padding-inline: 16px 8px; }
+  .site-actions { gap: 0; }
+  .site-actions .compose-link { padding: 0; color: var(--ds-color-brand-text); }
+  .site-actions .more-menu { position: fixed; top: 52px; right: 12px; }
+  .site-actions .header-search { position: absolute; inset: 6px 12px; width: auto; height: 44px; z-index: 2; }
+  .site-actions > .ds-btn--ghost:not(.compose-link) { padding-inline: 4px; color: var(--ds-color-brand-text); }
+  .site-actions :is(.ds-btn, a, button):not([role="menuitem"]) {
+    min-width: 44px;
+    min-height: 44px;
+    margin-left: 0;
+    justify-content: center;
+  }
+  .site-actions [role="menuitem"] { min-height: 44px; }
+  .site-header > div:first-child { overflow: hidden; }
+  .site-header > div:first-child > a { gap: 5px; min-height: 44px; min-width: 44px; }
 }
 @media (min-width: 768px) and (max-width: 919px) {
   .ds-toptab-group .ds-toptab { padding-inline: 6px; }
