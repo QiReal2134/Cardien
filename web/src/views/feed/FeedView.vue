@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { useMediaQuery } from '@web/composables/useMediaQuery';
+import PosterCarousel from '@web/components/PosterCarousel.vue';
 import { usePageEnd } from '@web/composables/usePageEnd';
 import { computed, defineAsyncComponent, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
@@ -79,6 +81,17 @@ const hotItems = computed(() =>
 const visibleItems = computed(() =>
   props.mode === 'feed' && !searchQuery.value ? hotItems.value : items.value
 );
+
+const desktop = useMediaQuery('(min-width: 1024px)');
+const inlinePoster = computed(() => props.mode === 'feed' && !desktop.value && !searchQuery.value &&
+  site.config.posterEnabled !== false && Boolean(site.config.posterSlides?.length));
+
+// Insert once without affecting ranking, pagination, or the order of post actions.
+const feedRows = computed(() => {
+  const posts = visibleItems.value;
+  if (!inlinePoster.value) return posts;
+  return [...posts.slice(0, 2), 'poster' as const, ...posts.slice(2)];
+});
 
 const { loadSentinel, moreError } = usePageEnd(() => void loadFeed(false));
 let loadSeq = 0;
@@ -389,6 +402,7 @@ watch(
             </div>
 
             <div v-else-if="!visibleItems.length" key="empty" class="p-10 text-center flex flex-col items-center gap-3">
+              <PosterCarousel v-if="inlinePoster" :slides="site.config.posterSlides" />
               <p class="text-[0.9375rem] text-[var(--ds-color-text-3)]">
                 {{ searchQuery ? '未找到帖子' : mode === 'saved' ? '暂无收藏' : '暂无帖子' }}
               </p>
@@ -399,18 +413,24 @@ watch(
 
             <div v-else key="list">
               <TransitionGroup name="ds-list" tag="div" class="relative">
-                <PostListRow
-                  v-for="post in visibleItems"
-                  :key="post.id"
-                  :post="post"
-                  :query="searchQuery"
-                  @author="openUserProfile"
-                  @preview="openLightbox"
-                  @block="selectBlock(post.blockSlug || blockSlugByName.get(post.blockName || '') || '')"
-                  @like="onLike(post)"
-                  @bookmark="onBookmark(post)"
-                  @report="openReport(post.id)"
-                />
+                <template v-for="post in feedRows" :key="post === 'poster' ? 'home-poster' : post.id">
+                  <PosterCarousel
+                    v-if="post === 'poster'"
+                    :slides="site.config.posterSlides"
+                    class="px-4 py-3 md:px-6"
+                  />
+                  <PostListRow
+                    v-else
+                    :post="post"
+                    :query="searchQuery"
+                    @author="openUserProfile"
+                    @preview="openLightbox"
+                    @block="selectBlock(post.blockSlug || blockSlugByName.get(post.blockName || '') || '')"
+                    @like="onLike(post)"
+                    @bookmark="onBookmark(post)"
+                    @report="openReport(post.id)"
+                  />
+                </template>
               </TransitionGroup>
 
               <!-- Footer -->

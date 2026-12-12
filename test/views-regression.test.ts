@@ -16,6 +16,7 @@ import { DEFAULT_CHAT_ROOM_ID } from '@shared/constants';
 import ChatRoom from '@web/components/ChatRoomPanel.vue';
 import ReviewQueue from '@web/views/admin/ReviewQueueView.vue';
 import Articles from '@web/views/articles/ArticlesView.vue';
+import FeedView from '@web/views/feed/FeedView.vue';
 
 vi.mock('@web/layouts/AppShell.vue', () => ({ default: { template: '<slot />' } }));
 
@@ -85,6 +86,22 @@ function fill(selector: string, value: string) {
   el.dispatchEvent(new Event('input'));
   return el;
 }
+
+it('places one mobile homepage poster after the second post and respects the admin switch', async () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  vi.spyOn(api, 'getRecommend').mockResolvedValue({
+    items: ['1', '2', '3'].map(id => ({ ...post, id })),
+  });
+  await mount(FeedView, '/');
+  useSiteStore().applyConfig({ posterEnabled: true, posterSlides: [{ url: '/poster-default.png', link: '' }] });
+  await flush();
+  const rows = () => Array.from(document.querySelectorAll('[data-article], .home-poster'),
+    el => el.getAttribute('data-article') ?? 'poster');
+  expect(rows()).toEqual(['1', '2', 'poster', '3']);
+  useSiteStore().config.posterEnabled = false;
+  await flush();
+  expect(rows()).toEqual(['1', '2', '3']);
+});
 
 it('focuses each invalid composer field and links the inline error', async () => {
   await mount(ComposeView, '/compose');

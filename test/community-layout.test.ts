@@ -9,7 +9,7 @@ import FeedTabs from '@web/components/FeedTabs.vue';
 vi.mock('@web/stores/site', () => ({
   useSiteStore: () => ({
     blocks: [{ id: '1', name: '校园', slug: 'school' }, { id: '2', name: '社团', slug: 'club' }],
-    config: { posterEnabled: false },
+    config: { posterEnabled: true, posterSlides: [{ url: '/poster-default.png', link: '' }] },
   }),
 }));
 vi.mock('@web/components/CheckinHeroWidget.vue', () => ({ default: { template: '<div>打卡</div>' } }));
@@ -61,19 +61,24 @@ it('avoids a second directory and keeps direct access to each toy on desktop', a
 
 it('keeps the desktop feed focused on reading and the board rail', async () => {
   const router = await mount('/');
+  expect(document.querySelector('aside > :first-child img')?.getAttribute('src')).toBe('/poster-default.png');
   const active = () => Array.from(document.querySelectorAll('nav[aria-label="帖子排序"] [aria-current="page"]'), a => a.textContent);
   expect(active()).toEqual(['热门']);
   expect(document.querySelector('aside a[href="/articles"]')).toBeNull();
   expect(document.querySelector('aside a[href="/boards"]')).not.toBeNull();
   expect(document.querySelector('aside a[href="/game"]')).toBeNull();
   await router.push('/articles');
+  expect(document.querySelector('.home-poster')).toBeNull();
   expect(active()).toEqual(['最新']);
   await router.push('/articles?sort=hot');
   expect(active()).toEqual(['热门']);
+  await router.push('/?q=music');
+  expect(document.querySelector('.home-poster')).toBeNull();
 });
 
 it('retains check-in on the mobile feed and puts play shortcuts on the directory', async () => {
   const router = await mount('/', false);
+  expect(document.querySelector('aside .home-poster')).toBeNull();
   expect(document.querySelector('aside')?.textContent).toContain('打卡');
   expect(document.querySelector('aside nav')).toBeNull();
   expect(document.querySelector('nav[aria-label="游戏与玩具"]')).toBeNull();

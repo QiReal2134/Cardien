@@ -12,13 +12,6 @@ const route = useRoute();
 const desktop = useMediaQuery('(min-width: 1024px)');
 const directory = computed(() => route.name === 'boards');
 const home = computed(() => route.name === 'feed' && !String(route.query.q ?? '').trim());
-// Keep configured campaigns; reserve the stock illustration for the directory.
-const posters = computed(() => {
-  const { posterEnabled, posterSlides } = site.config;
-  if (posterEnabled === false || !Array.isArray(posterSlides)) return [];
-  return posterSlides.filter(slide => slide?.url &&
-    (directory.value || slide.url !== '/poster-default.png' || slide.link));
-});
 const tools = [
   { to: '/game', icon: 'gamepad', label: '游戏' },
   { to: '/toys/transfer', icon: 'upload', label: '机房快传' },
@@ -38,6 +31,10 @@ function articles(block?: string) {
     <div class="min-w-0"><slot /></div>
 
     <aside v-if="desktop || home" class="side flex flex-col gap-4">
+      <PosterCarousel
+        v-if="desktop && home && site.config.posterEnabled !== false && site.config.posterSlides?.length"
+        :slides="site.config.posterSlides"
+      />
       <nav v-if="desktop && !directory" aria-label="校园板块" class="board-nav">
         <RouterLink v-if="route.query.block || route.query.q || route.name === 'saved' || route.name === 'post-detail'" :to="articles()" class="entry"
           :aria-current-value="route.query.block ? 'false' : 'page'">
@@ -65,7 +62,6 @@ function articles(block?: string) {
           {{ item.label }}
         </RouterLink>
       </nav>
-      <PosterCarousel v-if="posters.length" :slides="posters" />
     </aside>
   </div>
 </template>
