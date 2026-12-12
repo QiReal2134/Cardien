@@ -5,7 +5,6 @@ import { getLuckTier, getShanghaiDateKey } from '@shared/levels';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { resolveAdaptiveNameColor } from '@web/utils/format';
-import IconSvg from '@web/components/IconSvg.vue';
 
 const auth = useAuthStore();
 const site = useSiteStore();
@@ -202,143 +201,45 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="checkin-widget flex flex-col items-center justify-center text-center gap-3 py-1"
-    :class="{ 'checked-today': auth.isLoggedIn && checkedInToday }">
-    <!-- Welcome Line -->
-    <Transition name="ds-fade" mode="out-in">
-      <div
-        v-if="auth.isLoggedIn && auth.user"
-        key="welcome-user"
-        class="checkin-welcome inline-flex items-center justify-center gap-1.5 text-[1.125rem] font-semibold tracking-tight text-[var(--ds-color-text)] truncate max-w-full"
-      >
-        <span>欢迎回来，</span>
-        <span :style="userNameColor ? { color: userNameColor } : undefined">{{ auth.user.name }}</span>
-        <IconSvg name="verified" :size="16" class="text-[var(--ds-cal-ink)] shrink-0" />
-      </div>
-      <div
-        v-else
-        key="welcome-guest"
-        class="inline-flex items-center justify-center gap-1.5 text-[1.125rem] font-semibold tracking-tight text-[var(--ds-color-text)] truncate max-w-full"
-      >
-        <span>欢迎来到 {{ site.config.siteName }}</span>
-      </div>
-    </Transition>
-
-    <!-- Luogu-Style Big Green Calendar Centerpiece (Asia/Shanghai) -->
-    <div class="cal-display inline-flex items-center justify-center gap-3 my-1 select-none">
+  <section class="ds-card flex items-center justify-between gap-3 px-4 py-3 lg:py-4" aria-label="每日打卡">
+    <div class="cal-display flex items-center gap-1.5 shrink-0 select-none">
       <span class="cal-vertical">{{ shanghaiDate.monthLabel }}</span>
       <span class="cal-day tabular-nums">{{ shanghaiDate.dayStr }}</span>
       <span class="cal-vertical">{{ shanghaiDate.weekdayLabel }}</span>
     </div>
-
-    <!-- Checked-in vs Unchecked State -->
-    <Transition name="ds-fade" mode="out-in">
-      <div
-        v-if="auth.isLoggedIn && checkedInToday"
-        key="checked-in"
-        class="checkin-summary flex flex-col items-center gap-1.5 max-w-[260px]"
-      >
-        <div v-if="luckTierLabel" class="text-[1rem] font-semibold text-[var(--ds-fortune-color)]">
-          § {{ luckTierLabel }} §
+    <div class="min-w-0 text-right text-[var(--ds-color-text-3)] text-[0.8125rem]" aria-live="polite">
+      <template v-if="auth.isLoggedIn && checkedInToday">
+        <div class="font-semibold text-[var(--ds-color-text)]">
+          <span v-if="luckTierLabel" class="mr-1 text-[var(--ds-fortune-color)]">{{ luckTierLabel }}</span>
+          已打卡
         </div>
-        <Transition name="ds-expand">
-          <p
-            v-if="todayQuote"
-            class="text-[0.75rem] leading-relaxed text-[var(--ds-color-text-3)] line-clamp-2"
-          >
-            {{ todayQuote }}
-          </p>
-        </Transition>
-        <div class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
-          已打卡 连续 {{ streakCount }} 天
+        <p>连续 {{ streakCount }} 天</p>
+        <p v-if="todayQuote" class="mt-1 text-xs line-clamp-2 break-words">{{ todayQuote }}</p>
+      </template>
+      <template v-else>
+        <div v-if="auth.user" class="mb-1.5 truncate">
+          <span v-if="streakCount > 0">连续打卡 {{ streakCount }} 天</span>
+          <span v-else :style="{ color: userNameColor }">{{ auth.user.name }}</span>
         </div>
-      </div>
-
-      <div v-else key="unchecked" class="flex flex-col items-center gap-2.5">
-        <Transition name="ds-fade">
-          <div v-if="auth.isLoggedIn && streakCount > 0" class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
-            连续打卡 {{ streakCount }} 天
-          </div>
-        </Transition>
-        <button
-          type="button"
-          class="checkin-cta"
-          :disabled="submitting"
-          @click="handleCheckin"
-        >
-          {{ submitting ? '打卡中…' : '点击打卡' }}
+        <button type="button" class="ds-btn ds-btn--primary" :disabled="submitting" @click="handleCheckin">
+          {{ submitting ? '打卡中…' : '打卡' }}
         </button>
-      </div>
-    </Transition>
-  </div>
+      </template>
+    </div>
+  </section>
 </template>
 
 <style scoped>
-@media (max-width: 767px) {
-  .checked-today .checkin-welcome,
-  .checked-today .cal-display { display: none; }
-  .checked-today .checkin-summary {
-    max-width: 100%;
-    flex-direction: row;
-    flex-wrap: wrap;
-    justify-content: center;
-    column-gap: 12px;
-  }
-  .checked-today .checkin-summary p { flex-basis: 100%; order: 1; }
-}
-
-.cal-display {
-  color: var(--ds-cal-ink);
-}
 .cal-vertical {
   writing-mode: vertical-rl;
-  font-size: 1rem;
-  font-weight: 600;
-  line-height: 1.25;
-  letter-spacing: 0.12em;
+  font-size: 0.75rem;
+  line-height: 1.15;
+  letter-spacing: 0.06em;
 }
 .cal-day {
-  font-size: 4.5rem;
-  font-weight: 700;
-  line-height: 1;
-  letter-spacing: -0.03em;
-}
-@media (max-width: 767px) {
-  .cal-display {
-    gap: 0.5rem;
-  }
-  .cal-vertical {
-    font-size: 0.875rem;
-  }
-  .cal-day {
-    font-size: 3.5rem;
-  }
-}
-.checkin-cta {
-  height: 38px;
-  padding: 0 28px;
-  border: 0;
-  border-radius: var(--ds-radius-md);
-  background: var(--ds-checkin-bg);
-  color: var(--ds-color-on-brand);
-  font-size: var(--ds-text-base);
+  font-size: 2.625rem;
   font-weight: 600;
-  box-shadow: 0 1px 3px rgba(184, 86, 0, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.22);
-  cursor: pointer;
-  transition: background-color var(--dur-fast) var(--ds-ease),
-    box-shadow var(--dur-fast) var(--ds-ease),
-    transform var(--dur-fast) var(--ease-out);
-}
-.checkin-cta:hover:not(:disabled) {
-  background: var(--ds-checkin-bg-hover);
-  box-shadow: 0 3px 10px rgba(184, 86, 0, 0.34), inset 0 0.5px 0 rgba(255, 255, 255, 0.28);
-  transform: translateY(-1px);
-}
-.checkin-cta:active:not(:disabled) {
-  transform: scale(0.96);
-}
-.checkin-cta:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
+  line-height: 1;
+  color: var(--ds-color-brand-text);
 }
 </style>

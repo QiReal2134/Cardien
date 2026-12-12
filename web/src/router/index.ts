@@ -24,7 +24,7 @@ const routes: RouteRecordRaw[] = [
     path: '/articles',
     name: 'articles',
     component: () => import('@web/views/articles/ArticlesView.vue'),
-    meta: { layout: 'app', title: '文章' },
+    meta: { layout: 'app', title: '帖子' },
   },
   {
     path: '/boards',
@@ -73,7 +73,7 @@ const routes: RouteRecordRaw[] = [
     path: '/toys/transfer/:code?',
     name: 'toys-transfer',
     component: () => import('@web/views/toys/QuickTransferView.vue'),
-    meta: { layout: 'app', title: '机房极速快传' },
+    meta: { layout: 'app', title: '机房快传' },
   },
   {
     path: '/toys/quiz/:code?',

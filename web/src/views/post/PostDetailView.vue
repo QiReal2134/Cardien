@@ -844,7 +844,7 @@ onUnmounted(() => {
     <!-- Reading Progress Bar -->
     <div
       ref="progressBarRef"
-      class="fixed top-14 left-0 md:left-[var(--ds-rail)] right-0 h-[2px] z-20 origin-left pointer-events-none"
+      class="fixed top-14 left-0 right-0 h-[2px] z-20 origin-left pointer-events-none"
       style="background: var(--ds-color-brand); transform: scaleX(0)"
     />
 

@@ -67,6 +67,7 @@ const searchQuery = computed(() =>
   typeof route.query.q === 'string' ? route.query.q.trim() : ''
 );
 
+const showSidebar = computed(() => props.mode === 'feed' && !searchQuery.value);
 const showHeroPoster = computed(
   () =>
     site.config.posterEnabled !== false &&
@@ -331,16 +332,14 @@ watch(
 </script>
 
 <template>
-  <div class="max-w-[1160px] mx-auto flex flex-col gap-4">
-    <!-- Mode: Boards Directory / Saved / Homepage Hero -->
+  <div
+    class="mx-auto flex flex-col gap-3 sm:gap-5"
+    :class="showSidebar ? 'max-w-[1160px] lg:grid lg:grid-cols-[minmax(0,1fr)_310px] lg:items-start' : 'max-w-[920px]'"
+  >
+    <!-- 板块与未登录的收藏页 -->
     <Transition name="ds-fade" mode="out-in">
-      <div v-if="mode === 'boards'" key="mode-boards" class="ds-card p-4 sm:p-5 flex flex-col gap-4">
-        <div class="flex items-center justify-between gap-3">
-          <h1 class="text-[1.0625rem] font-semibold">板块</h1>
-          <RouterLink to="/compose" class="ds-btn ds-btn--primary ds-btn--sm no-underline">
-            <IconSvg name="pen" :size="14" /> 发帖
-          </RouterLink>
-        </div>
+      <div v-if="mode === 'boards'" key="mode-boards" class="ds-card px-4 sm:px-6">
+        <h1 class="py-3.5 border-b border-[var(--ds-color-border)] text-[1.0625rem] font-semibold">板块</h1>
 
         <Transition name="ds-fade" mode="out-in">
           <div v-if="boardsError" key="boards-error" class="p-8 text-center flex flex-col items-center gap-3">
@@ -350,42 +349,33 @@ watch(
             </button>
           </div>
 
-          <div v-else-if="boardsLoading && !site.blocks.length" key="boards-loading" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            <div v-for="i in 6" :key="i" class="p-4 rounded-[var(--ds-radius-lg)] border border-[var(--ds-color-border)] animate-pulse flex flex-col gap-2">
-              <div class="h-4 w-1/2 rounded" style="background: var(--ds-color-surface-sink)" />
-              <div class="h-3.5 w-4/5 rounded" style="background: var(--ds-color-surface-soft)" />
-              <div class="h-3 w-1/4 rounded mt-2" style="background: var(--ds-color-surface-soft)" />
-            </div>
+          <div v-else-if="boardsLoading && !site.blocks.length" key="boards-loading" class="py-8 text-center text-sm text-[var(--ds-color-text-3)]">
+            加载中…
           </div>
 
           <div v-else-if="!site.blocks.length" key="boards-empty" class="p-8 text-center text-[0.875rem] text-[var(--ds-color-text-3)]">
-            暂无可用板块
+            暂无板块
           </div>
 
-          <div v-else key="boards-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          <div v-else key="boards-list" class="divide-y divide-[var(--ds-color-border)]">
             <button
               v-for="b in site.blocks"
               :key="b.id"
               type="button"
-              class="p-4 rounded-[var(--ds-radius-lg)] border border-[var(--ds-color-border)] text-left w-full flex flex-col gap-2 cursor-pointer transition-[border-color,box-shadow] duration-200 hover:border-[var(--ds-color-brand)] hover:shadow-[var(--ds-shadow-card-hover)]"
-              style="background: var(--ds-color-surface)"
+              class="group flex w-full items-center justify-between gap-4 py-4 text-left cursor-pointer"
               @click="selectBlock(b.slug)"
             >
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)]">{{ b.name }}</span>
-                <div class="flex items-center gap-1.5">
-                  <span v-if="b.isPrivate" class="ds-badge ds-badge--accent">
-                    <IconSvg name="lock" :size="12" /> 私密
-                  </span>
-                  <span v-if="b.isAnonymous" class="ds-badge ds-badge--brand">匿名</span>
-                </div>
-              </div>
-              <p v-if="b.description" class="text-[0.8125rem] text-[var(--ds-color-text-3)] leading-relaxed">
-                {{ b.description }}
-              </p>
-              <div class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums mt-auto pt-1">
-                {{ b.postCount ?? 0 }} 篇
-              </div>
+              <span class="min-w-0">
+                <span class="flex items-center gap-2 flex-wrap">
+                  <span class="font-semibold group-hover:text-[var(--ds-color-brand-text)]">{{ b.name }}</span>
+                  <span v-if="b.isPrivate" class="ds-badge"><IconSvg name="lock" :size="12" /> 私密</span>
+                  <span v-if="b.isAnonymous" class="ds-badge">匿名</span>
+                </span>
+                <span v-if="b.description" class="block mt-1 text-sm text-[var(--ds-color-text-3)] break-words">
+                  {{ b.description }}
+                </span>
+              </span>
+              <span class="shrink-0 text-sm text-[var(--ds-color-text-3)] tabular-nums">{{ b.postCount == null ? '' : b.postCount + ' 帖' }}</span>
             </button>
           </div>
         </Transition>
@@ -396,36 +386,42 @@ watch(
         <p class="text-[0.875rem] text-[var(--ds-color-text-3)]">请先登录</p>
         <button type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">登录</button>
       </div>
-
-      <!-- Mode: Main Homepage (Luogu-style Unified Hero Card: Poster + Big Calendar Check-in, NO Pinned Posts) -->
-      <div v-else-if="mode === 'feed'" key="mode-feed">
-        <h1 class="sr-only">三初校园墙 · 西安高新区第三初级中学校园墙与表白墙</h1>
-        <Transition name="ds-expand">
-          <section
-            v-if="!searchQuery"
-            class="ds-card p-4 sm:p-6"
-          >
-            <div
-              class="grid grid-cols-1 gap-4 sm:gap-6 items-center"
-              :class="showHeroPoster ? 'lg:grid-cols-[minmax(0,1fr)_300px]' : ''"
-            >
-              <PosterCarousel v-if="showHeroPoster" :slides="site.config.posterSlides" />
-              <CheckinHeroWidget />
-            </div>
-          </section>
-        </Transition>
-      </div>
     </Transition>
 
-    <!-- Articles Section: Homepage shows curated Hot Articles; /saved show user lists -->
+    <!-- 小屏先显示打卡，海报排在帖子之后。 -->
+    <aside v-if="showSidebar" class="contents lg:flex lg:flex-col lg:gap-4 lg:col-start-2 lg:row-start-1 min-w-0">
+      <CheckinHeroWidget />
+      <PosterCarousel
+        v-if="showHeroPoster"
+        class="order-last lg:order-none min-w-0"
+        :slides="site.config.posterSlides"
+      />
+      <nav v-if="site.blocks.length" aria-label="校园板块" class="hidden lg:block px-1">
+        <RouterLink to="/boards" class="flex items-center justify-between py-2 font-semibold">
+          校园板块 <IconSvg name="chevron-right" :size="16" />
+        </RouterLink>
+        <RouterLink
+          v-for="b in site.blocks.slice(0, 8)"
+          :key="b.id"
+          :to="{ path: '/articles', query: { block: b.slug } }"
+          class="flex items-center gap-2 py-2.5 border-t border-[var(--ds-color-border)] text-sm hover:text-[var(--ds-color-brand-text)]"
+        >
+          <span class="truncate">{{ b.name }}</span>
+          <IconSvg v-if="b.isPrivate" name="lock" :size="13" />
+          <span v-if="b.postCount != null" class="ml-auto text-xs tabular-nums text-[var(--ds-color-text-3)]">{{ b.postCount }} 帖</span>
+        </RouterLink>
+      </nav>
+    </aside>
+
     <Transition name="ds-fade">
-      <div v-if="mode !== 'boards' && (mode === 'feed' || auth.isLoggedIn)">
+      <div v-if="mode !== 'boards' && (mode === 'feed' || auth.isLoggedIn)" class="min-w-0 lg:col-start-1 lg:row-start-1">
+      <h1 v-if="mode === 'feed'" class="sr-only">三初校园墙 · 西安高新区第三初级中学校园墙与表白墙</h1>
       <section class="ds-card overflow-hidden min-w-0">
       <!-- Header -->
       <div class="px-4 sm:px-6 border-b border-[var(--ds-color-border)] flex items-center justify-between gap-3 flex-wrap">
         <div v-if="mode === 'feed'" class="py-3.5 flex items-baseline gap-2.5">
           <h2 class="text-[1.125rem] font-semibold tracking-[-0.02em] text-[var(--ds-color-text)]">
-            热门文章
+            {{ searchQuery ? '搜索结果' : '热门帖子' }}
           </h2>
         </div>
 
@@ -434,24 +430,24 @@ watch(
           <span class="ml-1.5 text-[0.8125rem] font-normal text-[var(--ds-color-muted)] tabular-nums">{{ visibleItems.length }}</span>
         </h2>
 
-        <div class="flex items-center gap-2 ml-auto py-2">
+        <div class="flex min-w-0 max-w-full items-center gap-2 ml-auto py-2">
           <RouterLink
             v-if="mode === 'feed' && !searchQuery"
             to="/articles"
             class="text-[0.875rem] font-medium text-[var(--ds-color-brand-text)] hover:underline no-underline"
           >
-            查看全部文章 →
+            全部帖子
           </RouterLink>
           <Transition name="ds-pop">
             <div
               v-if="searchQuery"
-              class="inline-flex items-center gap-1 pl-3 pr-1 h-8 rounded-full text-[0.75rem]"
+              class="inline-flex max-w-full min-w-0 items-center gap-1 pl-3 pr-1 h-8 rounded-[var(--ds-radius-sm)] text-[0.75rem]"
               style="background: var(--ds-color-surface-soft); border: 1px solid var(--ds-color-border)"
             >
-              <span>“{{ searchQuery }}” {{ visibleItems.length }}</span>
+              <span class="truncate">“{{ searchQuery }}”</span><span>{{ visibleItems.length }}</span>
               <button
                 type="button"
-                class="w-8 h-8 rounded-full inline-flex items-center justify-center border-0 bg-transparent p-0 text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-sink)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
+                class="w-8 h-8 shrink-0 rounded-full inline-flex items-center justify-center border-0 bg-transparent p-0 text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-sink)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
                 aria-label="清除搜索"
                 @click="clearSearch"
               >
@@ -481,7 +477,7 @@ watch(
 
         <div v-else-if="!visibleItems.length" key="empty" class="p-10 text-center flex flex-col items-center gap-3">
           <p class="text-[0.9375rem] text-[var(--ds-color-text-3)]">
-            {{ searchQuery ? '无匹配文章' : mode === 'saved' ? '暂无收藏' : '暂无文章' }}
+            {{ searchQuery ? '未找到帖子' : mode === 'saved' ? '暂无收藏' : '暂无帖子' }}
           </p>
           <RouterLink v-if="!searchQuery" to="/compose" class="ds-btn ds-btn--primary ds-btn--sm no-underline">
             发帖
@@ -507,10 +503,10 @@ watch(
             post.blockName,
             post.media?.[0]?.url,
             searchQuery,
-            mode === 'feed' && !searchQuery ? idx : -1,
+            idx,
           ]"
           :class="{ 'has-thumbnail': post.media?.[0]?.url }"
-          class="group/row ds-cv-row relative px-4 sm:px-6 py-4 sm:py-5 flex items-start justify-between gap-3 sm:gap-5 cursor-pointer transition-colors hover:bg-[var(--td-bg-color-container-hover)]"
+          class="group/row ds-cv-row relative px-4 sm:px-6 py-3 sm:py-4 flex items-start justify-between gap-3 sm:gap-5 cursor-pointer transition-colors hover:bg-[var(--td-bg-color-container-hover)]"
           @click="onRowClick($event, post.id)"
         >
           <div
@@ -522,13 +518,6 @@ watch(
           <div class="flex-1 min-w-0 flex flex-col">
             <!-- Title Row (Strictly Left-Aligned) -->
             <div class="article-heading flex items-baseline gap-2 flex-wrap">
-              <span
-                v-if="mode === 'feed' && !searchQuery"
-                class="text-[0.875rem] font-semibold tabular-nums mr-0.5"
-                :style="{ color: idx < 3 ? 'var(--ds-color-brand-text)' : 'var(--ds-color-muted)' }"
-              >
-                {{ String(idx + 1).padStart(2, '0') }}
-              </span>
               <span v-if="post.isPinned" class="inline-flex items-center text-[var(--ds-color-accent-text)] shrink-0 translate-y-[1px]" title="置顶" aria-label="置顶">
                 <IconSvg name="pin" :size="14" />
               </span>
@@ -552,7 +541,7 @@ watch(
             />
 
             <!-- Quiet Author + Board Meta + Compact Actions -->
-            <div class="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-3 text-[0.8125rem] text-[var(--ds-color-muted)]">
+            <div class="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[0.8125rem] text-[var(--ds-color-muted)]">
               <div class="flex items-center gap-1.5 flex-wrap min-w-0">
                 <button
                   v-if="!post.isAnonymous && post.authorId"
@@ -620,7 +609,7 @@ watch(
                 </template>
               </div>
 
-              <div class="article-actions flex items-center gap-1 self-end sm:self-auto -mr-1.5 sm:mr-0">
+              <div class="article-actions flex flex-wrap items-center gap-1 ml-auto -mr-1.5 sm:mr-0">
                 <span
                   v-if="(post.viewCount ?? 0) > 0"
                   class="hidden sm:inline-flex items-center gap-1 px-1.5 text-[0.8125rem] text-[var(--ds-color-muted)] tabular-nums"
@@ -715,9 +704,9 @@ watch(
               v-if="mode === 'feed' && !searchQuery"
               key="footer-all"
               to="/articles"
-              class="ds-btn ds-btn--sm no-underline"
+              class="text-sm text-[var(--ds-color-brand-text)] hover:underline"
             >
-              查看全部文章 →
+              全部帖子
             </RouterLink>
             <button
               v-else-if="hasMore"
@@ -729,7 +718,7 @@ watch(
             >
               {{ loadingMore ? '加载中…' : moreError ? '重试' : '加载更多' }}
             </button>
-            <span v-else key="footer-end" class="text-[0.8125rem] text-[var(--ds-color-muted)]">· 已显示全部 ·</span>
+            <span v-else key="footer-end" class="text-[0.8125rem] text-[var(--ds-color-muted)]">已显示全部</span>
           </Transition>
         </div>
       </Transition>

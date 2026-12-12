@@ -142,34 +142,7 @@ function appendUniquePosts(existing: PostItem[], incoming: PostItem[]): PostItem
   return [...existing, ...unique];
 }
 
-// Sliding pill indicator for sort segmented control (最新 / 热门)
 const sortListRef = ref<HTMLElement | null>(null);
-const sortPill = ref({ left: 0, width: 0, ready: false, animated: false });
-
-function updateSortPill() {
-  const container = sortListRef.value;
-  if (!container) {
-    sortPill.value.ready = false;
-    return;
-  }
-  const activeEl = container.querySelector<HTMLElement>('button[aria-selected="true"]');
-  if (!activeEl) {
-    sortPill.value.ready = false;
-    return;
-  }
-  const wasReady = sortPill.value.ready;
-  sortPill.value = {
-    left: activeEl.offsetLeft,
-    width: activeEl.offsetWidth,
-    ready: true,
-    animated: wasReady,
-  };
-  if (!wasReady && typeof requestAnimationFrame !== 'undefined') {
-    requestAnimationFrame(() => {
-      sortPill.value.animated = true;
-    });
-  }
-}
 
 // Sliding underline indicator for block filter bar
 const blockListRef = ref<HTMLElement | null>(null);
@@ -201,7 +174,6 @@ function updateBlockIndicator() {
 }
 
 function onWindowResize() {
-  updateSortPill();
   updateBlockIndicator();
 }
 
@@ -399,14 +371,6 @@ watch(
 );
 
 watch(
-  sortBy,
-  () => {
-    void nextTick(() => updateSortPill());
-  },
-  { immediate: true }
-);
-
-watch(
   () => [activeBlock.value, site.blocks.length],
   () => {
     void nextTick(() => updateBlockIndicator());
@@ -416,7 +380,6 @@ watch(
 
 onMounted(() => {
   void nextTick(() => {
-    updateSortPill();
     updateBlockIndicator();
   });
   window.addEventListener('resize', onWindowResize, { passive: true });
@@ -435,68 +398,46 @@ onUnmounted(() => {
 <template>
   <div class="max-w-[920px] mx-auto flex flex-col gap-5">
     <!-- Page Header -->
-    <div class="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3 px-1">
+    <div class="flex items-start justify-between gap-3 px-1">
       <div class="min-w-0">
         <h1 class="text-[1.25rem] sm:text-[1.375rem] font-semibold tracking-[-0.02em] text-[var(--ds-color-text)] leading-tight">
-          {{ activeBlockInfo ? activeBlockInfo.name : '文章' }}
+          {{ activeBlockInfo ? activeBlockInfo.name : '全部帖子' }}
         </h1>
         <p v-if="activeBlockInfo?.description" class="mt-1 text-[0.875rem] text-[var(--ds-color-text-3)]">
           {{ activeBlockInfo.description }}
         </p>
       </div>
 
-      <div class="flex items-center justify-between sm:justify-end gap-2.5">
-        <div
-          ref="sortListRef"
-          class="relative inline-flex items-center p-0.5 rounded-[9px]"
-          style="background: var(--ds-color-surface-sink)"
-          role="tablist"
-          aria-label="排序方式"
-          @keydown.left.prevent="moveSort"
-          @keydown.right.prevent="moveSort"
+      <div
+        ref="sortListRef"
+        class="inline-flex items-center gap-1 shrink-0 -my-2"
+        role="tablist"
+        aria-label="排序方式"
+        @keydown.left.prevent="moveSort"
+        @keydown.right.prevent="moveSort"
+      >
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="sortBy === 'latest'"
+          class="text-sm min-h-11 px-2 cursor-pointer transition-colors"
+          :class="sortBy === 'latest' ? 'font-semibold text-[var(--ds-color-brand-text)]' : 'text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)]'"
+          :tabindex="sortBy === 'latest' ? 0 : -1"
+          @click="selectSort('latest')"
         >
-          <span
-            aria-hidden="true"
-            class="pointer-events-none absolute top-0.5 bottom-0.5 left-0 rounded-[7px] will-change-transform"
-            :style="{
-              background: 'var(--ds-color-surface)',
-              boxShadow: '0 1px 2px rgba(0, 0, 0, 0.08)',
-              width: `${sortPill.width}px`,
-              transform: `translate3d(${sortPill.left}px, 0, 0)`,
-              opacity: sortPill.ready ? 1 : 0,
-              transition: sortPill.animated
-                ? 'transform 240ms var(--ds-ease), width 240ms var(--ds-ease), opacity 150ms var(--ds-ease)'
-                : 'none',
-            }"
-          />
-          <button
-            type="button"
-            role="tab"
-            :aria-selected="sortBy === 'latest'"
-            class="relative z-10 h-7 px-3 rounded-[7px] text-[0.8125rem] border-0 bg-transparent cursor-pointer transition-colors duration-200"
-            :class="sortBy === 'latest' ? 'font-medium text-[var(--ds-color-text)]' : 'font-normal text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)]'"
-            :tabindex="sortBy === 'latest' ? 0 : -1"
-            @click="selectSort('latest')"
-          >
-            最新
-          </button>
-          <button
-            type="button"
-            role="tab"
-            :aria-selected="sortBy === 'hot'"
-            class="relative z-10 h-7 px-3 rounded-[7px] text-[0.8125rem] border-0 bg-transparent cursor-pointer transition-colors duration-200"
-            :class="sortBy === 'hot' ? 'font-medium text-[var(--ds-color-text)]' : 'font-normal text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)]'"
-            :tabindex="sortBy === 'hot' ? 0 : -1"
-            @click="selectSort('hot')"
-          >
-            热门
-          </button>
-        </div>
-
-        <RouterLink to="/compose" class="ds-btn ds-btn--primary ds-btn--sm no-underline !hidden sm:!inline-flex">
-          <IconSvg name="pen" :size="14" />
-          <span>写文章</span>
-        </RouterLink>
+          最新
+        </button>
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="sortBy === 'hot'"
+          class="text-sm min-h-11 px-2 cursor-pointer transition-colors"
+          :class="sortBy === 'hot' ? 'font-semibold text-[var(--ds-color-brand-text)]' : 'text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)]'"
+          :tabindex="sortBy === 'hot' ? 0 : -1"
+          @click="selectSort('hot')"
+        >
+          热门
+        </button>
       </div>
     </div>
 
@@ -582,7 +523,7 @@ onUnmounted(() => {
 
         <div v-else-if="!items.length" key="empty" class="p-12 text-center flex flex-col items-center gap-3">
           <p class="text-[0.9375rem] text-[var(--ds-color-text-3)]">
-            {{ searchQuery ? '没有找到匹配的文章' : '暂无文章' }}
+            {{ searchQuery ? '未找到帖子' : '暂无帖子' }}
           </p>
           <RouterLink v-if="!searchQuery" to="/compose" class="ds-btn ds-btn--primary ds-btn--sm no-underline">
             发布第一篇
@@ -804,7 +745,7 @@ onUnmounted(() => {
             >
               {{ loadingMore ? '加载中…' : moreError ? '重试' : '加载更多' }}
             </button>
-            <span v-else key="articles-end" class="text-[0.8125rem] text-[var(--ds-color-muted)]">· 已显示全部 ·</span>
+            <span v-else key="articles-end" class="text-[0.8125rem] text-[var(--ds-color-muted)]">已显示全部</span>
           </Transition>
         </div>
       </Transition>

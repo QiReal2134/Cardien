@@ -167,7 +167,7 @@ interface NavItem {
 
 const topLinks: Array<{ id?: string; label: string; to: string; match: (p: string) => boolean }> = [
   { label: '首页', to: '/', match: (p) => p === '/' },
-  { label: '文章', to: '/articles', match: (p) => p === '/articles' || p.startsWith('/post/') },
+  { label: '帖子', to: '/articles', match: (p) => p === '/articles' || p.startsWith('/post/') },
   { label: '板块', to: '/boards', match: (p) => p === '/boards' },
   { id: 'messages', label: '私信', to: '/messages', match: (p) => p.startsWith('/messages') },
   { label: '玩具', to: '/toys', match: (p) => p.startsWith('/toys') },
@@ -179,7 +179,7 @@ const isMobile = useMediaQuery('(max-width: 767px)');
 
 const mobileTabItems: NavItem[] = [
   { id: 'feed', label: '首页', to: '/', icon: 'home', match: (p) => p === '/' },
-  { id: 'articles', label: '文章', to: '/articles', icon: 'article', match: (p) => p === '/articles' || p.startsWith('/post/') },
+  { id: 'articles', label: '帖子', to: '/articles', icon: 'article', match: (p) => p === '/articles' || p.startsWith('/post/') },
   { id: 'boards', label: '板块', to: '/boards', icon: 'grid', match: (p) => p === '/boards' },
   { id: 'messages', label: '私信', to: '/messages', icon: 'mail', match: (p) => p.startsWith('/messages') },
   { id: 'me', label: '我的', to: '/me', icon: 'user', match: (p) => p === '/me' },
@@ -216,12 +216,10 @@ const themeLabel = computed(() =>
   prefs.themePref === 'dark' ? '切换到浅色模式' : '切换到深色模式'
 );
 
-const isScrolled = ref(false);
 const showBackTop = ref(false);
 
 function onWindowScroll() {
   const y = window.scrollY || 0;
-  isScrolled.value = y > 8;
   showBackTop.value = y > 480;
 }
 
@@ -313,63 +311,6 @@ function onGlobalPointerDown(e: PointerEvent) {
   }
 }
 
-const railRef = ref<HTMLElement | null>(null);
-const railIndicator = ref<{ x: number; y: number; w: number; h: number; visible: boolean }>({
-  x: 0,
-  y: 0,
-  w: 40,
-  h: 40,
-  visible: false,
-});
-
-const topNavRef = ref<HTMLElement | null>(null);
-const toptabIndicator = ref<{ x: number; w: number; visible: boolean }>({
-  x: 0,
-  w: 0,
-  visible: false,
-});
-
-function updateRailIndicator() {
-  const rail = railRef.value;
-  if (!rail) return;
-  const active = rail.querySelector<HTMLElement>('.rail-btn[aria-current="page"]');
-  if (!active || active.offsetParent === null) {
-    railIndicator.value = { ...railIndicator.value, visible: false };
-    return;
-  }
-  const railRect = rail.getBoundingClientRect();
-  const activeRect = active.getBoundingClientRect();
-  railIndicator.value = {
-    x: activeRect.left - railRect.left,
-    y: activeRect.top - railRect.top,
-    w: activeRect.width,
-    h: activeRect.height,
-    visible: true,
-  };
-}
-
-function updateTopTabIndicator() {
-  const nav = topNavRef.value;
-  if (!nav) return;
-  const active = nav.querySelector<HTMLElement>('.ds-toptab[aria-current="page"]');
-  if (!active || active.offsetParent === null) {
-    toptabIndicator.value = { ...toptabIndicator.value, visible: false };
-    return;
-  }
-  const navRect = nav.getBoundingClientRect();
-  const activeRect = active.getBoundingClientRect();
-  toptabIndicator.value = {
-    x: activeRect.left - navRect.left,
-    w: activeRect.width,
-    visible: true,
-  };
-}
-
-function updateNavIndicators() {
-  updateRailIndicator();
-  updateTopTabIndicator();
-}
-
 watch(
   () => [route.fullPath, auth.isLoggedIn, auth.user?.role] as const,
   ([nextPath], [prevPath]) => {
@@ -378,27 +319,13 @@ watch(
     const leavingOrEnteringMessages =
       nextPath.startsWith('/messages') || Boolean(prevPath?.startsWith('/messages'));
     void refreshUnread(leavingOrEnteringMessages);
-    void nextTick(updateNavIndicators);
   },
   { flush: 'post' }
 );
 
-watch(searchOpen, () => void nextTick(updateNavIndicators));
 watch(isMobile, () => {
   moreOpen.value = false;
-  void nextTick(updateNavIndicators);
 });
-
-let navResizeObserver: ResizeObserver | null = null;
-let navIndicatorRaf = 0;
-
-function scheduleNavIndicators() {
-  if (navIndicatorRaf) return;
-  navIndicatorRaf = requestAnimationFrame(() => {
-    navIndicatorRaf = 0;
-    updateNavIndicators();
-  });
-}
 
 /* 正在浏览某个会话时不再弹窗打扰 */
 dm.setSuppress(
@@ -424,15 +351,8 @@ onMounted(() => {
   window.addEventListener('keydown', onGlobalKeydown);
   window.addEventListener('pointerdown', onGlobalPointerDown);
   window.addEventListener('scroll', onWindowScroll, { passive: true });
-  window.addEventListener('resize', updateNavIndicators, { passive: true });
   document.addEventListener('visibilitychange', dm.onVisibilityChange);
   onWindowScroll();
-  void nextTick(updateNavIndicators);
-  if (typeof ResizeObserver !== 'undefined') {
-    navResizeObserver = new ResizeObserver(() => scheduleNavIndicators());
-    if (railRef.value) navResizeObserver.observe(railRef.value);
-    if (topNavRef.value) navResizeObserver.observe(topNavRef.value);
-  }
   stopNotifClick = onSystemNotificationClick(({ url, notificationId }) => {
     if (notificationId) {
       dm.dismiss(notificationId);
@@ -452,18 +372,11 @@ onUnmounted(() => {
   window.removeEventListener('keydown', onGlobalKeydown);
   window.removeEventListener('pointerdown', onGlobalPointerDown);
   window.removeEventListener('scroll', onWindowScroll);
-  window.removeEventListener('resize', updateNavIndicators);
   document.removeEventListener('visibilitychange', dm.onVisibilityChange);
   stopAutoPermission?.();
   stopAutoPermission = null;
   stopNotifClick?.();
   stopNotifClick = null;
-  navResizeObserver?.disconnect();
-  navResizeObserver = null;
-  if (navIndicatorRaf) {
-    cancelAnimationFrame(navIndicatorRaf);
-    navIndicatorRaf = 0;
-  }
   dm.setSuppress(null);
   dm.stop();
 });
@@ -471,11 +384,7 @@ onUnmounted(() => {
 
 <template>
   <div class="min-h-dvh flex flex-col">
-    <!-- Full-Width Sticky Liquid Glass Topbar (Functional Layer Only) -->
-    <header
-      class="ds-topbar-glass sticky top-0 z-40 h-14 px-4 sm:px-5 flex items-center justify-between gap-3 transition-shadow duration-200"
-      :style="isScrolled ? { boxShadow: '0 2px 16px rgba(0, 0, 0, 0.06)' } : undefined"
-    >
+    <header class="site-header sticky top-0 z-40 h-14 flex items-center justify-between gap-3 border-b border-[var(--ds-color-border)] bg-[var(--ds-color-surface)]">
       <div class="flex items-center gap-3 lg:gap-5 min-w-0">
         <RouterLink to="/" :aria-label="site.config.siteName" class="flex items-center gap-2 min-w-0 no-underline text-[var(--ds-color-text)]">
           <img src="/logo.svg" alt="" width="28" height="28" class="rounded-[7px] shrink-0" />
@@ -485,20 +394,10 @@ onUnmounted(() => {
         </RouterLink>
 
         <nav
-          ref="topNavRef"
           class="hidden md:inline-flex ds-toptab-group"
-          :class="{ 'has-indicator': toptabIndicator.visible, 'search-active': searchOpen }"
+          :class="{ 'search-active': searchOpen }"
           aria-label="顶部导航"
         >
-          <div
-            class="toptab-indicator"
-            aria-hidden="true"
-            :style="{
-              opacity: toptabIndicator.visible ? 1 : 0,
-              width: `${toptabIndicator.w}px`,
-              transform: `translate3d(${toptabIndicator.x}px, 0, 0)`,
-            }"
-          />
           <RouterLink
             v-for="link in topLinks"
             :key="link.to"
@@ -526,7 +425,7 @@ onUnmounted(() => {
           <form
             v-if="searchOpen"
             key="search-form"
-            class="flex items-center gap-1.5 h-9 pl-3 pr-1.5 rounded-full border border-[var(--ds-color-border)] max-sm:fixed max-sm:inset-x-3 max-sm:top-2 max-sm:z-50 max-sm:h-10 sm:w-[232px] focus-within:border-[var(--ds-color-focus)] focus-within:ring-2 focus-within:ring-[var(--ds-color-focus-ring)] transition-shadow"
+            class="flex items-center gap-1.5 h-9 pl-3 pr-1.5 rounded-[var(--ds-radius-sm)] border border-[var(--ds-color-border)] max-sm:fixed max-sm:inset-x-3 max-sm:top-2 max-sm:z-50 max-sm:h-10 sm:w-[232px] focus-within:border-[var(--ds-color-focus)] focus-within:ring-2 focus-within:ring-[var(--ds-color-focus-ring)] transition-shadow"
             style="background: var(--ds-color-surface)"
             @submit.prevent="submitSearch"
           >
@@ -535,8 +434,8 @@ onUnmounted(() => {
               ref="searchInput"
               v-model="searchText"
               type="search" maxlength="100"
-              aria-label="搜索文章"
-              placeholder="搜索文章…"
+              aria-label="搜索帖子"
+              placeholder="搜索帖子"
               class="flex-1 min-w-0 bg-transparent border-0 outline-none text-[0.8125rem] max-sm:text-[16px] text-[var(--ds-color-text)]"
               @keydown.esc="onSearchEsc"
             />
@@ -663,8 +562,8 @@ onUnmounted(() => {
         <button
           type="button"
           class="ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0 !hidden md:!inline-flex"
-          title="快捷反馈问题"
-          aria-label="快捷反馈问题"
+          title="反馈问题"
+          aria-label="反馈问题"
           @click="openFeedback"
         >
           <IconSvg name="bug" :size="18" />
@@ -673,11 +572,12 @@ onUnmounted(() => {
         <RouterLink
           v-if="!isMobile || (['/', '/articles', '/saved', '/boards'].includes(route.path) && !searchOpen)"
           to="/compose"
-          class="ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0 no-underline max-md:!text-[var(--ds-color-brand-text)]"
+          class="ds-btn ds-btn--sm no-underline max-lg:!w-9 max-lg:!h-9 max-lg:!p-0 max-lg:!border-transparent max-lg:!text-[var(--ds-color-brand-text)]"
           title="发帖"
           aria-label="发帖"
         >
-          <IconSvg name="pen" :size="18" />
+          <IconSvg name="pen" :size="16" />
+          <span class="hidden lg:inline">发帖</span>
         </RouterLink>
 
         <Transition name="ds-pop">
@@ -747,7 +647,7 @@ onUnmounted(() => {
                 @click="closeMore(); openFeedback()"
               >
                 <IconSvg name="bug" :size="18" class="text-[var(--ds-color-text-3)]" />
-                <span>快捷反馈问题</span>
+                <span>反馈问题</span>
               </button>
             </div>
           </Transition>
@@ -786,39 +686,26 @@ onUnmounted(() => {
     </header>
 
     <!-- Mobile Bottom TabBar (5 tabs max; desktop uses single Topbar nav) -->
-    <aside v-if="isMobile" ref="railRef" class="rail" aria-label="主导航">
-      <div
-        class="rail-indicator"
-        aria-hidden="true"
-        :style="{
-          opacity: railIndicator.visible ? 1 : 0,
-          width: `${railIndicator.w}px`,
-          height: `${railIndicator.h}px`,
-          transform: `translate3d(${railIndicator.x}px, ${railIndicator.y}px, 0)`,
-        }"
-      />
-
-      <nav class="rail-nav" aria-label="主要导航">
-        <RouterLink
-          v-for="item in mobileTabItems"
-          :key="item.id"
-          :to="item.to"
-          class="rail-btn"
-          :title="item.label"
-          :aria-label="item.label"
-          :aria-current="item.match(route.path) ? 'page' : undefined"
-        >
-          <IconSvg :name="item.icon" :size="22" />
-          <span class="rail-label">{{ item.label }}</span>
-          <span
-            v-if="item.id === 'messages' && unreadMessages > 0"
-            aria-hidden="true"
-            class="absolute top-1.5 left-1/2 ml-[6px] w-2 h-2 rounded-full"
-            style="background: var(--ds-color-danger-solid)"
-          />
-        </RouterLink>
-      </nav>
-    </aside>
+    <nav v-if="isMobile" class="rail" aria-label="主要导航">
+      <RouterLink
+        v-for="item in mobileTabItems"
+        :key="item.id"
+        :to="item.to"
+        class="rail-btn"
+        :title="item.label"
+        :aria-label="item.label"
+        :aria-current="item.match(route.path) ? 'page' : undefined"
+      >
+        <IconSvg :name="item.icon" :size="22" />
+        <span class="rail-label">{{ item.label }}</span>
+        <span
+          v-if="item.id === 'messages' && unreadMessages > 0"
+          aria-hidden="true"
+          class="absolute top-1.5 left-1/2 ml-[6px] w-2 h-2 rounded-full"
+          style="background: var(--ds-color-danger-solid)"
+        />
+      </RouterLink>
+    </nav>
 
     <!-- Main Workspace -->
     <div class="app-page flex-1">
@@ -904,6 +791,14 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.site-header {
+  padding-inline: max(12px, (100% - 1160px) / 2);
+}
+@media (min-width: 640px) {
+  .site-header {
+    padding-inline: max(24px, (100% - 1160px) / 2);
+  }
+}
 .back-top {
   bottom: 28px;
 }
@@ -911,33 +806,6 @@ onUnmounted(() => {
   .ds-toptab-group.search-active { display: none; }
 }
 @media (min-width: 768px) and (max-width: 919px) {
-  .ds-toptab-group .ds-toptab { padding-inline: 8px; }
-}
-.ds-toptab-group {
-  position: relative;
-}
-.ds-toptab {
-  position: relative;
-  z-index: 1;
-}
-.ds-toptab-group.has-indicator .ds-toptab[aria-current='page'],
-.ds-toptab-group.has-indicator .ds-toptab[aria-current='page']:hover {
-  background: transparent;
-  box-shadow: none;
-}
-.toptab-indicator {
-  position: absolute;
-  top: 3px;
-  left: 0;
-  height: 30px;
-  z-index: 0;
-  pointer-events: none;
-  border-radius: var(--ds-radius-pill);
-  background: var(--ds-topbar-pill-active);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08), inset 0 0.5px 0 var(--ds-topbar-glass-highlight);
-  transition: transform 260ms var(--ds-ease),
-    width 260ms var(--ds-ease),
-    opacity var(--dur-fast) var(--ds-ease);
-  will-change: transform, width, opacity;
+  .ds-toptab-group .ds-toptab { padding-inline: 6px; }
 }
 </style>

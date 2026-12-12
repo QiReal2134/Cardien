@@ -77,7 +77,7 @@ const pwdSubmitting = ref(false);
 const visibleTabs = computed(() => {
   const base: Array<{ key: SpaceTab; label: string; icon: 'home' | 'article' | 'bookmark' | 'heart' | 'settings'; count?: number }> = [
     { key: 'home', label: '主页', icon: 'home' },
-    { key: 'posts', label: '文章', icon: 'article', count: postCount.value },
+    { key: 'posts', label: '帖子', icon: 'article', count: postCount.value },
     { key: 'saved', label: '收藏', icon: 'bookmark' },
     { key: 'liked', label: '点赞', icon: 'heart' },
     { key: 'settings', label: '设置', icon: 'settings' },
@@ -609,13 +609,13 @@ onUnmounted(() => {
 
             <div
               v-if="activeTab !== 'settings'"
-              class="flex items-center h-9 sm:h-8 px-3 rounded-full border border-[var(--ds-color-border)] bg-[var(--ds-color-surface-soft)] focus-within:border-[var(--ds-color-brand)] transition-colors w-full sm:w-auto"
+              class="flex items-center h-9 sm:h-8 px-3 rounded-[var(--ds-radius-sm)] border border-[var(--ds-color-border)] bg-[var(--ds-color-surface-soft)] focus-within:border-[var(--ds-color-brand)] transition-colors w-full sm:w-auto"
             >
               <input
                 v-model="searchText" maxlength="100"
                 type="search"
-                placeholder="搜索文章"
-                aria-label="搜索文章"
+                placeholder="搜索帖子"
+                aria-label="搜索帖子"
                 class="w-full sm:w-36 bg-transparent border-0 outline-none text-[0.8125rem] text-[var(--ds-color-text)] placeholder:text-[var(--ds-color-text-3)]"
               />
               <IconSvg name="search" :size="14" class="text-[var(--ds-color-text-3)] shrink-0" />
@@ -643,7 +643,7 @@ onUnmounted(() => {
               </div>
             </div>
             <div class="text-center min-w-[44px]">
-              <div class="text-[0.75rem] text-[var(--ds-color-text-3)] leading-tight">文章</div>
+              <div class="text-[0.75rem] text-[var(--ds-color-text-3)] leading-tight">帖子</div>
               <div class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)] tabular-nums mt-0.5">
                 {{ statsLoading ? '—' : postCount }}
               </div>
@@ -795,7 +795,7 @@ onUnmounted(() => {
             <InviteCodesPanel />
           </template>
 
-          <!-- Content Tabs (主页 / 文章 / 收藏 / 点赞) -->
+          <!-- Content Tabs (主页 / 帖子 / 收藏 / 点赞) -->
           <template v-else>
             <!-- Pinned Highlight on Home Tab -->
             <article
@@ -852,7 +852,7 @@ onUnmounted(() => {
               <div class="px-4 sm:px-5 py-3.5 border-b border-[var(--ds-color-border)] flex items-center justify-between gap-3 flex-wrap">
                 <div class="flex items-center gap-3 flex-wrap">
                   <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)] flex items-center gap-1.5">
-                    <span>{{ activeTab === 'saved' ? '收藏' : activeTab === 'liked' ? '点赞' : '文章' }}</span>
+                    <span>{{ activeTab === 'saved' ? '收藏' : activeTab === 'liked' ? '点赞' : '帖子' }}</span>
                     <span class="text-[0.8125rem] font-normal text-[var(--ds-color-text-3)] tabular-nums">
                       · {{ visibleItems.length }}
                     </span>
@@ -898,11 +898,11 @@ onUnmounted(() => {
                 </button>
               </div>
 
-              <div v-else-if="loading" class="p-4 sm:p-5 grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div v-else-if="loading" class="px-4 sm:px-5 divide-y divide-[var(--ds-color-border)]">
                 <div
                   v-for="i in 4"
                   :key="i"
-                  class="p-4 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] animate-pulse flex flex-col gap-2.5"
+                  class="py-4 animate-pulse flex flex-col gap-2.5"
                 >
                   <div class="h-4 w-3/5 rounded" style="background: var(--ds-color-surface-sink)" />
                   <div class="h-3 w-full rounded" style="background: var(--ds-color-surface-soft)" />
@@ -912,57 +912,39 @@ onUnmounted(() => {
 
               <div v-else-if="!visibleItems.length" class="p-10 text-center flex flex-col items-center gap-3">
                 <p class="text-[0.9375rem] text-[var(--ds-color-text-3)]">
-                  {{ searchText.trim() ? '无匹配文章' : activeTab === 'saved' ? '暂无收藏' : activeTab === 'liked' ? '暂无点赞' : '暂无文章' }}
+                  {{ searchText.trim() ? '未找到帖子' : activeTab === 'saved' ? '暂无收藏' : activeTab === 'liked' ? '暂无点赞' : '暂无帖子' }}
                 </p>
                 <RouterLink
                   v-if="!searchText.trim() && (activeTab === 'home' || activeTab === 'posts')"
                   to="/compose"
                   class="ds-btn ds-btn--primary ds-btn--sm no-underline"
                 >
-                  发布文章
+                  发帖
                 </RouterLink>
               </div>
 
-              <div v-else class="p-4 sm:p-5 grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div v-else class="px-4 sm:px-5 divide-y divide-[var(--ds-color-border)]">
                 <article
                   v-for="post in visibleItems"
                   :key="post.id"
-                  v-memo="[post.title, post.content, post.blockName, post.status, post.likeCount, post.commentCount, post.viewCount, post.createdAt]"
-                  class="ds-cv-card group relative rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] bg-[var(--ds-color-surface)] overflow-hidden flex flex-col transition-[border-color,box-shadow] duration-200 hover:border-[var(--ds-color-brand)] hover:shadow-[var(--ds-shadow-card-hover)] focus-within:ring-2 focus-within:ring-[var(--ds-color-focus)]"
+                  v-memo="[post.title, post.content, post.blockName, post.status, post.likeCount, post.commentCount, post.viewCount, post.createdAt, postCoverUrl(post)]"
+                  class="ds-cv-row group relative py-4 flex items-start gap-3 focus-within:outline-2 focus-within:outline-[var(--ds-color-focus)]"
                 >
-                  <div v-if="postCoverUrl(post)" class="relative h-36 overflow-hidden bg-[var(--ds-color-surface-soft)]">
-                    <img
-                      :src="postCoverUrl(post)!"
-                      alt=""
-                      class="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                      loading="lazy"
-                    />
-                    <div
-                      class="absolute inset-x-0 bottom-0 px-2.5 py-1.5 flex items-center justify-between text-[0.75rem] text-white tabular-nums"
-                      style="background: linear-gradient(to top, rgba(15,23,42,0.72), transparent)"
-                    >
-                      <span class="inline-flex items-center gap-2">
-                        <span class="inline-flex items-center gap-1"><IconSvg name="eye" :size="12" /> {{ post.viewCount ?? 0 }}</span>
-                        <span class="inline-flex items-center gap-1"><IconSvg name="heart" :size="12" /> {{ post.likeCount ?? 0 }}</span>
-                      </span>
-                      <span>{{ formatRelativeTime(post.createdAt) }}</span>
-                    </div>
-                  </div>
-
-                  <div class="p-3.5 flex-1 flex flex-col gap-1.5">
-                    <div class="flex items-center gap-1.5 min-w-0">
-                      <span
-                        v-if="post.blockName"
-                        class="ds-badge shrink-0"
-                        style="background: var(--ds-color-surface-soft); color: var(--ds-color-text-2)"
-                      >
-                        {{ post.blockName }}
-                      </span>
+                  <img
+                    v-if="postCoverUrl(post)"
+                    :src="postCoverUrl(post)!"
+                    alt=""
+                    class="order-last w-20 h-14 sm:w-28 sm:h-20 object-cover rounded-[var(--ds-radius-sm)] shrink-0"
+                    loading="lazy"
+                  />
+                  <div class="min-w-0 flex-1 flex flex-col gap-1.5">
+                    <div v-if="post.blockName || post.status === 'pending'" class="flex items-center gap-2 text-[0.8125rem] text-[var(--ds-color-text-3)]">
+                      <span v-if="post.blockName" class="truncate">{{ post.blockName }}</span>
                       <span v-if="post.status === 'pending'" class="ds-badge ds-badge--accent shrink-0">
                         审核中
                       </span>
                     </div>
-                    <h3 class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)] line-clamp-1 group-hover:text-[var(--ds-color-brand-text)] transition-colors">
+                    <h3 class="text-base font-semibold truncate group-hover:text-[var(--ds-color-brand-text)] transition-colors">
                       <RouterLink
                         :to="`/post/${post.id}`"
                         class="text-inherit no-underline after:absolute after:inset-0 focus:outline-none"
@@ -974,8 +956,7 @@ onUnmounted(() => {
                       {{ extractPlainExcerpt(post.content, 90) }}
                     </p>
                     <div
-                      v-if="!postCoverUrl(post)"
-                      class="mt-auto pt-2 flex items-center justify-between text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums"
+                      class="mt-1 flex flex-wrap gap-2 items-center justify-between text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums"
                     >
                       <span>{{ formatRelativeTime(post.createdAt) }}</span>
                       <span class="inline-flex items-center gap-3">
@@ -1034,7 +1015,7 @@ onUnmounted(() => {
 
             <div class="grid grid-cols-2 gap-2">
               <RouterLink to="/compose" class="ds-btn ds-btn--sm justify-center no-underline">
-                <IconSvg name="pen" :size="14" /> 发布文章
+                <IconSvg name="pen" :size="14" /> 发帖
               </RouterLink>
               <RouterLink to="/messages" class="ds-btn ds-btn--sm justify-center no-underline">
                 <IconSvg name="mail" :size="14" /> 我的私信

@@ -190,17 +190,17 @@ onMounted(() => {
           <span>玩具</span>
         </RouterLink>
         <h1 class="text-[1.25rem] font-semibold text-[var(--ds-color-text)] m-0">
-          机房极速快传
+          机房快传
         </h1>
       </div>
-      <div class="inline-flex rounded-full p-1 bg-[var(--ds-color-surface-soft)]">
+      <div class="inline-flex gap-3">
         <button
           type="button"
           :aria-pressed="activeTab === 'send'"
-          class="flex-1 whitespace-nowrap px-5 py-2 rounded-full text-[0.875rem] font-medium transition-colors"
+          class="flex-1 whitespace-nowrap px-1 py-2 text-sm transition-colors"
           :class="
             activeTab === 'send'
-              ? 'bg-[var(--ds-color-surface)] text-[var(--ds-color-text)] shadow-xs'
+              ? 'text-[var(--ds-color-brand-text)] font-semibold'
               : 'text-[var(--ds-color-text-3)]'
           "
           @click="activeTab = 'send'"
@@ -210,10 +210,10 @@ onMounted(() => {
         <button
           type="button"
           :aria-pressed="activeTab === 'receive'"
-          class="flex-1 whitespace-nowrap px-5 py-2 rounded-full text-[0.875rem] font-medium transition-colors"
+          class="flex-1 whitespace-nowrap px-1 py-2 text-sm transition-colors"
           :class="
             activeTab === 'receive'
-              ? 'bg-[var(--ds-color-surface)] text-[var(--ds-color-text)] shadow-xs'
+              ? 'text-[var(--ds-color-brand-text)] font-semibold'
               : 'text-[var(--ds-color-text-3)]'
           "
           @click="activeTab = 'receive'"
@@ -317,7 +317,7 @@ onMounted(() => {
             </select>
           </div>
           <button type="submit" class="ds-btn ds-btn--primary" :disabled="sending">
-            {{ sending ? '生成中...' : '生成 6 位取件码' }}
+            {{ sending ? '生成中...' : '生成取件码' }}
           </button>
         </div>
 
@@ -336,7 +336,7 @@ onMounted(() => {
           inputmode="numeric"
           maxlength="6"
           aria-label="6 位数字取件码"
-          placeholder="输入 6 位数字取件码"
+          placeholder="6 位取件码"
           class="ds-input flex-1 font-mono tracking-widest text-center text-[1.125rem]"
         />
         <button type="submit" class="ds-btn ds-btn--primary" :disabled="loadingLookup">

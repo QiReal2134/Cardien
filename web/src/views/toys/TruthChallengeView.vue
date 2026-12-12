@@ -94,7 +94,7 @@ async function submitCreate() {
     });
     createTheme.value = '';
     createDesc.value = '';
-    site.notify('专属挑战专页已设立', 'success');
+    site.notify('挑战已发起', 'success');
     await router.push(`/toys/ama/${created.code}`);
   } catch (err) {
     createError.value = err instanceof Error ? err.message : '创建失败';
@@ -132,7 +132,7 @@ async function loadChallenge(code: string) {
   } catch (err) {
     if (seq !== challengeLoadSeq) return;
     challenge.value = null;
-    pageError.value = err instanceof Error ? err.message : '真心话挑战专页不存在';
+    pageError.value = err instanceof Error ? err.message : '挑战不存在';
   } finally {
     if (seq === challengeLoadSeq) {
       pageLoading.value = false;
@@ -152,7 +152,7 @@ async function submitAsk() {
   try {
     await api.askChallengeQuestion({ code: challenge.value.code, content });
     askText.value = '';
-    site.notify('匿名提问已投递', 'success');
+    site.notify('已提问', 'success');
     await loadChallenge(challenge.value.code);
   } catch (err) {
     askError.value = err instanceof Error ? err.message : '发送失败';
@@ -194,7 +194,7 @@ async function copyShareLink() {
   const url = formatUnicodeUrl(`${window.location.origin}/toys/ama/${challenge.value.code}`);
   try {
     await navigator.clipboard.writeText(url);
-    site.notify('挑战专页链接已复制', 'success');
+    site.notify('链接已复制', 'success');
   } catch {
     site.notify('复制失败', 'error');
   }
@@ -226,7 +226,7 @@ onMounted(() => {
       <div class="flex items-center gap-3">
         <RouterLink :to="routeCode || isCreateMode ? '/toys/ama' : '/toys'" class="ds-btn ds-btn--ghost ds-btn--sm">
           <IconSvg name="back" :size="16" />
-          <span>{{ routeCode || isCreateMode ? '全部专页' : '玩具' }}</span>
+          <span>{{ routeCode || isCreateMode ? '全部挑战' : '玩具' }}</span>
         </RouterLink>
         <h1 class="text-[1.25rem] font-semibold text-[var(--ds-color-text)] m-0">
           真心话挑战
@@ -234,11 +234,11 @@ onMounted(() => {
       </div>
       <button v-if="!isCreateMode" type="button" class="ds-btn ds-btn--primary ds-btn--sm" @click="startCreate">
         <IconSvg name="plus" :size="15" />
-        <span>设立专属挑战专页</span>
+        <span>发起挑战</span>
       </button>
     </div>
 
-    <!-- 模式 1：设立专属挑战专页 -->
+    <!-- 模式 1：发起挑战 -->
     <form v-if="isCreateMode" class="ds-card p-5 sm:p-6 space-y-4" @submit.prevent="submitCreate">
       <div class="space-y-1.5">
         <label for="ama-theme" class="block text-[0.875rem] font-medium text-[var(--ds-color-text-2)]">挑战主题</label>
@@ -252,13 +252,12 @@ onMounted(() => {
         />
       </div>
       <div class="space-y-1.5">
-        <label for="ama-desc" class="block text-[0.875rem] font-medium text-[var(--ds-color-text-2)]">专页简介</label>
+        <label for="ama-desc" class="block text-[0.875rem] font-medium text-[var(--ds-color-text-2)]">简介</label>
         <textarea
           id="ama-desc"
           v-model="createDesc"
           rows="3"
           maxlength="300"
-          placeholder="输入专页简介"
           class="ds-textarea w-full"
         />
       </div>
@@ -268,7 +267,7 @@ onMounted(() => {
       <div class="flex justify-end gap-2">
         <RouterLink to="/toys/ama" class="ds-btn ds-btn--ghost">取消</RouterLink>
         <button type="submit" class="ds-btn ds-btn--primary" :disabled="creating">
-          {{ creating ? '创建中...' : '立即设立专页' }}
+          {{ creating ? '创建中...' : '发起挑战' }}
         </button>
       </div>
     </form>
@@ -291,12 +290,12 @@ onMounted(() => {
                 {{ challenge.theme }}
               </h2>
               <div class="text-[0.8125rem] text-[var(--ds-color-text-3)]">
-                发起人：{{ challenge.authorName }} · {{ challenge.answeredCount }} 已答 / {{ challenge.questionCount }} 提问
+                {{ challenge.authorName }} · 已答 {{ challenge.answeredCount }}/{{ challenge.questionCount }}
               </div>
             </div>
             <button type="button" class="ds-btn ds-btn--sm" @click="copyShareLink">
               <IconSvg name="share" :size="14" />
-              <span>邀请好友发问</span>
+              <span>复制链接</span>
             </button>
           </div>
           <p v-if="challenge.description" class="text-[0.9375rem] text-[var(--ds-color-text-2)] m-0">
@@ -321,7 +320,7 @@ onMounted(() => {
             </p>
             <span v-else />
             <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm" :disabled="asking">
-              {{ asking ? '投递中...' : '匿名投递' }}
+              {{ asking ? '发送中…' : '匿名提问' }}
             </button>
           </div>
         </form>
@@ -402,7 +401,7 @@ onMounted(() => {
                   删除
                 </button>
               </div>
-              <div class="text-[0.9375rem] text-[var(--ds-color-text-2)] pl-3 border-l-2 border-[#c026d3]">
+              <div class="text-[0.9375rem] text-[var(--ds-color-text-2)] pl-3 border-l-2 border-[var(--ds-color-border-hover)]">
                 A：{{ aq.answer }}
               </div>
               <div class="text-[0.75rem] text-[var(--ds-color-text-3)]">
@@ -416,23 +415,23 @@ onMounted(() => {
 
     <!-- 模式 3：挑战专页广场 -->
     <div v-else class="ds-card p-5 space-y-3">
-      <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)] m-0">全部挑战专页</h2>
+      <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)] m-0">全部挑战</h2>
       <div v-if="hubLoading" class="py-8 text-center text-[var(--ds-color-text-3)]">加载中...</div>
       <div v-else-if="hubError" class="py-8 text-center space-y-2">
         <div class="text-[var(--ds-color-danger)]">{{ hubError }}</div>
         <button type="button" class="ds-btn ds-btn--sm" @click="loadHub">重试</button>
       </div>
       <div v-else-if="challenges.length === 0" class="py-8 text-center text-[var(--ds-color-text-3)]">
-        暂无真心话挑战
+        暂无挑战
       </div>
-      <div v-else class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+      <div v-else class="divide-y divide-[var(--ds-color-border)]">
         <RouterLink
           v-for="item in challenges"
           :key="item.id"
           :to="`/toys/ama/${item.code}`"
-          class="p-4 rounded-[var(--ds-radius-lg)] bg-[var(--ds-color-surface-soft)] hover:opacity-90 transition-opacity space-y-1.5"
+          class="group block py-4 space-y-1"
         >
-          <div class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)] truncate">
+          <div class="text-[0.9375rem] font-semibold group-hover:text-[var(--ds-color-brand-text)] truncate">
             {{ item.theme }}
           </div>
           <div v-if="item.description" class="text-[0.8125rem] text-[var(--ds-color-text-3)] line-clamp-2">
@@ -440,7 +439,7 @@ onMounted(() => {
           </div>
           <div class="text-[0.75rem] text-[var(--ds-color-text-3)] pt-1 flex items-center justify-between">
             <span>{{ item.authorName }}</span>
-            <span>{{ item.answeredCount }}/{{ item.questionCount }} 已答</span>
+            <span>已答 {{ item.answeredCount }}/{{ item.questionCount }}</span>
           </div>
         </RouterLink>
       </div>

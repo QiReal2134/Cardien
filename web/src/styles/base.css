@@ -94,10 +94,6 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 3px;
-  border-radius: var(--ds-radius-pill);
-  background: var(--ds-topbar-pill-bg);
-  box-shadow: inset 0 0 0 0.5px var(--ds-topbar-glass-border);
 }
 /* Tailwind utilities are layered, this component class is not — hide it explicitly on phones
    so the top tab group never doubles up with the bottom tab bar. */
@@ -107,51 +103,44 @@ body {
   }
 }
 .ds-toptab {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 30px;
+  height: var(--ds-topbar);
   padding: 0 14px;
-  border-radius: var(--ds-radius-pill);
   font-size: var(--ds-text-base);
-  font-weight: 500;
   color: var(--ds-color-text-2);
   text-decoration: none;
   white-space: nowrap;
-  transition: background-color var(--dur-fast) var(--ds-ease),
-    color var(--dur-fast) var(--ds-ease),
-    box-shadow var(--dur-fast) var(--ds-ease);
+  transition: color var(--dur-fast) var(--ds-ease);
 }
-.ds-toptab:hover {
-  color: var(--ds-color-text);
-  background: var(--ds-topbar-pill-active);
-  background: color-mix(in srgb, var(--ds-topbar-pill-active) 55%, transparent);
+.ds-toptab:hover,
+.ds-toptab[aria-current='page'] {
+  color: var(--ds-color-brand-text);
 }
 .ds-toptab[aria-current='page'] {
-  background: var(--ds-topbar-pill-active);
-  color: var(--ds-color-brand-text);
   font-weight: 600;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08), inset 0 0.5px 0 var(--ds-topbar-glass-highlight);
+}
+.ds-toptab[aria-current='page']::after {
+  content: '';
+  position: absolute;
+  bottom: 0;
+  width: 2em;
+  height: 3px;
+  background: currentColor;
 }
 
-/* ---------- Surfaces & Cards (Solid Opaque Content Layer) ---------- */
+/* ---------- Surfaces ---------- */
 .ds-card {
   background: var(--ds-color-surface);
   border: 1px solid var(--ds-color-border);
-  border-radius: var(--ds-radius-lg);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03), 0 2px 10px rgba(0, 0, 0, 0.025);
-  transition: border-color var(--dur-fast) var(--ds-ease),
-    box-shadow var(--dur-base) var(--ds-ease);
-}
-.dark .ds-card,
-:root[theme-mode='dark'] .ds-card,
-:root[data-theme='dark'] .ds-card {
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24), inset 0 0.5px 0 rgba(255, 255, 255, 0.06);
+  border-radius: var(--ds-radius-md);
+  transition: border-color var(--dur-fast) var(--ds-ease);
 }
 
 .ds-card-interactive:hover {
   border-color: var(--ds-color-border-hover);
-  box-shadow: var(--ds-shadow-card-hover);
 }
 
 /* ---------- Buttons ---------- */
@@ -162,7 +151,7 @@ body {
   gap: 6px;
   height: 36px;
   padding: 0 14px;
-  border-radius: var(--ds-radius-md);
+  border-radius: var(--ds-radius-sm);
   border: 1px solid var(--ds-color-border);
   background: var(--ds-color-surface);
   color: var(--ds-color-text);
@@ -194,19 +183,18 @@ body {
 .ds-btn--sm {
   height: 30px;
   padding: 0 11px;
-  border-radius: 8px;
+  border-radius: var(--ds-radius-sm);
   font-size: var(--ds-text-xs);
 }
 .ds-btn--lg {
   height: 42px;
   padding: 0 20px;
-  border-radius: var(--ds-radius-md);
+  border-radius: var(--ds-radius-sm);
 }
 .ds-btn--primary {
   background: var(--ds-color-brand);
   border-color: transparent;
   color: var(--ds-color-on-brand);
-  box-shadow: 0 1px 2px rgba(0, 119, 182, 0.24), inset 0 0.5px 0 rgba(255, 255, 255, 0.22);
 }
 .ds-btn--primary:hover:not(:disabled) {
   background: var(--ds-color-brand-hover);
@@ -252,7 +240,7 @@ body {
   background: var(--td-bg-color-specialcomponent);
   color: var(--ds-color-text);
   border: 1px solid var(--ds-color-border-hover);
-  border-radius: var(--ds-radius-md);
+  border-radius: var(--ds-radius-sm);
   font-family: inherit;
   font-size: var(--ds-text-base);
   line-height: var(--td-line-height-body-medium);
@@ -287,7 +275,7 @@ body {
   gap: 4px;
   height: 22px;
   padding: 0 9px;
-  border-radius: var(--ds-radius-pill);
+  border-radius: var(--td-radius-small);
   font-size: var(--ds-text-xs);
   font-weight: 600;
   line-height: 1;
@@ -398,156 +386,54 @@ body {
 .av-lv--lv5 { background: var(--ds-lv5-bg); color: var(--ds-lv5-fg); border-color: var(--ds-lv5-bd); }
 .av-lv--lv6 { background: var(--ds-lv6-bg); color: var(--ds-lv6-fg); border-color: var(--ds-lv6-bd); }
 
-/* ---------- Slim Left Icon Rail (Desktop 56px below 56px Topbar, Mobile Bottom TabBar) ---------- */
-.rail {
-  position: fixed;
-  top: var(--ds-topbar, 56px);
-  left: 0;
-  bottom: 0;
-  width: calc(var(--ds-rail, 56px) + env(safe-area-inset-left));
-  background: var(--ds-glass-bg);
-  -webkit-backdrop-filter: saturate(var(--ds-glass-sat, 1.55)) blur(var(--ds-glass-blur, 24px));
-  backdrop-filter: saturate(var(--ds-glass-sat, 1.55)) blur(var(--ds-glass-blur, 24px));
-  border-right: 1px solid var(--ds-glass-border);
-  box-shadow: inset -0.5px 0 0 var(--ds-glass-highlight);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  padding: 12px 6px 16px calc(6px + env(safe-area-inset-left));
-  gap: 6px;
-  z-index: 30;
-}
-.rail-nav {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 4px;
-  width: 100%;
-}
-.rail-divider {
-  width: 28px;
-  height: 1px;
-  margin: 6px 0;
-  background: var(--ds-color-border);
-  flex: none;
-}
-.rail-btn {
-  position: relative;
-  z-index: 1;
-  width: 40px;
-  height: 40px;
-  padding: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 0;
-  background: transparent;
-  border-radius: var(--ds-radius-md);
-  color: var(--ds-color-text-2);
-  cursor: pointer;
-  text-decoration: none;
-  touch-action: manipulation;
-  transition: background-color var(--dur-fast) var(--ds-ease),
-    color var(--dur-fast) var(--ds-ease),
-    transform var(--dur-fast) var(--ease-out);
-}
-.rail-btn:hover {
-  background: var(--td-bg-color-container-hover);
-  color: var(--ds-color-brand-text);
-}
-.rail-btn:active {
-  transform: scale(0.92);
-}
-.rail-btn svg {
-  transition: transform var(--dur-base) var(--ease-out);
-}
-.rail-btn[aria-current='page'] {
-  color: var(--ds-color-brand-text);
-}
-.rail-btn[aria-current='page']:hover {
-  background: transparent;
-}
-.rail-btn[aria-current='page'] svg {
-  transform: scale(1.06);
-}
-.rail-indicator {
-  position: absolute;
-  top: 0;
-  left: 0;
-  z-index: 0;
-  pointer-events: none;
-  border-radius: var(--ds-radius-md);
-  background: var(--ds-color-brand-soft);
-  transition: transform 260ms var(--ds-ease),
-    width 260ms var(--ds-ease),
-    height 260ms var(--ds-ease),
-    opacity var(--dur-fast) var(--ds-ease);
-  will-change: transform, opacity;
-}
-.rail-indicator::before {
-  content: '';
-  position: absolute;
-  left: -8px;
-  top: 8px;
-  bottom: 8px;
-  width: 3px;
-  border-radius: 0 2px 2px 0;
-  background: var(--ds-color-brand);
-}
-.rail-label {
-  display: none;
-}
-
+/* ---------- Mobile navigation ---------- */
 .app-page {
-  margin-left: 0;
   min-height: calc(100dvh - var(--ds-topbar, 56px));
 }
 
+.rail {
+  position: fixed;
+  inset: auto 0 0;
+  z-index: 30;
+  display: flex;
+  height: calc(var(--ds-tabbar, 60px) + env(safe-area-inset-bottom));
+  padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  background: var(--ds-color-surface);
+  border-top: 1px solid var(--ds-color-border);
+}
+.rail-btn {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  color: var(--ds-color-text-2);
+  text-decoration: none;
+  touch-action: manipulation;
+}
+.rail-label {
+  font-size: 0.75rem;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.rail-btn[aria-current='page'] {
+  color: var(--ds-color-brand-text);
+  font-weight: 600;
+}
+.rail-btn[aria-current='page']::before {
+  content: '';
+  position: absolute;
+  top: -1px;
+  width: 26px;
+  height: 2px;
+  background: currentColor;
+}
+
 @media (max-width: 767px) {
-  .rail {
-    top: auto;
-    right: 0;
-    left: 0;
-    bottom: 0;
-    width: 100%;
-    height: calc(var(--ds-tabbar, 60px) + env(safe-area-inset-bottom));
-    flex-direction: row;
-    align-items: center;
-    justify-content: space-between;
-    gap: 2px;
-    padding: 6px calc(6px + env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom))
-      calc(6px + env(safe-area-inset-left));
-    border-right: 0;
-    border-top: 1px solid var(--ds-color-border);
-  }
-  .rail-divider {
-    display: none;
-  }
-  .rail-nav {
-    display: contents;
-  }
-  .rail-btn {
-    flex: 1 1 0;
-    width: auto;
-    min-width: 0;
-    height: 48px;
-    padding: 2px 0;
-    border-radius: var(--ds-radius-md);
-    flex-direction: column;
-    gap: 3px;
-  }
-  .rail-indicator::before {
-    display: none;
-  }
-  .rail-label {
-    display: block;
-    font-size: 0.6875rem;
-    font-weight: 500;
-    line-height: 1.1;
-    white-space: nowrap;
-  }
   .app-page {
-    margin-left: 0;
     padding-bottom: calc(var(--ds-tabbar, 60px) + 12px + env(safe-area-inset-bottom));
   }
 }
@@ -787,7 +673,6 @@ mark.search-hl {
   .ds-glass,
   .ds-popover,
   .ds-glass-clear,
-  .rail,
   .ds-modal,
   .ds-modal-backdrop,
   .backdrop-blur-md,
@@ -827,7 +712,6 @@ mark.search-hl {
   .ds-glass,
   .ds-popover,
   .ds-glass-clear,
-  .rail,
   .ds-modal,
   .ds-modal-backdrop {
     -webkit-backdrop-filter: none !important;
@@ -1031,10 +915,6 @@ mark.search-hl {
   content-visibility: auto;
   contain-intrinsic-size: auto 128px;
 }
-.ds-cv-card {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 260px;
-}
 .ds-cv-comment {
   content-visibility: auto;
   contain-intrinsic-size: auto 96px;
@@ -1062,10 +942,6 @@ mark.search-hl {
 :root[data-perf='low'] .animate-pulse {
   animation: none !important;
 }
-:root[data-perf='low'] .rail-indicator,
-:root[data-perf='low'] .toptab-indicator {
-  will-change: auto;
-}
 :root[data-motion='reduced'] {
   --dur-fast: 90ms;
   --dur-base: 140ms;
@@ -1086,7 +962,6 @@ mark.search-hl {
 :root[data-glass='off'] .ds-topbar-glass,
 :root[data-glass='off'] .ds-glass,
 :root[data-glass='off'] .ds-popover,
-:root[data-glass='off'] .rail,
 :root[data-glass='off'] .ds-modal,
 :root[data-glass='off'] .ds-modal-backdrop,
 :root[data-glass='off'] .backdrop-blur-md,
@@ -1096,8 +971,7 @@ mark.search-hl {
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
 }
-:root[data-glass='off'] .ds-topbar-glass,
-:root[data-glass='off'] .rail {
+:root[data-glass='off'] .ds-topbar-glass {
   background: var(--ds-color-surface) !important;
 }
 :root[data-glass='off'] .ds-glass,

@@ -304,7 +304,7 @@ async function copyShareLink() {
   const url = formatUnicodeUrl(`${window.location.origin}/toys/quiz/${currentQuiz.value.code}`);
   try {
     await navigator.clipboard.writeText(url);
-    site.notify('专属网页链接已复制', 'success');
+    site.notify('链接已复制', 'success');
   } catch {
     site.notify('复制失败', 'error');
   }
@@ -352,7 +352,7 @@ onMounted(() => {
       </div>
       <button v-if="!isCreateMode" type="button" class="ds-btn ds-btn--primary ds-btn--sm" @click="startCreate">
         <IconSvg name="plus" :size="15" />
-        <span>编制 10 题并发布</span>
+        <span>出题</span>
       </button>
     </div>
 
@@ -388,7 +388,7 @@ onMounted(() => {
             type="text"
             maxlength="120"
             :aria-label="`第 ${idx + 1} 题问题`"
-            :placeholder="`输入第 ${idx + 1} 题问题`"
+            :placeholder="`第 ${idx + 1} 题`"
             class="ds-input w-full"
           />
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -403,7 +403,7 @@ onMounted(() => {
                 :name="`correct-${idx}`"
                 :value="oIdx"
                 :aria-label="`设为第 ${idx + 1} 题正确答案：选项 ${String.fromCharCode(65 + oIdx)}`"
-                class="accent-[#059669] cursor-pointer"
+                class="accent-[var(--ds-color-brand)] cursor-pointer"
               />
               <input
                 v-model="q.options[oIdx]"
@@ -425,7 +425,7 @@ onMounted(() => {
       <div class="flex justify-end gap-2">
         <RouterLink to="/toys/quiz" class="ds-btn ds-btn--ghost">取消</RouterLink>
         <button type="button" class="ds-btn ds-btn--primary" :disabled="creating" @click="submitCreate">
-          {{ creating ? '发布中...' : '发布并生成专属网页' }}
+          {{ creating ? '发布中...' : '发布考验' }}
         </button>
       </div>
     </div>
@@ -487,7 +487,7 @@ onMounted(() => {
               </button>
               <button type="button" class="ds-btn ds-btn--sm" @click="copyShareLink">
                 <IconSvg name="share" :size="14" />
-                <span>分享专属网页</span>
+                <span>复制链接</span>
               </button>
             </div>
           </div>
@@ -552,7 +552,7 @@ onMounted(() => {
                   class="flex items-center gap-2.5 p-2.5 rounded-[var(--ds-radius-md)] border cursor-pointer transition-colors"
                   :class="
                     chosenAnswers[idx] === oIdx
-                      ? 'border-[#059669] bg-[#10b981]/10 text-[var(--ds-color-text)]'
+                      ? 'border-[var(--ds-color-brand)] bg-[var(--ds-color-brand-soft)] text-[var(--ds-color-text)]'
                       : 'border-[var(--ds-color-border)] bg-[var(--ds-color-surface)] text-[var(--ds-color-text-2)]'
                   "
                 >
@@ -561,7 +561,7 @@ onMounted(() => {
                     type="radio"
                     :name="`answer-${idx}`"
                     :value="oIdx"
-                    class="accent-[#059669]"
+                    class="accent-[var(--ds-color-brand)]"
                   />
                   <span class="text-[0.875rem]">{{ opt }}</span>
                 </label>
@@ -581,38 +581,27 @@ onMounted(() => {
         <!-- 右侧本题排行榜 -->
         <div class="ds-card p-5 space-y-3 h-fit">
           <h3 class="text-[1rem] font-semibold text-[var(--ds-color-text)] m-0 flex items-center gap-2">
-            <IconSvg name="trophy" :size="17" class="text-[#059669]" />
+            <IconSvg name="trophy" :size="17" class="text-[var(--ds-color-accent-text)]" />
             <span>本题排行榜</span>
           </h3>
           <div v-if="quizLeaderboard.length === 0" class="py-6 text-center text-[0.875rem] text-[var(--ds-color-text-3)]">
             暂无作答记录
           </div>
-          <div v-else class="space-y-2">
+          <div v-else class="divide-y divide-[var(--ds-color-border)]">
             <div
               v-for="(row, rIdx) in quizLeaderboard"
               :key="row.id"
-              class="flex items-center justify-between gap-2 p-2.5 rounded-[var(--ds-radius-md)] bg-[var(--ds-color-surface-soft)]"
+              class="flex items-center justify-between gap-2 py-3"
             >
               <div class="flex items-center gap-2.5 min-w-0">
-                <span
-                  class="w-5 h-5 rounded-full text-[0.75rem] font-bold inline-flex items-center justify-center shrink-0"
-                  :class="
-                    rIdx === 0
-                      ? 'bg-[#f59e0b] text-white'
-                      : rIdx === 1
-                        ? 'bg-[#94a3b8] text-white'
-                        : rIdx === 2
-                          ? 'bg-[#b45309] text-white'
-                          : 'text-[var(--ds-color-text-3)]'
-                  "
-                >
+                <span class="w-5 text-center text-sm tabular-nums shrink-0" :class="rIdx < 3 ? 'font-semibold text-[var(--ds-color-brand-text)]' : 'text-[var(--ds-color-text-3)]'">
                   {{ rIdx + 1 }}
                 </span>
                 <span class="text-[0.875rem] font-medium text-[var(--ds-color-text)] truncate">
                   {{ row.takerName }}
                 </span>
               </div>
-              <span class="text-[0.875rem] font-semibold text-[#059669] shrink-0">
+              <span class="text-[0.875rem] font-semibold tabular-nums shrink-0">
                 {{ row.score }} 分
               </span>
             </div>
@@ -632,7 +621,7 @@ onMounted(() => {
               type="text"
               maxlength="32"
               aria-label="默契考验邀请码"
-              placeholder="输入邀请码"
+              placeholder="邀请码"
               class="ds-input w-full sm:w-48 font-mono"
             />
             <button type="submit" class="ds-btn ds-btn--primary shrink-0" :disabled="!inviteCodeInput.trim()">
@@ -642,30 +631,23 @@ onMounted(() => {
         </div>
 
         <div class="ds-card p-5 space-y-3">
-          <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)] m-0">我创建的默契考验</h2>
+          <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)] m-0">我的考验</h2>
           <div v-if="hubLoading" class="py-8 text-center text-[var(--ds-color-text-3)]">加载中...</div>
           <div v-else-if="hubError" class="py-8 text-center space-y-2">
             <div class="text-[var(--ds-color-danger)]">{{ hubError }}</div>
             <button type="button" class="ds-btn ds-btn--sm" @click="loadHub">重试</button>
           </div>
           <div v-else-if="quizzes.length === 0" class="py-8 text-center text-[var(--ds-color-text-3)]">
-            暂无我创建的默契考验
+            还没出过题
           </div>
-          <div v-else class="space-y-2">
+          <div v-else class="divide-y divide-[var(--ds-color-border)]">
             <RouterLink
               v-for="q in quizzes"
               :key="q.id"
               :to="`/toys/quiz/${q.code}`"
-              class="flex items-center justify-between gap-3 p-3 rounded-[var(--ds-radius-md)] bg-[var(--ds-color-surface-soft)] hover:opacity-90 transition-opacity"
+              class="flex items-center justify-between gap-3 py-3 hover:text-[var(--ds-color-brand-text)]"
             >
-              <div class="min-w-0">
-                <div class="text-[0.9375rem] font-medium text-[var(--ds-color-text)] truncate">
-                  {{ q.title }}
-                </div>
-                <div class="text-[0.8125rem] text-[var(--ds-color-text-3)]">
-                  {{ q.authorName }}
-                </div>
-              </div>
+              <span class="truncate font-medium">{{ q.title }}</span>
               <span class="text-[0.8125rem] text-[var(--ds-color-text-3)] shrink-0">
                 {{ q.attemptCount }} 人作答
               </span>
@@ -676,17 +658,17 @@ onMounted(() => {
 
       <div class="ds-card p-5 space-y-3 h-fit">
         <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)] m-0 flex items-center gap-2">
-          <IconSvg name="trophy" :size="17" class="text-[#059669]" />
+          <IconSvg name="trophy" :size="17" class="text-[var(--ds-color-accent-text)]" />
           <span>全校答题排行榜</span>
         </h2>
         <div v-if="schoolLeaderboard.length === 0" class="py-8 text-center text-[var(--ds-color-text-3)]">
           暂无排行记录
         </div>
-        <div v-else class="space-y-2">
+        <div v-else class="divide-y divide-[var(--ds-color-border)]">
           <div
             v-for="(item, idx) in schoolLeaderboard"
             :key="item.id"
-            class="flex items-center justify-between gap-2 p-2.5 rounded-[var(--ds-radius-md)] bg-[var(--ds-color-surface-soft)]"
+            class="flex items-center justify-between gap-2 py-3"
           >
             <div class="min-w-0">
               <div class="text-[0.875rem] font-medium text-[var(--ds-color-text)] truncate">
@@ -696,7 +678,7 @@ onMounted(() => {
                 {{ item.quizTitle }}
               </div>
             </div>
-            <span class="text-[0.875rem] font-semibold text-[#059669] shrink-0">
+            <span class="text-[0.875rem] font-semibold tabular-nums shrink-0">
               {{ item.score }} 分
             </span>
           </div>

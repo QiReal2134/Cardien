@@ -450,7 +450,7 @@ async function submitPost() {
     return;
   }
   if (!trimmedContent) {
-    submitError.value = '请填写帖子正文内容';
+    submitError.value = '请填写正文';
     return;
   }
   if (hasUploadingImage.value) {
@@ -705,7 +705,7 @@ onUnmounted(() => {
   <div v-if="!auth.currentUid" class="ds-card max-w-[920px] mx-auto p-8 text-center">
     <p v-if="!auth.initialized && site.loading" role="status">加载中…</p>
     <button v-else-if="!auth.initialized && !site.bootstrapped" type="button" class="ds-btn" @click="site.loadBootstrap()">重试</button>
-    <button v-else type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">登录后写文章</button>
+    <button v-else type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">登录后发帖</button>
   </div>
   <div v-else class="max-w-[920px] mx-auto flex flex-col gap-4">
     <div class="ds-card p-4 sm:p-6 flex flex-col gap-5">
@@ -721,7 +721,7 @@ onUnmounted(() => {
             <IconSvg name="back" :size="16" />
           </button>
           <h1 class="text-[1.25rem] font-semibold tracking-[-0.02em]">
-            {{ isEditMode ? '编辑帖子' : '写文章' }}
+            {{ isEditMode ? '编辑帖子' : '发帖' }}
           </h1>
         </div>
 
@@ -774,7 +774,7 @@ onUnmounted(() => {
             to="/me"
             class="ds-btn ds-btn--sm no-underline shrink-0"
           >
-            查看我的文章
+            我的帖子
           </RouterLink>
         </div>
       </Transition>

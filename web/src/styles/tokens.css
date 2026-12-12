@@ -107,7 +107,6 @@
   --ds-radius-xl: var(--td-radius-extraLarge);
   --ds-radius-pill: var(--td-radius-round);
 
-  --ds-rail: 56px;
   --ds-topbar: 56px;
   --ds-tabbar: 60px;
   --ds-sidebar: 232px;
@@ -289,8 +288,6 @@
   --ds-topbar-glass-bg: rgba(255, 255, 255, 0.74);
   --ds-topbar-glass-border: rgba(60, 60, 67, 0.11);
   --ds-topbar-glass-highlight: rgba(255, 255, 255, 0.76);
-  --ds-topbar-pill-bg: rgba(118, 118, 128, 0.1);
-  --ds-topbar-pill-active: rgba(255, 255, 255, 0.94);
 
   --ds-shadow-card-hover: var(--td-shadow-1);
   --ds-shadow-pop: var(--td-shadow-2);
@@ -312,10 +309,7 @@
   --ds-color-info: var(--td-info-color);
   --ds-color-info-soft: var(--td-info-color-light);
 
-  /* Hero 打卡组件语义令牌（还原洛谷大日历绿 + 暖橙打卡按钮，亮暗均满足 WCAG AA ≥ 4.8:1） */
-  --ds-cal-ink: #2e7d32;
-  --ds-checkin-bg: #b85600;
-  --ds-checkin-bg-hover: #9a4700;
+  /* 打卡运势 */
   --ds-fortune-color: var(--ds-color-accent-text);
 
   /* 用户名 / 头像动态语义色（亮暗双模式均保证 ≥ 4.9:1 对比度） */
@@ -487,8 +481,6 @@
   --ds-topbar-glass-bg: rgba(24, 24, 28, 0.74);
   --ds-topbar-glass-border: rgba(255, 255, 255, 0.11);
   --ds-topbar-glass-highlight: rgba(255, 255, 255, 0.08);
-  --ds-topbar-pill-bg: rgba(255, 255, 255, 0.08);
-  --ds-topbar-pill-active: rgba(255, 255, 255, 0.16);
 
   --ds-color-text: var(--td-text-color-primary);
   --ds-color-text-2: var(--td-gray-color-4);
@@ -506,10 +498,7 @@
   --ds-color-info: var(--td-info-color);
   --ds-color-info-soft: var(--td-info-color-light);
 
-  /* Hero 打卡组件暗色语义令牌（洛谷亮绿 #4ADE80 8.91:1 + 暖橙 #B85600 4.81:1） */
-  --ds-cal-ink: #4ade80;
-  --ds-checkin-bg: #b85600;
-  --ds-checkin-bg-hover: #9a4700;
+  /* 打卡运势 */
   --ds-fortune-color: var(--ds-color-accent-text);
 
   /* 用户名 / 头像暗色语义色（on #242424 全部 ≥ 6.2:1） */
