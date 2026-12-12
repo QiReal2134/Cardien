@@ -6,8 +6,8 @@ import { api, ApiError, type PostItem } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import PostListRow from '@web/components/PostListRow.vue';
-import PosterCarousel from '@web/components/PosterCarousel.vue';
-import CheckinHeroWidget from '@web/components/CheckinHeroWidget.vue';
+import PlayLinks from '@web/components/PlayLinks.vue';
+
 import IconSvg from '@web/components/IconSvg.vue';
 
 const ReportModal = defineAsyncComponent(() => import('@web/components/ReportModal.vue'));
@@ -60,14 +60,6 @@ const activeBlock = computed(() =>
 );
 const searchQuery = computed(() =>
   typeof route.query.q === 'string' ? route.query.q.trim() : ''
-);
-
-const showSidebar = computed(() => props.mode === 'feed' && !searchQuery.value);
-const showHeroPoster = computed(
-  () =>
-    site.config.posterEnabled !== false &&
-    Array.isArray(site.config.posterSlides) &&
-    site.config.posterSlides.some((s) => Boolean(s?.url))
 );
 
 const HOME_HOT_LIMIT = 6;
@@ -301,14 +293,14 @@ watch(
 </script>
 
 <template>
-  <div
-    class="mx-auto flex flex-col gap-3 md:gap-6"
-    :class="showSidebar ? 'max-w-[1160px] lg:grid lg:grid-cols-[minmax(0,1fr)_280px] lg:items-start' : 'max-w-[840px]'"
-  >
+  <div class="min-w-0">
     <!-- 板块与未登录的收藏页 -->
     <Transition name="ds-fade" mode="out-in">
       <div v-if="mode === 'boards'" key="mode-boards" class="ds-card ds-mobile-flat px-4 md:px-6">
-        <h1 class="py-3.5 border-b border-[var(--ds-color-border)] text-[1.0625rem] font-semibold">板块</h1>
+        <div class="min-h-14 flex items-center justify-between gap-2 border-b border-[var(--ds-color-border)]">
+          <h1 class="text-[1.125rem] font-semibold">板块</h1>
+          <PlayLinks />
+        </div>
 
         <Transition name="ds-fade" mode="out-in">
           <div v-if="boardsError" key="boards-error" class="p-8 text-center flex flex-col items-center gap-3">
@@ -326,12 +318,12 @@ watch(
             暂无板块
           </div>
 
-          <div v-else key="boards-list" class="divide-y divide-[var(--ds-color-border)]">
+          <div v-else key="boards-list" class="grid md:grid-cols-2 gap-x-8">
             <button
               v-for="b in site.blocks"
               :key="b.id"
               type="button"
-              class="group flex w-full items-center justify-between gap-4 py-4 text-left cursor-pointer"
+              class="group flex w-full items-center justify-between gap-4 py-4 text-left cursor-pointer border-b border-[var(--ds-color-border)] wrap-anywhere"
               @click="selectBlock(b.slug)"
             >
               <span class="min-w-0">
@@ -375,6 +367,7 @@ watch(
               <span class="truncate">“{{ searchQuery }}”</span>
               <IconSvg name="x" :size="16" />
             </button>
+            <PlayLinks v-else-if="mode === 'feed'" />
           </div>
 
           <!-- Error / Loading / Empty / List -->
@@ -455,26 +448,6 @@ watch(
         </section>
       </div>
     </Transition>
-
-    <aside v-if="showSidebar" class="flex flex-col gap-4 min-w-0 px-1 md:px-0">
-      <nav v-if="site.blocks.length" aria-label="校园板块" class="hidden lg:block px-1">
-        <RouterLink to="/boards" class="flex items-center justify-between py-2 font-semibold">
-          校园板块 <IconSvg name="chevron-right" :size="16" />
-        </RouterLink>
-        <RouterLink
-          v-for="b in site.blocks.slice(0, 8)"
-          :key="b.id"
-          :to="{ path: '/articles', query: { block: b.slug } }"
-          class="flex items-center gap-2 py-2.5 border-t border-[var(--ds-color-border)] text-sm hover:text-[var(--ds-color-brand-text)]"
-        >
-          <span class="truncate">{{ b.name }}</span>
-          <IconSvg v-if="b.isPrivate" name="lock" :size="13" />
-          <span v-if="b.postCount != null" class="ml-auto text-[0.8125rem] tabular-nums text-[var(--ds-color-text-3)]">{{ b.postCount }} 帖</span>
-        </RouterLink>
-      </nav>
-      <CheckinHeroWidget />
-      <PosterCarousel v-if="showHeroPoster" :slides="site.config.posterSlides" />
-    </aside>
 
     <ReportModal
       v-if="reportMounted"

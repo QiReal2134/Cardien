@@ -726,7 +726,7 @@ onUnmounted(() => {
     <button v-else-if="!auth.initialized && !site.bootstrapped" type="button" class="ds-btn" @click="site.loadBootstrap()">重试</button>
     <button v-else type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">登录后发帖</button>
   </div>
-  <div v-else class="max-w-[800px] mx-auto">
+  <div v-else class="max-w-[900px] lg:max-w-[var(--ds-workspace-width)] mx-auto">
     <div class="ds-card ds-mobile-flat px-4 pb-5 md:px-8 md:py-6 flex flex-col gap-3">
       <header class="grid grid-cols-[1fr_auto_1fr] items-center min-h-14 border-b border-[var(--ds-color-border)] max-md:sticky max-md:top-0 max-md:z-10 max-md:-mx-4 max-md:px-4 max-md:bg-[var(--ds-color-surface)] md:pb-4">
         <button type="button" class="compose-tool justify-self-start" @click="cancelCompose">
@@ -785,236 +785,243 @@ onUnmounted(() => {
       </Transition>
 
       <div v-if="isEditMode && loadingEdit" role="status">加载中…</div>
-      <fieldset v-if="editReady" class="flex flex-col min-w-0 border-0 p-0 m-0" :disabled="submitting">
-        <div class="flex items-center gap-3">
-          <input
-            v-bind="field('compose-title')"
-            v-model="title"
-            type="text"
-            maxlength="80"
-            class="compose-title min-w-0 flex-1"
-            aria-label="帖子标题"
-            placeholder="标题"
-          />
-          <span v-if="title.length" class="text-[0.8125rem] text-[var(--ds-color-text-3)] tabular-nums">{{ title.length }}/80</span>
-        </div>
-        <p v-if="invalidId === 'compose-title'" id="compose-error" role="alert" class="ds-field-error">{{ submitError }}</p>
-
-        <p v-if="invalidId === 'compose-body'" id="compose-error" role="alert" class="ds-field-error">{{ submitError }}</p>
-        <Transition name="ds-fade" mode="out-in" @after-enter="focusInvalidBody">
-          <div
-            :key="editorMode"
-            class="grid gap-3"
-            :class="editorMode === 'split' ? 'grid-cols-1 md:grid-cols-2' : 'grid-cols-1'"
-          >
-            <textarea
-              v-if="editorMode !== 'preview'"
-              ref="textareaEl" v-bind="field('compose-body')"
-              v-model="content"
-              rows="7"
-              maxlength="20000"
-              class="compose-body"
-              aria-label="帖子正文"
-              placeholder="正文…"
-              @keydown="onEditorKeydown"
-            />
-
-            <div
-              v-if="editorMode !== 'write'"
-              class="compose-preview"
-              :class="{ 'border-l border-[var(--ds-color-border)] pl-4': editorMode === 'split' }"
-            >
-              <Transition name="ds-fade" mode="out-in">
-                <div v-if="content.trim()" key="preview-body" class="md-prose" v-html="renderedPreview" />
-                <div v-else key="preview-empty" class="text-[0.8125rem] text-[var(--ds-color-text-3)]">暂无预览</div>
-              </Transition>
+      <fieldset v-if="editReady" class="min-w-0 border-0 p-0 m-0" :disabled="submitting">
+        <div class="compose-grid">
+          <div class="min-w-0 flex flex-col">
+            <div class="flex items-center gap-3">
+              <input
+                v-bind="field('compose-title')"
+                v-model="title"
+                type="text"
+                maxlength="80"
+                class="compose-title min-w-0 flex-1"
+                aria-label="帖子标题"
+                placeholder="标题"
+              />
+              <span v-if="title.length" class="text-[0.8125rem] text-[var(--ds-color-text-3)] tabular-nums">{{ title.length }}/80</span>
             </div>
-          </div>
-        </Transition>
+            <p v-if="invalidId === 'compose-title'" id="compose-error" role="alert" class="ds-field-error">{{ submitError }}</p>
 
-        <div class="flex items-center justify-between flex-wrap gap-x-3 border-b border-[var(--ds-color-border)]">
-          <div class="flex items-center gap-1">
-            <button v-if="editorMode !== 'preview'" type="button" class="compose-tool"
-              :aria-expanded="formatOpen" aria-controls="compose-format" @click="formatOpen = !formatOpen">
-              格式
-            </button>
-            <span class="px-1 text-[0.8125rem] text-[var(--ds-color-muted)] tabular-nums">{{ content.length }} 字</span>
-          </div>
-          <div class="flex items-center gap-2">
-            <button
-              v-for="m in [
-                { key: 'write', label: '编辑' },
-                { key: 'preview', label: '预览' },
-                { key: 'split', label: '分栏' },
-              ] as const"
-              v-show="m.key !== 'split' || canSplit"
-              :key="m.key"
-              type="button"
-              class="compose-tool mode-option"
-              :aria-pressed="editorMode === m.key"
-              @click="editorMode = m.key"
-            >{{ m.label }}</button>
-          </div>
-        </div>
-        <div v-show="formatOpen && editorMode !== 'preview'" id="compose-format"
-          class="flex flex-wrap gap-1 py-1 border-b border-[var(--ds-color-border)]">
-            <button type="button" class="compose-tool" aria-label="加粗" title="加粗" @click="insertMarkdown('**', '**', '加粗文本')"><strong>B</strong></button>
-            <button type="button" class="compose-tool" aria-label="斜体" title="斜体" @click="insertMarkdown('*', '*', '斜体文本')"><em>I</em></button>
-            <button type="button" class="compose-tool" aria-label="二级标题" title="二级标题" @click="insertMarkdown('\n## ', '', '小标题')">H2</button>
-            <button type="button" class="compose-tool" aria-label="引用" title="引用" @click="insertMarkdown('\n> ', '', '引用内容')">引用</button>
-            <button type="button" class="compose-tool" aria-label="行内代码" title="行内代码" @click="insertMarkdown('`', '`', '代码')">代码</button>
-            <button type="button" class="compose-tool" aria-label="无序列表" title="无序列表" @click="insertMarkdown('\n- ', '', '列表项')">列表</button>
-        </div>
-
-        <div class="flex flex-wrap gap-x-3 items-center justify-between pt-2">
-          <div class="flex min-w-0 flex-1 gap-3 items-center">
-            <label for="compose-block" class="shrink-0 text-sm text-[var(--ds-color-text-3)]">板块</label>
-            <select v-bind="field('compose-block')" v-model="blockId" class="compose-board" :disabled="isEditMode">
-              <option v-if="!postableBlocks.length" value="" disabled>暂无可用板块</option>
-              <option v-for="b in postableBlocks" :key="b.id" :value="b.id">
-                {{ b.name }}{{ b.isPrivate ? '（私密）' : '' }}
-              </option>
-            </select>
-          </div>
-          <label v-if="!isEditMode && site.config.allowAnonymous" class="compose-choice">
-            <input v-model="isAnonymous" type="checkbox" /> 匿名发布
-          </label>
-        </div>
-        <p v-if="invalidId === 'compose-block'" id="compose-error" role="alert" class="ds-field-error">{{ submitError }}</p>
-        <div class="flex flex-wrap items-center gap-x-4" role="radiogroup" aria-label="可见范围">
-          <label
-            v-for="opt in [
-              { val: 'public', label: '全校公开' },
-              { val: 'private', label: '仅自己' },
-              { val: 'selected', label: '指定同学' },
-            ] as const"
-            :key="opt.val" class="compose-choice"
-          >
-            <input v-model="visibility" type="radio" name="visibility" :value="opt.val" />
-            {{ opt.label }}
-          </label>
-        </div>
-        <Transition name="ds-expand">
-          <div v-if="visibility === 'selected'" class="flex flex-col gap-1">
-            <label class="text-[0.75rem] text-[var(--ds-color-text-3)]" for="compose-allow">
-              可见用户
-            </label>
-            <input
-              v-bind="field('compose-allow')"
-              v-model="allowedUserIdsText"
-              type="text"
-              class="ds-input"
-              placeholder="手机号 / 昵称 / 用户 ID"
-            />
-            <p v-if="invalidId === 'compose-allow'" id="compose-error" role="alert" class="ds-field-error">{{ submitError }}</p>
-          </div>
-        </Transition>
-
-        <input
-          ref="fileInputEl"
-          type="file"
-          accept="image/jpeg,image/png,image/webp,image/gif"
-          multiple
-          class="hidden"
-          @change="handleFilesSelected"
-        />
-
-        <div class="flex flex-wrap gap-x-5 items-center border-t border-[var(--ds-color-border)] mt-2 py-1">
-          <button type="button" class="compose-tool" :disabled="images.length >= MAX_IMAGES_PER_POST" @click="fileInputEl?.click()">
-            <IconSvg name="image" :size="18" /> 添加图片
-            <span v-if="images.length" class="tabular-nums text-[0.8125rem]">{{ images.length }}/{{ MAX_IMAGES_PER_POST }}</span>
-          </button>
-          <label v-if="!isEditMode" class="compose-choice">
-            <input v-model="pollEnabled" type="checkbox" />
-            <IconSvg name="poll" :size="17" /> 添加投票
-          </label>
-        </div>
-        <TransitionGroup v-if="images.length" name="ds-list" tag="div" class="flex flex-wrap gap-3 relative pb-3">
-          <div
-            v-for="img in images"
-            :key="img.localId"
-            class="relative w-28 h-28 rounded-[var(--ds-radius-md)] overflow-hidden border border-[var(--ds-color-border)] flex flex-col items-center justify-center text-center"
-            style="background: var(--ds-color-surface-soft)"
-          >
-            <img v-if="img.previewUrl" :src="img.previewUrl" alt="待上传图片" class="w-full h-full object-cover" />
-            <Transition name="ds-fade">
+            <p v-if="invalidId === 'compose-body'" id="compose-error" role="alert" class="ds-field-error">{{ submitError }}</p>
+            <Transition name="ds-fade" mode="out-in" @after-enter="focusInvalidBody">
               <div
-                v-if="img.status !== 'approved' || img.visibility !== requiredMediaVisibility"
-                class="absolute inset-0 bg-black/55 text-white p-1.5 flex flex-col items-center justify-center gap-1 text-[0.6875rem]"
+                :key="editorMode"
+                class="grid gap-3"
+                :class="editorMode === 'split' ? 'grid-cols-1 md:grid-cols-2' : 'grid-cols-1'"
               >
-                <Transition name="ds-fade" mode="out-in">
-                  <span v-if="img.status === 'compressing'" key="compressing">压缩中 {{ img.progress }}%</span>
-                  <span v-else-if="img.status === 'uploading'" key="uploading">上传中 {{ img.progress }}%</span>
-                  <span v-else-if="img.status === 'checking'" key="checking">审核中…</span>
-                  <span v-else-if="img.status === 'error'" key="error" class="text-red-300 leading-tight">{{ img.errorText }}</span>
-                  <span v-else-if="img.visibility !== requiredMediaVisibility" key="mismatch" class="text-amber-300 font-semibold leading-tight">可见性不匹配，请移除重传</span>
-                  <span v-else-if="img.status === 'review'" key="review" class="text-amber-300 font-semibold">待人工审核</span>
-                </Transition>
+                <textarea
+                  v-if="editorMode !== 'preview'"
+                  ref="textareaEl" v-bind="field('compose-body')"
+                  v-model="content"
+                  rows="7"
+                  maxlength="20000"
+                  class="compose-body"
+                  aria-label="帖子正文"
+                  placeholder="正文…"
+                  @keydown="onEditorKeydown"
+                />
+
+                <div
+                  v-if="editorMode !== 'write'"
+                  class="compose-preview"
+                  :class="{ 'border-l border-[var(--ds-color-border)] pl-4': editorMode === 'split' }"
+                >
+                  <Transition name="ds-fade" mode="out-in">
+                    <div v-if="content.trim()" key="preview-body" class="md-prose" v-html="renderedPreview" />
+                    <div v-else key="preview-empty" class="text-[0.8125rem] text-[var(--ds-color-text-3)]">暂无预览</div>
+                  </Transition>
+                </div>
               </div>
             </Transition>
-            <button
-              type="button"
-              class="absolute top-1 right-1 w-8 h-8 rounded-full bg-black/65 text-white border-0 flex items-center justify-center cursor-pointer transition-transform hover:scale-105 active:scale-95"
-              aria-label="移除图片"
-              @click="removeImage(img.localId)"
-            >
-              <IconSvg name="x" :size="13" />
-            </button>
+
+            <div class="flex items-center justify-between flex-wrap gap-x-3 border-b border-[var(--ds-color-border)]">
+              <div class="flex items-center gap-1">
+                <button v-if="editorMode !== 'preview'" type="button" class="compose-tool"
+                  :aria-expanded="formatOpen" aria-controls="compose-format" @click="formatOpen = !formatOpen">
+                  格式
+                </button>
+                <span class="px-1 text-[0.8125rem] text-[var(--ds-color-muted)] tabular-nums">{{ content.length }} 字</span>
+              </div>
+              <div class="flex items-center gap-2">
+                <button
+                  v-for="m in [
+                    { key: 'write', label: '编辑' },
+                    { key: 'preview', label: '预览' },
+                    { key: 'split', label: '分栏' },
+                  ] as const"
+                  v-show="m.key !== 'split' || canSplit"
+                  :key="m.key"
+                  type="button"
+                  class="compose-tool mode-option"
+                  :aria-pressed="editorMode === m.key"
+                  @click="editorMode = m.key"
+                >{{ m.label }}</button>
+              </div>
+            </div>
+            <div v-show="formatOpen && editorMode !== 'preview'" id="compose-format"
+              class="flex flex-wrap gap-1 py-1 border-b border-[var(--ds-color-border)]">
+                <button type="button" class="compose-tool" aria-label="加粗" title="加粗" @click="insertMarkdown('**', '**', '加粗文本')"><strong>B</strong></button>
+                <button type="button" class="compose-tool" aria-label="斜体" title="斜体" @click="insertMarkdown('*', '*', '斜体文本')"><em>I</em></button>
+                <button type="button" class="compose-tool" aria-label="二级标题" title="二级标题" @click="insertMarkdown('\n## ', '', '小标题')">H2</button>
+                <button type="button" class="compose-tool" aria-label="引用" title="引用" @click="insertMarkdown('\n> ', '', '引用内容')">引用</button>
+                <button type="button" class="compose-tool" aria-label="行内代码" title="行内代码" @click="insertMarkdown('`', '`', '代码')">代码</button>
+                <button type="button" class="compose-tool" aria-label="无序列表" title="无序列表" @click="insertMarkdown('\n- ', '', '列表项')">列表</button>
+            </div>
           </div>
 
-        </TransitionGroup>
-
-        <div v-if="!isEditMode && pollEnabled" class="flex flex-col gap-2">
-          <div class="flex items-center gap-4 flex-wrap">
-            <label class="compose-choice">
-              <input v-model="pollMultiple" type="checkbox" class="accent-[var(--ds-color-brand)]" />
-              多选
-            </label>
-            <select v-model="pollExpireHours" class="ds-select !w-auto !py-1 !text-[0.8125rem]" aria-label="投票有效期">
-              <option value="">不限期</option>
-              <option value="24">24 小时</option>
-              <option value="72">3 天</option>
-              <option value="168">7 天</option>
-              <option value="720">30 天</option>
-            </select>
-          </div>
-          <div class="flex flex-col gap-2">
-            <p v-if="invalidId.startsWith('compose-option-')" id="compose-error" role="alert" class="ds-field-error">{{ submitError }}</p>
-            <TransitionGroup name="ds-list" tag="div" class="flex flex-col gap-2 relative">
-              <div v-for="(_, idx) in pollOptions" :key="pollOptionKeys[idx] ?? idx" class="flex items-center gap-2">
+          <section aria-label="发布设置" class="min-w-0 lg:border-l lg:border-[var(--ds-color-border)] lg:pl-6">
+            <h2 class="hidden lg:block font-semibold pt-2">发布设置</h2>
+            <div class="flex flex-wrap gap-x-3 items-center justify-between pt-2">
+              <div class="flex min-w-0 flex-1 gap-3 items-center">
+                <label for="compose-block" class="shrink-0 text-sm text-[var(--ds-color-text-3)]">板块</label>
+                <select v-bind="field('compose-block')" v-model="blockId" class="compose-board" :disabled="isEditMode">
+                  <option v-if="!postableBlocks.length" value="" disabled>暂无可用板块</option>
+                  <option v-for="b in postableBlocks" :key="b.id" :value="b.id">
+                    {{ b.name }}{{ b.isPrivate ? '（私密）' : '' }}
+                  </option>
+                </select>
+              </div>
+              <label v-if="!isEditMode && site.config.allowAnonymous" class="compose-choice">
+                <input v-model="isAnonymous" type="checkbox" /> 匿名发布
+              </label>
+            </div>
+            <p v-if="invalidId === 'compose-block'" id="compose-error" role="alert" class="ds-field-error">{{ submitError }}</p>
+            <div class="flex flex-wrap items-center gap-x-4" role="radiogroup" aria-label="可见范围">
+              <label
+                v-for="opt in [
+                  { val: 'public', label: '全校公开' },
+                  { val: 'private', label: '仅自己' },
+                  { val: 'selected', label: '指定同学' },
+                ] as const"
+                :key="opt.val" class="compose-choice"
+              >
+                <input v-model="visibility" type="radio" name="visibility" :value="opt.val" />
+                {{ opt.label }}
+              </label>
+            </div>
+            <Transition name="ds-expand">
+              <div v-if="visibility === 'selected'" class="flex flex-col gap-1">
+                <label class="text-[0.75rem] text-[var(--ds-color-text-3)]" for="compose-allow">
+                  可见用户
+                </label>
                 <input
-                  v-model="pollOptions[idx]" v-bind="field('compose-option-' + idx)"
+                  v-bind="field('compose-allow')"
+                  v-model="allowedUserIdsText"
                   type="text"
-                  maxlength="60"
                   class="ds-input"
-                  :aria-label="`投票选项 ${idx + 1}`"
-                  :placeholder="`选项 ${idx + 1}`"
+                  placeholder="手机号 / 昵称 / 用户 ID"
                 />
-                <Transition name="ds-pop">
-                  <button
-                    v-if="pollOptions.length > MIN_POLL_OPTIONS"
-                    type="button"
-                    class="ds-btn ds-btn--ghost ds-btn--sm !px-2"
-                    aria-label="删除选项"
-                    @click="removePollOption(idx)"
+                <p v-if="invalidId === 'compose-allow'" id="compose-error" role="alert" class="ds-field-error">{{ submitError }}</p>
+              </div>
+            </Transition>
+
+            <input
+              ref="fileInputEl"
+              type="file"
+              accept="image/jpeg,image/png,image/webp,image/gif"
+              multiple
+              class="hidden"
+              @change="handleFilesSelected"
+            />
+
+            <div class="flex flex-wrap gap-x-5 items-center border-t border-[var(--ds-color-border)] mt-2 py-1">
+              <button type="button" class="compose-tool" :disabled="images.length >= MAX_IMAGES_PER_POST" @click="fileInputEl?.click()">
+                <IconSvg name="image" :size="18" /> 添加图片
+                <span v-if="images.length" class="tabular-nums text-[0.8125rem]">{{ images.length }}/{{ MAX_IMAGES_PER_POST }}</span>
+              </button>
+              <label v-if="!isEditMode" class="compose-choice">
+                <input v-model="pollEnabled" type="checkbox" />
+                <IconSvg name="poll" :size="17" /> 添加投票
+              </label>
+            </div>
+            <TransitionGroup v-if="images.length" name="ds-list" tag="div" class="flex flex-wrap gap-3 relative pb-3">
+              <div
+                v-for="img in images"
+                :key="img.localId"
+                class="relative w-28 h-28 rounded-[var(--ds-radius-md)] overflow-hidden border border-[var(--ds-color-border)] flex flex-col items-center justify-center text-center"
+                style="background: var(--ds-color-surface-soft)"
+              >
+                <img v-if="img.previewUrl" :src="img.previewUrl" alt="待上传图片" class="w-full h-full object-cover" />
+                <Transition name="ds-fade">
+                  <div
+                    v-if="img.status !== 'approved' || img.visibility !== requiredMediaVisibility"
+                    class="absolute inset-0 bg-black/55 text-white p-1.5 flex flex-col items-center justify-center gap-1 text-[0.6875rem]"
                   >
-                    <IconSvg name="trash" :size="15" />
+                    <Transition name="ds-fade" mode="out-in">
+                      <span v-if="img.status === 'compressing'" key="compressing">压缩中 {{ img.progress }}%</span>
+                      <span v-else-if="img.status === 'uploading'" key="uploading">上传中 {{ img.progress }}%</span>
+                      <span v-else-if="img.status === 'checking'" key="checking">审核中…</span>
+                      <span v-else-if="img.status === 'error'" key="error" class="text-red-300 leading-tight">{{ img.errorText }}</span>
+                      <span v-else-if="img.visibility !== requiredMediaVisibility" key="mismatch" class="text-amber-300 font-semibold leading-tight">可见性不匹配，请移除重传</span>
+                      <span v-else-if="img.status === 'review'" key="review" class="text-amber-300 font-semibold">待人工审核</span>
+                    </Transition>
+                  </div>
+                </Transition>
+                <button
+                  type="button"
+                  class="absolute top-1 right-1 w-8 h-8 rounded-full bg-black/65 text-white border-0 flex items-center justify-center cursor-pointer transition-transform hover:scale-105 active:scale-95"
+                  aria-label="移除图片"
+                  @click="removeImage(img.localId)"
+                >
+                  <IconSvg name="x" :size="13" />
+                </button>
+              </div>
+
+            </TransitionGroup>
+
+            <div v-if="!isEditMode && pollEnabled" class="flex flex-col gap-2">
+              <div class="flex items-center gap-4 flex-wrap">
+                <label class="compose-choice">
+                  <input v-model="pollMultiple" type="checkbox" class="accent-[var(--ds-color-brand)]" />
+                  多选
+                </label>
+                <select v-model="pollExpireHours" class="ds-select !w-auto !py-1 !text-[0.8125rem]" aria-label="投票有效期">
+                  <option value="">不限期</option>
+                  <option value="24">24 小时</option>
+                  <option value="72">3 天</option>
+                  <option value="168">7 天</option>
+                  <option value="720">30 天</option>
+                </select>
+              </div>
+              <div class="flex flex-col gap-2">
+                <p v-if="invalidId.startsWith('compose-option-')" id="compose-error" role="alert" class="ds-field-error">{{ submitError }}</p>
+                <TransitionGroup name="ds-list" tag="div" class="flex flex-col gap-2 relative">
+                  <div v-for="(_, idx) in pollOptions" :key="pollOptionKeys[idx] ?? idx" class="flex items-center gap-2">
+                    <input
+                      v-model="pollOptions[idx]" v-bind="field('compose-option-' + idx)"
+                      type="text"
+                      maxlength="60"
+                      class="ds-input"
+                      :aria-label="`投票选项 ${idx + 1}`"
+                      :placeholder="`选项 ${idx + 1}`"
+                    />
+                    <Transition name="ds-pop">
+                      <button
+                        v-if="pollOptions.length > MIN_POLL_OPTIONS"
+                        type="button"
+                        class="ds-btn ds-btn--ghost ds-btn--sm !px-2"
+                        aria-label="删除选项"
+                        @click="removePollOption(idx)"
+                      >
+                        <IconSvg name="trash" :size="15" />
+                      </button>
+                    </Transition>
+                  </div>
+                </TransitionGroup>
+
+                <Transition name="ds-fade">
+                  <button
+                    v-if="pollOptions.length < MAX_POLL_OPTIONS"
+                    type="button"
+                    class="ds-btn ds-btn--sm self-start"
+                    @click="addPollOption"
+                  >
+                    <IconSvg name="plus" :size="14" /> 添加选项
                   </button>
                 </Transition>
               </div>
-            </TransitionGroup>
-
-            <Transition name="ds-fade">
-              <button
-                v-if="pollOptions.length < MAX_POLL_OPTIONS"
-                type="button"
-                class="ds-btn ds-btn--sm self-start"
-                @click="addPollOption"
-              >
-                <IconSvg name="plus" :size="14" /> 添加选项
-              </button>
-            </Transition>
-          </div>
+            </div>
+          </section>
         </div>
       </fieldset>
       <div v-if="!isEditMode && draftStatus" class="flex flex-wrap justify-between items-center gap-2">
@@ -1034,6 +1041,17 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+@media (min-width: 1024px) {
+  .compose-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(320px, 29%, 400px);
+    gap: 24px;
+  }
+  .compose-grid :is(.compose-body, .compose-preview) {
+    min-height: clamp(300px, 42dvh, 520px);
+  }
+}
+
 .compose-title,
 .compose-body,
 .compose-board {

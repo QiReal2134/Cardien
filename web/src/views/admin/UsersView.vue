@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import AdminDialog from './AdminDialog.vue';
+import AdminSwitch from './AdminSwitch.vue';
 import ResponsiveTable from './ResponsiveTable.vue';
 import { computed, onMounted, ref } from 'vue';
 import {
@@ -95,15 +97,14 @@ const PERM_LABELS: Array<{ key: PermKey; label: string }> = [
 ];
 
 const columns = computed(() => [
-  { colKey: 'user', title: '用户', width: 220 },
-  { colKey: 'username', title: canManageIdentity.value ? '用户名 / 手机号' : '用户名', width: 160, ellipsis: true },
-  { colKey: 'role', title: '角色与称号', width: 150 },
-  { colKey: 'level', title: '等级 / EXP', width: 130 },
-  { colKey: 'inviter', title: '邀请人', width: 170, ellipsis: true },
-  { colKey: 'isVerified', title: '同学认证', width: 92 },
-  { colKey: 'isMuted', title: '禁言', width: 84 },
-  { colKey: 'isBanned', title: '封禁', width: 156 },
-  { colKey: 'ops', title: '操作', width: 96 },
+  { colKey: 'user', title: '用户', minWidth: 200 },
+  { colKey: 'role', title: '角色与称号', minWidth: 144 },
+  { colKey: 'level', title: '等级 / 经验', width: 110 },
+  { colKey: 'inviter', title: '邀请人', minWidth: 130 },
+  { colKey: 'isVerified', title: '同学认证', width: 88 },
+  { colKey: 'isMuted', title: '禁言', width: 68 },
+  { colKey: 'isBanned', title: '封禁', width: 120 },
+  { colKey: 'ops', title: '操作', width: 72 },
 ]);
 
 const loadError = ref('');
@@ -113,7 +114,9 @@ type AdminUsersResponse = Awaited<ReturnType<typeof api.adminListUsers>> & {
   nextOffset?: number | null;
 };
 
+let loadSeq = 0;
 async function loadUsers() {
+  const seq = ++loadSeq;
   loading.value = true;
   loadError.value = '';
   try {
@@ -122,6 +125,7 @@ async function loadUsers() {
       limit: PAGE_SIZE,
       offset: offset.value,
     } as Parameters<typeof api.adminListUsers>[0] & { offset?: number })) as AdminUsersResponse;
+    if (seq !== loadSeq) return;
     const list = res.items || res.users || [];
     users.value = list;
     total.value = typeof res.total === 'number' ? res.total : list.length;
@@ -134,11 +138,12 @@ async function loadUsers() {
           ? offset.value + PAGE_SIZE
           : null;
   } catch (err) {
+    if (seq !== loadSeq) return;
     const msg = err instanceof ApiError ? err.message : '加载用户列表失败';
     loadError.value = msg;
     site.notify(msg, 'error');
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) loading.value = false;
   }
 }
 
@@ -437,20 +442,24 @@ onMounted(() => {
 
 <template>
   <div class="flex flex-col gap-4">
-    <t-card title="用户管理" :bordered="true">
-      <template #actions>
-        <div class="flex items-center gap-2 flex-wrap">
+    <t-card :bordered="true">
+      <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div class="flex w-full min-w-0 sm:max-w-md items-center gap-2">
           <t-input
             v-model="searchQ"
             :placeholder="canManageIdentity ? '昵称 / 用户名 / 手机号' : '昵称 / 用户名'"
-            size="small"
-            class="!w-[132px] sm:!w-[200px]"
+            aria-label="搜索用户"
+            class="min-w-0 flex-1"
             clearable
             @enter="searchUsers"
+            @clear="searchUsers"
           />
-          <t-button size="small" theme="primary" :loading="loading" @click="searchUsers">搜索</t-button>
+          <t-button theme="primary" :loading="loading" @click="searchUsers">搜索</t-button>
         </div>
-      </template>
+        <span v-if="!loadError && !loading" role="status" class="text-sm text-[var(--ds-color-text-3)] tabular-nums">
+          共 {{ total }} 人
+        </span>
+      </div>
 
       <Transition name="ds-expand">
         <t-alert v-if="loadError" theme="error" :message="loadError" class="mb-3">
@@ -468,40 +477,42 @@ onMounted(() => {
           empty="未找到匹配的用户"
         >
           <template #user="{ row }">
-            <div class="flex items-center gap-1.5 min-w-0">
+            <div class="flex items-center gap-2.5 min-w-0">
               <AvatarBadge :name="row.name" :avatar-url="row.avatarUrl" :role="row.role" :level="row.level" size="sm" />
-              <span class="font-semibold truncate">{{ row.name }}</span>
-              <VerifiedBadges :role="row.role" :is-verified="row.isVerified" size="xs" />
-            </div>
-          </template>
-          <template #username="{ row }">
-            <div class="flex flex-col leading-tight">
-              <span class="truncate">@{{ row.username || '—' }}</span>
-              <span v-if="row.phone" class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">{{ row.phone }}</span>
+              <div class="min-w-0 font-normal">
+                <div class="flex items-center gap-1">
+                  <span class="font-medium truncate" :title="row.name">{{ row.name }}</span>
+                  <VerifiedBadges :role="row.role" :is-verified="row.isVerified" size="xs" />
+                </div>
+                <div class="text-[0.75rem] text-[var(--ds-color-text-3)] wrap-anywhere">
+                  <span>@{{ row.username || '—' }}</span>
+                  <span v-if="row.phone" class="inline-block ml-1.5 tabular-nums">{{ row.phone }}</span>
+                </div>
+              </div>
             </div>
           </template>
           <template #role="{ row }">
             <div class="flex items-center gap-1 flex-wrap">
               <t-tag
                 size="small"
-                :theme="row.role === 'super_admin' ? 'primary' : row.role === 'admin' ? 'danger' : 'default'"
+                :theme="row.role === 'user' ? 'default' : 'primary'"
                 variant="light"
               >
-                {{ row.role === 'super_admin' ? '站长 (SuperAdmin)' : row.role === 'admin' ? '管理员 (Admin)' : '普通用户 (User)' }}
-              </t-tag>
-              <t-tag v-if="row.isBanned" size="small" theme="danger" variant="outline">
-                {{ formatBannedLabel(row.isBanned, row.bannedUntil) }}
+                {{ row.role === 'super_admin' ? '站长' : row.role === 'admin' ? '管理员' : '普通用户' }}
               </t-tag>
               <CustomTitleBadges :titles="row.customTitles" size="sm" />
             </div>
           </template>
           <template #level="{ row }">
-            <span class="tabular-nums text-[0.8125rem]">Lv{{ row.level }} · {{ row.exp }} EXP</span>
+            <div class="tabular-nums text-[0.8125rem]">
+              Lv{{ row.level }}
+              <span class="block text-[0.75rem] text-[var(--ds-color-text-3)]">{{ row.exp }} EXP</span>
+            </div>
           </template>
           <template #inviter="{ row }">
             <div v-if="row.inviter" class="flex flex-col leading-tight">
-              <span class="truncate">{{ row.inviter.name }}</span>
-              <span class="text-[0.75rem] text-[var(--ds-color-text-3)] truncate">
+              <span class="truncate" :title="row.inviter.name">{{ row.inviter.name }}</span>
+              <span class="text-[0.75rem] text-[var(--ds-color-text-3)] wrap-anywhere">
                 @{{ row.inviter.username || '—' }}
                 <template v-if="row.inviteCode"> · {{ row.inviteCode }}</template>
               </span>
@@ -510,32 +521,32 @@ onMounted(() => {
             <span v-else class="text-[0.8125rem] text-[var(--ds-color-text-3)]">—</span>
           </template>
           <template #isVerified="{ row }">
-            <t-switch
-              :value="Boolean(row.isVerified)"
+            <AdminSwitch
+              :model-value="Boolean(row.isVerified)"
               :disabled="row.canEdit === false"
               :aria-label="`${row.isVerified ? '取消同学认证' : '同学认证'} ${row.name}`"
-              @change="(val: unknown) => toggleVerify(row, Boolean(val))"
+              @update:model-value="(val: unknown) => toggleVerify(row, Boolean(val))"
             />
           </template>
           <template #isMuted="{ row }">
-            <t-switch
-              :value="Boolean(row.isMuted)"
+            <AdminSwitch
+              :model-value="Boolean(row.isMuted)"
               :disabled="row.canMute === false"
               :aria-label="`${row.isMuted ? '解除禁言' : '禁言'} ${row.name}`"
-              @change="(val: unknown) => toggleMute(row, Boolean(val))"
+              @update:model-value="(val: unknown) => toggleMute(row, Boolean(val))"
             />
           </template>
           <template #isBanned="{ row }">
-            <div class="flex items-center gap-1.5">
-              <t-switch
-                :value="row.isBanned"
+            <div class="flex flex-wrap items-center gap-1.5">
+              <AdminSwitch
+                :model-value="row.isBanned"
                 :disabled="row.canBan === false"
                 :aria-label="`${row.isBanned ? '解封' : '封禁'} ${row.name}`"
-                @change="(val: unknown) => toggleBan(row, Boolean(val))"
+                @update:model-value="(val: unknown) => toggleBan(row, Boolean(val))"
               />
               <span
                 v-if="row.isBanned"
-                class="text-[0.6875rem] text-[var(--ds-color-danger)] tabular-nums truncate"
+                class="text-[0.75rem] text-[var(--ds-color-danger)] tabular-nums wrap-anywhere"
                 :title="formatBannedLabel(row.isBanned, row.bannedUntil) || ''"
               >
                 {{ formatBannedLabel(row.isBanned, row.bannedUntil) }}
@@ -560,7 +571,7 @@ onMounted(() => {
         v-if="total > 0"
         class="mt-3 pt-3 border-t border-[var(--ds-color-border)] flex items-center justify-between gap-2 flex-wrap text-[0.8125rem] text-[var(--ds-color-text-3)]"
       >
-        <span class="tabular-nums">共 {{ total }} 人 · 第 {{ currentPage }} / {{ totalPages }} 页</span>
+        <span class="tabular-nums">第 {{ currentPage }} / {{ totalPages }} 页</span>
         <div class="flex items-center gap-2">
           <t-button size="small" variant="outline" :disabled="offset <= 0 || loading" @click="goPrevPage">
             上一页
@@ -573,7 +584,7 @@ onMounted(() => {
     </t-card>
 
     <!-- User Editor Dialog -->
-    <t-dialog
+    <AdminDialog
       v-model:visible="editOpen"
       :header="`编辑用户 · ${editingUser?.name || ''}`"
       width="min(560px, 92vw)"
@@ -589,7 +600,7 @@ onMounted(() => {
 
         <div class="flex items-center justify-between py-1">
           <span class="text-[0.8125rem] text-[var(--ds-color-text)]">同学认证</span>
-          <t-switch v-model="editVerified" />
+          <AdminSwitch v-model="editVerified" aria-label="同学认证" />
         </div>
 
         <div>
@@ -622,9 +633,9 @@ onMounted(() => {
           <div>
             <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">角色</div>
             <t-select v-model="editRole" :disabled="!canManageIdentity" @change="onEditRoleChange">
-              <t-option value="user" label="普通用户 (User)" />
-              <t-option value="admin" label="管理员 (Admin)" />
-              <t-option value="super_admin" label="站长 (SuperAdmin)" />
+              <t-option value="user" label="普通用户" />
+              <t-option value="admin" label="管理员" />
+              <t-option value="super_admin" label="站长" />
             </t-select>
           </div>
           <div>
@@ -664,12 +675,8 @@ onMounted(() => {
             <span
               v-for="t in editingUser.customTitles"
               :key="t.id"
-              class="ds-badge"
-              :style="{
-                color: t.color,
-                backgroundColor: `color-mix(in srgb, ${t.color} 14%, transparent)`,
-                borderColor: `color-mix(in srgb, ${t.color} 36%, transparent)`,
-              }"
+              class="ds-badge custom-title-badge"
+              :style="{ '--title-color': t.color }"
             >
               {{ t.name }}
               <button
@@ -704,10 +711,10 @@ onMounted(() => {
           </p>
         </div>
       </div>
-    </t-dialog>
+    </AdminDialog>
 
     <!-- Ban Duration Dialog -->
-    <t-dialog
+    <AdminDialog
       v-model:visible="banOpen"
       :header="`封禁用户 · ${banTarget?.name || ''}`"
       width="min(460px, 92vw)"
@@ -716,7 +723,7 @@ onMounted(() => {
       @confirm="confirmBanWithDuration"
     >
       <div class="flex flex-col gap-4">
-        <div class="flex flex-wrap gap-2">
+        <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
           <t-button size="small" variant="outline" @click="setBanPreset(0, 0, 10, 0)">10分钟</t-button>
           <t-button size="small" variant="outline" @click="setBanPreset(0, 1, 0, 0)">1小时</t-button>
           <t-button size="small" variant="outline" @click="setBanPreset(1, 0, 0, 0)">1天</t-button>
@@ -734,19 +741,19 @@ onMounted(() => {
 
         <div v-if="!banPermanent" class="grid grid-cols-2 sm:grid-cols-4 gap-3">
           <div>
-            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">天 (day)</div>
+            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">天</div>
             <t-input-number v-model="banDays" :min="0" :max="3650" style="width: 100%" />
           </div>
           <div>
-            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">时 (h)</div>
+            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">时</div>
             <t-input-number v-model="banHours" :min="0" :max="23" style="width: 100%" />
           </div>
           <div>
-            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">分 (m)</div>
+            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">分</div>
             <t-input-number v-model="banMinutes" :min="0" :max="59" style="width: 100%" />
           </div>
           <div>
-            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">秒 (s)</div>
+            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">秒</div>
             <t-input-number v-model="banSeconds" :min="0" :max="59" style="width: 100%" />
           </div>
         </div>
@@ -755,6 +762,6 @@ onMounted(() => {
           {{ banDurationPreview }}
         </div>
       </div>
-    </t-dialog>
+    </AdminDialog>
   </div>
 </template>

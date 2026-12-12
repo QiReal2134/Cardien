@@ -843,7 +843,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="max-w-[800px] mx-auto">
+  <div class="min-w-0">
     <!-- Reading Progress Bar -->
     <div
       ref="progressBarRef"

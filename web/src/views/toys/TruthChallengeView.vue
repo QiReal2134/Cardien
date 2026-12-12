@@ -110,7 +110,7 @@ async function loadHub() {
   hubError.value = '';
   try {
     const res = await api.listChallenges(24);
-    challenges.value = res.items;
+    challenges.value = res.items ?? [];
   } catch (err) {
     hubError.value = err instanceof Error ? err.message : '加载失败';
   } finally {
@@ -221,14 +221,14 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="max-w-[780px] mx-auto space-y-5">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div class="flex items-center gap-3">
+  <div class="mx-auto max-w-[var(--ds-workspace-width)] [overflow-wrap:anywhere] md:space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-2 py-2 md:py-0">
+      <div class="flex items-center gap-1 md:gap-3">
         <RouterLink :to="routeCode || isCreateMode ? '/toys/ama' : '/toys'" class="ds-btn ds-btn--ghost ds-btn--sm">
           <IconSvg name="back" :size="16" />
           <span>{{ routeCode || isCreateMode ? '全部挑战' : '玩具' }}</span>
         </RouterLink>
-        <h1 class="text-[1.25rem] font-semibold text-[var(--ds-color-text)] m-0">
+        <h1 class="text-lg md:text-xl font-semibold text-[var(--ds-color-text)] m-0">
           真心话挑战
         </h1>
       </div>
@@ -239,7 +239,7 @@ onMounted(() => {
     </div>
 
     <!-- 模式 1：发起挑战 -->
-    <form v-if="isCreateMode" class="ds-card p-5 sm:p-6 space-y-4" @submit.prevent="submitCreate">
+    <form v-if="isCreateMode" class="ds-card ds-mobile-flat px-4 pb-5 md:p-6 grid items-start gap-4 lg:grid-cols-[2fr_3fr] lg:gap-6" @submit.prevent="submitCreate">
       <div class="space-y-1.5">
         <label for="ama-theme" class="block text-[0.875rem] font-medium text-[var(--ds-color-text-2)]">挑战主题</label>
         <input
@@ -252,7 +252,10 @@ onMounted(() => {
         />
       </div>
       <div class="space-y-1.5">
-        <label for="ama-desc" class="block text-[0.875rem] font-medium text-[var(--ds-color-text-2)]">简介</label>
+        <label for="ama-desc" class="flex justify-between text-[0.875rem] font-medium text-[var(--ds-color-text-2)]">
+          简介
+          <span class="font-normal tabular-nums text-[var(--ds-color-text-3)]">{{ createDesc.length }}/300</span>
+        </label>
         <textarea
           id="ama-desc"
           v-model="createDesc"
@@ -261,162 +264,166 @@ onMounted(() => {
           class="ds-textarea w-full"
         />
       </div>
-      <p v-if="createError" class="text-[0.875rem] text-[var(--ds-color-danger)] m-0">
+      <p v-if="createError" role="alert" class="lg:col-span-2 text-[0.875rem] text-[var(--ds-color-danger)] m-0">
         {{ createError }}
       </p>
-      <div class="flex justify-end gap-2">
+      <div class="flex justify-end gap-2 lg:col-span-2">
         <RouterLink to="/toys/ama" class="ds-btn ds-btn--ghost">取消</RouterLink>
         <button type="submit" class="ds-btn ds-btn--primary" :disabled="creating">
-          {{ creating ? '创建中...' : '发起挑战' }}
+          {{ creating ? '创建中…' : '发起挑战' }}
         </button>
       </div>
     </form>
 
     <!-- 模式 2：专属挑战专页 -->
     <template v-else-if="routeCode">
-      <div v-if="pageLoading" class="ds-card p-10 text-center text-[var(--ds-color-text-3)]">
-        加载中...
+      <div v-if="pageLoading" class="ds-card ds-mobile-flat p-10 text-center text-[var(--ds-color-text-3)]">
+        加载中…
       </div>
-      <div v-else-if="pageError" class="ds-card p-10 text-center space-y-3">
+      <div v-else-if="pageError" role="alert" class="ds-card ds-mobile-flat p-10 text-center space-y-3">
         <div class="text-[var(--ds-color-danger)]">{{ pageError }}</div>
         <button type="button" class="ds-btn ds-btn--sm" @click="loadChallenge(routeCode)">重试</button>
       </div>
-      <template v-else-if="challenge">
-        <!-- 专页头部 -->
-        <div class="ds-card p-5 sm:p-6 space-y-3">
-          <div class="flex flex-wrap items-start justify-between gap-3">
-            <div class="space-y-1">
-              <h2 class="text-[1.25rem] font-semibold text-[var(--ds-color-text)] m-0">
-                {{ challenge.theme }}
-              </h2>
-              <div class="text-[0.8125rem] text-[var(--ds-color-text-3)]">
-                {{ challenge.authorName }} · 已答 {{ challenge.answeredCount }}/{{ challenge.questionCount }}
+      <div v-else-if="challenge" class="grid items-start grid-cols-1 lg:grid-cols-[minmax(300px,1fr)_minmax(0,2fr)] md:gap-4">
+        <section class="ds-card ds-mobile-flat min-w-0 px-4 pb-4 md:p-6">
+          <!-- 专页头部 -->
+          <div class="space-y-3 pb-4 border-b border-[var(--ds-color-border)]">
+            <div class="flex flex-wrap items-start justify-between gap-3">
+              <div class="space-y-1">
+                <h2 class="text-[1.25rem] font-semibold text-[var(--ds-color-text)] m-0">
+                  {{ challenge.theme }}
+                </h2>
+                <div class="text-[0.8125rem] text-[var(--ds-color-text-3)]">
+                  {{ challenge.authorName }} · 已答 {{ challenge.answeredCount }}/{{ challenge.questionCount }}
+                </div>
               </div>
+              <button type="button" class="ds-btn ds-btn--sm" @click="copyShareLink">
+                <IconSvg name="share" :size="14" />
+                <span>复制链接</span>
+              </button>
             </div>
-            <button type="button" class="ds-btn ds-btn--sm" @click="copyShareLink">
-              <IconSvg name="share" :size="14" />
-              <span>复制链接</span>
-            </button>
-          </div>
-          <p v-if="challenge.description" class="text-[0.9375rem] text-[var(--ds-color-text-2)] m-0">
-            {{ challenge.description }}
-          </p>
-        </div>
-
-        <!-- 匿名发问框 -->
-        <form class="ds-card p-5 space-y-3" @submit.prevent="submitAsk">
-          <label for="ama-ask" class="block text-[0.875rem] font-medium text-[var(--ds-color-text)]">匿名发问</label>
-          <textarea
-            id="ama-ask"
-            v-model="askText"
-            rows="3"
-            maxlength="500"
-            placeholder="输入你想问的问题..."
-            class="ds-textarea w-full"
-          />
-          <div class="flex items-center justify-between gap-3">
-            <p v-if="askError" class="text-[0.8125rem] text-[var(--ds-color-danger)] m-0">
-              {{ askError }}
+            <p v-if="challenge.description" class="text-[0.9375rem] text-[var(--ds-color-text-2)] m-0">
+              {{ challenge.description }}
             </p>
-            <span v-else />
-            <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm" :disabled="asking">
-              {{ asking ? '发送中…' : '匿名提问' }}
-            </button>
           </div>
-        </form>
 
-        <!-- 发起人待回答队列 -->
-        <div v-if="isOwner" class="ds-card p-5 space-y-3">
-          <h3 class="text-[1rem] font-semibold text-[var(--ds-color-text)] m-0">
-            待回答提问（{{ pendingQuestions.length }}）
-          </h3>
-          <div v-if="pendingQuestions.length === 0" class="py-4 text-center text-[0.875rem] text-[var(--ds-color-text-3)]">
-            暂无待回答提问
-          </div>
-          <div v-else class="space-y-3">
-            <div
-              v-for="pq in pendingQuestions"
-              :key="pq.id"
-              class="p-4 rounded-[var(--ds-radius-lg)] bg-[var(--ds-color-surface-soft)] space-y-2.5"
-            >
-              <div class="flex items-start justify-between gap-2">
-                <div class="text-[0.9375rem] font-medium text-[var(--ds-color-text)]">
-                  {{ pq.content }}
+          <!-- 匿名发问框 -->
+          <form class="pt-4 space-y-3" @submit.prevent="submitAsk">
+            <label for="ama-ask" class="sr-only">匿名提问</label>
+            <textarea
+              id="ama-ask"
+              v-model="askText"
+              rows="3"
+              maxlength="500"
+              placeholder="想问什么？"
+              class="ds-textarea w-full"
+            />
+            <div class="flex items-center justify-between gap-3">
+              <p v-if="askError" role="alert" class="text-[0.8125rem] text-[var(--ds-color-danger)] m-0">
+                {{ askError }}
+              </p>
+              <span v-else class="text-xs tabular-nums text-[var(--ds-color-text-3)]">{{ askText.length }}/500</span>
+              <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm" :disabled="asking">
+                {{ asking ? '发送中…' : '匿名提问' }}
+              </button>
+            </div>
+          </form>
+        </section>
+
+        <section class="ds-card ds-mobile-flat min-w-0 px-4 md:px-6 md:py-1">
+          <!-- 发起人待回答队列 -->
+          <div v-if="isOwner" class="border-t md:border-t-0 border-[var(--ds-color-border)] pt-4">
+            <h3 class="text-[1rem] font-semibold text-[var(--ds-color-text)] m-0">
+              待回答（{{ pendingQuestions.length }}）
+            </h3>
+            <div v-if="pendingQuestions.length === 0" class="py-4 text-center text-[0.875rem] text-[var(--ds-color-text-3)]">
+              暂无待回答提问
+            </div>
+            <div v-else class="divide-y divide-[var(--ds-color-border)]">
+              <div
+                v-for="pq in pendingQuestions"
+                :key="pq.id"
+                class="py-4 space-y-2.5"
+              >
+                <div class="flex items-start justify-between gap-2">
+                  <div class="text-[0.9375rem] font-medium text-[var(--ds-color-text)]">
+                    {{ pq.content }}
+                  </div>
+                  <button
+                    type="button"
+                    class="text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] shrink-0"
+                    @click="removeQuestion(pq.id)"
+                  >
+                    忽略
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  class="text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] shrink-0"
-                  @click="removeQuestion(pq.id)"
-                >
-                  忽略
-                </button>
-              </div>
-              <div class="flex items-center gap-2">
-                <input
-                  v-model="replyDrafts[pq.id]"
-                  type="text"
-                  maxlength="1000"
-                  :aria-label="`回答：${pq.content}`"
-                  placeholder="写下你的回答..."
-                  class="ds-input flex-1"
-                  @keydown.enter.prevent="submitAnswer(pq.id)"
-                />
-                <button
-                  type="button"
-                  class="ds-btn ds-btn--primary ds-btn--sm shrink-0"
-                  :disabled="replyingId === pq.id || !(replyDrafts[pq.id] || '').trim()"
-                  @click="submitAnswer(pq.id)"
-                >
-                  {{ replyingId === pq.id ? '发布中...' : '发布回答' }}
-                </button>
+                <div class="flex items-center gap-2">
+                  <input
+                    v-model="replyDrafts[pq.id]"
+                    type="text"
+                    maxlength="1000"
+                    :aria-label="`回答：${pq.content}`"
+                    placeholder="写下回答"
+                    class="ds-input flex-1 min-w-0"
+                    @keydown.enter.prevent="submitAnswer(pq.id)"
+                  />
+                  <button
+                    type="button"
+                    class="ds-btn ds-btn--primary ds-btn--sm shrink-0"
+                    :disabled="replyingId === pq.id || !(replyDrafts[pq.id] || '').trim()"
+                    @click="submitAnswer(pq.id)"
+                  >
+                    {{ replyingId === pq.id ? '发布中…' : '发布回答' }}
+                  </button>
+                </div>
               </div>
             </div>
           </div>
-        </div>
 
-        <!-- 已回答公开墙 -->
-        <div class="ds-card p-5 space-y-3">
-          <h3 class="text-[1rem] font-semibold text-[var(--ds-color-text)] m-0">
-            已回答（{{ answeredQuestions.length }}）
-          </h3>
-          <div v-if="answeredQuestions.length === 0" class="py-6 text-center text-[0.875rem] text-[var(--ds-color-text-3)]">
-            暂无公开回答
-          </div>
-          <div v-else class="space-y-3">
-            <div
-              v-for="aq in answeredQuestions"
-              :key="aq.id"
-              class="p-4 rounded-[var(--ds-radius-lg)] bg-[var(--ds-color-surface-soft)] space-y-2"
-            >
-              <div class="flex items-start justify-between gap-2">
-                <div class="text-[0.9375rem] font-medium text-[var(--ds-color-text)]">
-                  Q：{{ aq.content }}
+          <!-- 已回答公开墙 -->
+          <div class="pt-4 border-t border-[var(--ds-color-border)] md:first:border-t-0">
+            <h3 class="text-[1rem] font-semibold text-[var(--ds-color-text)] m-0">
+              已回答（{{ answeredQuestions.length }}）
+            </h3>
+            <div v-if="answeredQuestions.length === 0" class="py-6 text-center text-[0.875rem] text-[var(--ds-color-text-3)]">
+              暂无公开回答
+            </div>
+            <div v-else class="divide-y divide-[var(--ds-color-border)]">
+              <div
+                v-for="aq in answeredQuestions"
+                :key="aq.id"
+                class="py-4 space-y-2"
+              >
+                <div class="flex items-start justify-between gap-2">
+                  <div class="text-[0.9375rem] font-medium text-[var(--ds-color-text)]">
+                    {{ aq.content }}
+                  </div>
+                  <button
+                    v-if="isOwner"
+                    type="button"
+                    class="text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] shrink-0"
+                    @click="removeQuestion(aq.id)"
+                  >
+                    删除
+                  </button>
                 </div>
-                <button
-                  v-if="isOwner"
-                  type="button"
-                  class="text-[0.75rem] text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-danger)] shrink-0"
-                  @click="removeQuestion(aq.id)"
-                >
-                  删除
-                </button>
-              </div>
-              <div class="text-[0.9375rem] text-[var(--ds-color-text-2)] pl-3 border-l-2 border-[var(--ds-color-border-hover)]">
-                A：{{ aq.answer }}
-              </div>
-              <div class="text-[0.75rem] text-[var(--ds-color-text-3)]">
-                {{ formatRelativeTime(aq.answeredAt || aq.createdAt) }}
+                <div class="text-[0.9375rem] text-[var(--ds-color-text-2)] pl-3 border-l-2 border-[var(--ds-color-brand)]">
+                  {{ aq.answer }}
+                </div>
+                <div class="text-[0.75rem] text-[var(--ds-color-text-3)]">
+                  {{ formatRelativeTime(aq.answeredAt || aq.createdAt) }}
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      </template>
+        </section>
+      </div>
     </template>
 
     <!-- 模式 3：挑战专页广场 -->
-    <div v-else class="ds-card p-5 space-y-3">
+    <div v-else class="ds-card ds-mobile-flat px-4 pb-2 md:px-6 md:pt-5 space-y-3">
       <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)] m-0">全部挑战</h2>
-      <div v-if="hubLoading" class="py-8 text-center text-[var(--ds-color-text-3)]">加载中...</div>
+      <div v-if="hubLoading" class="py-8 text-center text-[var(--ds-color-text-3)]">加载中…</div>
       <div v-else-if="hubError" class="py-8 text-center space-y-2">
         <div class="text-[var(--ds-color-danger)]">{{ hubError }}</div>
         <button type="button" class="ds-btn ds-btn--sm" @click="loadHub">重试</button>
@@ -424,12 +431,12 @@ onMounted(() => {
       <div v-else-if="challenges.length === 0" class="py-8 text-center text-[var(--ds-color-text-3)]">
         暂无挑战
       </div>
-      <div v-else class="divide-y divide-[var(--ds-color-border)]">
+      <div v-else class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-x-8">
         <RouterLink
           v-for="item in challenges"
           :key="item.id"
           :to="`/toys/ama/${item.code}`"
-          class="group block py-4 space-y-1"
+          class="group flex flex-col gap-1 min-w-0 border-t border-[var(--ds-color-border)] py-4"
         >
           <div class="text-[0.9375rem] font-semibold group-hover:text-[var(--ds-color-brand-text)] truncate">
             {{ item.theme }}
@@ -437,9 +444,9 @@ onMounted(() => {
           <div v-if="item.description" class="text-[0.8125rem] text-[var(--ds-color-text-3)] line-clamp-2">
             {{ item.description }}
           </div>
-          <div class="text-[0.75rem] text-[var(--ds-color-text-3)] pt-1 flex items-center justify-between">
-            <span>{{ item.authorName }}</span>
-            <span>已答 {{ item.answeredCount }}/{{ item.questionCount }}</span>
+          <div class="text-[0.8125rem] text-[var(--ds-color-text-3)] mt-auto pt-1 flex gap-2 items-center justify-between">
+            <span class="truncate">{{ item.authorName }}</span>
+            <span class="shrink-0 tabular-nums">已答 {{ item.answeredCount }}/{{ item.questionCount }}</span>
           </div>
         </RouterLink>
       </div>

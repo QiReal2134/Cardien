@@ -316,7 +316,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="flex flex-col gap-5">
+  <div class="overview flex flex-col gap-4">
     <Transition name="ds-expand">
       <t-alert v-if="overviewError" theme="error" :message="overviewError">
         <template #operation>
@@ -325,208 +325,57 @@ onUnmounted(() => {
       </t-alert>
     </Transition>
 
-    <!-- 系统更新（站长专属） -->
-    <t-card v-if="canCheckUpdate" title="系统更新" :bordered="true">
-      <template #actions>
-        <div class="flex items-center gap-2">
-          <t-button
-            size="small"
-            variant="outline"
-            :loading="updateChecking"
-            :disabled="updateInProgress"
-            @click="checkUpdate"
-          >
-            检查更新
-          </t-button>
-          <t-button
-            v-if="updateResult?.hasUpdate"
-            size="small"
-            theme="primary"
-            :loading="updateApplying"
-            :disabled="updateInProgress || updateConfigured === false"
-            @click="applyUpdate"
-          >
-            立即更新
-          </t-button>
+    <t-card :bordered="true">
+      <dl class="metrics">
+        <div>
+          <dt>用户总数</dt>
+          <dd>{{ overview?.kpi?.totalUsers ?? '—' }}</dd>
         </div>
-      </template>
-
-      <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-[0.8125rem]">
-        <span class="text-[var(--ds-color-text-3)]">
-          当前版本
-          <span class="text-[var(--ds-color-text)] font-semibold tabular-nums">
-            {{ updateResult?.currentVersion ? `v${updateResult.currentVersion}` : '—' }}
-          </span>
-        </span>
-
-        <template v-if="updateResult">
-          <span class="text-[var(--ds-color-text-3)]">
-            最新版本
-            <span class="text-[var(--ds-color-text)] font-semibold tabular-nums">
-              {{ updateResult.latestVersion ? `v${updateResult.latestVersion}` : '—' }}
-            </span>
-          </span>
-          <t-tag
-            :theme="!updateResult.reachable ? 'warning' : updateResult.hasUpdate ? 'primary' : 'success'"
-            variant="light"
-            size="small"
-          >
-            {{ updateStatusText }}
-          </t-tag>
-          <a
-            v-if="safeReleaseUrl"
-            :href="safeReleaseUrl"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="text-[var(--ds-color-brand-text)] no-underline hover:underline"
-          >
-            更新说明
-          </a>
-          <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
-            {{ formatShanghaiFull(updateResult.checkedAt) }}
-          </span>
-        </template>
-
-        <t-tag v-if="updateConfigured === false" theme="warning" variant="light" size="small">
-          自动更新未部署
-        </t-tag>
-      </div>
-
-      <!-- 更新进度 -->
-      <div v-if="applyStateTag" class="mt-3 flex flex-wrap items-center gap-2 text-[0.8125rem]">
-        <t-tag :theme="applyStateTag.theme" variant="light" size="small">
-          {{ applyStateTag.text }}
-        </t-tag>
-        <span v-if="updateStatus?.toVersion" class="text-[var(--ds-color-text-3)] tabular-nums">
-          {{ updateStatus.fromVersion ? `v${updateStatus.fromVersion} → ` : '' }}v{{ updateStatus.toVersion }}
-        </span>
-        <t-button
-          v-if="updateStatus?.logTail"
-          size="small"
-          variant="text"
-          @click="showUpdateLog = !showUpdateLog"
-        >
-          {{ showUpdateLog ? '收起日志' : '查看日志' }}
-        </t-button>
-      </div>
-
-      <pre
-        v-if="showUpdateLog && updateStatus?.logTail"
-        class="mt-2 max-h-[220px] overflow-auto rounded-[var(--ds-radius-md)] p-3 text-[0.75rem] leading-relaxed whitespace-pre-wrap break-all"
-        style="background: var(--ds-color-surface); color: var(--ds-color-text-2)"
-      >{{ updateStatus.logTail }}</pre>
-
-      <Transition name="ds-expand">
-        <t-alert v-if="updateError" theme="error" :message="updateError" class="mt-3" />
-      </Transition>
+        <div>
+          <dt>帖子总数</dt>
+          <dd>
+            {{ overview?.kpi?.totalPosts ?? '—' }}
+            <span v-if="overview?.kpi" class="metric-today">今日 +{{ overview.kpi.postsToday ?? 0 }}</span>
+          </dd>
+        </div>
+        <div>
+          <dt>待审核</dt>
+          <dd :class="{ 'text-[var(--ds-color-accent-text)]': overview?.kpi?.pendingReviews }">
+            {{ overview?.kpi?.pendingReviews ?? '—' }}
+          </dd>
+        </div>
+        <div>
+          <dt>已拦截</dt>
+          <dd>{{ overview?.kpi?.blockedRequests ?? overview?.ipSummary?.blockedRequests ?? '—' }}</dd>
+        </div>
+      </dl>
     </t-card>
 
-    <!-- 数据备份（站长专属） -->
-    <t-card v-if="canCheckUpdate" title="数据备份" :bordered="true">
-      <template #actions>
-        <t-button v-if="backupController" size="small" variant="outline" @click="backupController.abort()">
-          取消
-        </t-button>
-        <t-button v-else size="small" theme="primary" @click="downloadBackup">
-          下载备份
-        </t-button>
-      </template>
-
-      <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-[0.8125rem]">
-        <span class="text-[var(--ds-color-text-3)]">
-          格式
-          <span class="text-[var(--ds-color-text)] font-semibold">JSON</span>
-        </span>
-        <span v-if="backupController" class="text-[var(--ds-color-brand-text)] tabular-nums">
-          {{ backupBytes ? `已接收 ${formatBytes(backupBytes)}` : '正在生成…' }}
-        </span>
-        <template v-else-if="lastBackup">
-          <span class="text-[var(--ds-color-text-3)]">
-            最近下载
-            <span class="text-[var(--ds-color-text)] tabular-nums">
-              {{ formatShanghaiFull(lastBackup.at) }}
-            </span>
-          </span>
-          <span class="text-[0.75rem] text-[var(--ds-color-text-3)] break-all">
-            {{ lastBackup.filename }} · {{ formatBytes(lastBackup.size) }}
-          </span>
-        </template>
-      </div>
-
-      <Transition name="ds-expand">
-        <t-alert v-if="backupError" theme="error" :message="backupError" class="mt-3" />
-      </Transition>
-    </t-card>
-
-    <!-- 4 KPI Cards -->
-    <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
-      <t-card :bordered="true" shadow="hover">
-        <div class="text-[0.75rem] text-[var(--ds-color-text-3)]">用户数</div>
-        <div class="text-[1.625rem] font-semibold tabular-nums mt-1">
-          {{ overview?.kpi?.totalUsers ?? '—' }}
-        </div>
-      </t-card>
-
-      <t-card :bordered="true" shadow="hover">
-        <div class="text-[0.75rem] text-[var(--ds-color-text-3)]">帖子 / 今日</div>
-        <div class="text-[1.625rem] font-semibold tabular-nums mt-1">
-          {{ overview?.kpi?.totalPosts ?? '—' }}
-          <span class="text-[0.875rem] text-[var(--ds-color-brand-text)] font-normal">
-            +{{ overview?.kpi?.postsToday ?? 0 }}
-          </span>
-        </div>
-      </t-card>
-
-      <t-card :bordered="true" shadow="hover">
-        <div class="text-[0.75rem] text-[var(--ds-color-text-3)]">待审核</div>
-        <div class="text-[1.625rem] font-semibold tabular-nums mt-1" style="color: var(--ds-color-accent-text)">
-          {{ overview?.kpi?.pendingReviews ?? 0 }}
-        </div>
-      </t-card>
-
-      <t-card :bordered="true" shadow="hover">
-        <div class="text-[0.75rem] text-[var(--ds-color-text-3)]">已拦截</div>
-        <div class="text-[1.625rem] font-semibold tabular-nums mt-1" style="color: var(--ds-color-danger)">
-          {{ overview?.kpi?.blockedRequests ?? overview?.ipSummary?.blockedRequests ?? 0 }}
-        </div>
-      </t-card>
-    </div>
-
-    <!-- 7-Day Trend + Audit Feed -->
-    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-      <t-card title="7 日趋势" :bordered="true" :loading="loading">
+    <div class="overview-pair">
+      <t-card title="近 7 日发帖量" :bordered="true" :loading="loading">
         <Transition name="ds-fade" mode="out-in">
-          <div
-            v-if="overview?.trend?.length"
-            key="trend-bars"
-            class="h-[200px] pt-4 pb-1 px-2 flex items-end justify-between gap-2 border-b border-[var(--ds-color-border)]"
-          >
-            <div
-              v-for="bar in overview.trend"
-              :key="bar.date"
-              class="flex-1 h-full flex flex-col justify-end items-center gap-1.5"
-            >
-              <span class="text-[0.75rem] tabular-nums text-[var(--ds-color-text-3)]">{{ bar.count }}</span>
+          <div v-if="overview?.trend?.length" key="trend-bars" class="trend">
+            <div v-for="bar in overview.trend" :key="bar.date" class="trend-day">
+              <span>{{ bar.count }}</span>
               <div
-                class="w-full max-w-[30px] rounded-t-[3px] transition-[height] duration-300 ease-out"
-                style="background: var(--ds-color-brand)"
-                :style="{ height: `${Math.max(4, Math.round((bar.count / trendMax) * 100))}%` }"
+                class="trend-bar"
+                :style="{ height: bar.count > 0 ? `max(2px, ${(bar.count / trendMax) * 72}%)` : '0' }"
               />
-              <span class="text-[0.75rem] tabular-nums text-[var(--ds-color-text-3)]">{{ bar.date.slice(5) }}</span>
+              <span class="trend-date">{{ bar.date.slice(5) }}</span>
             </div>
           </div>
-          <div v-else key="trend-empty" class="py-10 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">暂无趋势统计</div>
+          <div v-else key="trend-empty" class="overview-empty">暂无趋势统计</div>
         </Transition>
       </t-card>
 
       <t-card title="审计日志" :bordered="true" :loading="loading">
         <Transition name="ds-fade" mode="out-in">
-          <div v-if="overview?.auditLogs?.length" key="audit-list" class="flex flex-col divide-y divide-[var(--ds-color-border)] max-h-[220px] overflow-y-auto">
-            <div v-for="log in overview.auditLogs.slice(0, 12)" :key="log.id" class="py-2.5 flex items-center justify-between gap-2 text-[0.8125rem]">
+          <div v-if="overview?.auditLogs?.length" key="audit-list" class="flex flex-col divide-y divide-[var(--ds-color-border)] max-h-[212px] overflow-y-auto">
+            <div v-for="log in overview.auditLogs.slice(0, 12)" :key="log.id" class="audit-entry">
               <div class="min-w-0">
-                <div class="font-semibold truncate">{{ log.action }}</div>
+                <div class="font-medium truncate" :title="log.action">{{ log.action }}</div>
                 <div class="text-[0.75rem] text-[var(--ds-color-text-3)] truncate">
-                  操作者：{{ log.operatorName || '系统' }}
+                  {{ log.operatorName || '系统' }}
                   <span v-if="log.targetId"> · 目标 #{{ log.targetId }}</span>
                 </div>
               </div>
@@ -535,7 +384,142 @@ onUnmounted(() => {
               </span>
             </div>
           </div>
-          <div v-else key="audit-empty" class="py-10 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">暂无审计日志</div>
+          <div v-else key="audit-empty" class="overview-empty">暂无审计日志</div>
+        </Transition>
+      </t-card>
+    </div>
+
+    <div v-if="canCheckUpdate" class="overview-pair">
+      <!-- 系统更新（站长专属） -->
+      <t-card title="系统更新" :bordered="true">
+        <template #actions>
+          <div class="flex items-center gap-2">
+            <t-button
+              size="small"
+              variant="outline"
+              :loading="updateChecking"
+              :disabled="updateInProgress"
+              @click="checkUpdate"
+            >
+              检查更新
+            </t-button>
+            <t-button
+              v-if="updateResult?.hasUpdate"
+              size="small"
+              theme="primary"
+              :loading="updateApplying"
+              :disabled="updateInProgress || updateConfigured === false"
+              @click="applyUpdate"
+            >
+              立即更新
+            </t-button>
+          </div>
+        </template>
+
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-[0.8125rem]">
+          <span class="text-[var(--ds-color-text-3)]">
+            当前版本
+            <span class="text-[var(--ds-color-text)] font-semibold tabular-nums">
+              {{ updateResult?.currentVersion ? `v${updateResult.currentVersion}` : '—' }}
+            </span>
+          </span>
+
+          <template v-if="updateResult">
+            <span class="text-[var(--ds-color-text-3)]">
+              最新版本
+              <span class="text-[var(--ds-color-text)] font-semibold tabular-nums">
+                {{ updateResult.latestVersion ? `v${updateResult.latestVersion}` : '—' }}
+              </span>
+            </span>
+            <t-tag
+              :theme="!updateResult.reachable ? 'warning' : updateResult.hasUpdate ? 'primary' : 'success'"
+              variant="light"
+              size="small"
+            >
+              {{ updateStatusText }}
+            </t-tag>
+            <a
+              v-if="safeReleaseUrl"
+              :href="safeReleaseUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="text-[var(--ds-color-brand-text)] no-underline hover:underline"
+            >
+              更新说明
+            </a>
+            <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
+              {{ formatShanghaiFull(updateResult.checkedAt) }}
+            </span>
+          </template>
+
+          <t-tag v-if="updateConfigured === false" theme="warning" variant="light" size="small">
+            自动更新未部署
+          </t-tag>
+        </div>
+
+        <!-- 更新进度 -->
+        <div v-if="applyStateTag" class="mt-3 flex flex-wrap items-center gap-2 text-[0.8125rem]">
+          <t-tag :theme="applyStateTag.theme" variant="light" size="small">
+            {{ applyStateTag.text }}
+          </t-tag>
+          <span v-if="updateStatus?.toVersion" class="text-[var(--ds-color-text-3)] tabular-nums">
+            {{ updateStatus.fromVersion ? `v${updateStatus.fromVersion} → ` : '' }}v{{ updateStatus.toVersion }}
+          </span>
+          <t-button
+            v-if="updateStatus?.logTail"
+            size="small"
+            variant="text"
+            @click="showUpdateLog = !showUpdateLog"
+          >
+            {{ showUpdateLog ? '收起日志' : '查看日志' }}
+          </t-button>
+        </div>
+
+        <pre
+          v-if="showUpdateLog && updateStatus?.logTail"
+          class="mt-2 max-h-[220px] overflow-auto rounded-[var(--ds-radius-md)] p-3 text-[0.75rem] leading-relaxed whitespace-pre-wrap break-all"
+          style="background: var(--ds-color-surface-soft); color: var(--ds-color-text-2)"
+        >{{ updateStatus.logTail }}</pre>
+
+        <Transition name="ds-expand">
+          <t-alert v-if="updateError" theme="error" :message="updateError" class="mt-3" />
+        </Transition>
+      </t-card>
+
+      <!-- 数据备份（站长专属） -->
+      <t-card title="数据备份" :bordered="true">
+        <template #actions>
+          <t-button v-if="backupController" size="small" variant="outline" @click="backupController.abort()">
+            取消
+          </t-button>
+          <t-button v-else size="small" variant="outline" @click="downloadBackup">
+            下载备份
+          </t-button>
+        </template>
+
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-[0.8125rem]">
+          <span class="text-[var(--ds-color-text-3)]">
+            格式
+            <span class="text-[var(--ds-color-text)] font-semibold">JSON</span>
+          </span>
+          <span v-if="backupController" class="text-[var(--ds-color-brand-text)] tabular-nums">
+            {{ backupBytes ? `已接收 ${formatBytes(backupBytes)}` : '正在生成…' }}
+          </span>
+          <template v-else-if="lastBackup">
+            <span class="text-[var(--ds-color-text-3)]">
+              最近下载
+              <span class="text-[var(--ds-color-text)] tabular-nums">
+                {{ formatShanghaiFull(lastBackup.at) }}
+              </span>
+            </span>
+            <span class="text-[0.75rem] text-[var(--ds-color-text-3)] break-all">
+              {{ lastBackup.filename }} · {{ formatBytes(lastBackup.size) }}
+            </span>
+          </template>
+        </div>
+
+        <Transition name="ds-expand">
+          <t-alert v-if="backupError" theme="error" :message="backupError" class="mt-3" />
         </Transition>
       </t-card>
     </div>
@@ -585,3 +569,92 @@ onUnmounted(() => {
     </t-card>
   </div>
 </template>
+
+<style scoped>
+.overview { container-type: inline-size; }
+.overview-pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
+  gap: 16px;
+}
+.overview-pair > * { min-width: 0; }
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 0;
+  row-gap: 18px;
+  font-variant-numeric: tabular-nums;
+}
+.metrics > div + div {
+  padding-inline-start: clamp(16px, 3cqi, 48px);
+  border-inline-start: 1px solid var(--ds-color-border);
+}
+.metrics dt, .overview-empty {
+  font-size: 0.8125rem;
+  color: var(--ds-color-text-2);
+}
+.metrics dd {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  margin: 5px 0 0;
+  font-size: clamp(1.375rem, 2.6cqi, 1.75rem);
+  line-height: 1.25;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.metric-today {
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--ds-color-brand-text);
+}
+.overview-empty { display: grid; place-items: center; min-height: 150px; }
+.trend {
+  display: flex;
+  height: 212px;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+.trend-day {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: center;
+  overflow-wrap: anywhere;
+}
+.trend-bar {
+  width: min(46%, 34px);
+  margin-top: 4px;
+  background: color-mix(in srgb, var(--ds-color-brand) 58%, var(--ds-color-surface));
+  border-radius: 3px 3px 0 0;
+}
+.trend-day:last-child .trend-bar { background: var(--ds-color-brand); }
+.trend-date {
+  width: 100%;
+  padding-top: 6px;
+  border-top: 1px solid var(--ds-color-border);
+  text-align: center;
+  color: var(--ds-color-text-2);
+}
+.audit-entry {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 2px 8px;
+  padding-block: 8px;
+  font-size: 0.8125rem;
+}
+.audit-entry:first-child { padding-top: 0; }
+@container (max-width: 660px) {
+  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .metrics > div:nth-child(odd) { padding-inline-start: 0; border: none; }
+}
+@container (max-width: 420px) {
+  .trend { height: 170px; }
+  .trend-date { font-size: 0.6875rem; }
+  .audit-entry { display: grid; grid-template-columns: minmax(0, 1fr); }
+}
+</style>

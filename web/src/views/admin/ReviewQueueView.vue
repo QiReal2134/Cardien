@@ -27,16 +27,24 @@ const items = ref<ReviewQueueRow[]>([]);
 const nextCursor = ref<string | null>(null);
 const hasMore = ref(false);
 const selectedIdx = ref(0);
+const queueList = ref<HTMLElement | null>(null);
 const loading = ref(false);
 const loadingMore = ref(false);
 const acting = ref(false);
-const rejectReason = ref('');
+const notes = ref(new Map<string, string>());
 const lightboxSrc = ref<string | null>(null);
 const lightboxIndex = ref(0);
 let loadSeq = 0;
 
 const canBanUsers = computed(() => auth.canAdmin('manageUsers'));
 const currentItem = computed<ReviewQueueRow | null>(() => items.value[selectedIdx.value] ?? null);
+const rejectReason = computed({
+  get: () => notes.value.get(currentItem.value?.id ?? '') ?? '',
+  set: (value: string) => {
+    const id = currentItem.value?.id;
+    if (id) notes.value.set(id, value);
+  },
+});
 const currentMediaUrls = computed(() =>
   (currentItem.value?.media || []).map((m) => m.url).filter((u): u is string => Boolean(u))
 );
@@ -158,7 +166,8 @@ async function loadQueue(reset = true) {
 
 async function handleAction(action: 'approve' | 'reject' | 'delete', banAuthor = false) {
   const item = currentItem.value;
-  if (!item || acting.value) return;
+  if (!item || acting.value || loading.value || loadError.value) return;
+  const reason = notes.value.get(item.id)?.trim() || undefined;
   if (banAuthor && !canBanUsers.value) return;
 
   if (action === 'delete') {
@@ -182,7 +191,7 @@ async function handleAction(action: 'approve' | 'reject' | 'delete', banAuthor =
     const res = (await api.adminPostStatus({
       postId: item.id,
       action,
-      reason: rejectReason.value.trim() || undefined,
+      reason,
       banAuthor,
     })) as AdminPostStatusResponse;
     const label =
@@ -194,7 +203,7 @@ async function handleAction(action: 'approve' | 'reject' | 'delete', banAuthor =
             ? '已删除并封禁作者'
             : '已删除';
     site.notify(label, 'success', 2000);
-    rejectReason.value = '';
+    notes.value.delete(item.id);
     const idx = items.value.findIndex((x) => x.id === item.id);
     if (idx !== -1) {
       items.value.splice(idx, 1);
@@ -211,6 +220,8 @@ async function handleAction(action: 'approve' | 'reject' | 'delete', banAuthor =
 }
 
 function onKeydown(e: KeyboardEvent) {
+  if (e.defaultPrevented || e.isComposing || e.repeat || acting.value || loading.value || loadError.value) return;
+  if (document.querySelector('[data-admin-menu], [aria-modal="true"]')) return;
   if (confirmState.open || auth.authModalOpen || lightboxSrc.value) return;
   const activeEl = document.activeElement as HTMLElement | null;
   const tag = activeEl?.tagName;
@@ -249,6 +260,16 @@ function onKeydown(e: KeyboardEvent) {
   }
 }
 
+watch(currentItem, () => {
+  const list = queueList.value;
+  const active = list?.querySelector<HTMLElement>('[aria-current="true"]');
+  if (!list || !active) return;
+  const bounds = list.getBoundingClientRect();
+  const row = active.getBoundingClientRect();
+  if (row.top < bounds.top) list.scrollTop += row.top - bounds.top;
+  else if (row.bottom > bounds.bottom) list.scrollTop += row.bottom - bounds.bottom;
+}, { flush: 'post' });
+
 watch(statusFilter, () => {
   void loadQueue(true);
 });
@@ -264,21 +285,14 @@ onUnmounted(() => {
 <template>
   <div class="flex flex-col gap-4">
     <!-- Filter Bar -->
-    <t-card :bordered="true">
-      <div class="flex items-center justify-between gap-3 flex-wrap">
-        <div class="max-w-full overflow-x-auto no-scrollbar">
-          <t-radio-group v-model="statusFilter" variant="default-filled">
-            <t-radio-button value="pending">待审核</t-radio-button>
-            <t-radio-button value="folded">已折叠</t-radio-button>
-            <t-radio-button value="rejected">已驳回</t-radio-button>
-          </t-radio-group>
-        </div>
-
-        <div class="flex items-center gap-3">
-          <t-button size="small" variant="outline" :loading="loading" @click="loadQueue(true)">刷新</t-button>
-        </div>
-      </div>
-    </t-card>
+    <div class="flex items-center justify-between gap-2 flex-wrap">
+      <t-radio-group v-model="statusFilter" :disabled="acting" variant="default-filled" aria-label="审核状态">
+        <t-radio-button value="pending">待审核</t-radio-button>
+        <t-radio-button value="folded">已折叠</t-radio-button>
+        <t-radio-button value="rejected">已驳回</t-radio-button>
+      </t-radio-group>
+      <t-button variant="outline" :loading="loading" :disabled="acting" @click="loadQueue(true)">刷新</t-button>
+    </div>
 
     <Transition name="ds-fade" mode="out-in">
       <div v-if="loading" key="loading" class="ds-card p-10 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
@@ -295,35 +309,34 @@ onUnmounted(() => {
       </div>
 
       <!-- Split Review Workbench -->
-      <div v-else key="workbench" class="grid grid-cols-1 lg:grid-cols-[320px_minmax(0,1fr)] gap-4 items-start">
+      <div v-else key="workbench" class="grid grid-cols-1 lg:grid-cols-[clamp(16rem,30%,28rem)_minmax(0,1fr)] gap-4 items-start">
         <!-- Queue List -->
-        <div class="ds-card p-2 flex flex-col gap-1 max-h-[40dvh] lg:max-h-[70dvh] overflow-y-auto relative">
+        <div
+          ref="queueList"
+          class="ds-card min-w-0 p-2 flex flex-col gap-1 max-h-[30dvh] lg:max-h-[calc(100dvh-10rem)] overflow-y-auto lg:sticky lg:top-20"
+        >
           <TransitionGroup name="ds-list" tag="div" class="flex flex-col gap-1 relative">
             <button
               v-for="(item, idx) in items"
               :key="item.id"
               type="button"
               :aria-current="idx === selectedIdx ? 'true' : undefined"
-              class="w-full text-left p-3 rounded-[var(--ds-radius-md)] border-0 cursor-pointer transition-colors flex flex-col gap-1"
-              :style="
-                idx === selectedIdx
-                  ? { background: 'var(--ds-color-brand-soft)', color: 'var(--ds-color-text)' }
-                  : { background: 'transparent', color: 'var(--ds-color-text-2)' }
-              "
+              class="review-row w-full text-left p-3 rounded-[var(--ds-radius-md)] border-0 cursor-pointer transition-colors flex flex-col gap-1"
+              :disabled="acting"
               @click="selectedIdx = idx"
             >
-              <div class="flex items-center justify-between gap-2">
+              <div class="w-full flex items-center justify-between gap-2">
                 <div class="flex items-center gap-1.5 min-w-0">
-                  <t-tag v-if="isCommentItem(item)" size="small" theme="primary" variant="light" class="shrink-0">
+                  <t-tag v-if="isCommentItem(item)" size="small" variant="light" class="shrink-0">
                     评论
                   </t-tag>
-                  <span class="text-[0.8125rem] font-semibold truncate">{{ itemSummaryTitle(item) }}</span>
+                  <span class="text-sm font-medium truncate">{{ itemSummaryTitle(item) }}</span>
                 </div>
                 <t-tag v-if="item.reportCount" size="small" theme="danger" variant="light" class="shrink-0">
                   {{ item.reportCount }} 举报
                 </t-tag>
               </div>
-              <div class="text-[0.75rem] text-[var(--ds-color-text-3)] truncate">
+              <div class="w-full text-[0.75rem] text-[var(--ds-color-text-3)] truncate">
                 {{ realAuthorName(item) || item.authorName || '未知' }} · {{ formatShanghaiFull(item.createdAt) }}
               </div>
             </button>
@@ -337,14 +350,11 @@ onUnmounted(() => {
 
         <!-- Focused Inspector -->
         <Transition name="ds-fade" mode="out-in">
-          <t-card v-if="currentItem" :key="currentItem.id" :bordered="true">
+          <t-card v-if="currentItem" :key="currentItem.id" :bordered="true" class="min-w-0 wrap-anywhere">
             <div class="flex flex-col gap-4">
               <div class="flex items-start justify-between gap-3 flex-wrap">
-                <div>
+                <div class="min-w-0 flex-1">
                   <div class="flex items-center gap-2 flex-wrap">
-                    <t-tag v-if="isCommentItem(currentItem)" size="small" theme="primary" variant="light">
-                      评论
-                    </t-tag>
                     <h2 class="text-[1.125rem] font-semibold">
                       {{ isCommentItem(currentItem) ? '评论内容' : (currentItem.title || '无标题帖子') }}
                     </h2>
@@ -374,26 +384,26 @@ onUnmounted(() => {
                   </div>
                 </div>
                 <span class="text-[0.75rem] tabular-nums text-[var(--ds-color-text-3)]">
-                  {{ selectedIdx + 1 }} / {{ items.length }}
+                  {{ selectedIdx + 1 }} / {{ items.length }}{{ hasMore ? '+' : '' }}
                 </span>
               </div>
 
               <!-- Internal Risk Tags & AI Summary -->
               <div
                 v-if="currentItem.riskTags?.length || currentItem.matchedWords?.length || currentItem.aiSummary || currentItem.reviewReason"
-                class="p-3 rounded-[var(--ds-radius-md)] border flex flex-col gap-2"
-                style="background: var(--ds-color-warning-soft); border-color: var(--ds-color-warning)"
+                class="p-3 rounded-[var(--ds-radius-md)] bg-[var(--ds-color-surface-soft)] flex flex-col gap-2"
               >
-                <div class="flex items-center gap-1.5 flex-wrap">
+                <div v-if="currentItem.riskTags?.length || currentItem.matchedWords?.length" class="flex items-center gap-1.5 flex-wrap">
                   <t-tag
                     v-for="tag in currentItem.riskTags || []"
                     :key="tag"
                     size="small"
+                    variant="light"
                     :theme="RISK_TAG_LABELS[tag]?.theme || 'warning'"
                   >
                     {{ RISK_TAG_LABELS[tag]?.label || tag }}
                   </t-tag>
-                  <t-tag v-for="w in currentItem.matchedWords || []" :key="w" size="small" theme="danger" variant="outline">
+                  <t-tag v-for="w in currentItem.matchedWords || []" :key="w" size="small" variant="light">
                     {{ w }}
                   </t-tag>
                 </div>
@@ -404,8 +414,8 @@ onUnmounted(() => {
 
               <!-- Highlighted Content -->
               <div
-                class="p-4 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] whitespace-pre-wrap break-words text-[0.875rem] leading-relaxed"
-                style="background: var(--ds-color-surface-soft)"
+                v-if="currentItem.content"
+                class="whitespace-pre-wrap wrap-anywhere text-[0.9375rem] leading-[1.85]"
                 v-html="highlightInternalHits(currentItem.content, currentItem.matchedWords)"
               />
 
@@ -432,23 +442,25 @@ onUnmounted(() => {
               </div>
 
               <!-- Reason Input & Fast Action Buttons -->
-              <div class="pt-3 border-t border-[var(--ds-color-border)] flex flex-col gap-3">
+              <div class="pt-4 border-t border-[var(--ds-color-border)] flex flex-col gap-3">
                 <t-input
                   v-model="rejectReason"
+                  :disabled="acting"
                   aria-label="审核备注"
-                  placeholder="备注"
+                  placeholder="审核备注"
                   :maxlength="120"
                 />
-                <div class="flex items-center gap-2.5 flex-wrap">
-                  <t-button theme="success" :loading="acting" @click="handleAction('approve', false)">
-                    通过 (A)
+                <div class="grid grid-cols-2 sm:flex items-center gap-2 flex-wrap">
+                  <t-button theme="primary" aria-keyshortcuts="A" :loading="acting" @click="handleAction('approve', false)">
+                    通过<kbd>A</kbd>
                   </t-button>
-                  <t-button theme="warning" variant="outline" :loading="acting" @click="handleAction('reject', false)">
-                    驳回 (R)
+                  <t-button variant="outline" aria-keyshortcuts="R" :loading="acting" @click="handleAction('reject', false)">
+                    驳回<kbd>R</kbd>
                   </t-button>
                   <t-button
                     theme="danger"
-                    variant="outline"
+                    variant="text"
+                    class="sm:ml-auto"
                     :loading="acting"
                     @click="handleAction('delete', false)"
                   >
@@ -457,10 +469,12 @@ onUnmounted(() => {
                   <t-button
                     v-if="canBanUsers"
                     theme="danger"
+                    variant="outline"
+                    aria-keyshortcuts="D"
                     :loading="acting"
                     @click="handleAction('delete', true)"
                   >
-                    {{ isCommentItem(currentItem) ? '删除封禁 (D)' : '删帖封禁 (D)' }}
+                    删除并封禁<kbd>D</kbd>
                   </t-button>
                 </div>
               </div>
@@ -479,3 +493,28 @@ onUnmounted(() => {
     />
   </div>
 </template>
+
+<style scoped>
+.review-row {
+  color: var(--ds-color-text-2);
+  background: transparent;
+}
+.review-row:hover {
+  background: var(--ds-color-surface-soft);
+}
+.review-row[aria-current] {
+  color: var(--ds-color-brand-text);
+  background: var(--ds-color-brand-soft);
+  box-shadow: inset 3px 0 var(--ds-color-brand);
+}
+kbd {
+  display: none;
+  margin-left: 0.45rem;
+  font: inherit;
+  font-size: 0.75rem;
+  opacity: 0.8;
+}
+@media (hover: hover) and (min-width: 640px) {
+  kbd { display: inline-block; }
+}
+</style>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { api } from '@web/api/client';
 import { useSiteStore } from '@web/stores/site';
@@ -119,7 +119,16 @@ async function submitSend() {
   }
 }
 
+let lookupSeq = 0;
+watch(lookupCode, () => {
+  lookupSeq++;
+  loadingLookup.value = false;
+  fetchedItem.value = null;
+  lookupError.value = '';
+}, { flush: 'sync' });
+
 async function fetchByCode(rawCode?: string) {
+  const seq = ++lookupSeq;
   const code = (rawCode ?? lookupCode.value).trim();
   if (!/^\d{6}$/.test(code)) {
     lookupError.value = '请输入 6 位数字取件码';
@@ -129,14 +138,17 @@ async function fetchByCode(rawCode?: string) {
   loadingLookup.value = true;
   fetchedItem.value = null;
   try {
-    fetchedItem.value = await api.getTransfer(code);
+    const item = await api.getTransfer(code);
+    if (seq !== lookupSeq) return;
+    fetchedItem.value = item;
     if (route.params.code !== code) {
       router.replace(`/toys/transfer/${code}`);
     }
   } catch (err) {
+    if (seq !== lookupSeq) return;
     lookupError.value = err instanceof Error ? err.message : '取件码不存在或已过期';
   } finally {
-    loadingLookup.value = false;
+    if (seq === lookupSeq) loadingLookup.value = false;
   }
 }
 
@@ -167,24 +179,19 @@ watch(
       lookupCode.value = code;
       if (fetchedItem.value?.code === code) return;
       void fetchByCode(code);
+    } else {
+      lookupCode.value = '';
+      activeTab.value = 'send';
     }
-  }
+  },
+  { immediate: true }
 );
-
-onMounted(() => {
-  const code = route.params.code;
-  if (typeof code === 'string' && /^\d{6}$/.test(code)) {
-    activeTab.value = 'receive';
-    lookupCode.value = code;
-    void fetchByCode(code);
-  }
-});
 </script>
 
 <template>
-  <div class="max-w-[780px] mx-auto space-y-5">
-    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-      <div class="flex items-center gap-3">
+  <div class="max-w-[var(--ds-workspace-width)] mx-auto grid grid-cols-1 items-start lg:grid-cols-2 md:gap-4">
+    <div class="flex flex-wrap items-center justify-between gap-2 py-2 md:py-0 lg:col-span-2">
+      <div class="flex items-center gap-1 md:gap-3">
         <RouterLink to="/toys" class="ds-btn ds-btn--ghost ds-btn--sm">
           <IconSvg name="back" :size="16" />
           <span>玩具</span>
@@ -193,11 +200,11 @@ onMounted(() => {
           机房快传
         </h1>
       </div>
-      <div class="inline-flex gap-3">
+      <div class="inline-flex gap-3 lg:hidden">
         <button
           type="button"
           :aria-pressed="activeTab === 'send'"
-          class="flex-1 whitespace-nowrap px-1 py-2 text-sm transition-colors"
+          class="flex-1 whitespace-nowrap px-1 py-3 text-sm transition-colors border-b-2 border-transparent aria-pressed:border-[var(--ds-color-indicator)]"
           :class="
             activeTab === 'send'
               ? 'text-[var(--ds-color-brand-text)] font-semibold'
@@ -210,7 +217,7 @@ onMounted(() => {
         <button
           type="button"
           :aria-pressed="activeTab === 'receive'"
-          class="flex-1 whitespace-nowrap px-1 py-2 text-sm transition-colors"
+          class="flex-1 whitespace-nowrap px-1 py-3 text-sm transition-colors border-b-2 border-transparent aria-pressed:border-[var(--ds-color-indicator)]"
           :class="
             activeTab === 'receive'
               ? 'text-[var(--ds-color-brand-text)] font-semibold'
@@ -224,8 +231,11 @@ onMounted(() => {
     </div>
 
     <!-- 发送面板 -->
-    <div v-if="activeTab === 'send'" class="ds-card p-5 sm:p-6 space-y-4">
-      <div v-if="createdResult" class="rounded-[var(--ds-radius-lg)] p-5 bg-[var(--ds-color-surface-soft)] text-center space-y-3">
+    <section class="ds-card ds-mobile-flat min-w-0 px-4 pb-5 md:p-6 space-y-4" :class="{ 'hidden lg:block': activeTab !== 'send' }">
+      <h2 class="hidden lg:flex items-center gap-2 font-semibold">
+        <IconSvg name="upload" :size="18" class="text-[var(--ds-color-brand-text)]" /> 发送
+      </h2>
+      <div v-if="createdResult" class="py-5 text-center space-y-3" role="status">
         <div class="text-[0.8125rem] text-[var(--ds-color-text-3)]">6 位取件码</div>
         <div class="text-[2.25rem] font-bold tracking-[0.25em] font-mono text-[var(--ds-color-brand)]">
           {{ createdResult.code }}
@@ -268,16 +278,13 @@ onMounted(() => {
           <textarea
             id="transfer-text"
             v-model="textContent"
-            rows="6"
-            placeholder="粘贴文字、代码片段或网址..."
+            rows="8"
+            placeholder="文字、代码或网址"
             class="ds-textarea w-full font-mono text-[0.875rem]"
           />
         </div>
 
         <div class="space-y-1.5">
-          <span class="block text-[0.875rem] font-medium text-[var(--ds-color-text-2)]">
-            课件 / 文件
-          </span>
           <div class="flex flex-wrap items-center gap-3">
             <input
               ref="fileInputRef"
@@ -294,10 +301,10 @@ onMounted(() => {
               <IconSvg name="upload" :size="15" />
               <span>选择文件</span>
             </button>
-            <span v-if="selectedFile" class="text-[0.875rem] text-[var(--ds-color-text-2)] flex items-center gap-2">
-              <span class="truncate max-w-[260px]">{{ selectedFile.name }}</span>
-              <span class="text-[var(--ds-color-text-3)]">({{ formatSize(selectedFile.size) }})</span>
-              <button type="button" class="text-[var(--ds-color-danger)] hover:underline" @click="clearFile">
+            <span v-if="selectedFile" class="min-w-0 max-w-full text-[0.875rem] text-[var(--ds-color-text-2)] flex items-center gap-2">
+              <span class="truncate">{{ selectedFile.name }}</span>
+              <span class="shrink-0 text-[var(--ds-color-text-3)]">{{ formatSize(selectedFile.size) }}</span>
+              <button type="button" class="shrink-0 text-[var(--ds-color-danger)] hover:underline" @click="clearFile">
                 移除
               </button>
             </span>
@@ -317,18 +324,21 @@ onMounted(() => {
             </select>
           </div>
           <button type="submit" class="ds-btn ds-btn--primary" :disabled="sending">
-            {{ sending ? '生成中...' : '生成取件码' }}
+            {{ sending ? '生成中…' : '生成取件码' }}
           </button>
         </div>
 
-        <p v-if="sendError" class="text-[0.875rem] text-[var(--ds-color-danger)] m-0">
+        <p v-if="sendError" role="alert" class="text-[0.875rem] text-[var(--ds-color-danger)] m-0">
           {{ sendError }}
         </p>
       </form>
-    </div>
+    </section>
 
     <!-- 取件面板 -->
-    <div v-else class="ds-card p-5 sm:p-6 space-y-4">
+    <section class="ds-card ds-mobile-flat min-w-0 px-4 pb-5 md:p-6 space-y-4" :class="{ 'hidden lg:block': activeTab !== 'receive' }">
+      <h2 class="hidden lg:flex items-center gap-2 font-semibold">
+        <IconSvg name="download" :size="18" class="text-[var(--ds-color-brand-text)]" /> 取件
+      </h2>
       <form class="flex items-center gap-2" @submit.prevent="fetchByCode()">
         <input
           v-model="lookupCode"
@@ -337,19 +347,19 @@ onMounted(() => {
           maxlength="6"
           aria-label="6 位数字取件码"
           placeholder="6 位取件码"
-          class="ds-input flex-1 font-mono tracking-widest text-center text-[1.125rem]"
+          class="ds-input min-w-0 flex-1 font-mono tracking-widest text-center text-[1.125rem]"
         />
         <button type="submit" class="ds-btn ds-btn--primary" :disabled="loadingLookup">
-          {{ loadingLookup ? '查询中...' : '提取' }}
+          {{ loadingLookup ? '查询中…' : '提取' }}
         </button>
       </form>
 
-      <p v-if="lookupError" class="text-[0.875rem] text-[var(--ds-color-danger)] m-0">
+      <p v-if="lookupError" role="alert" class="text-[0.875rem] text-[var(--ds-color-danger)] m-0">
         {{ lookupError }}
       </p>
 
       <div v-if="fetchedItem" class="space-y-4 pt-2 border-t border-[var(--ds-color-border)]">
-        <div class="flex items-center justify-between text-[0.8125rem] text-[var(--ds-color-text-3)]">
+        <div class="flex flex-wrap gap-2 items-center justify-between text-[0.8125rem] text-[var(--ds-color-text-3)]">
           <span>取件码：<strong class="font-mono text-[var(--ds-color-text)]">{{ fetchedItem.code }}</strong></span>
           <span>有效期至 {{ formatExpiry(fetchedItem.expiresAt) }}</span>
         </div>
@@ -387,6 +397,6 @@ onMounted(() => {
           </a>
         </div>
       </div>
-    </div>
+    </section>
   </div>
 </template>

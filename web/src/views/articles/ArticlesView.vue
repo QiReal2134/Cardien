@@ -377,10 +377,10 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="max-w-[840px] mx-auto">
+  <div class="min-w-0">
     <section class="ds-card ds-mobile-flat overflow-hidden">
       <!-- Page Header -->
-      <div class="flex items-start justify-between gap-3 px-4 md:px-6 pt-4 pb-2">
+      <div class="flex items-start justify-between gap-3 px-4 md:px-6 pt-4 pb-2 xl:pb-4 xl:border-b xl:border-[var(--ds-color-border)]">
         <div class="min-w-0">
           <h1 class="text-[1.125rem] font-semibold [overflow-wrap:anywhere]">
             {{ activeBlockInfo ? activeBlockInfo.name : '全部帖子' }}
@@ -423,8 +423,8 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- Block Filter Bar -->
-      <div class="px-4 md:px-6 border-b border-[var(--ds-color-border)]">
+      <!-- Wide screens use CommunityLayout for board selection. -->
+      <div class="xl:hidden px-4 md:px-6 border-b border-[var(--ds-color-border)]">
         <div ref="blockListRef" class="relative flex items-center gap-5 overflow-x-auto no-scrollbar max-w-full">
           <button
             type="button"

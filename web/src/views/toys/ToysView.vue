@@ -52,8 +52,8 @@ async function loadPreview() {
   previewError.value = '';
   try {
     const [quizRes, amaRes] = await Promise.all([api.listQuizzes(6), api.listChallenges(6)]);
-    recentQuizzes.value = quizRes.quizzes;
-    recentChallenges.value = amaRes.items;
+    recentQuizzes.value = quizRes.quizzes ?? [];
+    recentChallenges.value = amaRes.items ?? [];
   } catch (err) {
     previewError.value = err instanceof Error ? err.message : '加载失败';
   } finally {
@@ -67,14 +67,14 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="mx-auto max-w-[960px]">
+  <div class="mx-auto max-w-[var(--ds-workspace-width)]">
     <h1 class="sr-only">玩具</h1>
-    <section class="ds-card ds-mobile-flat flex flex-wrap items-center justify-between gap-4 px-4 py-4 sm:px-6 sm:py-5">
+    <section class="ds-card ds-mobile-flat flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 pb-4 pt-2 md:px-6 md:py-4">
       <div class="flex items-center justify-between gap-4 w-full sm:w-auto">
         <h2 class="flex items-center gap-2 text-[1.0625rem] font-semibold">
-          <IconSvg name="upload" :size="19" /> 机房快传
+          <IconSvg name="upload" :size="19" class="text-[var(--ds-color-brand-text)]" /> 机房快传
         </h2>
-        <RouterLink to="/toys/transfer" class="toy-link">发送</RouterLink>
+        <RouterLink to="/toys/transfer" class="toy-link">发送 <IconSvg name="chevron-right" :size="14" /></RouterLink>
       </div>
       <form class="flex items-center gap-2 w-full sm:w-auto" @submit.prevent="goQuickLookup">
         <input
@@ -92,10 +92,15 @@ onMounted(() => {
       </form>
     </section>
 
-    <div class="mt-5 px-1 md:grid md:grid-cols-[minmax(0,1fr)_minmax(0,0.85fr)] md:gap-10">
-      <section>
+    <div class="ds-card ds-mobile-flat md:mt-4 md:grid md:grid-cols-2">
+      <section class="min-w-0 px-4 pb-2 md:px-6 md:py-3">
         <header class="toy-heading">
-          <h2>真心话挑战</h2>
+          <h2>
+            <RouterLink to="/toys/ama" class="toy-title">
+              <IconSvg name="comment" :size="19" class="text-[var(--ds-color-brand-text)]" /> 真心话挑战
+              <IconSvg name="chevron-right" :size="14" />
+            </RouterLink>
+          </h2>
           <button type="button" class="toy-link" @click="goChallengeCreate">
             <IconSvg name="plus" :size="15" /> 发起挑战
           </button>
@@ -111,17 +116,22 @@ onMounted(() => {
             <span class="toy-count">已答 {{ c.answeredCount }}/{{ c.questionCount }}</span>
           </RouterLink>
         </template>
-        <RouterLink to="/toys/ama" class="toy-link mt-1">全部挑战 <IconSvg name="chevron-right" :size="14" /></RouterLink>
+        <RouterLink v-if="recentChallenges.length" to="/toys/ama" class="toy-link mt-1">全部挑战 <IconSvg name="chevron-right" :size="14" /></RouterLink>
       </section>
 
-      <section class="mt-6 md:mt-0">
+      <section class="min-w-0 px-4 py-3 md:px-6 md:border-l md:border-[var(--ds-color-border)]">
         <header class="toy-heading">
-          <h2>默契考验</h2>
+          <h2>
+            <RouterLink to="/toys/quiz" class="toy-title">
+              <IconSvg name="users" :size="19" class="text-[var(--ds-color-brand-text)]" /> 默契考验
+              <IconSvg name="chevron-right" :size="14" />
+            </RouterLink>
+          </h2>
           <button type="button" class="toy-link" @click="goQuizCreate">
             <IconSvg name="plus" :size="15" /> 出题
           </button>
         </header>
-        <form class="flex items-center gap-2 py-4" @submit.prevent="goQuizInvite">
+        <form class="flex items-center gap-2 py-3 border-b border-[var(--ds-color-border)]" @submit.prevent="goQuizInvite">
           <input
             v-model="quizInviteCode"
             type="text"
@@ -166,13 +176,19 @@ onMounted(() => {
   font-weight: 600;
 }
 .toy-row {
-  padding: 14px 0;
+  padding: 12px 0;
+}
+.toy-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
 }
 .toy-link {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  min-height: 40px;
+  min-height: 44px;
   font-size: var(--ds-text-sm);
   font-weight: 500;
   color: var(--ds-color-brand-text);
@@ -181,7 +197,8 @@ onMounted(() => {
 .toy-link:hover {
   text-decoration: underline;
 }
-.toy-row:hover {
+.toy-row:hover,
+.toy-title:hover {
   color: var(--ds-color-brand-text);
 }
 .toy-count,
@@ -192,5 +209,11 @@ onMounted(() => {
 }
 .toy-empty {
   padding: 16px 0;
+}
+@media (max-width: 767px) {
+  .toy-heading {
+    border-block: 1px solid var(--ds-color-border);
+    padding-block: 4px;
+  }
 }
 </style>

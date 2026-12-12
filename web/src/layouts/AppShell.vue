@@ -15,6 +15,8 @@ import {
 } from '@web/utils/system-notification';
 import { formatRelativeTime } from '@web/utils/format';
 import IconSvg, { type IconName } from '@web/components/IconSvg.vue';
+import CommunityLayout from '@web/components/CommunityLayout.vue';
+import { playLinks } from '@web/components/PlayLinks.vue';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
 import ToastHost from '@web/components/ToastHost.vue';
 import DmPopupHost from '@web/components/DmPopupHost.vue';
@@ -133,6 +135,7 @@ const shouldBlockByWall = computed(
     site.wallBlocked &&
     !auth.isLoggedIn &&
     route.path !== '/setup' &&
+    route.name !== 'privacy' && route.name !== 'guidelines' &&
     !softAllowedRoute.value
 );
 
@@ -209,12 +212,15 @@ const ownHeader = computed(() => mobileChat.value || (
   isMobile.value && !shouldBlockByWall.value &&
   (route.name === 'post-detail' || (route.name === 'compose' && auth.isLoggedIn))
 ));
-const flatPage = computed(() => ['feed', 'boards', 'articles', 'post-detail', 'compose', 'saved', 'me', 'messages', 'credits', 'toys'].includes(String(route.name)));
+const communityPage = computed(() => ['feed', 'boards', 'articles', 'post-detail', 'saved', 'credits'].includes(String(route.name)));
+const flatPage = computed(() => communityPage.value || route.path.startsWith('/toys/') || ['compose', 'me', 'messages', 'toys', 'privacy', 'guidelines'].includes(String(route.name)));
 
 const moreLinks = computed<NavItem[]>(() => {
+  // Preserve access from mobile pages that don't have inline shortcuts.
+  const inlinePlay = !shouldBlockByWall.value &&
+    (route.name === 'boards' || (route.name === 'feed' && !String(route.query.q ?? '').trim()));
   const list: NavItem[] = [
-    { id: 'toys', label: '玩具', to: '/toys', icon: 'sparkles', match: (p) => p.startsWith('/toys') },
-    { id: 'game', label: '游戏', to: '/game', icon: 'gamepad', match: (p) => p.startsWith('/game') },
+    ...(isMobile.value && !inlinePlay ? playLinks : []),
     { id: 'saved', label: '收藏', to: '/saved', icon: 'bookmark', match: (p) => p === '/saved' },
     { id: 'credits', label: '鸣谢', to: '/credits', icon: 'award', match: (p) => p === '/credits' },
   ];
@@ -463,6 +469,18 @@ onUnmounted(() => {
             >
               {{ unreadMessages > 99 ? '99+' : unreadMessages }}
             </span>
+          </RouterLink>
+          <span class="play-divider" aria-hidden="true" />
+          <RouterLink
+            v-for="link in playLinks"
+            :key="link.id"
+            :to="link.to"
+            class="ds-toptab play-tab"
+            :aria-current="link.match(route.path) ? 'page' : undefined"
+            @pointerenter="link.id === 'game' && prefetchGameEntry()"
+            @focus="link.id === 'game' && prefetchGameEntry()"
+          >
+            {{ link.label }}
           </RouterLink>
         </nav>
       </div>
@@ -721,7 +739,7 @@ onUnmounted(() => {
       <Transition name="ds-expand">
         <div
           v-if="site.setupRequired && route.path !== '/setup'"
-          class="max-w-[1160px] mx-auto px-4 sm:px-6 pt-4"
+          class="max-w-[var(--ds-workspace-width)] mx-auto px-4 sm:px-6 pt-4"
         >
           <div
             class="p-3.5 rounded-[var(--ds-radius-md)] border flex items-center justify-between gap-3 flex-wrap"
@@ -739,7 +757,7 @@ onUnmounted(() => {
         <Transition name="ds-expand">
           <div
             v-if="softAllowedRoute && !auth.isLoggedIn && route.name !== 'messages'"
-            class="max-w-[1160px] mx-auto mb-4 px-4 py-2.5 rounded-[var(--ds-radius-md)] border flex items-center justify-between gap-3 flex-wrap text-[0.8125rem]"
+            class="max-w-[var(--ds-workspace-width)] mx-auto mb-4 px-4 py-2.5 rounded-[var(--ds-radius-md)] border flex items-center justify-between gap-3 flex-wrap text-[0.8125rem]"
             style="background: var(--ds-color-brand-soft); border-color: color-mix(in srgb, var(--ds-color-brand) 30%, transparent)"
           >
             <span>登录后可参与互动</span>
@@ -771,9 +789,16 @@ onUnmounted(() => {
           </div>
 
           <div v-else key="main-slot">
-            <slot />
+            <CommunityLayout v-if="communityPage"><slot /></CommunityLayout>
+            <slot v-else />
           </div>
         </Transition>
+        <footer v-if="route.name === 'feed' || route.name === 'privacy' || route.name === 'guidelines'"
+          class="py-5 text-center text-xs text-[var(--ds-color-text-3)]">
+          <RouterLink to="/privacy">隐私政策</RouterLink>
+          <span aria-hidden="true"> · </span>
+          <RouterLink to="/guidelines">社区公约</RouterLink>
+        </footer>
       </main>
     </div>
 
@@ -801,15 +826,27 @@ onUnmounted(() => {
 
 <style scoped>
 .site-header {
-  padding-inline: max(12px, (100% - 1160px) / 2);
+  padding-inline: max(12px, (100% - var(--ds-workspace-width)) / 2);
 }
 @media (min-width: 640px) {
   .site-header {
-    padding-inline: max(24px, (100% - 1160px) / 2);
+    padding-inline: max(24px, (100% - var(--ds-workspace-width)) / 2);
   }
 }
 .back-top {
   bottom: 28px;
+}
+.play-divider {
+  height: 16px;
+  margin-inline: 6px;
+  border-left: 1px solid var(--ds-color-border-hover);
+}
+.play-tab {
+  font-size: var(--ds-text-sm);
+  padding-inline: 11px;
+}
+.play-tab:not(:hover):not([aria-current]) {
+  color: var(--ds-color-muted);
 }
 .more-menu {
   max-height: calc(100dvh - 76px - env(safe-area-inset-bottom));

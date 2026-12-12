@@ -11,6 +11,12 @@ const route = useRoute();
 const prefs = usePrefsStore();
 const site = useSiteStore();
 
+const pageKey = computed(() => {
+  if (route.name === 'compose') return 'compose:' + (route.query.edit || '');
+  // Send and receive share a draft, even when navigating to a pickup code.
+  if (route.name === 'toys-transfer') return route.name;
+  return route.path;
+});
 const isRouteReady = computed(() => route.matched.length > 0);
 const isAdminRoute = computed(() =>
   route.matched.length > 0
@@ -31,7 +37,7 @@ onMounted(() => {
   <AppShell v-else-if="!isAdminRoute">
     <RouterView v-slot="{ Component }">
       <Transition name="ds-page" mode="out-in">
-        <component :is="Component" :key="route.name === 'compose' ? 'compose:' + (route.query.edit || '') : route.path" />
+        <component :is="Component" :key="pageKey" />
       </Transition>
     </RouterView>
   </AppShell>

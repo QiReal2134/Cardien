@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import AdminDialog from './AdminDialog.vue';
+import AdminSwitch from './AdminSwitch.vue';
 import ResponsiveTable from './ResponsiveTable.vue';
 import { onMounted, ref } from 'vue';
 import {
@@ -46,21 +48,23 @@ const CATEGORY_LABELS: Record<ForbiddenWordCategory, string> = {
 
 const ACTION_LABELS: Record<ForbiddenWordAction, { label: string; theme: 'danger' | 'warning' | 'primary' }> = {
   block: { label: '直接拦截', theme: 'danger' },
-  review: { label: '转人工审', theme: 'warning' },
+  review: { label: '人工审核', theme: 'warning' },
   replace: { label: '脱敏替换', theme: 'primary' },
 };
 
 const columns = [
-  { colKey: 'word', title: '词条', width: 200 },
-  { colKey: 'category', title: '分类', width: 130 },
-  { colKey: 'action', title: '处置策略', width: 130 },
-  { colKey: 'isEnabled', title: '启用状态', width: 110 },
-  { colKey: 'ops', title: '操作', width: 100 },
+  { colKey: 'word', title: '词条', minWidth: 160 },
+  { colKey: 'category', title: '分类', minWidth: 112 },
+  { colKey: 'action', title: '处置策略', width: 148 },
+  { colKey: 'isEnabled', title: '启用状态', width: 100 },
+  { colKey: 'ops', title: '操作', width: 84 },
 ];
 
 const loadError = ref('');
 
+let loadSeq = 0;
 async function loadWords() {
+  const seq = ++loadSeq;
   loading.value = true;
   loadError.value = '';
   try {
@@ -68,13 +72,14 @@ async function loadWords() {
       category: categoryFilter.value || undefined,
       q: keywordFilter.value.trim() || undefined,
     });
-    words.value = res.items || res.words || [];
+    if (seq === loadSeq) words.value = res.items || res.words || [];
   } catch (err) {
+    if (seq !== loadSeq) return;
     const msg = err instanceof ApiError ? err.message : '加载违禁词库失败';
     loadError.value = msg;
     site.notify(msg, 'error');
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) loading.value = false;
   }
 }
 
@@ -147,6 +152,8 @@ async function removeWord(row: ForbiddenWordItem) {
 }
 
 async function runLiveTest() {
+  if (testing.value) return;
+  testResult.value = null;
   if (!testTitle.value.trim() && !testContent.value.trim()) {
     site.notify('请输入待测试文本', 'warning');
     return;
@@ -168,16 +175,14 @@ onMounted(loadWords);
 </script>
 
 <template>
-  <div class="flex flex-col gap-5">
+  <div class="grid min-w-0 grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_clamp(17rem,22vw,23rem)]">
     <!-- Live Tester -->
-    <t-card title="词库测试" :bordered="true">
-      <div class="flex flex-col gap-3">
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-          <t-input v-model="testTitle" placeholder="标题" @enter="runLiveTest" />
-          <t-input v-model="testContent" placeholder="待测文本" @enter="runLiveTest" />
-        </div>
-        <div class="flex justify-end">
-          <t-button theme="primary" size="small" :loading="testing" @click="runLiveTest">
+    <t-card title="词库测试" :bordered="true" class="min-w-0 xl:col-start-2 xl:row-start-1 xl:sticky xl:top-20">
+      <div class="flex min-w-0 flex-col gap-3">
+        <div class="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)_auto] xl:grid-cols-1 gap-2">
+          <t-input v-model="testTitle" aria-label="测试标题" placeholder="标题" @enter="runLiveTest" />
+          <t-input v-model="testContent" aria-label="待测文本" placeholder="待测文本" @enter="runLiveTest" />
+          <t-button variant="outline" :loading="testing" @click="runLiveTest">
             检测
           </t-button>
         </div>
@@ -185,25 +190,18 @@ onMounted(loadWords);
         <Transition name="ds-expand">
           <div
             v-if="testResult"
-            class="p-3.5 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] flex flex-col gap-2 text-[0.8125rem]"
-            style="background: var(--ds-color-surface-soft)"
+            role="status"
+            class="pt-3 border-t border-[var(--ds-color-border)] flex flex-col gap-2 text-[0.8125rem] max-h-[45dvh] overflow-y-auto wrap-anywhere"
           >
             <div class="flex items-center gap-2 flex-wrap">
-              <span>判定结果：</span>
+              <span>结果</span>
               <t-tag
-                :theme="
-                  testResult.decision === 'block'
-                    ? 'danger'
-                    : testResult.decision === 'review'
-                      ? 'warning'
-                      : testResult.decision === 'replace'
-                        ? 'primary'
-                        : 'success'
-                "
+                variant="light"
+                :theme="ACTION_LABELS[testResult.decision as ForbiddenWordAction]?.theme ?? 'success'"
               >
-                {{ testResult.decision }}
+                {{ ACTION_LABELS[testResult.decision as ForbiddenWordAction]?.label ?? (testResult.decision === 'pass' ? '通过' : testResult.decision) }}
               </t-tag>
-              <t-tag v-for="w in testResult.matchedWords || []" :key="w" theme="danger" variant="light" size="small">
+              <t-tag v-for="w in testResult.matchedWords || []" :key="w" variant="light" size="small">
                 {{ w }}
               </t-tag>
               <t-tag v-for="p in testResult.privacyHits || []" :key="p" theme="warning" variant="light" size="small">
@@ -219,23 +217,22 @@ onMounted(loadWords);
     </t-card>
 
     <!-- Forbidden Words CRUD Table -->
-    <t-card title="违禁词" :bordered="true">
-      <template #actions>
-        <div class="flex items-center gap-2 flex-wrap">
-          <t-select v-model="categoryFilter" placeholder="分类" clearable style="width: 120px" size="small" @change="loadWords">
-            <t-option v-for="c in FORBIDDEN_WORD_CATEGORIES" :key="c" :value="c" :label="CATEGORY_LABELS[c]" />
-          </t-select>
-          <t-input
-            v-model="keywordFilter"
-            placeholder="搜索…"
-            size="small"
-            style="width: 160px"
-            @enter="loadWords"
-          />
-          <t-button size="small" variant="outline" @click="loadWords">筛选</t-button>
-          <t-button size="small" theme="primary" @click="addDialogOpen = true">新增</t-button>
-        </div>
-      </template>
+    <t-card :bordered="true" class="min-w-0">
+      <div class="grid grid-cols-2 sm:grid-cols-[7.5rem_minmax(0,1fr)_auto_auto] items-center gap-2 mb-4">
+        <t-select v-model="categoryFilter" aria-label="分类" placeholder="全部分类" clearable @change="loadWords">
+          <t-option v-for="c in FORBIDDEN_WORD_CATEGORIES" :key="c" :value="c" :label="CATEGORY_LABELS[c]" />
+        </t-select>
+        <t-input
+          v-model="keywordFilter"
+          placeholder="搜索词条"
+          aria-label="搜索词条"
+          clearable
+          @enter="loadWords"
+          @clear="loadWords"
+        />
+        <t-button variant="outline" :loading="loading" @click="loadWords">筛选</t-button>
+        <t-button theme="primary" @click="addDialogOpen = true">新增词条</t-button>
+      </div>
 
       <Transition name="ds-expand">
         <t-alert v-if="loadError" theme="error" :message="loadError" class="mb-3">
@@ -252,14 +249,18 @@ onMounted(loadWords);
           :loading="loading"
           empty="暂无违禁词规则"
         >
+          <template #word="{ row }">
+            <span class="font-medium wrap-anywhere">{{ row.word }}</span>
+          </template>
           <template #category="{ row }">
-            <t-tag variant="outline" size="small">
+            <span class="text-[0.8125rem] text-[var(--ds-color-text-2)]">
               {{ CATEGORY_LABELS[row.category as ForbiddenWordCategory] || row.category }}
-            </t-tag>
+            </span>
           </template>
           <template #action="{ row }">
             <t-select
               :value="row.action"
+              :aria-label="`${row.word} 的处置策略`"
               size="small"
               style="width: 112px"
               @change="(val: unknown) => updateAction(row, val as ForbiddenWordAction)"
@@ -268,10 +269,10 @@ onMounted(loadWords);
             </t-select>
           </template>
           <template #isEnabled="{ row }">
-            <t-switch
-              :value="row.isEnabled"
+            <AdminSwitch
+              :model-value="row.isEnabled"
               :aria-label="`${row.isEnabled ? '禁用' : '启用'}违禁词 ${row.word}`"
-              @change="(val: unknown) => toggleEnabled(row, Boolean(val))"
+              @update:model-value="(val: unknown) => toggleEnabled(row, Boolean(val))"
             />
           </template>
           <template #ops="{ row }">
@@ -282,7 +283,7 @@ onMounted(loadWords);
     </t-card>
 
     <!-- Batch Add Dialog -->
-    <t-dialog
+    <AdminDialog
       v-model:visible="addDialogOpen"
       header="新增违禁词"
       width="min(520px, 92vw)"
@@ -314,6 +315,6 @@ onMounted(loadWords);
           />
         </div>
       </div>
-    </t-dialog>
+    </AdminDialog>
   </div>
 </template>

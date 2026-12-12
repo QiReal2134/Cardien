@@ -94,6 +94,20 @@ const routes: RouteRecordRaw[] = [
     meta: { layout: 'app', title: '游戏' },
   },
   {
+    path: '/privacy',
+    name: 'privacy',
+    component: () => import('@web/views/LegalView.vue'),
+    props: { doc: 'privacy' },
+    meta: { layout: 'app', title: '隐私政策' },
+  },
+  {
+    path: '/guidelines',
+    name: 'guidelines',
+    component: () => import('@web/views/LegalView.vue'),
+    props: { doc: 'guidelines' },
+    meta: { layout: 'app', title: '社区公约' },
+  },
+  {
     path: '/credits',
     name: 'credits',
     component: () => import('@web/views/credits/CreditsView.vue'),

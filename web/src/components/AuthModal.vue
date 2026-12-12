@@ -450,25 +450,26 @@ async function submit() {
             <div v-if="auth.authModalTab === 'register'" class="flex items-start gap-2 text-[0.8125rem] text-[var(--ds-color-text-3)]">
               <input
                 id="auth-agree"
+                aria-labelledby="auth-agree-label"
                 v-model="agreed"
                 type="checkbox"
-                class="mt-0.5 accent-[var(--ds-color-brand)] cursor-pointer"
+                class="mt-0.5 size-4 shrink-0 accent-[var(--ds-color-brand)] cursor-pointer"
               />
-              <label for="auth-agree" class="leading-relaxed cursor-pointer select-none">
-                我已阅读并同意
-                <button type="button" class="legal-link" @click="openLegal('privacy')">《隐私政策》</button>
+              <div id="auth-agree-label" class="leading-relaxed">
+                <label for="auth-agree" class="cursor-pointer select-none">我已阅读并同意</label>
+                <button type="button" class="legal-link" aria-haspopup="dialog" @click="openLegal('privacy')">《隐私政策》</button>
                 与
-                <button type="button" class="legal-link" @click="openLegal('guidelines')">《社区公约》</button>
-              </label>
+                <button type="button" class="legal-link" aria-haspopup="dialog" @click="openLegal('guidelines')">《社区公约》</button>
+              </div>
             </div>
           </Transition>
 
           <Transition name="ds-fade">
             <p v-if="auth.authModalTab === 'login'" class="text-[0.75rem] leading-relaxed text-[var(--ds-color-text-3)]">
               登录即表示你已阅读
-              <button type="button" class="legal-link" @click="openLegal('privacy')">《隐私政策》</button>
+              <button type="button" class="legal-link" aria-haspopup="dialog" @click="openLegal('privacy')">《隐私政策》</button>
               与
-              <button type="button" class="legal-link" @click="openLegal('guidelines')">《社区公约》</button>
+              <button type="button" class="legal-link" aria-haspopup="dialog" @click="openLegal('guidelines')">《社区公约》</button>
             </p>
           </Transition>
 
@@ -506,6 +507,7 @@ async function submit() {
 
 <style scoped>
 .legal-link {
+  white-space: nowrap;
   padding: 0;
   border: 0;
   background: transparent;

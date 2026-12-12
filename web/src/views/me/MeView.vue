@@ -432,7 +432,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="profile max-w-[1160px] mx-auto flex flex-col md:gap-4">
+  <div class="profile max-w-[var(--ds-workspace-width)] mx-auto flex flex-col md:gap-4">
     <!-- Guest State -->
     <div v-if="!auth.isLoggedIn || !auth.user" class="ds-card ds-mobile-flat p-10 text-center flex flex-col items-center gap-3">
       <AvatarBadge ghost size="xl" />
@@ -530,7 +530,7 @@ onUnmounted(() => {
       </section>
 
       <!-- Two-Column Body -->
-      <div class="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_300px] gap-4 items-start">
+      <div class="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_clamp(300px,27%,388px)] gap-5 items-start">
         <!-- Left Main Column -->
         <div class="profile-main min-w-0 flex flex-col">
           <div

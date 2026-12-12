@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AdminSwitch from './AdminSwitch.vue';
 import { confirmAction } from '@web/composables/useConfirm';
 import { useUnsavedChanges } from '@web/composables/useUnsavedChanges';
 import { computed, onMounted, ref, toRaw } from 'vue';
@@ -380,7 +381,7 @@ onMounted(loadConfig);
 </script>
 
 <template>
-  <div class="config-page flex flex-col gap-5 max-w-[880px]">
+  <div class="config-page">
     <Transition name="ds-expand">
       <t-alert v-if="loadError" theme="error" :message="`加载站点配置失败：${loadError}`">
         <template #operation>
@@ -389,315 +390,317 @@ onMounted(loadConfig);
       </t-alert>
     </Transition>
 
-    <div class="flex flex-col gap-5" :inert="saving || loading">
-    <t-card title="基础信息" :bordered="true" :loading="loading">
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div>
-          <label class="block min-w-0">
-            <span class="block text-[0.8125rem] font-semibold mb-1.5">站点名称</span>
-            <t-input v-model="form.siteName" :maxlength="40" />
-          </label>
-        </div>
-        <div>
-          <div class="text-[0.8125rem] font-semibold mb-1.5">默认主题</div>
-          <t-radio-group v-model="form.siteTheme" variant="default-filled">
-            <t-radio-button value="light">明亮</t-radio-button>
-            <t-radio-button value="dark">暗色</t-radio-button>
-          </t-radio-group>
-        </div>
-        <div class="md:col-span-2">
-          <label class="block min-w-0">
-            <span class="block text-[0.8125rem] font-semibold mb-1.5">站点简介</span>
-            <t-textarea v-model="form.siteIntro" :maxlength="160" :autosize="{ minRows: 2, maxRows: 4 }" />
-          </label>
-        </div>
-        <div class="flex items-center justify-between px-3 py-2 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)]">
-          <span class="text-[0.8125rem] font-semibold">允许匿名</span>
-          <t-switch v-model="form.allowAnonymous" aria-label="允许匿名" />
-        </div>
-        <div class="flex items-center justify-between px-3 py-2 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)]">
-          <span class="text-[0.8125rem] font-semibold">注册需邀请码</span>
-          <t-switch v-model="form.requireInviteCode" aria-label="注册需邀请码" />
-        </div>
-      </div>
-    </t-card>
-
-    <t-card title="首页海报" :bordered="true" :loading="loading">
-      <template #actions>
-        <div class="flex items-center gap-3">
-          <t-tag size="small" variant="light" class="tabular-nums">
-            {{ form.posterSlides.length }}/{{ MAX_POSTER_SLIDES }}
-          </t-tag>
-          <t-switch v-model="form.posterEnabled" aria-label="启用首页海报" />
-        </div>
-      </template>
-
-      <div class="flex flex-col gap-3">
-        <TransitionGroup name="ds-list" tag="div" class="flex flex-col gap-3 relative">
-          <div
-            v-for="(slide, idx) in form.posterSlides"
-            :key="getSlideKey(slide)"
-            class="p-2.5 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] flex flex-col sm:flex-row sm:items-center gap-2.5"
-          >
-            <div
-              class="w-24 h-9 rounded-[var(--ds-radius-sm)] border border-[var(--ds-color-border)] overflow-hidden shrink-0 flex items-center justify-center"
-              style="background: var(--ds-color-surface-soft)"
-            >
-              <img
-                v-if="slide.url && isSafePosterUrl(slide.url)"
-                :src="slide.url"
-                alt=""
-                width="96"
-                height="36"
-                loading="lazy"
-                decoding="async"
-                class="w-full h-full object-cover block"
-              />
-              <span v-else class="text-[0.6875rem] text-[var(--ds-color-text-3)]">无图片</span>
+    <div class="flex flex-col gap-4" :inert="saving || loading">
+      <t-card :bordered="true" :loading="loading">
+        <div class="settings-pair">
+          <section>
+            <h2>基础信息</h2>
+            <div class="site-fields">
+              <label>
+                <span class="field-label">站点名称</span>
+                <t-input v-model="form.siteName" :maxlength="40" />
+              </label>
+              <label>
+                <span class="field-label">聊天室名称</span>
+                <t-input v-model="form.chatRoomName" :maxlength="24" />
+              </label>
+              <label class="col-span-full">
+                <span class="field-label">站点简介</span>
+                <t-textarea v-model="form.siteIntro" :maxlength="160" :autosize="{ minRows: 2, maxRows: 4 }" />
+              </label>
+              <div class="col-span-full">
+                <span class="field-label">默认主题</span>
+                <t-radio-group v-model="form.siteTheme" variant="default-filled" aria-label="默认主题">
+                  <t-radio-button value="light">浅色</t-radio-button>
+                  <t-radio-button value="dark">深色</t-radio-button>
+                </t-radio-group>
+              </div>
             </div>
-            <div class="flex-1 min-w-0 grid grid-cols-1 sm:grid-cols-2 gap-2 items-center">
-              <div class="flex items-center gap-1.5 min-w-0">
-                <label class="block min-w-0 flex-1">
-                  <span class="sr-only">海报 {{ idx + 1 }} 图片地址</span>
-                  <t-input
-                    v-model="slide.url"
-                    :maxlength="500"
-                    placeholder="图片地址"
-                    class="flex-1 min-w-0"
-                  />
-                </label>
-                <label
-                  class="ds-btn ds-btn--sm cursor-pointer shrink-0 tabular-nums"
-                  :class="{ 'opacity-60 pointer-events-none': slideUploading.has(getSlideKey(slide)) }"
+          </section>
+
+          <section>
+            <h2>访问与审核</h2>
+            <div class="flex flex-col gap-4">
+              <div>
+                <span class="field-label">登录墙</span>
+                <t-radio-group v-model="form.loginWall" aria-label="登录墙" class="options">
+                  <t-radio v-for="opt in LOGIN_WALL_OPTIONS" :key="opt.value" :value="opt.value">
+                    {{ opt.label }}
+                  </t-radio>
+                </t-radio-group>
+              </div>
+              <div>
+                <span class="field-label">内容审核</span>
+                <t-radio-group v-model="form.moderationMode" aria-label="内容审核" class="options">
+                  <t-radio v-for="opt in MODERATION_OPTIONS" :key="opt.value" :value="opt.value">
+                    {{ opt.label }}
+                  </t-radio>
+                </t-radio-group>
+              </div>
+              <label>
+                <span class="field-label">夜间时段</span>
+                <t-input v-model="form.nightGuardWindow" :placeholder="DEFAULT_NIGHT_GUARD_WINDOW" />
+              </label>
+            </div>
+          </section>
+        </div>
+        <div class="switches">
+          <div>
+            <span>允许匿名</span>
+            <AdminSwitch v-model="form.allowAnonymous" aria-label="允许匿名" />
+          </div>
+          <div>
+            <span>注册需邀请码</span>
+            <AdminSwitch v-model="form.requireInviteCode" aria-label="注册需邀请码" />
+          </div>
+        </div>
+      </t-card>
+
+      <t-card :bordered="true" :loading="loading">
+        <div class="settings-pair">
+          <section>
+            <header>
+              <h2>首页海报</h2>
+              <div class="flex items-center gap-3">
+                <t-tag size="small" variant="light" class="tabular-nums">
+                  {{ form.posterSlides.length }}/{{ MAX_POSTER_SLIDES }}
+                </t-tag>
+                <AdminSwitch v-model="form.posterEnabled" aria-label="启用首页海报" />
+              </div>
+            </header>
+
+            <div class="flex flex-col gap-3">
+              <TransitionGroup name="ds-list" tag="div" class="media-list relative">
+                <div
+                  v-for="(slide, idx) in form.posterSlides"
+                  :key="getSlideKey(slide)"
+                  class="poster-row"
                 >
-                  {{
-                    slideUploading.has(getSlideKey(slide))
-                      ? `上传中 ${slideUploading.get(getSlideKey(slide)) ?? 0}%`
-                      : '上传'
-                  }}
+                  <div
+                    class="poster-preview"
+                    style="background: var(--ds-color-surface-soft)"
+                  >
+                    <img
+                      v-if="slide.url && isSafePosterUrl(slide.url)"
+                      :src="slide.url"
+                      alt=""
+                      width="96"
+                      height="36"
+                      loading="lazy"
+                      decoding="async"
+                      class="w-full h-full object-cover block"
+                    />
+                    <span v-else class="text-[0.6875rem] text-[var(--ds-color-text-3)]">无图片</span>
+                  </div>
+                  <div class="poster-fields">
+                    <div class="flex items-center gap-1.5 min-w-0">
+                      <label class="block min-w-0 flex-1">
+                        <span class="sr-only">海报 {{ idx + 1 }} 图片地址</span>
+                        <t-input
+                          v-model="slide.url"
+                          :maxlength="500"
+                          placeholder="图片地址"
+                          class="flex-1 min-w-0"
+                        />
+                      </label>
+                      <label
+                        class="ds-btn ds-btn--sm cursor-pointer shrink-0 tabular-nums"
+                        :class="{ 'opacity-60 pointer-events-none': slideUploading.has(getSlideKey(slide)) }"
+                      >
+                        {{
+                          slideUploading.has(getSlideKey(slide))
+                            ? `上传中 ${slideUploading.get(getSlideKey(slide)) ?? 0}%`
+                            : '上传'
+                        }}
+                        <input
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp,image/gif"
+                          class="sr-only"
+                          :disabled="slideUploading.has(getSlideKey(slide))"
+                          @change="onPosterFileChange(slide, $event)"
+                        />
+                      </label>
+                    </div>
+                    <label class="block min-w-0 flex-1">
+                      <span class="sr-only">海报 {{ idx + 1 }} 跳转链接</span>
+                      <t-input
+                        v-model="slide.link"
+                        :maxlength="500"
+                        placeholder="跳转链接"
+                      />
+                    </label>
+                  </div>
+                  <t-button
+                    size="small"
+                    variant="text"
+                    theme="danger"
+                    class="poster-remove"
+                    @click="removePosterSlide(idx)"
+                  >
+                    删除
+                  </t-button>
+                </div>
+              </TransitionGroup>
+
+              <div class="flex items-center gap-2 flex-wrap">
+                <t-button
+                  size="small"
+                  variant="outline"
+                  :disabled="form.posterSlides.length >= MAX_POSTER_SLIDES"
+                  @click="addPosterSlide"
+                >
+                  添加海报
+                </t-button>
+                <label
+                  class="ds-btn ds-btn--sm cursor-pointer"
+                  :class="{ 'opacity-50 pointer-events-none': form.posterSlides.length >= MAX_POSTER_SLIDES }"
+                >
+                  上传海报
                   <input
                     type="file"
                     accept="image/jpeg,image/png,image/webp,image/gif"
-                    class="hidden"
-                    :disabled="slideUploading.has(getSlideKey(slide))"
-                    @change="onPosterFileChange(slide, $event)"
+                    class="sr-only"
+                    :disabled="form.posterSlides.length >= MAX_POSTER_SLIDES"
+                    @change="onNewPosterFileChange"
                   />
                 </label>
               </div>
-              <label class="block min-w-0 flex-1">
-                <span class="sr-only">海报 {{ idx + 1 }} 跳转链接</span>
-                <t-input
-                  v-model="slide.link"
-                  :maxlength="500"
-                  placeholder="跳转链接"
-                />
-              </label>
             </div>
-            <t-button
-              size="small"
-              variant="text"
-              theme="danger"
-              class="self-end sm:self-center shrink-0"
-              @click="removePosterSlide(idx)"
-            >
-              删除
-            </t-button>
-          </div>
-        </TransitionGroup>
+          </section>
 
-        <div class="flex items-center gap-2 flex-wrap">
-          <t-button
-            size="small"
-            variant="outline"
-            :disabled="form.posterSlides.length >= MAX_POSTER_SLIDES"
-            @click="addPosterSlide"
-          >
-            添加海报
-          </t-button>
-          <label
-            class="ds-btn ds-btn--sm cursor-pointer"
-            :class="{ 'opacity-50 pointer-events-none': form.posterSlides.length >= MAX_POSTER_SLIDES }"
-          >
-            上传海报
-            <input
-              type="file"
-              accept="image/jpeg,image/png,image/webp,image/gif"
-              class="hidden"
-              :disabled="form.posterSlides.length >= MAX_POSTER_SLIDES"
-              @change="onNewPosterFileChange"
-            />
-          </label>
+          <section>
+            <header>
+              <h2>鸣谢</h2>
+              <div class="flex items-center gap-3">
+                <t-tag size="small" variant="light" class="tabular-nums">
+                  {{ form.credits.length }}/{{ MAX_CREDIT_ENTRIES }}
+                </t-tag>
+                <AdminSwitch v-model="form.creditsEnabled" aria-label="启用鸣谢" />
+              </div>
+            </header>
+
+            <div class="flex flex-col gap-3">
+              <div class="min-w-0">
+                <label class="block min-w-0">
+                  <span class="block text-[0.8125rem] font-semibold mb-1.5">鸣谢标题</span>
+                  <t-input v-model="form.creditsTitle" :maxlength="24" placeholder="鸣谢" />
+                </label>
+              </div>
+
+              <TransitionGroup name="ds-list" tag="div" class="media-list relative">
+                <div
+                  v-for="(credit, idx) in form.credits"
+                  :key="getCreditKey(credit)"
+                  class="credit-row"
+                >
+                  <div class="flex-1 min-w-0 flex flex-col gap-2">
+                    <label class="block min-w-0 flex-1">
+                      <span class="sr-only">鸣谢 {{ idx + 1 }} 姓名</span>
+                      <t-input
+                        v-model="credit.name"
+                        :maxlength="MAX_CREDIT_NAME_LENGTH"
+                        placeholder="姓名"
+                      />
+                    </label>
+                    <label class="block min-w-0 flex-1">
+                      <span class="sr-only">鸣谢 {{ idx + 1 }} 说明</span>
+                      <t-textarea
+                        v-model="credit.description"
+                        :maxlength="MAX_CREDIT_DESCRIPTION_LENGTH"
+                        :autosize="{ minRows: 2, maxRows: 6 }"
+                        placeholder="说明"
+                      />
+                    </label>
+                    <div class="flex items-center gap-2">
+                      <label class="block min-w-0 flex-1">
+                        <span class="sr-only">鸣谢 {{ idx + 1 }} 头像地址</span>
+                        <t-input
+                          v-model="credit.avatarUrl"
+                          :maxlength="500"
+                          placeholder="头像地址"
+                          class="flex-1"
+                        />
+                      </label>
+                      <label class="ds-btn ds-btn--sm cursor-pointer shrink-0">
+                        {{ creditUploading.has(getCreditKey(credit)) ? '上传中…' : '上传' }}
+                        <input
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp,image/gif"
+                          class="sr-only"
+                          :disabled="creditUploading.has(getCreditKey(credit))"
+                          @change="onCreditAvatarChange(credit, $event)"
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  <div class="credit-avatar">
+                    <div class="avatar-preview" style="background: var(--ds-color-surface-soft)">
+                      <img
+                        v-if="credit.avatarUrl && isSafePosterUrl(credit.avatarUrl)"
+                        :src="credit.avatarUrl"
+                        alt=""
+                        width="80"
+                        height="80"
+                        loading="lazy"
+                        decoding="async"
+                        class="w-full h-full object-cover block"
+                      />
+                      <span v-else class="text-[0.6875rem] text-[var(--ds-color-text-3)]">无头像</span>
+                    </div>
+                    <t-button size="small" variant="text" theme="danger" @click="removeCredit(idx)">
+                      删除
+                    </t-button>
+                  </div>
+                </div>
+              </TransitionGroup>
+
+              <div>
+                <t-button
+                  size="small"
+                  variant="outline"
+                  :disabled="form.credits.length >= MAX_CREDIT_ENTRIES"
+                  @click="addCredit"
+                >
+                  添加鸣谢
+                </t-button>
+              </div>
+            </div>
+          </section>
         </div>
-      </div>
-    </t-card>
+      </t-card>
 
-    <t-card title="鸣谢" :bordered="true" :loading="loading">
-      <template #actions>
-        <div class="flex items-center gap-3">
-          <t-tag size="small" variant="light" class="tabular-nums">
-            {{ form.credits.length }}/{{ MAX_CREDIT_ENTRIES }}
-          </t-tag>
-          <t-switch v-model="form.creditsEnabled" aria-label="启用鸣谢" />
-        </div>
-      </template>
-
-      <div class="flex flex-col gap-3">
-        <div class="max-w-[320px]">
-          <label class="block min-w-0">
-            <span class="block text-[0.8125rem] font-semibold mb-1.5">鸣谢标题</span>
-            <t-input v-model="form.creditsTitle" :maxlength="24" placeholder="鸣谢" />
-          </label>
-        </div>
-
-        <TransitionGroup name="ds-list" tag="div" class="flex flex-col gap-3 relative">
-          <div
-            v-for="(credit, idx) in form.credits"
-            :key="getCreditKey(credit)"
-            class="p-3 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] flex flex-col sm:flex-row gap-3"
-          >
-            <div class="flex-1 min-w-0 flex flex-col gap-2">
-              <label class="block min-w-0 flex-1">
-                <span class="sr-only">鸣谢 {{ idx + 1 }} 姓名</span>
-                <t-input
-                  v-model="credit.name"
-                  :maxlength="MAX_CREDIT_NAME_LENGTH"
-                  placeholder="姓名"
-                />
-              </label>
-              <label class="block min-w-0 flex-1">
-                <span class="sr-only">鸣谢 {{ idx + 1 }} 说明</span>
-                <t-textarea
-                  v-model="credit.description"
-                  :maxlength="MAX_CREDIT_DESCRIPTION_LENGTH"
-                  :autosize="{ minRows: 2, maxRows: 6 }"
-                  placeholder="说明"
-                />
-              </label>
-              <div class="flex items-center gap-2">
+      <t-card title="文案" :bordered="true" :loading="loading">
+        <div class="flex flex-col gap-5">
+          <div>
+            <div class="field-label">举报理由</div>
+            <div class="label-grid">
+              <div v-for="code in REPORT_REASON_CODES" :key="code" class="min-w-0 flex flex-col gap-1">
+                <code class="text-[0.6875rem] text-[var(--ds-color-text-3)] truncate">{{ code }}</code>
                 <label class="block min-w-0 flex-1">
-                  <span class="sr-only">鸣谢 {{ idx + 1 }} 头像地址</span>
-                  <t-input
-                    v-model="credit.avatarUrl"
-                    :maxlength="500"
-                    placeholder="头像地址"
-                    class="flex-1"
-                  />
-                </label>
-                <label class="ds-btn ds-btn--sm cursor-pointer shrink-0">
-                  {{ creditUploading.has(getCreditKey(credit)) ? '上传中…' : '上传' }}
-                  <input
-                    type="file"
-                    accept="image/jpeg,image/png,image/webp,image/gif"
-                    class="hidden"
-                    :disabled="creditUploading.has(getCreditKey(credit))"
-                    @change="onCreditAvatarChange(credit, $event)"
-                  />
+                  <span class="sr-only">举报理由：{{ DEFAULT_SITE_CONFIG.reportReasonLabels[code] }}</span>
+                  <t-input v-model="form.reportReasonLabels[code as ReportReasonCode]" :maxlength="40" />
                 </label>
               </div>
             </div>
+          </div>
 
-            <div class="flex sm:flex-col items-center justify-between sm:justify-start gap-2 shrink-0">
-              <div class="w-20 h-20 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] overflow-hidden flex items-center justify-center" style="background: var(--ds-color-surface-soft)">
-                <img
-                  v-if="credit.avatarUrl && isSafePosterUrl(credit.avatarUrl)"
-                  :src="credit.avatarUrl"
-                  alt=""
-                  width="80"
-                  height="80"
-                  loading="lazy"
-                  decoding="async"
-                  class="w-full h-full object-cover block"
-                />
-                <span v-else class="text-[0.6875rem] text-[var(--ds-color-text-3)]">无头像</span>
+          <div>
+            <div class="field-label">反馈分类</div>
+            <div class="label-grid">
+              <div v-for="cat in FEEDBACK_CATEGORIES" :key="cat" class="min-w-0 flex flex-col gap-1">
+                <code class="text-[0.6875rem] text-[var(--ds-color-text-3)] truncate">{{ cat }}</code>
+                <label class="block min-w-0 flex-1">
+                  <span class="sr-only">反馈分类：{{ DEFAULT_SITE_CONFIG.feedbackCategoryLabels[cat] }}</span>
+                  <t-input v-model="form.feedbackCategoryLabels[cat as FeedbackCategory]" :maxlength="40" />
+                </label>
               </div>
-              <t-button size="small" variant="text" theme="danger" @click="removeCredit(idx)">
-                删除
-              </t-button>
-            </div>
-          </div>
-        </TransitionGroup>
-
-        <div>
-          <t-button
-            size="small"
-            variant="outline"
-            :disabled="form.credits.length >= MAX_CREDIT_ENTRIES"
-            @click="addCredit"
-          >
-            添加鸣谢
-          </t-button>
-        </div>
-      </div>
-    </t-card>
-
-    <t-card title="文案" :bordered="true" :loading="loading">
-      <div class="flex flex-col gap-4">
-        <div class="max-w-[320px]">
-          <label class="block min-w-0">
-            <span class="block text-[0.8125rem] font-semibold mb-1.5">聊天室名称</span>
-            <t-input v-model="form.chatRoomName" :maxlength="24" />
-          </label>
-        </div>
-
-        <div>
-          <div class="text-[0.8125rem] font-semibold mb-1.5">举报理由</div>
-          <div class="label-grid">
-            <div v-for="code in REPORT_REASON_CODES" :key="code" class="min-w-0 flex flex-col gap-1">
-              <code class="text-[0.6875rem] text-[var(--ds-color-text-3)] w-28 shrink-0 truncate">{{ code }}</code>
-              <label class="block min-w-0 flex-1">
-                <span class="sr-only">举报理由：{{ DEFAULT_SITE_CONFIG.reportReasonLabels[code] }}</span>
-                <t-input v-model="form.reportReasonLabels[code as ReportReasonCode]" :maxlength="40" />
-              </label>
             </div>
           </div>
         </div>
-
-        <div>
-          <div class="text-[0.8125rem] font-semibold mb-1.5">反馈分类</div>
-          <div class="label-grid">
-            <div v-for="cat in FEEDBACK_CATEGORIES" :key="cat" class="min-w-0 flex flex-col gap-1">
-              <code class="text-[0.6875rem] text-[var(--ds-color-text-3)] w-28 shrink-0 truncate">{{ cat }}</code>
-              <label class="block min-w-0 flex-1">
-                <span class="sr-only">反馈分类：{{ DEFAULT_SITE_CONFIG.feedbackCategoryLabels[cat] }}</span>
-                <t-input v-model="form.feedbackCategoryLabels[cat as FeedbackCategory]" :maxlength="40" />
-              </label>
-            </div>
-          </div>
-        </div>
-      </div>
-    </t-card>
-
-    <t-card title="登录墙" :bordered="true" :loading="loading">
-      <div class="max-w-full overflow-x-auto no-scrollbar">
-        <t-radio-group v-model="form.loginWall" variant="default-filled">
-          <t-radio-button v-for="opt in LOGIN_WALL_OPTIONS" :key="opt.value" :value="opt.value">
-            {{ opt.label }}
-          </t-radio-button>
-        </t-radio-group>
-      </div>
-    </t-card>
-
-    <t-card title="内容审核" :bordered="true" :loading="loading">
-      <div class="flex flex-col gap-4">
-        <div class="max-w-full overflow-x-auto no-scrollbar">
-          <t-radio-group v-model="form.moderationMode" variant="default-filled">
-            <t-radio-button v-for="opt in MODERATION_OPTIONS" :key="opt.value" :value="opt.value">
-              {{ opt.label }}
-            </t-radio-button>
-          </t-radio-group>
-        </div>
-
-        <div class="max-w-[260px]">
-          <label class="block min-w-0">
-            <span class="block text-[0.8125rem] font-semibold mb-1.5">夜间时段 (HH:MM-HH:MM)</span>
-            <t-input v-model="form.nightGuardWindow" :placeholder="DEFAULT_NIGHT_GUARD_WINDOW" />
-          </label>
-        </div>
-      </div>
-    </t-card>
-
+      </t-card>
     </div>
-    <div class="sticky bottom-0 z-10 flex flex-wrap items-center gap-4 py-3 bg-[var(--ds-color-bg)]">
+    <div class="save-bar">
       <span v-if="dirty" role="status" class="text-sm text-[var(--ds-color-text-3)]">未保存</span>
       <t-button class="ml-auto" variant="outline" :disabled="busy || !dirty" @click="resetConfig">重置</t-button>
       <t-button theme="primary" :loading="saving" :disabled="busy || !dirty" @click="saveConfig">保存</t-button>
@@ -706,10 +709,109 @@ onMounted(loadConfig);
 </template>
 
 <style scoped>
-.label-grid {
+.config-page { container-type: inline-size; }
+.config-page :deep(input), .config-page :deep(textarea) { scroll-margin-block: 80px; }
+.config-page :deep(.t-alert) { margin-bottom: 16px; }
+.settings-pair, .switches {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: clamp(32px, 4cqi, 64px);
+}
+.settings-pair > section {
+  min-width: 0;
+  container-type: inline-size;
+}
+.settings-pair { position: relative; }
+.settings-pair::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 50%;
+  border-left: 1px solid var(--ds-color-border);
+}
+.settings-pair header, .switches > div, .save-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.settings-pair header, section > h2 { margin-bottom: 16px; }
+.settings-pair h2 {
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--ds-color-text);
+}
+.field-label, .switches {
+  font-size: 0.8125rem;
+  color: var(--ds-color-text-2);
+  font-weight: 500;
+}
+.field-label { display: block; margin-bottom: 6px; }
+.site-fields, .label-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.site-fields > * { min-width: 0; }
+.label-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); }
+.options { gap: 8px 16px; }
+.options :deep(.t-radio) { margin: 0; }
+.switches {
+  padding-top: 12px;
+  margin-top: 18px;
+  border-top: 1px solid var(--ds-color-border);
+}
+.media-list:empty { display: none; }
+.media-list > div + div {
+  border-top: 1px solid var(--ds-color-border);
+  margin-top: 14px;
+  padding-top: 14px;
+}
+.poster-row, .credit-row {
+  display: flex;
+  align-items: center;
   gap: 12px;
 }
-.config-page :deep(input), .config-page :deep(textarea) { scroll-margin-block: 80px; }
+.poster-fields {
+  display: grid;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+.poster-preview, .avatar-preview {
+  flex-shrink: 0;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  width: 100px;
+  aspect-ratio: 8 / 3;
+  border-radius: var(--ds-radius-sm);
+}
+.avatar-preview { width: 76px; aspect-ratio: 1; border-radius: 50%; }
+.credit-avatar { display: grid; justify-items: center; gap: 8px; }
+.config-page :deep(.ds-btn:focus-within) {
+  outline: 2px solid var(--ds-color-focus);
+  outline-offset: 2px;
+}
+.save-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 10;
+  margin-top: 12px;
+  padding: 12px 0 max(12px, env(safe-area-inset-bottom));
+  background: var(--ds-color-bg);
+  border-top: 1px solid var(--ds-color-border);
+}
+@container (max-width: 860px) {
+  .settings-pair { grid-template-columns: minmax(0, 1fr); row-gap: 20px; }
+  .settings-pair > section + section { border-top: 1px solid var(--ds-color-border); padding-top: 20px; }
+  .settings-pair::before { display: none; }
+}
+@container (max-width: 440px) {
+  .site-fields, .switches { grid-template-columns: minmax(0, 1fr); }
+  .poster-row, .credit-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+  .poster-fields, .credit-row > :first-child { grid-column: 1 / -1; grid-row: 2; }
+  .poster-remove { grid-column: 2; grid-row: 1; }
+  .credit-avatar { grid-column: 1 / -1; display: flex; justify-content: space-between; }
+  .avatar-preview { width: 52px; }
+}
 </style>

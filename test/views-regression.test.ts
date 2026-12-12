@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { createApp, nextTick, type App, type Component } from 'vue';
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router';
 import { createPinia } from 'pinia';
-import { api } from '@web/api/client';
+import { api, ApiError } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { confirmState, resolveConfirm } from '@web/composables/useConfirm';
@@ -43,7 +43,12 @@ async function mount(view: Component, path: string) {
   app = createApp(view === ComposeView ? AppRoot : RouterView);
   app.use(pinia).use(router);
   if (view === ReviewQueue) {
-    for (const tag of ['t-button', 't-card', 't-input', 't-radio-button', 't-radio-group', 't-tag']) {
+    app.component('t-input', {
+      props: ['modelValue'],
+      emits: ['update:modelValue'],
+      template: `<input :value="modelValue" @input="$emit('update:modelValue', $event.target.value)" />`,
+    });
+    for (const tag of ['t-button', 't-card', 't-radio-button', 't-radio-group', 't-tag']) {
       app.component(tag, { template: '<div><slot /></div>' });
     }
   }
@@ -72,6 +77,97 @@ afterEach(() => {
   vi.useRealTimers();
   document.body.innerHTML = '';
   localStorage.clear();
+});
+
+function fill(selector: string, value: string) {
+  const el = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector)!;
+  el.value = value;
+  el.dispatchEvent(new Event('input'));
+  return el;
+}
+
+it('focuses each invalid composer field and links the inline error', async () => {
+  await mount(ComposeView, '/compose');
+  for (const id of ['compose-title', 'compose-body']) {
+    button('发布').click();
+    await flush();
+    const control = document.activeElement!;
+    expect(control.id).toBe(id);
+    expect(control.getAttribute('aria-invalid')).toBe('true');
+    expect(document.getElementById(control.getAttribute('aria-describedby')!)?.textContent).toBeTruthy();
+    fill('#' + id, 'draft');
+    await flush();
+    expect(control.hasAttribute('aria-invalid')).toBe(false);
+  }
+});
+
+it('keeps the anonymous comment independent of replies and preserves typing during send', async () => {
+  const root = { id: 'root', postId: post.id, content: 'comment', createdAt: post.createdAt };
+  vi.spyOn(api, 'getPost').mockResolvedValue({ post });
+  vi.spyOn(api, 'getComments').mockResolvedValue({ items: [root] });
+  const send = vi.spyOn(api, 'createComment').mockResolvedValue({ comment: root, status: 'pending' });
+  await mount(PostDetail, '/post/12');
+  useSiteStore().config.allowAnonymous = true;
+  await flush();
+  const anon = document.querySelector<HTMLInputElement>('#comments input[type=checkbox]')!;
+  anon.click();
+  button('回复').click();
+  await flush();
+  const reply = fill('textarea[data-reply]', 'my reply');
+  expect(reply.form!.querySelector<HTMLInputElement>('input[type=checkbox]')!.checked).toBe(false);
+  button('回复').click();
+  await flush();
+  expect(reply.value).toBe('my reply');
+  button('取消').click();
+  await flush();
+  expect(anon.checked).toBe(true);
+  const input = fill('[aria-label="评论内容"]', 'first');
+  input.form!.dispatchEvent(new Event('submit'));
+  fill('[aria-label="评论内容"]', 'next');
+  await flush();
+  expect(send).toHaveBeenCalledWith(expect.objectContaining({ content: 'first', isAnonymous: true }));
+  expect(input.value).toBe('next');
+});
+
+it('requires a separate send after selecting a DM recipient', async () => {
+  vi.spyOn(api, 'listConversations').mockResolvedValue({ items: [] });
+  const send = vi.spyOn(api, 'sendDirectMessage').mockRejectedValue(new ApiError('duplicate', {
+    status: 409, details: { candidates: [{ id: 'one', name: 'Alex', username: 'alex1' }] },
+  }));
+  await mount(Messages, '/messages');
+  button('新私信').click();
+  await flush();
+  fill('[aria-label="对方手机号或昵称"]', 'Alex');
+  const input = fill('[aria-label="新私信内容"]', 'hello');
+  input.form!.dispatchEvent(new Event('submit'));
+  await flush();
+  button('Alex · @alex1').click();
+  await flush();
+  expect(send).toHaveBeenCalledTimes(1);
+  input.form!.dispatchEvent(new Event('submit'));
+  await flush();
+  expect(send).toHaveBeenLastCalledWith({ toUserId: 'one', content: 'hello' });
+});
+
+it('keeps review notes per item and ignores repeated and composing actions', async () => {
+  vi.spyOn(api, 'adminReviewQueue').mockResolvedValue({
+    items: [post, { ...post, id: '13' }].map(item => ({ ...item, status: 'pending' as const })),
+  });
+  const act = vi.spyOn(api, 'adminPostStatus').mockResolvedValue({ updated: true });
+  await mount(ReviewQueue, '/admin/review');
+  const note = '[aria-label="审核备注"]';
+  fill(note, 'only first');
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j' }));
+  await flush();
+  expect(document.querySelector<HTMLInputElement>(note)!.value).toBe('');
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r' }));
+  await flush();
+  expect(act).toHaveBeenCalledWith(expect.objectContaining({ postId: '13', reason: undefined }));
+  expect(document.querySelector<HTMLInputElement>(note)!.value).toBe('only first');
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', repeat: true }));
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', isComposing: true }));
+  await flush();
+  expect(act).toHaveBeenCalledTimes(1);
 });
 
 it('retains unpreviewed media in original order and hides the immutable anonymous setting', async () => {
@@ -166,7 +262,9 @@ it('does not let a chat send receipt advance the server cursor', async () => {
   input.value = 'reply';
   input.dispatchEvent(new Event('input'));
   input.form!.dispatchEvent(new Event('submit'));
+  fill('[aria-label="聊天消息"]', 'next message');
   await vi.advanceTimersByTimeAsync(5300);
+  expect(input.value).toBe('next message');
   expect(get).toHaveBeenLastCalledWith(expect.objectContaining({ afterId: '1' }));
   const rows = document.querySelectorAll('[data-chat-row]');
   expect(rows).toHaveLength(3);

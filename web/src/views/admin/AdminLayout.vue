@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // IMPORTANT: TDesign base stylesheet is imported ONLY inside the lazy-loaded /admin chunk,
 // keeping the foreground bundle 100% free of TDesign CSS & JS!
-import 'tdesign-vue-next/es/style/index.css';
+import IconSvg, { type IconName } from '@web/components/IconSvg.vue';
 
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router';
@@ -17,6 +17,7 @@ interface AdminNavItem {
   to: string;
   label: string;
   cap: AdminCapKey;
+  icon: IconName;
 }
 
 const route = useRoute();
@@ -26,43 +27,17 @@ const prefs = usePrefsStore();
 const site = useSiteStore();
 
 const mobileMenuOpen = ref(false);
-const mobileMenuRef = ref<HTMLElement | null>(null);
-const sidebarNavRef = ref<HTMLElement | null>(null);
-const pillTop = ref(0);
-const pillHeight = ref(0);
-const pillVisible = ref(false);
-const pillAnimated = ref(false);
-let sidebarResizeObserver: ResizeObserver | null = null;
-
-function updateNavPill(animate = true) {
-  const nav = sidebarNavRef.value;
-  if (!nav) {
-    pillVisible.value = false;
-    return;
+function toggleMenu() {
+  mobileMenuOpen.value = !mobileMenuOpen.value;
+  if (mobileMenuOpen.value) {
+    void nextTick(() => mobileMenuRef.value?.querySelector<HTMLButtonElement>('[data-admin-menu] button')?.focus());
   }
-  const activeEl = nav.querySelector<HTMLElement>('[data-active="true"]');
-  if (!activeEl || activeEl.offsetHeight === 0) {
-    pillVisible.value = false;
-    return;
-  }
-  pillAnimated.value = animate && pillVisible.value;
-  pillTop.value = activeEl.offsetTop;
-  pillHeight.value = activeEl.offsetHeight;
-  pillVisible.value = true;
 }
-
-const pillStyle = computed(() => ({
-  transform: `translate3d(0, ${pillTop.value}px, 0)`,
-  height: `${pillHeight.value}px`,
-  opacity: pillVisible.value ? 1 : 0,
-  transition: pillAnimated.value
-    ? 'transform 240ms cubic-bezier(0.22, 1, 0.36, 1), height 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms cubic-bezier(0.22, 1, 0.36, 1)'
-    : 'none',
-}));
-
+const mobileMenuRef = ref<HTMLElement | null>(null);
 function onAdminKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape' && mobileMenuOpen.value) {
     mobileMenuOpen.value = false;
+    mobileMenuRef.value?.querySelector<HTMLButtonElement>('[aria-controls="admin-menu"]')?.focus();
   }
 }
 
@@ -82,31 +57,22 @@ watch(
 onMounted(() => {
   window.addEventListener('keydown', onAdminKeydown);
   window.addEventListener('pointerdown', onAdminPointerDown);
-  void nextTick(() => updateNavPill(false));
-  if (typeof ResizeObserver !== 'undefined' && sidebarNavRef.value) {
-    sidebarResizeObserver = new ResizeObserver(() => {
-      updateNavPill(false);
-    });
-    sidebarResizeObserver.observe(sidebarNavRef.value);
-  }
 });
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onAdminKeydown);
   window.removeEventListener('pointerdown', onAdminPointerDown);
-  sidebarResizeObserver?.disconnect();
-  sidebarResizeObserver = null;
 });
 
-// Every tab strictly gated by unified `@shared/permissions` `canAdminCap` (fixes P1-8!)
+// Keep menu visibility and route guards on the same capabilities.
 const allTabs: AdminNavItem[] = [
-  { to: '/admin/overview', label: '概览', cap: 'overview' },
-  { to: '/admin/review', label: '内容审核', cap: 'moderatePost' },
-  { to: '/admin/words', label: '违禁词', cap: 'forbiddenWords' },
-  { to: '/admin/users', label: '用户', cap: 'manageUsers' },
-  { to: '/admin/titles', label: '称号库', cap: 'manageTitles' },
-  { to: '/admin/config', label: '站点配置', cap: 'manageConfig' },
-  { to: '/admin/blocks', label: '板块', cap: 'manageBlocks' },
+  { to: '/admin/overview', icon: 'monitor', label: '概览', cap: 'overview' },
+  { to: '/admin/review', icon: 'shield', label: '内容审核', cap: 'moderatePost' },
+  { to: '/admin/words', icon: 'flag', label: '违禁词', cap: 'forbiddenWords' },
+  { to: '/admin/blocks', icon: 'grid', label: '板块', cap: 'manageBlocks' },
+  { to: '/admin/users', icon: 'users', label: '用户', cap: 'manageUsers' },
+  { to: '/admin/titles', icon: 'award', label: '称号库', cap: 'manageTitles' },
+  { to: '/admin/config', icon: 'settings', label: '站点配置', cap: 'manageConfig' },
 ];
 
 const visibleTabs = computed(() =>
@@ -123,9 +89,9 @@ const hasCurrentRouteCap = computed(() => {
 });
 
 const roleLabel = computed(() => {
-  if (auth.user?.role === 'super_admin') return '站长 (SuperAdmin)';
-  if (auth.user?.role === 'admin') return '管理员 (Admin)';
-  return '普通用户 (User)';
+  if (auth.user?.role === 'super_admin') return '站长';
+  if (auth.user?.role === 'admin') return '管理员';
+  return '普通用户';
 });
 
 watch(
@@ -138,20 +104,11 @@ watch(
   { immediate: true }
 );
 
-watch(
-  [() => route.path, () => visibleTabs.value.length],
-  () => {
-    void nextTick(() => updateNavPill(true));
-  }
-);
 </script>
 
 <template>
-  <div class="min-h-dvh flex" style="background: var(--ds-color-bg); color: var(--ds-color-text)">
-    <!-- Desktop Sidebar (Functional Layer Liquid Glass) -->
-    <aside
-      class="ds-glass hidden md:flex w-[232px] shrink-0 flex-col !border-0 !border-r !border-[var(--ds-glass-border)] !rounded-none !shadow-none p-4 gap-3 sticky top-0 h-dvh"
-    >
+  <div class="min-h-dvh flex admin-shell" style="background: var(--ds-color-bg); color: var(--ds-color-text)">
+    <aside class="hidden md:flex w-[204px] xl:w-[224px] shrink-0 flex-col border-r border-[var(--ds-color-border)] bg-[var(--ds-color-surface)] p-4 gap-4 sticky top-0 h-dvh overflow-y-auto">
       <RouterLink to="/" class="flex items-center gap-2.5 px-2 py-1 no-underline text-[var(--ds-color-text)]">
         <img src="/logo.svg" alt="" width="30" height="30" class="rounded-[6px]" />
         <div class="min-w-0">
@@ -160,21 +117,9 @@ watch(
         </div>
       </RouterLink>
 
-      <nav ref="sidebarNavRef" class="relative flex-1 flex flex-col gap-1 mt-2" aria-label="后台菜单">
-        <div aria-hidden="true" class="admin-nav-pill" :style="pillStyle" />
-        <RouterLink
-          v-for="tab in visibleTabs"
-          :key="tab.to"
-          :to="tab.to"
-          :data-active="route.path.startsWith(tab.to) ? 'true' : undefined"
-          :aria-current="route.path.startsWith(tab.to) ? 'page' : undefined"
-          class="relative z-10 w-full h-10 px-3 rounded-[var(--ds-radius-md)] flex items-center text-[0.875rem] no-underline transition-colors"
-          :style="
-            route.path.startsWith(tab.to)
-              ? { color: 'var(--ds-color-brand-text)', fontWeight: 600 }
-              : { color: 'var(--ds-color-text-2)' }
-          "
-        >
+      <nav class="flex-1 flex flex-col gap-1 mt-2" aria-label="后台菜单">
+        <RouterLink v-for="tab in visibleTabs" :key="tab.to" :to="tab.to" class="admin-link">
+          <IconSvg :name="tab.icon" :size="18" />
           {{ tab.label }}
         </RouterLink>
       </nav>
@@ -187,68 +132,51 @@ watch(
             <div class="text-[0.75rem] text-[var(--ds-color-text-3)]">{{ roleLabel }}</div>
           </div>
         </div>
-        <t-button variant="outline" block size="small" @click="router.push('/')">
-          返回校园墙前台
-        </t-button>
       </div>
     </aside>
 
     <!-- Main Admin Area -->
-    <div ref="mobileMenuRef" class="flex-1 min-w-0 flex flex-col">
-      <header
-        class="ds-topbar-glass sticky top-0 z-20 h-14 px-3 sm:px-6 flex items-center justify-between gap-2"
-      >
-        <div class="flex items-center gap-2.5 min-w-0">
-          <t-button
-            v-if="visibleTabs.length"
-            class="md:!hidden"
-            variant="outline"
-            size="small"
-            :aria-expanded="mobileMenuOpen"
-            aria-label="切换管理菜单"
-            @click="mobileMenuOpen = !mobileMenuOpen"
-          >
-            菜单
-          </t-button>
-          <h1 class="text-[1rem] font-semibold leading-tight truncate">
-            {{ currentTab?.label || '管理后台' }}
-          </h1>
-        </div>
-
-        <div class="flex items-center gap-2 shrink-0">
-          <t-button variant="outline" size="small" @click="prefs.cycleTheme($event)">
-            <span class="hidden sm:inline">主题：</span>{{ prefs.themePref === 'dark' ? '深色' : '浅色' }}
-          </t-button>
-          <t-button class="md:!hidden" variant="text" size="small" @click="router.push('/')">
-            前台
-          </t-button>
-        </div>
-      </header>
+    <div class="flex-1 min-w-0 flex flex-col">
+      <div ref="mobileMenuRef" class="sticky top-0 z-20 admin-bar">
+        <header class="admin-header flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <button v-if="visibleTabs.length" class="admin-action inline-flex md:hidden" type="button"
+              :aria-expanded="mobileMenuOpen" aria-label="切换管理菜单" aria-controls="admin-menu" @click="toggleMenu">
+              <IconSvg name="grid" :size="20" />
+            </button>
+            <h1 class="text-lg font-semibold truncate">{{ currentTab?.label || '管理后台' }}</h1>
+          </div>
+          <div class="flex items-center gap-3 shrink-0">
+            <button type="button" class="admin-action inline-flex" @click="prefs.cycleTheme($event)"
+              :aria-label="prefs.themePref === 'dark' ? '切换浅色' : '切换深色'">
+              <IconSvg :name="prefs.themePref === 'dark' ? 'sun' : 'moon'" :size="19" />
+            </button>
+            <RouterLink class="admin-action inline-flex gap-1 text-sm" to="/">
+              <IconSvg name="back" :size="16" /> 前台
+            </RouterLink>
+          </div>
+        </header>
 
       <!-- Mobile Dropdown Menu -->
       <Transition name="ds-slide-down">
         <div
           v-if="mobileMenuOpen"
-          class="md:hidden border-b border-[var(--ds-color-border)] p-3 grid grid-cols-2 gap-2"
+          id="admin-menu" data-admin-menu
+          class="absolute inset-x-0 top-full max-h-[calc(100dvh-5rem)] overflow-y-auto shadow-lg md:hidden border-b border-[var(--ds-color-border)] p-3 grid grid-cols-2 gap-2"
           style="background: var(--ds-color-surface)"
         >
-          <t-button
-            v-for="tab in visibleTabs"
-            :key="tab.to"
-            size="small"
-            block
-            :theme="route.path.startsWith(tab.to) ? 'primary' : 'default'"
-            :variant="route.path.startsWith(tab.to) ? 'base' : 'outline'"
+          <button v-for="tab in visibleTabs" :key="tab.to" type="button" class="admin-link"
             :aria-current="route.path.startsWith(tab.to) ? 'page' : undefined"
-            @click="mobileMenuOpen = false; router.push(tab.to)"
-          >
-            {{ tab.label }}
-          </t-button>
+            @click="mobileMenuOpen = false; router.push(tab.to)">
+            <IconSvg :name="tab.icon" :size="18" /> {{ tab.label }}
+          </button>
         </div>
       </Transition>
 
+      </div>
+
       <!-- Access Denied Guard Fallback -->
-      <main class="admin-content p-3 sm:p-6 max-w-[1360px] w-full mx-auto flex-1">
+      <main class="admin-content w-full flex-1 min-w-0">
         <Transition name="ds-fade" mode="out-in">
           <t-alert
             v-if="!auth.isLoggedIn"
@@ -298,18 +226,94 @@ watch(
   </div>
 </template>
 
-<style scoped>
-.admin-nav-pill {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  z-index: 0;
-  pointer-events: none;
-  border-radius: var(--ds-radius-md);
-  background: var(--ds-color-brand-soft);
-  will-change: transform, height, opacity;
+<style>
+@import "tdesign-vue-next/es/style/index.css" layer(tdesign);
+
+/* Keep text and solid-button palettes distinct, including on dark surfaces. */
+.admin-shell {
+  --td-text-color-placeholder: #646872;
+  --td-text-color-disabled: #686c75;
+  --td-success-color: #136644;
+  --td-warning-color: #914100;
+  --td-error-color: #b02d2c;
+  --admin-gutter: clamp(16px, 2vw, 36px);
+  --td-brand-color: var(--ds-color-brand-text);
+  --td-brand-color-hover: var(--ds-color-brand-text);
+  --td-brand-color-light: var(--ds-color-brand-soft);
 }
+:root[data-theme="dark"] .admin-shell {
+  --td-text-color-placeholder: #bcbec8;
+  --td-text-color-disabled: #adafbb;
+  --td-success-color: #75dfb0;
+  --td-warning-color: #ffc079;
+  --td-error-color: #ff9e98;
+}
+.admin-shell .t-button--variant-base:not(.t-button--theme-default):not(:disabled) {
+  color: #fff;
+  background: var(--action-bg);
+  border-color: var(--action-bg);
+}
+.admin-shell .t-button--theme-primary { --action-bg: var(--ds-color-brand); }
+.admin-shell .t-button--theme-success { --action-bg: #10714c; }
+.admin-shell .t-button--theme-danger { --action-bg: #b72d33; }
+.admin-shell .t-button--theme-warning { --action-bg: #964308; }
+.admin-shell .t-button--variant-base:not(.t-button--theme-default):hover:not(:disabled) {
+  filter: brightness(.9);
+}
+.admin-shell :is(.t-button--variant-outline, .t-button--variant-text):hover:not(:disabled) {
+  color: var(--ds-color-text);
+  background: var(--ds-color-surface-soft);
+}
+.admin-shell :is(.t-table th, .t-textarea__limit) { color: var(--td-text-color-placeholder); }
+</style>
+
+<style scoped>
+@media (max-width: 767px) {
+  .admin-shell { --admin-gutter: 12px; }
+  .admin-content :deep(.t-button) { min-height: 44px; min-width: 44px; }
+}
+.admin-header {
+  background: var(--ds-color-surface);
+  border-bottom: 1px solid var(--ds-color-border);
+  min-height: 60px;
+  padding-inline: var(--admin-gutter);
+}
+.admin-content { padding: var(--admin-gutter); }
+.admin-action {
+  min-width: 44px;
+  min-height: 44px;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: var(--ds-color-text-2);
+}
+.admin-action:hover { color: var(--ds-color-brand-text); }
+.admin-link {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  gap: 12px;
+  padding-inline: 14px;
+  font-size: .9375rem;
+  border-radius: var(--ds-radius-sm);
+  color: var(--ds-color-text-2);
+  cursor: pointer;
+}
+.admin-link:hover { background: var(--ds-color-surface-soft); }
+.admin-link[aria-current="page"] {
+  color: var(--ds-color-brand-text);
+  background: var(--ds-color-brand-soft);
+  font-weight: 600;
+}
+.admin-content :deep(.t-card) {
+  min-width: 0;
+  border: 1px solid var(--ds-color-border);
+  box-shadow: none;
+  border-radius: var(--ds-radius-md);
+}
+.admin-content :deep(.t-card__title) { font-size: 1rem; font-weight: 600; }
+.admin-content :deep(.t-table th) { background: var(--ds-color-surface-soft); font-weight: 500; }
+.admin-content :deep(.t-table :is(td, th)) { padding-block: 12px; border-color: var(--ds-color-border); }
 @media (max-width: 767px) {
   .admin-content :deep(.t-card__header) {
     flex-wrap: wrap;

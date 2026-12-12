@@ -1,6 +1,7 @@
 /* 校园墙 · 色阶、主题与界面语义 */
 
 :root {
+  --ds-workspace-width: 1440px;
   --td-screen-xs: 320px;
   --td-screen-sm: 768px;
   --td-screen-md: 992px;

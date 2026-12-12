@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import AdminDialog from './AdminDialog.vue';
+import AdminSwitch from './AdminSwitch.vue';
 import ResponsiveTable from './ResponsiveTable.vue';
 import { onMounted, ref } from 'vue';
 import { api, ApiError, type BlockItem } from '@web/api/client';
@@ -33,9 +35,9 @@ const editIsPrivate = ref(false);
 const editSortOrder = ref(0);
 
 const columns = [
-  { colKey: 'name', title: '板块', width: 200 },
+  { colKey: 'name', title: '板块', minWidth: 180 },
   { colKey: 'slug', title: '标识', width: 140 },
-  { colKey: 'flags', title: '属性', width: 160 },
+  { colKey: 'flags', title: '属性', width: 124 },
   { colKey: 'sortOrder', title: '排序', width: 90 },
   { colKey: 'postCount', title: '内容数', width: 90 },
   { colKey: 'ops', title: '操作', width: 130 },
@@ -166,13 +168,16 @@ onMounted(loadBlocks);
 
 <template>
   <div class="flex flex-col gap-4">
-    <t-card title="板块管理" :bordered="true">
-      <template #actions>
+    <t-card :bordered="true">
+      <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <span class="text-sm text-[var(--ds-color-text-3)] tabular-nums" role="status">
+          {{ loading ? '加载中…' : `共 ${blocks.length} 个板块` }}
+        </span>
         <div class="flex items-center gap-2">
-          <t-button size="small" variant="outline" :loading="loading" @click="loadBlocks">刷新</t-button>
-          <t-button size="small" theme="primary" @click="openCreate">新建板块</t-button>
+          <t-button variant="outline" :loading="loading" @click="loadBlocks">刷新</t-button>
+          <t-button theme="primary" @click="openCreate">新建板块</t-button>
         </div>
-      </template>
+      </div>
 
       <Transition name="ds-expand">
         <t-alert v-if="loadError" theme="error" :message="loadError" class="mb-3">
@@ -190,17 +195,17 @@ onMounted(loadBlocks);
           empty="暂无板块"
         >
           <template #name="{ row }">
-            <div class="font-semibold">{{ row.name }}</div>
-            <div v-if="row.description" class="text-[0.75rem] text-[var(--ds-color-text-3)] truncate max-w-[220px]">
+            <div class="font-medium wrap-anywhere">{{ row.name }}</div>
+            <div v-if="row.description" class="mt-1 text-[0.8125rem] font-normal text-[var(--ds-color-text-3)] wrap-anywhere line-clamp-2" :title="row.description">
               {{ row.description }}
             </div>
           </template>
           <template #slug="{ row }">
-            <code class="text-[0.75rem]">{{ row.slug }}</code>
+            <code class="text-[0.8125rem] wrap-anywhere">{{ row.slug }}</code>
           </template>
           <template #flags="{ row }">
             <div class="flex items-center gap-1 flex-wrap">
-              <t-tag v-if="row.isAnonymous" size="small" theme="primary" variant="light">匿名</t-tag>
+              <t-tag v-if="row.isAnonymous" size="small" variant="light">匿名</t-tag>
               <t-tag v-if="row.isPrivate" size="small" theme="warning" variant="light">私密</t-tag>
               <span v-if="!row.isAnonymous && !row.isPrivate" class="text-[0.75rem] text-[var(--ds-color-text-3)]">公开</span>
             </div>
@@ -219,7 +224,7 @@ onMounted(loadBlocks);
       </div>
     </t-card>
 
-    <t-dialog
+    <AdminDialog
       v-model:visible="createOpen"
       header="新建板块"
       width="min(520px, 92vw)"
@@ -240,26 +245,26 @@ onMounted(loadBlocks);
           <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">简介</div>
           <t-textarea v-model="newDescription" :maxlength="120" :autosize="{ minRows: 2, maxRows: 4 }" />
         </div>
-        <div class="grid grid-cols-2 gap-3">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">排序</div>
             <t-input-number v-model="newSortOrder" :min="0" :max="9999" style="width: 100%" />
           </div>
           <div class="flex flex-col justify-center gap-2">
             <label class="inline-flex items-center gap-2 text-[0.8125rem] cursor-pointer">
-              <t-switch v-model="newIsAnonymous" />
+              <AdminSwitch v-model="newIsAnonymous" />
               <span>默认匿名</span>
             </label>
             <label class="inline-flex items-center gap-2 text-[0.8125rem] cursor-pointer">
-              <t-switch v-model="newIsPrivate" />
+              <AdminSwitch v-model="newIsPrivate" />
               <span>私密板块</span>
             </label>
           </div>
         </div>
       </div>
-    </t-dialog>
+    </AdminDialog>
 
-    <t-dialog
+    <AdminDialog
       v-model:visible="editOpen"
       :header="`编辑板块 · ${editSlug}`"
       width="min(520px, 92vw)"
@@ -276,23 +281,23 @@ onMounted(loadBlocks);
           <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">简介</div>
           <t-textarea v-model="editDescription" :maxlength="120" :autosize="{ minRows: 2, maxRows: 4 }" />
         </div>
-        <div class="grid grid-cols-2 gap-3">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">排序</div>
             <t-input-number v-model="editSortOrder" :min="0" :max="9999" style="width: 100%" />
           </div>
           <div class="flex flex-col justify-center gap-2">
             <label class="inline-flex items-center gap-2 text-[0.8125rem] cursor-pointer">
-              <t-switch v-model="editIsAnonymous" />
+              <AdminSwitch v-model="editIsAnonymous" />
               <span>默认匿名</span>
             </label>
             <label class="inline-flex items-center gap-2 text-[0.8125rem] cursor-pointer">
-              <t-switch v-model="editIsPrivate" />
+              <AdminSwitch v-model="editIsPrivate" />
               <span>私密板块</span>
             </label>
           </div>
         </div>
       </div>
-    </t-dialog>
+    </AdminDialog>
   </div>
 </template>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AdminDialog from './AdminDialog.vue';
 import ResponsiveTable from './ResponsiveTable.vue';
 import { computed, onMounted, ref } from 'vue';
 import {
@@ -26,9 +27,9 @@ const editColor = ref('');
 const saving = ref(false);
 
 const columns = computed(() => [
-  { colKey: 'name', title: '称号', width: 200 },
-  { colKey: 'color', title: '颜色', width: 120 },
-  { colKey: 'holderCount', title: '持有者', width: 100 },
+  { colKey: 'name', title: '称号', minWidth: 180 },
+  { colKey: 'color', title: '颜色', minWidth: 120 },
+  { colKey: 'holderCount', title: '持有者', minWidth: 100 },
   { colKey: 'ops', title: '操作', width: 140 },
 ]);
 
@@ -149,43 +150,37 @@ onMounted(loadTitles);
 
 <template>
   <div class="flex flex-col gap-4">
-    <t-card title="称号库" :bordered="true">
-      <template #actions>
-        <div class="flex items-center gap-2">
-          <t-tag size="small" variant="light" class="tabular-nums">
-            上限 {{ MAX_CUSTOM_TITLES_PER_USER }} 个/人
-          </t-tag>
-          <t-button size="small" :loading="loading" @click="loadTitles">刷新</t-button>
+    <t-card :bordered="true">
+      <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div class="flex min-w-0 flex-wrap items-center gap-2">
+          <div class="flex w-full sm:w-auto items-center gap-2">
+            <t-input
+              v-model="newName"
+              :maxlength="12"
+              placeholder="称号名称"
+              aria-label="称号名称"
+              class="min-w-0 sm:!w-52"
+              @enter="createTitle"
+            />
+            <t-color-picker
+              v-model="newColor"
+              format="HEX"
+              :color-modes="['monochrome']"
+              :swatch-colors="[...CUSTOM_TITLE_COLOR_PRESETS]"
+            />
+          </div>
+          <t-button theme="primary" :loading="creating" @click="createTitle">新建称号</t-button>
+          <span
+            class="ds-badge custom-title-badge"
+            :style="{ '--title-color': newColor }"
+          >
+            {{ newName.trim() || '预览' }}
+          </span>
         </div>
-      </template>
-
-      <div class="flex flex-wrap items-center gap-2 mb-4">
-        <t-input
-          v-model="newName"
-          size="small"
-          maxlength="12"
-          placeholder="称号名称"
-          class="!w-[160px]"
-          @enter="createTitle"
-        />
-        <t-color-picker
-          v-model="newColor"
-          size="small"
-          format="HEX"
-          :color-modes="['monochrome']"
-          :swatch-colors="[...CUSTOM_TITLE_COLOR_PRESETS]"
-        />
-        <span
-          class="ds-badge"
-          :style="{
-            color: newColor,
-            backgroundColor: `color-mix(in srgb, ${newColor} 14%, transparent)`,
-            borderColor: `color-mix(in srgb, ${newColor} 36%, transparent)`,
-          }"
-        >
-          {{ newName.trim() || '预览' }}
-        </span>
-        <t-button size="small" theme="primary" :loading="creating" @click="createTitle">新建</t-button>
+        <div class="flex items-center justify-between gap-3 max-sm:w-full">
+          <span class="text-[0.8125rem] text-[var(--ds-color-text-3)]">每人最多 {{ MAX_CUSTOM_TITLES_PER_USER }} 个称号</span>
+          <t-button variant="outline" :loading="loading" @click="loadTitles">刷新</t-button>
+        </div>
       </div>
 
       <Transition name="ds-expand">
@@ -205,18 +200,17 @@ onMounted(loadTitles);
         >
           <template #name="{ row }">
             <span
-              class="ds-badge"
-              :style="{
-                color: row.color,
-                backgroundColor: `color-mix(in srgb, ${row.color} 14%, transparent)`,
-                borderColor: `color-mix(in srgb, ${row.color} 36%, transparent)`,
-              }"
+              class="ds-badge custom-title-badge"
+              :style="{ '--title-color': row.color }"
             >
               {{ row.name }}
             </span>
           </template>
           <template #color="{ row }">
-            <span class="tabular-nums text-[0.8125rem]">{{ row.color }}</span>
+            <span class="inline-flex items-center gap-2 text-[0.8125rem] font-mono">
+              <span aria-hidden="true" class="size-3 rounded-sm border border-[var(--ds-color-border)]" :style="{ backgroundColor: row.color }" />
+              {{ row.color }}
+            </span>
           </template>
           <template #holderCount="{ row }">
             <span class="tabular-nums text-[0.8125rem]">{{ row.holderCount ?? 0 }} 人</span>
@@ -231,7 +225,7 @@ onMounted(loadTitles);
       </div>
     </t-card>
 
-    <t-dialog
+    <AdminDialog
       :visible="Boolean(editingId)"
       header="编辑称号"
       width="min(420px, 92vw)"
@@ -243,7 +237,7 @@ onMounted(loadTitles);
       <div class="flex flex-col gap-3">
         <div>
           <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">名称</div>
-          <t-input v-model="editName" maxlength="12" />
+          <t-input v-model="editName" :maxlength="12" aria-label="称号名称" />
         </div>
         <div>
           <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">颜色</div>
@@ -255,6 +249,6 @@ onMounted(loadTitles);
           />
         </div>
       </div>
-    </t-dialog>
+    </AdminDialog>
   </div>
 </template>

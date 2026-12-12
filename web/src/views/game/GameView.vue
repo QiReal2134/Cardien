@@ -539,21 +539,18 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="mx-auto max-w-[1120px] flex flex-col gap-5">
+  <div class="mx-auto max-w-[var(--ds-workspace-width)] grid grid-cols-[minmax(0,1fr)] gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(418px,33%)] items-start">
     <!-- Concise Intro Header -->
-    <section class="ds-card px-4 py-4 sm:px-6 sm:py-5 flex flex-wrap items-center justify-between gap-4">
+    <section class="xl:col-span-2 px-1 flex flex-wrap items-center justify-between gap-3">
       <div class="min-w-0 flex flex-col gap-1.5">
         <div class="flex items-center gap-2.5 flex-wrap">
           <h1 class="text-[1.25rem] font-bold tracking-[-0.02em] flex items-center gap-2">
             <IconSvg name="gamepad" :size="20" class="text-[var(--ds-color-brand-text)]" />
             <span>LEVEL DEVIL</span>
           </h1>
-          <span class="game-pill">254 关 · 53 世界</span>
-          <span class="game-pill">双人 5 分竞速</span>
+          <span class="text-sm text-[var(--ds-color-text-3)]">254 关 · 53 世界</span>
+          <span class="text-sm text-[var(--ds-color-text-3)]">双人 5 分竞速</span>
         </div>
-        <p class="text-[0.875rem] text-[var(--ds-color-text-2)]">
-          高难度陷阱平台跳跃，支持单人闯关排行、本地同屏与在线双人实时匹配。
-        </p>
         <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-[0.75rem] text-[var(--ds-color-text-3)]">
           <span>移动：WASD / 方向键</span>
           <span>跳跃：W / ↑ / 空格</span>
@@ -770,7 +767,7 @@ onUnmounted(() => {
     </section>
 
     <!-- Leaderboard & Recent Matches -->
-    <section class="ds-card px-4 py-4 sm:px-6 sm:py-5">
+    <section class="ds-card min-w-0 px-4 py-4 lg:px-5 xl:max-h-[80dvh] xl:overflow-y-auto">
       <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[var(--ds-color-border)]">
         <div class="flex items-center gap-2">
           <IconSvg name="trophy" :size="18" class="text-[var(--ds-color-brand-text)]" />
@@ -874,7 +871,7 @@ onUnmounted(() => {
         <p v-if="!boardItems.length" class="py-8 text-center text-[0.875rem] text-[var(--ds-color-text-3)]">
           暂无上榜记录
         </p>
-        <table v-else class="w-full text-left border-collapse text-[0.875rem]">
+        <table v-else class="w-full whitespace-nowrap text-left border-collapse text-[0.8125rem]">
           <thead>
             <tr class="border-b border-[var(--ds-color-border)] text-[0.75rem] text-[var(--ds-color-text-3)]">
               <th class="py-2 pr-3 font-medium w-14">排名</th>
