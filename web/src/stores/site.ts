@@ -166,8 +166,11 @@ export const useSiteStore = defineStore('site', () => {
       currentPageTitle.value = pageTitle;
     }
     if (typeof document === 'undefined') return;
-    const siteName = config.value.siteName || 'Cardien';
-    document.title = currentPageTitle.value ? `${currentPageTitle.value} · ${siteName}` : siteName;
+    const siteName = config.value.siteName || '三初校园墙';
+    const isHome = !currentPageTitle.value || currentPageTitle.value === '首页';
+    document.title = isHome
+      ? `${siteName} · 三初表白墙 · 高新三初（西安高新区第三初级中学）`
+      : `${currentPageTitle.value} · ${siteName}`;
   }
 
   /**
