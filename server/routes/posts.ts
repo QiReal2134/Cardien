@@ -840,9 +840,7 @@ export function createPostRoutes(deps: AppDeps) {
           .leftJoin(users, eq(users.id, posts.authorId))
           .leftJoin(blocks, eq(blocks.id, posts.blockId))
           .where(and(...conds))
-          .orderBy(...(parsed.data.ownerOnly === '1' && sort === 'latest'
-            ? chronological
-            : mineOnly && personalOrder ? personalOrder : [desc(posts.isPinned), ...chronological]))
+          .orderBy(...(mineOnly && personalOrder ? personalOrder : [desc(posts.isPinned), ...chronological]))
           .limit(limit + 1)
           .offset(offset);
       }
@@ -2767,8 +2765,8 @@ export function createPostRoutes(deps: AppDeps) {
           .where(whereExpr)
           .orderBy(
             ...(parsed.data.sort === 'hot'
-              ? [desc(sql`${posts.likeCount} * 2 + ${posts.commentCount}`)]
-              : parsed.data.sort === 'latest' ? [] : [desc(scoreExpr)]),
+              ? [desc(posts.isPinned), desc(sql`${posts.likeCount} * 2 + ${posts.commentCount}`)]
+              : parsed.data.sort === 'latest' ? [desc(posts.isPinned)] : [desc(scoreExpr)]),
             desc(posts.createdAt), asc(posts.id)
           )
           .limit(limit + 1)

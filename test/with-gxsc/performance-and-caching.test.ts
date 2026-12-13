@@ -116,7 +116,7 @@ beforeAll(async () => {
       visibility: 'public',
       isPinned: true,
       status: 'published',
-      createdAt: now,
+      createdAt: new Date(now.getTime() - 86_400_000),
       updatedAt: now,
     },
     {
@@ -127,6 +127,7 @@ beforeAll(async () => {
       content: '这是一篇普通文章，验证推荐流裁剪、ETag 304 与单帖去重响应体。'.repeat(20),
       visibility: 'public',
       isPinned: false,
+      likeCount: 100,
       status: 'published',
       createdAt: now,
       updatedAt: now,
@@ -150,6 +151,17 @@ afterAll(async () => {
 });
 
 describe('Bandwidth, Compression, ETag & Concurrency Optimizations', () => {
+  it('keeps older pinned posts first in latest feeds and hot or latest searches', async () => {
+    const read = async (url: string) => {
+      const response = await req(url, { cookie: aliceCookie });
+      expect(response.status).toBe(200);
+      return (await response.json()).data;
+    };
+    for (const url of ['/api/post?limit=1', '/api/search?q=测试&sort=hot&limit=1', '/api/search?q=测试&sort=latest&limit=1']) {
+      expect.soft((await read(url)).items[0].id, url).toBe('800000000001');
+    }
+  });
+
   it('compresses large JSON API responses with gzip when client sends Accept-Encoding: gzip', async () => {
     const rawRes = await req('/api/post?id=800000000002', { cookie: aliceCookie });
     expect(rawRes.status).toBe(200);
