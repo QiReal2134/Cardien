@@ -901,6 +901,25 @@ export const toyQuizAttempts = pgTable(
   ],
 );
 
+export const toyTrees = pgTable('toy_trees', {
+  code: varchar('code', { length: 32 }).primaryKey(),
+  ownerId: varchar('owner_id', { length: 64 }).notNull().references(() => users.id, { onDelete: 'cascade' }),
+  year: integer('year').notNull(),
+  decor: jsonb('decor').$type<{ color: string; topper: string; snow: boolean; lights: boolean }>(),
+}, t => [uniqueIndex('toy_tree_owner_year').on(t.ownerId, t.year)]);
+
+export const toyWishes = pgTable('toy_wishes', {
+  id: varchar('id', { length: 64 }).primaryKey(),
+  code: varchar('code', { length: 32 }).notNull().references(() => toyTrees.code, { onDelete: 'cascade' }),
+  senderId: varchar('sender_id', { length: 64 }).references(() => users.id, { onDelete: 'cascade' }),
+  guestKey: varchar('guest_key', { length: 64 }),
+  nickname: varchar('nickname', { length: 24 }),
+  avatar: text('avatar'),
+  icon: smallint('icon').notNull(),
+  body: text('body').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, t => [uniqueIndex('toy_wish_sender').on(t.code, t.senderId), uniqueIndex('toy_wish_guest').on(t.code, t.guestKey)]);
+
 export const toyChallenges = pgTable(
   'toy_challenges',
   {
@@ -1035,6 +1054,8 @@ export const schema = {
   toyTransfers,
   toyQuizzes,
   toyQuizAttempts,
+  toyTrees,
+  toyWishes,
   toyChallenges,
   toyChallengeQuestions,
   gameLevelDevilStats,

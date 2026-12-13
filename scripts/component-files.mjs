@@ -75,6 +75,7 @@ export function copyPlugin(root, out) {
     if (fs.existsSync(checked(root,name))) copy(root,out,name);
   }
   for (const dir of ['server','shared','web']) sourceTree(root,out,dir,/\.(?:ts|vue|css)$/);
+  if (fs.existsSync(checked(root,'web/christmas'))) sourceTree(root,out,'web/christmas',/\.(?:jpg|png)$/);
   if (fs.existsSync(checked(root,'test'))) sourceTree(root,out,'test',/\.test\.ts$/);
   sourceTree(root,out,'public/game',/\.(?:js|json|png|ogg)$/);
   validatePlugin(out);

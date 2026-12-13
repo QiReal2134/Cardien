@@ -35,6 +35,7 @@ const visibleTools = computed<Array<{ to: string; icon: IconName; label: string 
       { to: '/toys/transfer', icon: 'upload', label: '极速快传' },
       { to: '/toys/quiz', icon: 'users', label: '默契考验' },
       { to: '/toys/ama', icon: 'comment', label: '真心话挑战' },
+      { to: '/toys/christmas', icon: 'comment', label: '圣诞树留言箱' },
     );
   }
   return list;
