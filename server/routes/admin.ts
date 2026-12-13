@@ -413,14 +413,12 @@ export function createAdminRoutes(deps: AppDeps) {
             }),
       ]);
 
-      const trend7d = [0, 0, 0, 0, 0, 0, 0];
+      // Keep the legacy seven buckets, and expose daily counts from the same query.
       const trend30d = [0, 0, 0, 0, 0, 0, 0];
-      const dailyLabels: string[] = [];
-      for (let i = 6; i >= 0; i -= 1) {
+      const dailyTrend: Array<{ date: string; count: number }> = [];
+      for (let i = 29; i >= 0; i -= 1) {
         const d = new Date(todayStartMs - i * 86400_000 + SHANGHAI_OFFSET_MS);
-        dailyLabels.push(
-          `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`
-        );
+        dailyTrend.push({ date: d.toISOString().slice(0, 10), count: 0 });
       }
 
       for (const r of trendHourRows) {
@@ -428,13 +426,14 @@ export function createAdminRoutes(deps: AppDeps) {
         const cnt = Number(r.cnt || 0);
         if (!Number.isFinite(ts) || cnt <= 0) continue;
         const daysAgo = Math.floor((todayEndMs - 1 - ts) / 86400_000);
-        if (daysAgo >= 0 && daysAgo < 7) trend7d[6 - daysAgo] += cnt;
         if (daysAgo >= 0 && daysAgo < 30) {
+          dailyTrend[29 - daysAgo]!.count += cnt;
           const bucket = Math.min(6, Math.floor(((29 - daysAgo) * 7) / 30));
           trend30d[bucket] += cnt;
         }
       }
 
+      const trend = dailyTrend.slice(-7);
       const kpis = {
         todayPosts: Number(postStatRows[0]?.todayPosts ?? 0),
         totalPosts: Number(postStatRows[0]?.totalPosts ?? 0),
@@ -468,8 +467,9 @@ export function createAdminRoutes(deps: AppDeps) {
           blockedRequests: ipData.stats.totalBlocked,
           activeBlocks: Number(activeBlockRows[0]?.c ?? 0),
         },
-        trends: { '7d': trend7d, '30d': trend30d },
-        trend: dailyLabels.map((date, idx) => ({ date, count: trend7d[idx] ?? 0 })),
+        trends: { '7d': trend.map(day => day.count), '30d': trend30d },
+        trend,
+        dailyTrend,
         logs: formattedLogs,
         auditLogs: formattedLogs,
         ipStats: {

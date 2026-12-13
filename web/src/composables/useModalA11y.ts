@@ -35,7 +35,7 @@ export function useModalA11y(
   let listening = false;
 
   function onKeydown(e: KeyboardEvent) {
-    if (!isOpen.value) return;
+    if (!isOpen.value || e.isComposing || e.defaultPrevented) return;
     // Only the top-most modal handles Escape / Tab trap
     if (modalStack.length && modalStack[modalStack.length - 1] !== stackEntry) {
       return;

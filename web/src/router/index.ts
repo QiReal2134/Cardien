@@ -74,7 +74,7 @@ const routes: RouteRecordRaw[] = [
     name: 'guidelines',
     component: () => import('@web/views/LegalView.vue'),
     props: { doc: 'guidelines' },
-    meta: { layout: 'app', title: '社区公约' },
+    meta: { layout: 'app', title: '社区规则' },
   },
   {
     path: '/credits',

@@ -305,6 +305,7 @@ export interface AdminOverviewData {
     activeBlocks?: number;
   };
   trend?: Array<{ date: string; count: number }>;
+  dailyTrend?: Array<{ date: string; count: number }>;
   auditLogs?: Array<{
     id: string;
     action: string;
@@ -1126,7 +1127,8 @@ export const api = {
     }),
 
   // Blocks & Recommend & Posts
-  listBlocks: () => apiRequest<{ blocks: BlockItem[] }>('/api/block/list', { cacheTtlMs: 15_000 }),
+  listBlocks: (opts: Pick<RequestOptions, 'fresh'> = {}) =>
+    apiRequest<{ blocks: BlockItem[] }>('/api/block/list', { cacheTtlMs: 15_000, fresh: opts.fresh }),
   getBlock: (params: { id?: string; slug?: string }) =>
     apiRequest<{ block: BlockItem }>('/api/block', { query: params, cacheTtlMs: 15_000 }),
   getRecommend: (params: { cursor?: string; limit?: number; block?: string; includePinned?: 0 | 1 } = {}) =>
@@ -1484,8 +1486,10 @@ export const api = {
     }),
 
   // Direct Messages & Notifications
-  getUnreadCounts: () =>
-    apiRequest<{ unreadMessages: number; unreadNotifications: number }>('/api/messages/unread', { silentAuth: true }),
+  getUnreadCounts: (opts: Pick<RequestOptions, 'fresh'> = {}) =>
+    apiRequest<{ unreadMessages: number; unreadNotifications: number }>('/api/messages/unread', {
+      silentAuth: true, fresh: opts.fresh,
+    }),
   listConversations: () =>
     apiRequest<{
       items: Array<{

@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { GXSC_INSTALLED } from '@shared/plugins';
 import type { UpdateComponent } from '@shared/updates';
+import { RouterLink } from 'vue-router';
+import PostingTrend from './PostingTrend.vue';
 import ResponsiveTable from './ResponsiveTable.vue';
+import { auditActionLabel } from '@web/utils/audit-action';
 import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue';
 import {
   api,
@@ -248,11 +251,6 @@ async function applyUpdate(component: UpdateComponent) {
   }
 }
 
-const trendMax = computed(() => {
-  const list = overview.value?.trend || [];
-  return Math.max(1, ...list.map((d) => Number(d.count || 0)));
-});
-
 const ipColumns = [
   { colKey: 'ip', title: '来源 IP', width: 150 },
   { colKey: 'method', title: '方法', width: 80 },
@@ -347,7 +345,12 @@ onUnmounted(() => {
           </dd>
         </div>
         <div>
-          <dt>待审核</dt>
+          <dt>
+            <RouterLink v-if="auth.canAdmin('moderatePost')" to="/admin/review" class="queue-link">
+              待审核 <span aria-hidden="true">→</span>
+            </RouterLink>
+            <template v-else>待审核</template>
+          </dt>
           <dd :class="{ 'text-[var(--ds-color-accent-text)]': overview?.kpi?.pendingReviews }">
             {{ overview?.kpi?.pendingReviews ?? '—' }}
           </dd>
@@ -360,28 +363,14 @@ onUnmounted(() => {
     </t-card>
 
     <div class="overview-pair">
-      <t-card title="近 7 日发帖量" :bordered="true" :loading="loading">
-        <Transition name="ds-fade" mode="out-in">
-          <div v-if="overview?.trend?.length" key="trend-bars" class="trend">
-            <div v-for="bar in overview.trend" :key="bar.date" class="trend-day">
-              <span>{{ bar.count }}</span>
-              <div
-                class="trend-bar"
-                :style="{ height: bar.count > 0 ? `max(2px, ${(bar.count / trendMax) * 72}%)` : '0' }"
-              />
-              <span class="trend-date">{{ bar.date.slice(5) }}</span>
-            </div>
-          </div>
-          <div v-else key="trend-empty" class="overview-empty">暂无趋势统计</div>
-        </Transition>
-      </t-card>
+      <PostingTrend :overview="overview" :loading="loading" />
 
       <t-card title="审计日志" :bordered="true" :loading="loading">
         <Transition name="ds-fade" mode="out-in">
           <div v-if="overview?.auditLogs?.length" key="audit-list" class="flex flex-col divide-y divide-[var(--ds-color-border)] max-h-[212px] overflow-y-auto">
             <div v-for="log in overview.auditLogs.slice(0, 12)" :key="log.id" class="audit-entry">
               <div class="min-w-0">
-                <div class="font-medium truncate" :title="log.action">{{ log.action }}</div>
+                <div class="font-medium truncate" :title="log.action">{{ auditActionLabel(log.action) }}</div>
                 <div class="text-[0.75rem] text-[var(--ds-color-text-3)] truncate">
                   {{ log.operatorName || '系统' }}
                   <span v-if="log.targetId"> · 目标 #{{ log.targetId }}</span>
@@ -572,35 +561,8 @@ onUnmounted(() => {
   color: var(--ds-color-brand-text);
 }
 .overview-empty { display: grid; place-items: center; min-height: 150px; }
-.trend {
-  display: flex;
-  height: 212px;
-  font-size: 0.75rem;
-  font-variant-numeric: tabular-nums;
-}
-.trend-day {
-  flex: 1 1 0;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
-  align-items: center;
-  overflow-wrap: anywhere;
-}
-.trend-bar {
-  width: min(46%, 34px);
-  margin-top: 4px;
-  background: color-mix(in srgb, var(--ds-color-brand) 58%, var(--ds-color-surface));
-  border-radius: 3px 3px 0 0;
-}
-.trend-day:last-child .trend-bar { background: var(--ds-color-brand); }
-.trend-date {
-  width: 100%;
-  padding-top: 6px;
-  border-top: 1px solid var(--ds-color-border);
-  text-align: center;
-  color: var(--ds-color-text-2);
-}
+.queue-link { display: inline-flex; align-items: center; gap: 6px; color: var(--ds-color-brand-text); }
+.queue-link:hover { text-decoration: underline; text-underline-offset: 3px; }
 .audit-entry {
   display: flex;
   justify-content: space-between;
@@ -615,8 +577,6 @@ onUnmounted(() => {
   .metrics > div:nth-child(odd) { padding-inline-start: 0; border: none; }
 }
 @container (max-width: 420px) {
-  .trend { height: 170px; }
-  .trend-date { font-size: 0.6875rem; }
   .audit-entry { display: grid; grid-template-columns: minmax(0, 1fr); }
 }
 </style>

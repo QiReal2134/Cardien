@@ -9,6 +9,7 @@ import { useAuthStore } from '@web/stores/auth';
 import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
 import { useDmStore } from '@web/stores/dm';
+import { usePostNavigation } from '@web/composables/usePostNavigation';
 import { useMediaQuery } from '@web/composables/useMediaQuery';
 import {
   onSystemNotificationClick,
@@ -39,9 +40,15 @@ watch(() => [site.bootstrapped, blog.value, route.name] as const, ([ready, activ
   }
 }, { immediate: true });
 
-const searchOpen = ref(Boolean(route.query.q));
+const { activeBlock, articles, searchQuery, clearSearch: clearSearchQuery } = usePostNavigation();
+const composeTo = computed(() => activeBlock.value
+  ? { path: '/compose', query: { block: activeBlock.value } }
+  : '/compose');
+const searchOpen = ref(false);
+const searchTrigger = ref<HTMLButtonElement | null>(null);
+const mainContent = ref<HTMLElement | null>(null);
 const searchInput = ref<HTMLInputElement | null>(null);
-const searchText = ref(String(route.query.q || ''));
+const searchText = ref(searchQuery.value);
 
 const unreadMessages = computed(() => site.unreadMessages);
 const unreadNotifications = computed(() => site.unreadNotifications);
@@ -71,23 +78,24 @@ const notifOpen = ref(false);
 const notifRef = ref<HTMLElement | null>(null);
 const notifBtnRef = ref<HTMLButtonElement | null>(null);
 const notifLoading = ref(false);
+const notifMarking = ref(false);
+let notifSeq = 0;
 const notifError = ref('');
 const notifItems = ref<Array<{ id: string; title: string; body: string; link: string | null; isRead: boolean; createdAt: string }>>([]);
 
-async function refreshUnread(force = false) {
-  await site.refreshUnread(force);
-}
-
 async function loadNotifications() {
+  const seq = ++notifSeq;
+  const owner = auth.currentUid;
+  const current = () => seq === notifSeq && auth.isLoggedIn && auth.currentUid === owner;
   notifLoading.value = true;
   notifError.value = '';
   try {
     const res = await api.listNotifications();
-    notifItems.value = res.items || [];
+    if (current()) notifItems.value = res.items || [];
   } catch (err) {
-    notifError.value = err instanceof Error ? err.message : '加载通知失败';
+    if (current()) notifError.value = err instanceof Error ? err.message : '加载通知失败';
   } finally {
-    notifLoading.value = false;
+    if (current()) notifLoading.value = false;
   }
 }
 
@@ -99,34 +107,43 @@ async function toggleNotifications() {
   closeMore();
   notifOpen.value = !notifOpen.value;
   if (notifOpen.value) {
+    void nextTick(() => notifRef.value?.querySelector<HTMLElement>('[role="dialog"]')?.focus({ preventScroll: true }));
     await loadNotifications();
   }
 }
 
 async function markAllNotificationsRead() {
+  if (notifMarking.value || notifLoading.value || !auth.isLoggedIn) return;
+  const owner = auth.currentUid;
+  const current = () => auth.isLoggedIn && auth.currentUid === owner;
+  notifMarking.value = true;
   try {
     await api.markNotificationsRead();
-    site.unreadNotifications = 0;
-    notifItems.value = notifItems.value.map((n) => ({ ...n, isRead: true }));
+    if (!current()) return;
+    ++notifSeq;
+    notifLoading.value = false;
+    site.syncUnreadCounts(site.unreadMessages, 0);
+    notifItems.value = notifItems.value.map(n => ({ ...n, isRead: true }));
+    dm.dismissAll();
+    if (notifOpen.value) notifBtnRef.value?.focus({ preventScroll: true });
   } catch (err) {
-    site.notify(err instanceof Error ? err.message : '标记已读失败', 'error');
+    if (current()) site.notify(err instanceof Error ? err.message : '标记已读失败', 'error');
+  } finally {
+    if (current()) notifMarking.value = false;
   }
 }
 
-async function openNotification(n: { id: string; link: string | null; isRead: boolean }) {
+function openNotification(n: { id: string; link: string | null; isRead: boolean }) {
   if (!n.isRead) {
-    const prevUnread = site.unreadNotifications;
     n.isRead = true;
-    site.unreadNotifications = Math.max(0, prevUnread - 1);
-    void api.markNotificationsRead(n.id).catch(() => {
-      n.isRead = false;
-      site.unreadNotifications = prevUnread;
+    dm.dismiss(n.id);
+    void dm.markRead(n.id).then(ok => {
+      if (!ok) n.isRead = false;
     });
   }
   notifOpen.value = false;
-  if (n.link) {
-    await router.push(n.link);
-  }
+  if (n.link) void router.push(n.link);
+  else notifBtnRef.value?.focus({ preventScroll: true });
 }
 
 const softAllowedRoute = computed(
@@ -148,12 +165,10 @@ const shouldBlockByWall = computed(
 );
 
 watch(
-  () => [route.path, route.query.q] as const,
-  ([path, val]) => {
-    const q = typeof val === 'string' ? val : '';
+  () => [route.path, searchQuery.value] as const,
+  ([, q]) => {
     searchText.value = q;
-    searchOpen.value = Boolean(q) && (path === '/' || path === '/articles');
-    shouldFocusSearch.value = false;
+    searchOpen.value = false;
   }
 );
 
@@ -207,15 +222,14 @@ const ownHeader = computed(() => mobileChat.value || (
   (route.name === 'post-detail' || (route.name === 'compose' && auth.isLoggedIn))
 ));
 const communityPage = computed(() => ['feed', 'boards', 'articles', 'post-detail', 'saved', 'credits'].includes(String(route.name)));
-const desktop = useMediaQuery('(min-width: 1024px)');
 const wide = useMediaQuery('(min-width: 1280px)');
-const workspace = computed(() => !blog.value && desktop.value && communityPage.value && !shouldBlockByWall.value);
+const workspace = computed(() => !blog.value && wide.value && communityPage.value && !shouldBlockByWall.value);
 const flatPage = computed(() => communityPage.value || route.path.startsWith('/toys/') || ['compose', 'me', 'messages', 'toys', 'privacy', 'guidelines'].includes(String(route.name)));
 
 const moreLinks = computed<NavItem[]>(() => {
   const list: NavItem[] = [];
-  if ((isMobile.value && (route.name !== 'boards' || shouldBlockByWall.value)) ||
-      (workspace.value && !wide.value)) {
+  const directLinks = route.name === 'boards' || (route.name === 'feed' && !searchQuery.value);
+  if (isMobile.value && (!directLinks || shouldBlockByWall.value)) {
     list.push(...visiblePlayLinks.value);
   }
   if (!workspace.value) {
@@ -277,50 +291,43 @@ function scrollToTop() {
   window.scrollTo({ top: 0, behavior: reduced ? 'auto' : 'smooth' });
 }
 
-const shouldFocusSearch = ref(false);
-
 function openSearch() {
   if (ownHeader.value) return;
   closeMore();
   notifOpen.value = false;
-  shouldFocusSearch.value = true;
-  if (workspace.value || searchOpen.value) {
-    searchInput.value?.focus();
-    shouldFocusSearch.value = false;
-    return;
-  }
-  searchOpen.value = true;
-}
-
-function onSearchAfterEnter() {
-  if (shouldFocusSearch.value) {
-    searchInput.value?.focus();
-    shouldFocusSearch.value = false;
-  }
+  if (!workspace.value) searchOpen.value = true;
+  void nextTick(() => searchInput.value?.focus({ preventScroll: true }));
 }
 
 function submitSearch() {
   const q = searchText.value.trim();
-  searchOpen.value = Boolean(q);
-  if (q) searchInput.value?.blur();
-  router.push({ path: blog.value ? '/' : '/articles', query: q ? { q } : {} });
-}
-
-function onSearchEsc() {
-  clearSearch();
+  if (!q) {
+    clearSearch();
+    return;
+  }
+  searchText.value = q;
+  searchInput.value?.blur();
+  // The result heading carries the query. Give the compact toolbar back to navigation.
+  searchOpen.value = false;
+  if (!workspace.value) mainContent.value?.focus({ preventScroll: true });
+  void router.push(articles(activeBlock.value, q));
 }
 
 function clearSearch() {
   searchText.value = '';
   searchOpen.value = false;
-  if ((route.path === '/' || route.path === '/articles') && route.query.q) {
-    const nextQuery = { ...route.query };
-    delete nextQuery.q;
-    router.push({ path: route.path, query: nextQuery });
-  }
+  clearSearchQuery();
+  void nextTick(() => (workspace.value ? searchInput : searchTrigger).value?.focus({ preventScroll: true }));
+}
+
+function escapeSearch(e: KeyboardEvent) {
+  if (e.isComposing) return;
+  e.preventDefault();
+  clearSearch();
 }
 
 function onGlobalKeydown(e: KeyboardEvent) {
+  if (e.defaultPrevented || e.isComposing) return;
   if (e.key === 'Escape' && (notifOpen.value || moreOpen.value)) {
     const returnTo = notifOpen.value ? notifBtnRef.value : moreBtnRef.value;
     notifOpen.value = false;
@@ -355,6 +362,11 @@ function onGlobalKeydown(e: KeyboardEvent) {
 
 function onOutsideInteraction(e: Event) {
   const target = e.target as Node;
+  if (searchOpen.value && !workspace.value && searchInput.value?.form &&
+      !searchInput.value.form.contains(target) && !searchTrigger.value?.contains(target)) {
+    searchOpen.value = false;
+    searchText.value = searchQuery.value;
+  }
   if (notifOpen.value && notifRef.value && !notifRef.value.contains(target)) {
     notifOpen.value = false;
   }
@@ -370,7 +382,7 @@ watch(
     moreOpen.value = false;
     const leavingOrEnteringMessages =
       nextPath.startsWith('/messages') || Boolean(prevPath?.startsWith('/messages'));
-    void refreshUnread(leavingOrEnteringMessages);
+    void site.refreshUnread(leavingOrEnteringMessages);
   },
   { flush: 'post' }
 );
@@ -388,13 +400,16 @@ let stopAutoPermission: (() => void) | null = null;
 let stopNotifClick: (() => void) | null = null;
 
 watch(
-  () => auth.isLoggedIn,
-  (loggedIn) => {
-    if (loggedIn) {
+  () => auth.isLoggedIn ? auth.currentUid : null,
+  (uid) => {
+    ++notifSeq;
+    notifItems.value = [];
+    notifError.value = '';
+    notifOpen.value = notifLoading.value = notifMarking.value = false;
+    dm.stop();
+    if (uid) {
       dm.start();
       void registerNotificationServiceWorker();
-    } else {
-      dm.stop();
     }
   }
 );
@@ -422,6 +437,7 @@ onMounted(() => {
   }
 });
 onUnmounted(() => {
+  ++notifSeq;
   window.removeEventListener('keydown', onGlobalKeydown);
   window.removeEventListener('pointerdown', onOutsideInteraction);
   window.removeEventListener('focusin', onOutsideInteraction);
@@ -437,7 +453,8 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="min-h-dvh flex flex-col" :class="{ workspace, 'community-shell': communityPage && !shouldBlockByWall }">
+  <div class="min-h-dvh flex flex-col" :class="{ workspace, 'community-shell': communityPage && !shouldBlockByWall, 'blog-shell': blog && communityPage }">
+    <a href="#main-content" class="skip-link" @click.prevent="mainContent?.focus()">跳到正文</a>
     <header v-if="!ownHeader" class="site-header sticky top-0 z-40 h-14 flex items-center justify-between gap-3 border-b border-[var(--ds-color-border)] bg-[var(--ds-color-surface)]">
       <div class="flex items-center gap-3 lg:gap-5 min-w-0" :inert="isMobile && searchOpen">
         <RouterLink to="/" :aria-label="site.config.siteName" class="flex items-center gap-2 min-w-0 no-underline text-[var(--ds-color-text)]">
@@ -448,7 +465,7 @@ onUnmounted(() => {
         </RouterLink>
 
         <nav
-          v-if="!workspace"
+          v-if="!workspace && !isMobile"
           class="hidden md:inline-flex ds-toptab-group"
           aria-label="顶部导航"
         >
@@ -487,46 +504,45 @@ onUnmounted(() => {
 
       <!-- Right Minimal Utility Icons -->
       <div class="site-actions flex items-center gap-1 sm:gap-1.5 shrink-0">
-        <Transition name="ds-pop" mode="out-in" @after-enter="onSearchAfterEnter">
-          <form
-            v-if="workspace || searchOpen"
-            key="search-form"
-            class="header-search flex items-center gap-1.5 h-9 pl-3 pr-1.5 rounded-[var(--ds-radius-sm)] border border-[var(--ds-color-border)] max-sm:fixed max-sm:inset-x-3 max-sm:top-2 max-sm:z-50 max-sm:h-10 sm:w-[232px] focus-within:border-[var(--ds-color-focus)] focus-within:ring-2 focus-within:ring-[var(--ds-color-focus-ring)] transition-shadow"
-            @submit.prevent="submitSearch"
-          >
-            <IconSvg name="search" :size="15" class="text-[var(--ds-color-text-3)] shrink-0" />
-            <input
-              ref="searchInput"
-              v-model="searchText"
-              type="search" maxlength="100"
-              :aria-label="blog ? '搜索文章' : '搜索帖子'"
-              :placeholder="blog ? '搜索文章' : '搜索帖子'"
-              class="flex-1 min-w-0 bg-transparent border-0 outline-none text-[0.8125rem] max-sm:text-[16px] text-[var(--ds-color-text)]"
-              @keydown.esc="onSearchEsc"
-            />
-            <kbd v-if="workspace && !searchText && !route.query.q" aria-hidden="true" class="search-key">/</kbd>
-            <button
-              v-else
-              type="button"
-              class="w-8 h-8 rounded-full inline-flex items-center justify-center border-0 bg-transparent text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-soft)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
-              aria-label="关闭搜索"
-              @click="clearSearch"
-            >
-              <IconSvg name="x" :size="13" />
-            </button>
-          </form>
+        <form
+          v-if="workspace || searchOpen"
+          role="search"
+          class="header-search flex items-center gap-1.5 h-9 pl-3 pr-1.5 rounded-[var(--ds-radius-sm)] border border-[var(--ds-color-border)] md:w-[232px] transition-shadow"
+          @submit.prevent="submitSearch"
+        >
+          <IconSvg name="search" :size="15" class="text-[var(--ds-color-text-3)] shrink-0" />
+          <input
+            ref="searchInput"
+            v-model="searchText"
+            type="search" maxlength="100" enterkeyhint="search"
+            :aria-label="blog ? '搜索文章' : activeBlock ? '搜索当前板块' : '搜索帖子'"
+            :placeholder="blog ? '搜索文章' : activeBlock ? '搜索当前板块' : '搜索帖子'"
+            class="flex-1 min-w-0 bg-transparent border-0 outline-none text-[0.8125rem] max-sm:text-[16px] text-[var(--ds-color-text)]"
+            @keydown.esc.stop="escapeSearch"
+          />
+          <kbd v-if="workspace && !searchText && !route.query.q" aria-hidden="true" class="search-key">/</kbd>
           <button
             v-else
-            key="search-trigger"
             type="button"
-            class="ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0"
-            title="搜索"
-            aria-label="搜索"
-            @click="openSearch"
+            class="w-8 h-8 rounded-full inline-flex items-center justify-center border-0 bg-transparent text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-soft)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
+            :aria-label="workspace ? '清除关键词' : '关闭搜索'"
+            @click="clearSearch"
           >
-            <IconSvg name="search" :size="20" />
+            <IconSvg name="x" :size="13" />
           </button>
-        </Transition>
+        </form>
+        <button
+          v-else
+          ref="searchTrigger"
+          type="button"
+          class="ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0"
+          aria-keyshortcuts="/ Control+K Meta+K"
+          title="搜索"
+          aria-label="搜索"
+          @click="openSearch"
+        >
+          <IconSvg name="search" :size="20" />
+        </button>
 
         <div v-if="auth.isLoggedIn" ref="notifRef" :inert="isMobile && searchOpen" class="relative">
           <button
@@ -536,7 +552,7 @@ onUnmounted(() => {
             :title="unreadNotifications > 0 ? `通知（${unreadNotifications} 条未读）` : '通知'"
             :aria-label="unreadNotifications > 0 ? `通知（${unreadNotifications} 条未读）` : '通知'"
             :aria-expanded="notifOpen"
-            aria-haspopup="menu"
+            aria-haspopup="dialog"
             aria-controls="topbar-notif-menu"
             @click="toggleNotifications"
           >
@@ -555,7 +571,7 @@ onUnmounted(() => {
             <div
               v-if="notifOpen"
               id="topbar-notif-menu"
-              role="menu"
+              role="dialog" tabindex="-1"
               aria-label="通知"
               class="ds-popover absolute right-0 mt-2 w-[310px] max-w-[calc(100vw-24px)] rounded-[var(--ds-radius-lg)] overflow-hidden z-50 max-sm:fixed max-sm:inset-x-3 max-sm:top-14 max-sm:mt-0 max-sm:w-auto max-sm:max-w-none"
             >
@@ -565,21 +581,22 @@ onUnmounted(() => {
                 v-if="unreadNotifications > 0"
                 type="button"
                 class="text-[0.75rem] border-0 bg-transparent text-[var(--ds-color-brand-text)] cursor-pointer"
+                :disabled="notifLoading || notifMarking"
                 @click="markAllNotificationsRead"
               >
                 全部已读
               </button>
             </div>
-            <div class="max-h-[320px] overflow-y-auto">
+            <div class="max-h-[min(320px,calc(100dvh-152px))] overflow-y-auto">
               <Transition name="ds-fade" mode="out-in">
-                <div v-if="notifLoading" key="notif-loading" class="p-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
+                <div v-if="notifLoading" key="notif-loading" role="status" class="p-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
                   加载中…
                 </div>
-                <div v-else-if="notifError" key="notif-error" class="p-5 text-center flex flex-col items-center gap-2">
+                <div v-else-if="notifError" key="notif-error" role="alert" class="p-5 text-center flex flex-col items-center gap-2">
                   <span class="text-[0.8125rem] text-[var(--ds-color-danger)]">{{ notifError }}</span>
                   <button type="button" class="ds-btn ds-btn--sm" @click="loadNotifications">重试</button>
                 </div>
-                <div v-else-if="!notifItems.length" key="notif-empty" class="p-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
+                <div v-else-if="!notifItems.length" key="notif-empty" role="status" class="p-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
                   暂无通知
                 </div>
                 <div v-else key="notif-list" class="divide-y divide-[var(--ds-color-border)]">
@@ -587,7 +604,7 @@ onUnmounted(() => {
                     v-for="n in notifItems"
                     :key="n.id"
                     type="button"
-                    role="menuitem"
+                    :disabled="notifMarking"
                     class="w-full px-3.5 py-2.5 border-0 text-left flex flex-col gap-0.5 cursor-pointer transition-colors hover:bg-[var(--ds-color-surface-soft)]"
                     :class="n.isRead ? 'bg-transparent' : 'bg-[var(--ds-color-brand-soft)]'"
                     @click="openNotification(n)"
@@ -606,8 +623,8 @@ onUnmounted(() => {
         </div>
 
         <RouterLink
-          v-if="(!blog || (auth.isLoggedIn && auth.user?.role === 'super_admin')) && route.name !== 'compose' && (!isMobile || (['/', '/articles', '/saved', '/boards', '/me'].includes(route.path) && !searchOpen))"
-          to="/compose"
+          v-if="(!blog || (auth.isLoggedIn && auth.user?.role === 'super_admin' && (route.name !== 'feed' || !!searchQuery))) && route.name !== 'compose' && (!isMobile || (['/', '/articles', '/saved', '/boards', '/me'].includes(route.path) && !searchOpen))"
+          :to="composeTo"
           class="compose-link ds-btn no-underline"
           :class="isMobile ? 'ds-btn--ghost' : 'ds-btn--primary'"
           :title="blog ? '写文章' : '发帖'"
@@ -648,7 +665,7 @@ onUnmounted(() => {
                 :to="item.to"
                 role="menuitem"
                 class="flex items-center gap-2.5 px-3.5 py-2.5 text-[0.875rem] no-underline text-[var(--ds-color-text)] hover:bg-[var(--ds-color-surface-soft)] transition-colors"
-                :aria-current="item.match(route.path) ? 'page' : undefined"
+                :aria-current="item.match(route.path) ? 'page' : 'false'"
                 @pointerenter="item.id === 'game' && prefetchGameEntry()"
                 @focus="item.id === 'game' && prefetchGameEntry()"
                 @click="closeMore"
@@ -755,7 +772,7 @@ onUnmounted(() => {
         </div>
       </Transition>
 
-      <main :class="mobileChat ? '' : flatPage ? 'px-3 md:px-6 md:py-5' : 'px-3 py-4 sm:px-6 sm:py-5'">
+      <main id="main-content" ref="mainContent" tabindex="-1" :class="mobileChat ? '' : flatPage ? 'px-3 md:px-6 md:py-5' : 'px-3 py-4 sm:px-6 sm:py-5'">
         <Transition name="ds-expand">
           <div
             v-if="softAllowedRoute && !auth.isLoggedIn && route.name !== 'messages'"
@@ -797,11 +814,11 @@ onUnmounted(() => {
         </Transition>
         <footer v-if="(route.name === 'feed' && !workspace) || route.name === 'privacy' || route.name === 'guidelines'"
           class="py-5 text-center text-xs text-[var(--ds-color-text-3)]">
-          <p v-if="route.name === 'feed' && !shouldBlockByWall && site.config.siteIntro"
+          <p v-if="route.name === 'feed' && !blog && !shouldBlockByWall && site.config.siteIntro"
             class="mx-auto mb-2 max-w-[36rem] px-4 leading-relaxed">{{ siteDescription(site.config) }}</p>
           <RouterLink to="/privacy">隐私政策</RouterLink>
           <span aria-hidden="true"> · </span>
-          <RouterLink to="/guidelines">社区公约</RouterLink>
+          <RouterLink to="/guidelines">社区规则</RouterLink>
         </footer>
       </main>
     </div>
@@ -829,50 +846,56 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.community-shell {
-  --reading-width: 800px;
+.skip-link {
+  position: fixed;
+  top: 8px;
+  left: 12px;
+  z-index: 60;
   background: var(--ds-color-surface);
+  color: var(--ds-color-brand-text);
+  padding: 8px 12px;
+  border-radius: var(--ds-radius-sm);
+  transform: translateY(-150%);
 }
-.community-shell .site-header { border-bottom: none; }
-.community-shell .app-page > main { padding-block-start: 0; }
+.skip-link:focus { transform: none; }
+#main-content { scroll-margin-top: var(--ds-topbar); outline: none; }
+.community-shell {
+  --reading-width: 832px;
+  --aside-width: clamp(240px, 22vw, 268px);
+  --workspace-gap: clamp(16px, 1.8vw, 28px);
+}
+.blog-shell { background: var(--ds-color-surface); }
 .workspace {
-  --nav-width: clamp(212px, 18vw, 256px);
-  --page-inset: clamp(32px, 4vw, 76px);
+  --nav-width: clamp(196px, 16vw, 224px);
+  --shell-width: calc(var(--nav-width) + var(--workspace-gap) + var(--reading-width));
+  --page-inset: max(24px, (100% - var(--shell-width)) / 2);
 }
-.workspace:has(.community--with-aside) { --reading-width: 1104px; }
+.workspace:has(.community--with-aside) {
+  --shell-width: min(var(--ds-workspace-width), calc(var(--nav-width) + var(--reading-width) + var(--aside-width) + 2 * var(--workspace-gap)));
+}
 .workspace .site-header {
   display: grid;
   grid-template-columns: var(--nav-width) minmax(0, 1fr);
-  gap: 0;
-  padding-inline: 0;
+  gap: var(--workspace-gap);
+  padding-inline: var(--page-inset);
 }
-.workspace .site-header > div:first-child {
-  height: 100%;
-  padding-inline: 24px;
-  background: var(--ds-color-surface-soft);
-  border-right: 1px solid var(--ds-color-border);
-}
+.workspace .site-header > div:first-child { padding-inline: 12px; }
 .workspace .site-header > div:first-child > a { gap: 10px; }
 .workspace .site-header > div:first-child span { font-size: 1.125rem; }
-.workspace .site-actions {
-  margin-inline: auto;
-  width: min(var(--reading-width), 100% - 2 * var(--page-inset));
-}
 .workspace .header-search {
   position: static;
-  width: min(44%, 308px);
-  height: 34px;
+  width: min(48%, 352px);
+  height: 36px;
   margin-right: auto;
-  padding-inline: 11px 7px;
+  padding-inline: 12px 8px;
   background: var(--ds-color-surface-soft);
-  border-color: transparent;
-  border-radius: 9px;
+  border-color: var(--ds-color-border);
+  border-radius: var(--ds-radius-md);
   box-shadow: none;
 }
-.workspace .header-search:focus-within {
-  background: var(--ds-color-surface);
-}
+.workspace .header-search:focus-within { background: var(--ds-color-surface); }
 .workspace .header-search input { font-size: var(--ds-text-sm); }
+.header-search input::placeholder { color: var(--ds-color-muted); opacity: 1; }
 .header-search { background: var(--ds-color-surface); }
 .header-search input:focus-visible { outline: none; }
 .header-search input::-webkit-search-cancel-button { display: none; }
@@ -891,11 +914,9 @@ onUnmounted(() => {
   border: 1px solid var(--ds-color-border);
   border-radius: 4px;
 }
-.workspace .app-page {
-  margin-left: var(--nav-width);
-  padding-inline: var(--page-inset);
+.workspace .app-page > main {
+  padding: var(--workspace-gap) var(--page-inset);
 }
-.workspace .app-page > main { padding-inline: 0; }
 
 .site-header {
   padding-inline: max(12px, (100% - var(--ds-workspace-width)) / 2);
@@ -931,14 +952,16 @@ onUnmounted(() => {
 @media (min-width: 768px) {
   .compose-link { order: 1; margin-inline: 6px 2px; height: 34px; font-size: 14px; }
   .site-actions > :last-child { order: 2; }
-  .workspace .compose-link { border-radius: 9px; padding-inline: 15px; }
+  .workspace .compose-link { border-radius: var(--ds-radius-sm); padding-inline: 15px; }
+  .site-actions > :last-child:is(button) { font-size: var(--ds-text-sm); color: var(--ds-color-text); }
+  .site-actions > :last-child:is(.ds-btn--primary) { color: var(--ds-color-on-brand); }
 }
-@media (min-width: 768px) and (max-width: 1099px) {
+@media (min-width: 768px) and (max-width: 1279px) {
   .header-search {
     position: absolute;
     top: calc(100% + 4px);
     right: 24px;
-    box-shadow: 0 4px 16px #12203522;
+    box-shadow: var(--ds-shadow-pop);
   }
 }
 @media (max-width: 767px) {
@@ -949,6 +972,9 @@ onUnmounted(() => {
   .site-actions .compose-link { padding: 0; color: var(--ds-color-brand-text); }
   .site-actions .more-menu { position: fixed; top: 52px; right: 12px; }
   .site-actions .header-search { position: absolute; inset: 6px 12px; width: auto; height: 44px; z-index: 2; }
+  .header-search input { font-size: 16px; }
+  .site-actions .compose-link { background: var(--ds-color-brand-soft); border-radius: var(--ds-radius-md); }
+  .site-actions .compose-link:active { background: var(--ds-color-surface-sink); }
   .site-actions > .ds-btn--ghost:not(.compose-link) { padding-inline: 4px; color: var(--ds-color-brand-text); }
   .site-actions :is(.ds-btn, a, button):not([role="menuitem"]) {
     min-width: 44px;

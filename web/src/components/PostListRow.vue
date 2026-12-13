@@ -2,7 +2,7 @@
 import { computed } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import type { PostItem } from '@web/api/client';
-import { displayAuthorName, formatRelativeTime } from '@web/utils/format';
+import { displayAuthorName, formatRelativeTime, formatShanghaiFull } from '@web/utils/format';
 import { extractPlainExcerpt, highlightSearchHtml } from '@web/utils/text';
 import AvatarBadge from './AvatarBadge.vue';
 import IconSvg from './IconSvg.vue';
@@ -34,12 +34,12 @@ function openPost(event: MouseEvent) {
 <template>
   <article
     :data-article="post.id"
-    class="post-row ds-cv-row relative min-w-0 cursor-pointer px-4 md:px-6 pt-4 pb-2 md:pt-5 md:pb-2.5"
+    class="post-row ds-cv-row relative min-w-0 cursor-pointer"
     @click="openPost"
   >
     <div class="flex items-start gap-3 md:gap-5">
       <div class="min-w-0 flex-1">
-        <h3 class="text-[1.0625rem] md:text-lg font-semibold leading-[1.45] [overflow-wrap:anywhere]">
+        <h3 class="text-[1.0625rem] md:text-[1.1875rem] font-semibold leading-[1.5] [overflow-wrap:anywhere]">
           <span v-if="post.isPinned" role="img" class="inline-flex align-middle mr-1 text-[var(--ds-color-accent-text)]" title="置顶" aria-label="置顶">
             <IconSvg name="pin" :size="15" />
           </span>
@@ -56,7 +56,7 @@ function openPost(event: MouseEvent) {
         </h3>
         <p
           v-if="excerpt"
-          class="mt-1.5 max-w-[46em] text-[0.9375rem] leading-[1.6] text-[var(--ds-color-text-2)] line-clamp-2 [overflow-wrap:anywhere]"
+          class="mt-1.5 text-[0.9375rem] leading-[1.7] text-[var(--ds-color-text-2)] line-clamp-2 [overflow-wrap:anywhere]"
           v-html="excerpt"
         />
       </div>
@@ -71,7 +71,7 @@ function openPost(event: MouseEvent) {
       </button>
     </div>
 
-    <div class="post-meta flex items-center gap-2 mt-1 -mr-2 text-[0.8125rem] text-[var(--ds-color-muted)]">
+    <div class="post-meta flex items-center gap-2 mt-1.5 -mr-2 text-[0.8125rem] text-[var(--ds-color-muted)]">
       <header class="min-w-0">
         <component
           :is="authorId ? 'button' : 'span'"
@@ -95,14 +95,14 @@ function openPost(event: MouseEvent) {
           />
         </component>
       </header>
-      <time :datetime="post.createdAt" class="shrink-0">{{ formatRelativeTime(post.createdAt) }}</time>
+      <time :datetime="post.createdAt" :title="formatShanghaiFull(post.createdAt)" class="shrink-0">{{ formatRelativeTime(post.createdAt) }}</time>
       <button
         v-if="post.blockName"
         type="button"
         class="post-board min-w-0 min-h-11 truncate text-left cursor-pointer hover:text-[var(--ds-color-brand-text)]"
         @click="emit('block')"
       >
-        {{ post.blockName }}
+        <span aria-hidden="true" class="mr-0.5">#</span>{{ post.blockName }}
       </button>
       <div class="flex items-center ml-auto shrink-0 tabular-nums">
         <button
@@ -131,9 +131,23 @@ function openPost(event: MouseEvent) {
 </template>
 
 <style scoped>
+.post-row {
+  padding: 16px var(--stream-gutter) 8px;
+  transition: background-color var(--dur-fast) var(--ds-ease);
+}
+.post-row h3 { text-wrap: pretty; }
+.post-row p { text-wrap: pretty; }
+.post-meta time { font-variant-numeric: tabular-nums; }
 .post-board {
-  max-width: 24%;
+  max-width: 26%;
   padding-inline: 6px;
+  color: var(--ds-color-brand-text);
+  font-weight: 500;
+}
+.post-board:hover { text-decoration: underline; text-underline-offset: 3px; }
+@media (min-width: 768px) {
+  .post-row { padding-block: 20px 10px; }
+  .post-meta { gap: 12px; }
 }
 @media (min-width: 461px) {
   .board-shortcut { --post-menu-display: none; }
@@ -141,7 +155,7 @@ function openPost(event: MouseEvent) {
 @media (max-width: 460px) {
   .post-board { display: none; }
 }
-@media (max-width: 360px) {
+@media (max-width: 339px) {
   .post-meta time { display: none; }
 }
 @media (hover: hover) and (min-width: 768px) {
@@ -150,11 +164,8 @@ function openPost(event: MouseEvent) {
 .post-row + .post-row::before {
   content: '';
   position: absolute;
-  inset: 0 16px auto;
+  inset: 0 var(--stream-gutter) auto;
   border-top: 1px solid var(--ds-color-border);
-}
-@media (min-width: 768px) {
-  .post-row + .post-row::before { inset-inline: 24px; }
 }
 .post-action {
   display: inline-flex;
@@ -167,6 +178,16 @@ function openPost(event: MouseEvent) {
   text-decoration: none;
   cursor: pointer;
 }
-.post-action:hover { color: var(--ds-color-text); }
+.post-action:hover, .post-action:focus-visible {
+  color: var(--ds-color-brand-text);
+  background: var(--ds-color-brand-soft);
+  border-radius: var(--ds-radius-sm);
+}
+.post-action > span { max-width: 5em; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 460px) {
+  .post-meta { gap: 6px; }
+  .post-action { gap: 4px; padding-inline: 5px; }
+  .post-action > span { max-width: 3.5em; }
+}
 .post-action[aria-pressed='true'] { color: var(--ds-color-danger); }
 </style>

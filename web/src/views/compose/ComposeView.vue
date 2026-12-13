@@ -4,6 +4,8 @@ import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import {
   MAX_IMAGES_PER_POST,
+  MAX_POST_CONTENT_LENGTH,
+  MAX_POST_TITLE_LENGTH,
   MAX_POLL_OPTIONS,
   MIN_POLL_OPTIONS,
   RECOMMENDED_COMPRESSED_IMAGE_BYTES,
@@ -48,6 +50,7 @@ const editPostId = typeof route.query.edit === 'string' ? route.query.edit.trim(
 const isEditMode = Boolean(editPostId);
 const editReady = ref(!isEditMode);
 let editSeq = 0;
+let submitSeq = 0;
 const loadingEdit = ref(false);
 
 const blockId = ref('');
@@ -107,6 +110,16 @@ const postableBlocks = computed(() =>
   site.blocks.filter((b) => b.canPost !== false && (!blog.value || !b.isPrivate))
 );
 
+// A draft or an existing post takes precedence over the board we arrived from.
+const requestedBlock = typeof route.query.block === 'string' ? route.query.block.trim() : '';
+function defaultBlockId() {
+  const list = postableBlocks.value;
+  const requested = !blog.value && !isEditMode && requestedBlock
+    ? list.find(b => b.slug === requestedBlock)
+    : undefined;
+  return (requested ?? list[0])?.id || '';
+}
+
 const selectedBlock = computed(
   () => site.blocks.find((b) => b.id === blockId.value || b.slug === blockId.value) ?? null
 );
@@ -147,7 +160,11 @@ function loadDraftForCurrentUser() {
   const saved = prefs.readComposeDraft(uid);
   if (!saved) return;
 
-  if (saved.blockId) blockId.value = saved.blockId;
+  if (saved.blockId) {
+    // A removed or read-only board must not silently redirect a saved draft.
+    const board = postableBlocks.value.find(b => b.id === saved.blockId || b.slug === saved.blockId);
+    blockId.value = board?.id ?? saved.blockId;
+  }
   title.value = saved.title;
   content.value = saved.content;
   isAnonymous.value = saved.isAnonymous;
@@ -174,14 +191,10 @@ function hasDraftContent(): boolean {
   );
 }
 
-function saveDraftNow(targetUid?: string | null) {
+function saveDraftNow() {
   cancelDraftSave();
   if (submitted.value || isEditMode) return;
-  // Save using explicit targetUid if provided, otherwise currentUid (or lastKnownUid while sessionExpired so accidental 401 keeps edits safe!)
-  const ownerUid =
-    targetUid !== undefined
-      ? targetUid
-      : (auth.currentUid ?? (auth.sessionExpired ? auth.lastKnownUid : null));
+  const ownerUid = auth.currentUid ?? (auth.sessionExpired ? auth.lastKnownUid : null);
   if (!ownerUid) return;
   if (!hasDraftContent() || noLocalDraft.value) {
     prefs.clearComposeDraft(ownerUid);
@@ -231,7 +244,7 @@ function resetComposeFields() {
   images.value = [];
   formatOpen.value = false;
   editorMode.value = 'write';
-  blockId.value = postableBlocks.value[0]?.id || '';
+  blockId.value = defaultBlockId();
   title.value = '';
   content.value = '';
   isAnonymous.value = false;
@@ -280,20 +293,32 @@ useUnsavedChanges(hasUnsavedChanges, '离开后未保存的内容将丢失。', 
 });
 
 function cancelCompose() {
-  void router.push('/');
+  if (submitting.value) return;
+  if (window.history.state?.back) {
+    router.back();
+  } else if (isEditMode) {
+    void router.replace('/post/' + encodeURIComponent(editPostId));
+  } else if (!blog.value && requestedBlock && postableBlocks.value.some(b => b.slug === requestedBlock)) {
+    void router.replace({ path: '/articles', query: { block: requestedBlock } });
+  } else {
+    void router.replace('/');
+  }
 }
 
 function insertMarkdown(before: string, after = '', placeholder = '文本') {
   const el = textareaEl.value;
-  if (!el) {
-    content.value += `${before}${placeholder}${after}`;
-    return;
-  }
+  if (!el || submitting.value) return;
   const start = el.selectionStart ?? content.value.length;
   const end = el.selectionEnd ?? start;
   const selected = content.value.slice(start, end) || placeholder;
-  content.value = content.value.slice(0, start) + before + selected + after + content.value.slice(end);
+  const formatted = content.value.slice(0, start) + before + selected + after + content.value.slice(end);
+  if (formatted.length > MAX_POST_CONTENT_LENGTH) {
+    fail('compose-body', '正文不能超过 ' + MAX_POST_CONTENT_LENGTH + ' 字');
+    return;
+  }
+  content.value = formatted;
   requestAnimationFrame(() => {
+    if (!el.isConnected) return;
     el.focus();
     el.setSelectionRange(start + before.length, start + before.length + selected.length);
   });
@@ -459,8 +484,8 @@ async function submitPost() {
     submitError.value = '部分图片与当前帖子或板块的可见范围不匹配，请移除后重新上传';
     return;
   }
-  if (!blockId.value && !blog.value) {
-    fail('compose-block', '暂无可用板块');
+  if (!blog.value && !isEditMode && !postableBlocks.value.some(b => b.id === blockId.value)) {
+    fail('compose-block', postableBlocks.value.length ? '请选择板块' : '暂无可用板块');
     return;
   }
 
@@ -499,6 +524,9 @@ async function submitPost() {
     return;
   }
 
+  const seq = ++submitSeq;
+  const owner = auth.currentUid;
+  const isCurrent = () => !isUnmounted && submitSeq === seq && auth.currentUid === owner;
   submitting.value = true;
   try {
     if (isEditMode) {
@@ -510,10 +538,13 @@ async function submitPost() {
         visibility: visibility.value,
         allowedUserIds,
       });
-      if (isUnmounted) return;
+      if (!isCurrent()) return;
       submitted.value = true;
       site.notify(res.status === 'pending' ? '修改已提交，等待审核' : '已保存修改', 'success');
-      router.push(`/post/${encodeURIComponent(editPostId)}`);
+      const target = '/post/' + encodeURIComponent(editPostId);
+      if (!blog.value) void site.refreshBlocks(true);
+      if (window.history.state?.back?.split(/[?#]/)[0] === target) router.back();
+      else void router.replace(target);
       return;
     }
 
@@ -530,9 +561,10 @@ async function submitPost() {
       ...(validPollOptions ? { pollOptions: validPollOptions, pollMultiple: pollMultiple.value, pollExpiresAt } : {}),
     });
 
+    if (!isCurrent()) return;
     submitted.value = true;
     cancelDraftSave();
-    prefs.clearComposeDraft(auth.currentUid);
+    prefs.clearComposeDraft(owner);
     if (site.isPluginEnabled('levels') && res.expAwarded && auth.user) {
       auth.updateLocalExpLevel({ exp: (auth.user.exp ?? 0) + res.expAwarded });
     }
@@ -541,20 +573,22 @@ async function submitPost() {
       careNotice.value = res.careNotice;
     }
 
+    if (res.status === 'published' && !blog.value && visibility.value === 'public') void site.refreshBlocks(true);
     if (res.status === 'pending') {
       site.notify(res.message || '帖子已提交，等待审核', 'info', 4500);
       if (res.careNotice) {
         resetComposeFields();
         pendingSubmittedWithCare.value = true;
       } else {
-        router.push('/me');
+        void router.replace('/me');
       }
     } else {
-      const awarded = site.isPluginEnabled('levels') ? res.expAwarded ?? 10 : 0;
+      const awarded = site.isPluginEnabled('levels') ? res.expAwarded ?? 0 : 0;
       site.notify(awarded > 0 ? `发布成功！+${awarded} EXP` : '发布成功', 'success');
-      router.push(res.post?.id ? `/post/${res.post.id}` : '/');
+      void router.replace(res.post?.id ? `/post/${res.post.id}` : '/');
     }
   } catch (err) {
+    if (!isCurrent()) return;
     if (
       err instanceof ApiError &&
       err.details &&
@@ -565,7 +599,7 @@ async function submitPost() {
     }
     submitError.value = err instanceof ApiError ? err.message : '发布失败';
   } finally {
-    submitting.value = false;
+    if (submitSeq === seq) submitting.value = false;
   }
 }
 
@@ -591,8 +625,11 @@ watch(
   () => auth.currentUid,
   (uid, prev) => {
     if (uid === prev) return;
-    // 先按旧 UID 落盘，再清空编辑区，禁止把旧账号内容写入新账号草稿。
-    if (prev && draftTimer !== null) saveDraftNow(prev);
+    ++submitSeq;
+    submitting.value = false;
+    // Explicit logout/account switch already purged the previous drafts. An
+    // expired session keeps its UID, so it never takes this reset path.
+    cancelDraftSave();
     restoring = true;
     try {
       submitted.value = false;
@@ -614,7 +651,10 @@ watch(
 
 // Initialize the account's draft before giving an empty editor its default block.
 watch(postableBlocks, list => {
-  if (!blockId.value && list.length > 0) blockId.value = list[0]!.id;
+  if (isEditMode) return;
+  const board = list.find(b => b.id === blockId.value || b.slug === blockId.value);
+  if (board) blockId.value = board.id;
+  else if (!hasDraftContent() && !images.value.length) blockId.value = defaultBlockId();
 });
 
 function focusInvalidBody() {
@@ -627,10 +667,14 @@ function focusInvalidBody() {
 watch([visibility, pollEnabled, pollsAvailable], clearError);
 
 function onEditorKeydown(e: KeyboardEvent) {
-  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-    e.preventDefault();
-    void submitPost();
-  }
+  if (e.isComposing || e.altKey || e.shiftKey || !(e.metaKey || e.ctrlKey)) return;
+  const key = e.key.toLowerCase();
+  if (key !== 'enter' && key !== 'b' && key !== 'i') return;
+  e.preventDefault();
+  if (e.repeat) return;
+  if (key === 'enter') void submitPost();
+  else if (key === 'b') insertMarkdown('**', '**', '加粗文本');
+  else insertMarkdown('*', '*', '斜体文本');
 }
 
 async function loadEditPost() {
@@ -715,7 +759,7 @@ onUnmounted(() => {
   <div v-else class="max-w-[900px] lg:max-w-[var(--ds-workspace-width)] mx-auto">
     <div class="ds-card ds-mobile-flat px-4 pb-5 md:px-8 md:py-6 flex flex-col gap-3">
       <header class="grid grid-cols-[1fr_auto_1fr] items-center min-h-14 border-b border-[var(--ds-color-border)] max-md:sticky max-md:top-0 max-md:z-10 max-md:-mx-4 max-md:px-4 max-md:bg-[var(--ds-color-surface)] md:pb-4">
-        <button type="button" class="compose-tool justify-self-start" @click="cancelCompose">
+        <button type="button" class="compose-tool justify-self-start" :disabled="submitting" @click="cancelCompose">
           取消
         </button>
         <h1 class="text-lg font-semibold">{{ blog ? (isEditMode ? '编辑文章' : '写文章') : (isEditMode ? '编辑帖子' : '发帖') }}</h1>
@@ -779,12 +823,12 @@ onUnmounted(() => {
                 v-bind="field('compose-title')"
                 v-model="title"
                 type="text"
-                maxlength="80"
+                :maxlength="MAX_POST_TITLE_LENGTH"
                 class="compose-title min-w-0 flex-1"
                 aria-label="帖子标题"
                 placeholder="标题"
               />
-              <span v-if="title.length" class="text-[0.8125rem] text-[var(--ds-color-text-3)] tabular-nums">{{ title.length }}/80</span>
+              <span v-if="title.length" class="text-[0.8125rem] text-[var(--ds-color-text-3)] tabular-nums">{{ title.length }}/{{ MAX_POST_TITLE_LENGTH }}</span>
             </div>
             <p v-if="invalidId === 'compose-title'" id="compose-error" role="alert" class="ds-field-error">{{ submitError }}</p>
 
@@ -800,7 +844,7 @@ onUnmounted(() => {
                   ref="textareaEl" v-bind="field('compose-body')"
                   v-model="content"
                   rows="7"
-                  maxlength="20000"
+                  :maxlength="MAX_POST_CONTENT_LENGTH"
                   class="compose-body"
                   aria-label="帖子正文"
                   placeholder="正文…"
@@ -846,8 +890,8 @@ onUnmounted(() => {
             </div>
             <div v-show="formatOpen && editorMode !== 'preview'" id="compose-format"
               class="flex flex-wrap gap-1 py-1 border-b border-[var(--ds-color-border)]">
-                <button type="button" class="compose-tool" aria-label="加粗" title="加粗" @click="insertMarkdown('**', '**', '加粗文本')"><strong>B</strong></button>
-                <button type="button" class="compose-tool" aria-label="斜体" title="斜体" @click="insertMarkdown('*', '*', '斜体文本')"><em>I</em></button>
+                <button type="button" class="compose-tool" aria-label="加粗" title="加粗" aria-keyshortcuts="Control+B Meta+B" @click="insertMarkdown('**', '**', '加粗文本')"><strong>B</strong></button>
+                <button type="button" class="compose-tool" aria-label="斜体" title="斜体" aria-keyshortcuts="Control+I Meta+I" @click="insertMarkdown('*', '*', '斜体文本')"><em>I</em></button>
                 <button type="button" class="compose-tool" aria-label="二级标题" title="二级标题" @click="insertMarkdown('\n## ', '', '小标题')">H2</button>
                 <button type="button" class="compose-tool" aria-label="引用" title="引用" @click="insertMarkdown('\n> ', '', '引用内容')">引用</button>
                 <button type="button" class="compose-tool" aria-label="行内代码" title="行内代码" @click="insertMarkdown('`', '`', '代码')">代码</button>
@@ -861,7 +905,9 @@ onUnmounted(() => {
               <div class="flex min-w-0 flex-1 gap-3 items-center">
                 <label for="compose-block" class="shrink-0 text-sm text-[var(--ds-color-text-3)]">板块</label>
                 <select v-bind="field('compose-block')" v-model="blockId" class="compose-board" :disabled="isEditMode">
-                  <option v-if="!postableBlocks.length" value="" disabled>暂无可用板块</option>
+                  <option v-if="!postableBlocks.some(b => b.id === blockId)" :value="blockId" disabled>
+                    {{ isEditMode && selectedBlock ? selectedBlock.name : postableBlocks.length ? '请选择板块' : '暂无可用板块' }}
+                  </option>
                   <option v-for="b in postableBlocks" :key="b.id" :value="b.id">
                     {{ b.name }}{{ b.isPrivate ? '（私密）' : '' }}
                   </option>

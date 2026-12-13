@@ -14,9 +14,13 @@ const open = ref(false);
 const trigger = ref<HTMLButtonElement>();
 const panel = ref<HTMLDivElement>();
 
+function returnFocus() {
+  trigger.value?.focus({ preventScroll: true });
+}
+
 function close() {
   open.value = false;
-  trigger.value?.focus({ preventScroll: true });
+  returnFocus();
 }
 
 function outside(event: Event) {
@@ -77,6 +81,7 @@ function onTab(event: KeyboardEvent) {
   >
     <IconSvg name="more" :size="19" />
   </button>
+  <!-- Restore the trigger before a menu action opens a dialog, not after it takes focus. -->
   <Teleport to="body">
     <div
       v-if="open"
@@ -86,7 +91,8 @@ function onTab(event: KeyboardEvent) {
       aria-label="更多操作"
       @keydown.esc.stop.prevent="close"
       @keydown.tab="onTab"
-      @click="close"
+      @click.capture="returnFocus"
+      @click="open = false"
     >
       <button v-if="onBookmark" type="button" @click="onBookmark()">
         <IconSvg :name="bookmarked ? 'bookmark-filled' : 'bookmark'" :size="17" />

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { renderSafeMarkdown } from '@web/utils/markdown';
 import privacy from '../../../docs/privacy-policy.md?raw';
 import guidelines from '../../../docs/community-guidelines.md?raw';
@@ -28,6 +28,7 @@ const documentText = computed(() => {
 function jump(index: number) {
   const heading = root.value?.querySelectorAll<HTMLElement>('[data-chapter]')[index];
   if (!heading) return;
+  active.value = index;
   heading.focus({ preventScroll: true });
   heading.scrollIntoView({ block: 'start' });
 }
@@ -40,24 +41,52 @@ function chooseSection(event: Event) {
 
 function syncChapter() {
   if (!headings.length) return;
+  const atEnd = window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 1;
+  if (atEnd) {
+    // Several short chapters can share the same final scroll position.
+    const selected = headings[active.value];
+    if (selected && selected === document.activeElement && selected.getBoundingClientRect().top >= 0) return;
+    active.value = headings.length - 1;
+    return;
+  }
+  const threshold = (parseFloat(getComputedStyle(headings[0]!).scrollMarginTop) || 84) + 16;
   let current = 0;
   headings.forEach((heading, i) => {
-    if (heading.getBoundingClientRect().top <= 100) current = i;
+    if (heading.getBoundingClientRect().top <= threshold) current = i;
   });
-  const atEnd = window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 1;
-  active.value = atEnd ? headings.length - 1 : current;
+  active.value = current;
 }
-onMounted(() => {
-  if (props.compact || !root.value) return;
-  headings = Array.from(root.value.querySelectorAll<HTMLElement>('[data-chapter]'));
-  syncChapter();
-  window.addEventListener('scroll', syncChapter, { passive: true });
-});
-onUnmounted(() => window.removeEventListener('scroll', syncChapter));
+watch([root, () => props.doc, () => props.compact], ([el], _, cleanup) => {
+  if (!el) return;
+  // Only horizontally scrolling tables need a separate stop in the tab order.
+  const tables = el.querySelectorAll<HTMLTableElement>('.legal-body table');
+  const updateTables = () => {
+    for (const table of tables) {
+      if (table.scrollWidth > table.clientWidth) table.tabIndex = 0;
+      else table.removeAttribute('tabindex');
+    }
+  };
+  updateTables();
+  const observer = typeof ResizeObserver !== 'undefined' && tables.length
+    ? new ResizeObserver(updateTables) : null;
+  if (observer) tables.forEach(table => observer.observe(table));
+  else if (tables.length) window.addEventListener('resize', updateTables);
+
+  if (!props.compact) {
+    headings = Array.from(el.querySelectorAll<HTMLElement>('[data-chapter]'));
+    syncChapter();
+    window.addEventListener('scroll', syncChapter, { passive: true });
+  }
+  cleanup(() => {
+    observer?.disconnect();
+    window.removeEventListener('resize', updateTables);
+    window.removeEventListener('scroll', syncChapter);
+  });
+}, { flush: 'post' });
 </script>
 
 <template>
-  <div ref="root" class="legal" :class="{ compact }">
+  <div ref="root" class="legal" :class="{ compact, guidelines: doc === 'guidelines' }">
     <nav v-if="!compact" aria-label="章节目录" class="chapters">
       <p class="px-3 pb-2 font-semibold">{{ documentText.title }}</p>
       <button v-for="(section, i) in documentText.sections" :key="i" type="button"
@@ -145,8 +174,22 @@ header {
   font-size: .90625rem;
   line-height: 1.65;
 }
+.legal-body :deep(table:focus-visible) { outline-offset: -2px; }
 .legal-body :deep(:is(th, td)) { padding: 10px 12px; vertical-align: top; min-width: 7em; }
 .legal-body :deep(:is(th, td):last-child) { width: 100%; min-width: 13em; }
+.guidelines .legal-body :deep(blockquote) {
+  border-inline-start: 3px solid var(--ds-color-indicator);
+  padding-inline-start: 16px;
+  color: var(--ds-color-text);
+}
+.guidelines section + section {
+  border-top: 1px solid var(--ds-color-border);
+  margin-top: 1.5em;
+}
+.guidelines section :deep(strong) { color: var(--ds-color-text); font-weight: 600; }
+.guidelines section :deep(li + li) { margin-top: .55em; }
+.guidelines section :deep(li::marker) { color: var(--ds-color-brand-text); }
+.guidelines .legal-body :deep(:is(th, td):last-child) { min-width: 0; }
 .compact .legal-paper { --inset: 24px; }
 .compact header {
   position: sticky;
@@ -184,9 +227,10 @@ header {
     color: var(--ds-color-text-2);
   }
   .chapters button:hover, .chapters [aria-current] {
-    color: var(--ds-color-brand-text);
+    color: var(--ds-color-brand-strong);
     background: var(--ds-color-brand-soft);
   }
+  .chapters [aria-current] { font-weight: 600; }
   .legal:not(.compact) .chapter-select { display: none; }
 }
 @media (max-width: 767px) {

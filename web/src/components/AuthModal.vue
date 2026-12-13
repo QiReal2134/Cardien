@@ -53,6 +53,16 @@ useModalA11y(computed(() => auth.authModalOpen), dialogRef, {
   onClose: () => auth.closeAuthModal(),
 });
 
+function onAuthTabKeydown(event: KeyboardEvent) {
+  if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+  const key = event.key;
+  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(key)) return;
+  event.preventDefault();
+  if (key === 'Home') auth.authModalTab = 'login';
+  else if (key === 'End') auth.authModalTab = 'register';
+  else auth.authModalTab = auth.authModalTab === 'login' ? 'register' : 'login';
+}
+
 watch(
   () => [auth.authModalOpen, auth.authModalTab, auth.pendingInviteCode] as const,
   ([open, tab, pendingInvite]) => {
@@ -68,7 +78,11 @@ watch(
         auth.pendingInviteCode = '';
       }
       nextTick(() => {
-        if (tab === 'register') nicknameInputEl.value?.focus();
+        // Keep arrows inside the tab list. Tab then enters the selected form.
+        const tabs = dialogRef.value?.querySelector('[role="tablist"]');
+        if (tabs?.contains(document.activeElement)) {
+          tabs.querySelector<HTMLButtonElement>('[aria-selected="true"]')?.focus();
+        } else if (tab === 'register') nicknameInputEl.value?.focus();
         else if (tab === 'reset') phoneInputEl.value?.focus();
         else accountInputEl.value?.focus();
       });
@@ -218,7 +232,7 @@ async function submit() {
         }
       }
       if (!agreed.value) {
-        errorMsg.value = '请先阅读并同意隐私政策与社区公约';
+        errorMsg.value = '请先阅读并同意隐私政策与社区规则';
         return;
       }
       const created = await auth.register({
@@ -269,7 +283,7 @@ async function submit() {
           </div>
           <button
             type="button"
-            class="ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0"
+            class="ds-btn ds-btn--ghost !rounded-full !w-11 !h-11 md:!w-9 md:!h-9 !p-0"
             aria-label="关闭弹窗"
             @click="auth.closeAuthModal()"
           >
@@ -293,8 +307,7 @@ async function submit() {
           aria-label="登录或注册"
           class="relative grid grid-cols-2 gap-1 p-1 rounded-[var(--ds-radius-md)] mb-4"
           style="background: var(--ds-color-surface-sink)"
-          @keydown.left.prevent="auth.authModalTab = 'login'; errorMsg = ''"
-          @keydown.right.prevent="auth.authModalTab = 'register'; errorMsg = ''"
+          @keydown="onAuthTabKeydown"
         >
           <div
             aria-hidden="true"
@@ -307,6 +320,7 @@ async function submit() {
             type="button"
             role="tab"
             :aria-selected="auth.authModalTab === 'login'"
+            :tabindex="auth.authModalTab === 'login' ? 0 : -1"
             class="relative z-10 h-11 md:h-10 rounded-[6px] text-[0.9375rem] font-medium border-0 bg-transparent cursor-pointer transition-colors"
             :style="{
               color: auth.authModalTab === 'login' ? 'var(--ds-color-text)' : 'var(--ds-color-text-3)',
@@ -319,6 +333,7 @@ async function submit() {
             type="button"
             role="tab"
             :aria-selected="auth.authModalTab === 'register'"
+            :tabindex="auth.authModalTab === 'register' ? 0 : -1"
             class="relative z-10 h-11 md:h-10 rounded-[6px] text-[0.9375rem] font-medium border-0 bg-transparent cursor-pointer transition-colors"
             :style="{
               color: auth.authModalTab === 'register' ? 'var(--ds-color-text)' : 'var(--ds-color-text-3)',
@@ -484,7 +499,7 @@ async function submit() {
                 <label for="auth-agree" class="cursor-pointer select-none">我已阅读并同意</label>
                 <button type="button" class="legal-link" aria-haspopup="dialog" @click="openLegal('privacy')">《隐私政策》</button>
                 与
-                <button type="button" class="legal-link" aria-haspopup="dialog" @click="openLegal('guidelines')">《社区公约》</button>
+                <button type="button" class="legal-link" aria-haspopup="dialog" @click="openLegal('guidelines')">《社区规则》</button>
               </div>
             </div>
           </Transition>
@@ -494,7 +509,7 @@ async function submit() {
               登录即表示你已阅读
               <button type="button" class="legal-link" aria-haspopup="dialog" @click="openLegal('privacy')">《隐私政策》</button>
               与
-              <button type="button" class="legal-link" aria-haspopup="dialog" @click="openLegal('guidelines')">《社区公约》</button>
+              <button type="button" class="legal-link" aria-haspopup="dialog" @click="openLegal('guidelines')">《社区规则》</button>
             </p>
           </Transition>
 

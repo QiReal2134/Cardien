@@ -175,15 +175,12 @@ export const useDmStore = defineStore('dm', () => {
     }
     inFlightGen = gen;
     try {
-      const counts = await api.getUnreadCounts();
-      if (gen !== runGen || !running.value || !auth.isLoggedIn) return;
       const prevMessages = site.unreadMessages;
       const prevNotifications = site.unreadNotifications;
-      const nextMessages = Number(counts.unreadMessages || 0);
-      const nextNotifications = Number(counts.unreadNotifications || 0);
+      if (!await site.pullUnread(() => gen === runGen && running.value)) return;
+      const nextMessages = site.unreadMessages;
+      const nextNotifications = site.unreadNotifications;
       const changed = nextMessages !== prevMessages || nextNotifications !== prevNotifications;
-
-      site.syncUnreadCounts(nextMessages, nextNotifications);
 
       if (!baselineDone) {
         if (nextNotifications > 0) {
@@ -271,14 +268,23 @@ export const useDmStore = defineStore('dm', () => {
     }
   }
 
-  async function markRead(id: string): Promise<void> {
+  async function markRead(id: string): Promise<boolean> {
+    const auth = useAuthStore();
+    if (!auth.isLoggedIn) return false;
+    const owner = auth.currentUid;
     const site = useSiteStore();
     const prev = site.unreadNotifications;
-    site.unreadNotifications = Math.max(0, prev - 1);
+    const next = Math.max(0, prev - 1);
+    site.syncUnreadCounts(site.unreadMessages, next);
     try {
       await api.markNotificationsRead(id);
+      return true;
     } catch {
-      site.unreadNotifications = prev;
+      if (auth.isLoggedIn && auth.currentUid === owner) {
+        if (site.unreadNotifications === next) site.syncUnreadCounts(site.unreadMessages, prev);
+        else void site.refreshUnread(true);
+      }
+      return false;
     }
   }
 

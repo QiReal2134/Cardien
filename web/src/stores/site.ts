@@ -39,6 +39,8 @@ const SITE_META_CACHE_TTL_MS = 5 * 60_000;
 interface PublicSiteMetaCache {
   expiresAt: number;
   siteName: string;
+  siteMode?: SiteConfig['siteMode'];
+  siteIntro?: string;
   siteTheme: SiteConfig['siteTheme'];
   posterEnabled?: boolean;
   posterSlides: SiteConfig['posterSlides'];
@@ -107,6 +109,8 @@ function writeSiteMetaCache(cfg: SiteConfigState, blockList: BlockItem[]): void 
     const payload: PublicSiteMetaCache = {
       expiresAt: Date.now() + SITE_META_CACHE_TTL_MS,
       siteName: cfg.siteName,
+      siteMode: cfg.siteMode,
+      siteIntro: cfg.siteIntro,
       siteTheme: cfg.siteTheme,
       posterEnabled: cfg.posterEnabled,
       posterSlides: cfg.posterSlides,
@@ -137,6 +141,8 @@ export const useSiteStore = defineStore('site', () => {
     ...(cachedMeta
       ? {
           siteName: cachedMeta.siteName,
+          siteMode: cachedMeta.siteMode === 'blog' ? 'blog' : 'forum',
+          ...(typeof cachedMeta.siteIntro === 'string' ? { siteIntro: cachedMeta.siteIntro } : {}),
           siteTheme: cachedMeta.siteTheme,
           ...(typeof cachedMeta.posterEnabled === 'boolean'
             ? { posterEnabled: cachedMeta.posterEnabled }
@@ -169,6 +175,10 @@ export const useSiteStore = defineStore('site', () => {
   const loading = ref(false);
   const toasts = ref<ToastItem[]>([]);
   let bootstrapPromise: Promise<void> | null = null;
+  const blocksLoading = ref(false);
+  const blocksError = ref('');
+  let unreadSeq = 0;
+  let blocksSeq = 0;
   let blocksPromise: Promise<void> | null = null;
 
   function notify(message: string, type: ToastItem['type'] = 'info', durationMs = 3400): void {
@@ -268,12 +278,16 @@ export const useSiteStore = defineStore('site', () => {
           applyConfig(data.config as PartialSiteConfigInput, { fromServer: true });
         }
         auth.applySessionUser(data.user ?? null, data.permissions);
+        // Bootstrap replaces both snapshots, including a valid empty directory.
+        ++blocksSeq;
+        blocksPromise = null;
+        blocksLoading.value = false;
+        blocksError.value = '';
         blocks.value = Array.isArray(data.blocks) ? data.blocks : [];
         pinned.value = Array.isArray(data.pinned) ? data.pinned : [];
         const nowMs = Date.now();
-        if (blocks.value.length > 0) {
-          lastBlocksFetchAt.value = nowMs;
-        }
+        lastBlocksFetchAt.value = Array.isArray(data.blocks) ? nowMs : 0;
+        ++unreadSeq;
         if (data.user) {
           unreadMessages.value = Number(data.unreadMessages ?? 0);
           unreadNotifications.value = Number(data.unreadNotifications ?? 0);
@@ -319,16 +333,29 @@ export const useSiteStore = defineStore('site', () => {
   }
 
   function syncUnreadCounts(messages: number, notifications: number): void {
+    ++unreadSeq;
     unreadMessages.value = Number(messages || 0);
     unreadNotifications.value = Number(notifications || 0);
     lastUnreadFetchAt.value = Date.now();
   }
 
+  // Polls, route changes and local read actions share a single ordering.
+  async function pullUnread(isCurrent: () => boolean = () => true, fresh = false): Promise<boolean> {
+    const auth = useAuthStore();
+    const owner = auth.currentUid;
+    if (!owner || !auth.isLoggedIn) return false;
+    const seq = ++unreadSeq;
+    const res = await api.getUnreadCounts({ fresh });
+    if (seq !== unreadSeq || !isCurrent() || !auth.isLoggedIn || auth.currentUid !== owner) return false;
+    syncUnreadCounts(res.unreadMessages, res.unreadNotifications);
+    return true;
+  }
+
   async function refreshUnread(force = false): Promise<void> {
     const auth = useAuthStore();
     if (!auth.isLoggedIn) {
-      unreadMessages.value = 0;
-      unreadNotifications.value = 0;
+      syncUnreadCounts(0, 0);
+      lastUnreadFetchAt.value = 0;
       return;
     }
     if (!force && typeof document !== 'undefined' && document.hidden) return;
@@ -336,29 +363,35 @@ export const useSiteStore = defineStore('site', () => {
     if (!force && nowMs - lastUnreadFetchAt.value < 20_000) return;
     lastUnreadFetchAt.value = nowMs;
     try {
-      const res = await api.getUnreadCounts();
-      if (!auth.isLoggedIn) return;
-      syncUnreadCounts(res.unreadMessages || 0, res.unreadNotifications || 0);
+      await pullUnread(undefined, force);
     } catch {
       // ignore transient error
     }
   }
 
   async function refreshBlocks(force = false): Promise<void> {
-    const nowMs = Date.now();
-    if (!force && blocks.value.length > 0 && nowMs - lastBlocksFetchAt.value < 30_000) {
-      return;
-    }
     if (!force && blocksPromise) return blocksPromise;
+    if (!force && lastBlocksFetchAt.value && Date.now() - lastBlocksFetchAt.value < 30_000) return;
+    const auth = useAuthStore();
+    const owner = auth.currentUid;
+    const seq = ++blocksSeq;
+    blocksLoading.value = true;
+    blocksError.value = '';
     blocksPromise = (async () => {
       try {
-        const res = await api.listBlocks();
+        const res = await api.listBlocks({ fresh: force });
+        if (seq !== blocksSeq || auth.currentUid !== owner) return;
         blocks.value = res.blocks || [];
         lastBlocksFetchAt.value = Date.now();
-      } catch {
-        // keep previous blocks
+      } catch (err) {
+        if (seq === blocksSeq && auth.currentUid === owner) {
+          blocksError.value = err instanceof ApiError ? err.message : '加载板块失败';
+        }
       } finally {
-        blocksPromise = null;
+        if (seq === blocksSeq) {
+          blocksLoading.value = false;
+          blocksPromise = null;
+        }
       }
     })();
     return blocksPromise;
@@ -371,6 +404,8 @@ export const useSiteStore = defineStore('site', () => {
     unreadMessages,
     unreadNotifications,
     lastBlocksFetchAt,
+    blocksLoading,
+    blocksError,
     wallBlocked,
     setupRequired,
     setupTokenConfigured,
@@ -383,6 +418,7 @@ export const useSiteStore = defineStore('site', () => {
     applyConfig,
     loadBootstrap,
     syncUnreadCounts,
+    pullUnread,
     refreshUnread,
     refreshBlocks,
   };

@@ -44,6 +44,23 @@ it('runs a complete forum lifecycle with the installed component set', async () 
     const id = post.data.id as string;
     expect((await request('/api/post/comments', { postId: id, content: '收到通知' }, reader.cookie)).status).toBe(200);
     expect((await request('/api/post?id=' + id)).data.post.commentCount).toBe(1);
+
+    const overview = await request('/api/admin/overview', undefined, admin.cookie);
+    expect(overview.status).toBe(200);
+    const { dailyTrend, trend, trends, kpi } = overview.data;
+    expect(dailyTrend).toHaveLength(30);
+    expect(trend).toEqual(dailyTrend.slice(-7));
+    expect(trends['7d']).toEqual(trend.map((day: { count: number }) => day.count));
+    expect(trends['30d']).toHaveLength(7);
+    expect(trends['30d'].reduce((sum: number, n: number) => sum + n, 0)).toBe(1);
+    // Comments must not inflate daily or monthly root-post counts.
+    expect(kpi.totalPosts).toBe(1);
+    expect(dailyTrend.reduce((sum: number, day: { count: number }) => sum + day.count, 0)).toBe(1);
+    expect(dailyTrend.at(-1).count).toBe(kpi.postsToday);
+    for (let i = 1; i < dailyTrend.length; i++) {
+      expect(Date.parse(dailyTrend[i].date) - Date.parse(dailyTrend[i - 1].date)).toBe(86_400_000);
+    }
+
     expect((await request('/api/search?q=' + encodeURIComponent('图书馆'))).data.items).toContainEqual(expect.objectContaining({ id }));
     expect((await request('/api/post/pin', { id }, admin.cookie)).status).toBe(200);
     expect((await request('/api/recommend/pin', { targetType: 'post', targetId: id }, admin.cookie, 'DELETE')).status).toBe(200);

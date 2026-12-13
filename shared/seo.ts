@@ -51,7 +51,7 @@ export function publicPages(site: SeoSite, wall: LoginWallMode) {
   }
   pages.push(
     { path: '/privacy', title: '隐私政策', description: '个人信息的收集、使用与保护，匿名功能、账号权利及未成年人保护。' },
-    { path: '/guidelines', title: '社区公约', description: '社区发帖、评论、匿名发布、互动与举报申诉规则。' },
+    { path: '/guidelines', title: '社区规则', description: '社区发帖、评论、匿名发布、互动与举报申诉规则。' },
   );
   return pages;
 }

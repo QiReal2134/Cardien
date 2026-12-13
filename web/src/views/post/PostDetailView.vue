@@ -81,7 +81,15 @@ const hiding = ref(false);
 const serverCanPin = ref(false);
 const liking = ref(false);
 const bookmarking = ref(false);
+const pinning = ref(false);
 let loadSeq = 0;
+let actionVersion = 0;
+
+// The same route can outlive an account change or a pending action.
+function trackAction() {
+  const version = actionVersion;
+  return () => version === actionVersion;
+}
 
 const detail = ref<PostDetailResponse | null>(null);
 
@@ -112,6 +120,7 @@ async function loadMoreComments() {
     let added = 0;
     for (const c of more) {
       if (!seen.has(c.id)) {
+        seen.add(c.id);
         comments.value.push(c);
         added += 1;
       }
@@ -317,17 +326,18 @@ async function onLike() {
     auth.openAuthModal('login', '请先登录');
     return;
   }
+  const current = trackAction();
   liking.value = true;
   try {
     const res = await api.toggleLike(post.value.id);
-    if (post.value) {
+    if (current() && post.value) {
       post.value.liked = res.liked;
       post.value.likeCount = res.likeCount;
     }
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
+    if (current()) site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
   } finally {
-    liking.value = false;
+    if (current()) liking.value = false;
   }
 }
 
@@ -337,28 +347,35 @@ async function onBookmark() {
     auth.openAuthModal('login', '请先登录');
     return;
   }
+  const current = trackAction();
   bookmarking.value = true;
   try {
     const res = await api.toggleBookmark(post.value.id);
+    if (!current()) return;
     if (post.value) {
       post.value.bookmarked = res.bookmarked;
     }
     site.notify(res.bookmarked ? '已加入收藏' : '已取消收藏', 'success', 2000);
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
+    if (current()) site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
   } finally {
-    bookmarking.value = false;
+    if (current()) bookmarking.value = false;
   }
 }
 
 async function onPin() {
-  if (!post.value) return;
+  if (!post.value || pinning.value) return;
+  const current = trackAction();
+  pinning.value = true;
   try {
     const res = await api.togglePinPost({ postId: post.value.id });
+    if (!current()) return;
     post.value.isPinned = res.pinned;
     site.notify(res.pinned ? '帖子已置顶' : '已取消置顶', 'success');
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '置顶操作失败', 'error');
+    if (current()) site.notify(err instanceof ApiError ? err.message : '置顶操作失败', 'error');
+  } finally {
+    if (current()) pinning.value = false;
   }
 }
 
@@ -372,6 +389,7 @@ async function submitComment() {
   const text = draft.trim();
   if (!text) return;
 
+  const current = trackAction();
   const targetPostId = post.value.id;
   commentSubmitting.value = true;
   try {
@@ -380,7 +398,7 @@ async function submitComment() {
       content: text,
       isAnonymous: commentAnon.value,
     });
-    if (post.value?.id !== targetPostId) return;
+    if (!current() || post.value?.id !== targetPostId) return;
     if (commentInput.value === draft) commentInput.value = '';
     if (res.status === 'pending') {
       site.notify('评论已提交，审核通过后展示', 'info');
@@ -390,19 +408,20 @@ async function submitComment() {
         post.value.commentCount = Number(post.value.commentCount ?? 0) + 1;
       } else {
         await loadComments();
+        if (!current()) return;
       }
-      const awarded = site.isPluginEnabled('levels') ? res.expAwarded ?? 5 : 0;
+      const awarded = site.isPluginEnabled('levels') ? res.expAwarded ?? 0 : 0;
       if (awarded > 0 && auth.user) {
         auth.updateLocalExpLevel({ exp: (auth.user.exp ?? 0) + awarded });
       }
       site.notify(awarded > 0 ? `评论发布成功 +${awarded} EXP` : '评论发布成功', 'success', 2400);
     }
   } catch (err) {
-    if (post.value?.id === targetPostId) {
+    if (current() && post.value?.id === targetPostId) {
       site.notify(err instanceof ApiError ? err.message : '发布评论失败', 'error');
     }
   } finally {
-    commentSubmitting.value = false;
+    if (current()) commentSubmitting.value = false;
   }
 }
 
@@ -457,6 +476,7 @@ async function submitReply() {
   const text = sentText.trim();
   if (!text) return;
 
+  const current = trackAction();
   const targetPostId = post.value.id;
   replySubmitting.value = true;
   try {
@@ -466,35 +486,36 @@ async function submitReply() {
       isAnonymous: sentAnon,
       replyToId: targetId,
     });
-    if (post.value?.id !== targetPostId) return;
+    if (!current() || post.value?.id !== targetPostId) return;
     if (res.status === 'pending') {
       site.notify('回复已提交，审核通过后展示', 'info');
     } else if (res.comment) {
       appendReplyToTree(res.comment);
       post.value.commentCount = Number(post.value.commentCount ?? 0) + 1;
-      const awarded = site.isPluginEnabled('levels') ? res.expAwarded ?? 5 : 0;
+      const awarded = site.isPluginEnabled('levels') ? res.expAwarded ?? 0 : 0;
       if (awarded > 0 && auth.user) {
         auth.updateLocalExpLevel({ exp: (auth.user.exp ?? 0) + awarded });
       }
       site.notify(awarded > 0 ? `回复发布成功 +${awarded} EXP` : '回复发布成功', 'success', 2400);
     } else {
       await loadPostAndComments();
+      if (!current()) return;
     }
     if (replyDrafts.value.get(targetId) === draft && draft.text === sentText && draft.anonymous === sentAnon) {
       replyDrafts.value.delete(targetId);
       if (replyTarget.value?.id === targetId) replyTarget.value = null;
     }
   } catch (err) {
-    if (post.value?.id === targetPostId) {
+    if (current() && post.value?.id === targetPostId) {
       site.notify(err instanceof ApiError ? err.message : '发布回复失败', 'error');
     }
   } finally {
-    replySubmitting.value = false;
+    if (current()) replySubmitting.value = false;
   }
 }
 
 function onReplyKeydown(e: KeyboardEvent) {
-  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+  if (!e.isComposing && !e.repeat && (e.metaKey || e.ctrlKey) && e.key === 'Enter') {
     e.preventDefault();
     void submitReply();
   }
@@ -527,6 +548,7 @@ async function saveVisibility() {
     return;
   }
 
+  const current = trackAction();
   visSaving.value = true;
   visError.value = '';
   try {
@@ -535,40 +557,46 @@ async function saveVisibility() {
       visibility: visDraft.value,
       allowedUserIds,
     });
-    if (post.value?.id !== res.id) return;
+    if (!current() || post.value?.id !== res.id) return;
     post.value.visibility = res.visibility;
     // PATCH returns a count only. Keep the accepted input for this editor;
     // the next detail load supplies the server's canonical list.
     post.value.allowedUserIds = res.visibility === 'selected' ? allowedUserIds : [];
     if (res.visibility !== 'public') post.value.isPinned = false;
     visPanelOpen.value = false;
+    if (site.config.siteMode !== 'blog') void site.refreshBlocks(true);
     site.notify('可见范围已更新', 'success');
   } catch (err) {
-    visError.value = err instanceof ApiError ? err.message : '修改失败';
+    if (current()) visError.value = err instanceof ApiError ? err.message : '修改失败';
   } finally {
-    visSaving.value = false;
+    if (current()) visSaving.value = false;
   }
 }
 
 async function onDeletePost() {
   if (!post.value || deleting.value) return;
+  const current = trackAction();
   const confirmed = await confirmAction({
     title: '删除帖子',
     message: '删除后无法恢复，评论与置顶将一并下架。',
     confirmText: '删除',
     danger: true,
   });
-  if (!confirmed) return;
+  if (!confirmed || !current()) return;
 
   deleting.value = true;
   try {
     await api.deletePost(post.value.id);
+    if (!current()) return;
     site.notify('帖子已删除', 'success');
-    void router.push('/');
+    if (site.config.siteMode !== 'blog') void site.refreshBlocks(true);
+    const back = window.history.state?.back?.split(/[?#]/)[0];
+    if (['/', '/articles', '/saved', '/me', '/boards'].includes(back)) router.back();
+    else void router.replace('/');
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '删除失败', 'error');
+    if (current()) site.notify(err instanceof ApiError ? err.message : '删除失败', 'error');
   } finally {
-    deleting.value = false;
+    if (current()) deleting.value = false;
   }
 }
 
@@ -576,13 +604,14 @@ async function onDeletePost() {
 
 async function onAdminHide() {
   if (!post.value || hiding.value) return;
+  const current = trackAction();
   const confirmed = await confirmAction({
     title: '强制隐藏并送复审',
     message: '该帖子将立即从前台隐藏，并进入后台复审队列。',
     confirmText: '隐藏并送审',
     danger: true,
   });
-  if (!confirmed) return;
+  if (!confirmed || !current()) return;
 
   hiding.value = true;
   try {
@@ -591,15 +620,17 @@ async function onAdminHide() {
       action: 'hide',
       reason: '管理员强制隐藏，等待复审',
     });
+    if (!current()) return;
     if (post.value) {
       post.value.status = res.status ?? 'pending';
       post.value.isPinned = false;
     }
+    if (site.config.siteMode !== 'blog') void site.refreshBlocks(true);
     site.notify('已隐藏并送入复审队列', 'success');
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
+    if (current()) site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
   } finally {
-    hiding.value = false;
+    if (current()) hiding.value = false;
   }
 }
 
@@ -607,15 +638,15 @@ const shareCopied = ref(false);
 let shareTimer: number | null = null;
 
 function goBack() {
-  if (typeof window !== 'undefined' && window.history.length > 1) {
+  if (typeof window !== 'undefined' && window.history.state?.back) {
     router.back();
   } else {
-    void router.push('/articles');
+    void router.replace(site.config.siteMode === 'blog' ? '/' : '/articles');
   }
 }
 
 function onCommentKeydown(e: KeyboardEvent) {
-  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+  if (!e.isComposing && !e.repeat && (e.metaKey || e.ctrlKey) && e.key === 'Enter') {
     e.preventDefault();
     void submitComment();
   }
@@ -651,18 +682,25 @@ function onScroll() {
 }
 
 watch(
-  postId,
-  () => {
+  [postId, () => auth.currentUid, () => auth.isLoggedIn],
+  ([id, uid], [previousId, previousUid]) => {
+    ++actionVersion;
+    // Let a guest finish writing after sign-in. Never carry drafts across accounts.
+    if (id !== previousId || (previousUid && uid !== previousUid)) {
+      commentInput.value = '';
+      commentAnon.value = false;
+      replyTarget.value = null;
+      replyDrafts.value.clear();
+    }
+    liking.value = bookmarking.value = pinning.value = false;
+    deleting.value = hiding.value = visSaving.value = false;
+    loadingReplies.value.clear();
     resolvedMediaUrls.value = {};
     comments.value = [];
     commentsHasMore.value = false;
     commentsNextOffset.value = null;
     loadingMoreComments.value = false;
-    commentInput.value = '';
-    commentAnon.value = false;
     commentSubmitting.value = false;
-    replyTarget.value = null;
-    replyDrafts.value.clear();
     replySubmitting.value = false;
     isOwner.value = false;
     visPanelOpen.value = false;
@@ -682,21 +720,9 @@ watch(
 // A post loaded while polls were disabled has no poll data in its response.
 watch(pollsEnabled, enabled => { if (enabled) void loadPostAndComments(); });
 
-let wasAuthInitialized = auth.initialized;
-
-watch(
-  () => auth.isLoggedIn,
-  () => {
-    const initializedBefore = wasAuthInitialized;
-    wasAuthInitialized = auth.initialized;
-    if (!initializedBefore) return;
-    resolvedMediaUrls.value = {};
-    void loadPostAndComments();
-  }
-);
-
 onMounted(() => window.addEventListener('scroll', onScroll, { passive: true }));
 onUnmounted(() => {
+  ++actionVersion;
   ++loadSeq;
   window.removeEventListener('scroll', onScroll);
   if (scrollRafId) {
@@ -713,7 +739,7 @@ onUnmounted(() => {
     <!-- Reading Progress Bar -->
     <div
       ref="progressBarRef"
-      class="fixed top-14 left-0 lg:left-[var(--nav-width)] right-0 h-[2px] z-20 origin-left pointer-events-none"
+      class="fixed top-14 left-0 right-0 h-[2px] z-20 origin-left pointer-events-none"
       style="background: var(--ds-color-indicator); transform: scaleX(0)"
     />
 
@@ -736,7 +762,7 @@ onUnmounted(() => {
           >
             <IconSvg name="mail" :size="17" /> 私信作者
           </RouterLink>
-          <button v-if="canPin" type="button" @click="onPin">
+          <button v-if="canPin" type="button" :disabled="pinning" @click="onPin">
             <IconSvg name="pin" :size="17" /> {{ post.isPinned ? '取消置顶' : '置顶' }}
           </button>
           <button v-if="isOwner" type="button" @click="openVisibilityPanel">
@@ -827,7 +853,7 @@ onUnmounted(() => {
             }}
           </div>
 
-          <div class="flex items-center justify-between gap-3 flex-wrap">
+          <div class="flex items-center justify-between gap-3">
             <div class="flex items-center gap-3 min-w-0">
               <button
                 v-if="!post.isAnonymous && post.authorId"
@@ -879,12 +905,16 @@ onUnmounted(() => {
                 <div class="flex flex-wrap items-center gap-x-2 text-[0.8125rem] text-[var(--ds-color-text-3)]">
                   <time :datetime="post.createdAt" class="tabular-nums">{{ formatShanghaiFull(post.createdAt) }}</time>
                   <span v-if="post.viewCount != null" class="min-[420px]:hidden tabular-nums">{{ post.viewCount }} 次浏览</span>
-                  <span v-if="post.blockName && site.config.siteMode !== 'blog'" class="[overflow-wrap:anywhere]">{{ post.blockName }}</span>
+                  <template v-if="post.blockName && site.config.siteMode !== 'blog'">
+                    <RouterLink v-if="post.blockSlug" :to="{ path: '/articles', query: { block: post.blockSlug } }"
+                      class="text-[var(--ds-color-brand-text)] hover:underline [overflow-wrap:anywhere]">{{ post.blockName }}</RouterLink>
+                    <span v-else class="[overflow-wrap:anywhere]">{{ post.blockName }}</span>
+                  </template>
                 </div>
               </div>
             </div>
 
-            <div v-if="post.isPinned || post.visibility === 'private' || post.visibility === 'selected'" class="flex items-center gap-2 flex-wrap">
+            <div v-if="post.isPinned || post.visibility === 'private' || post.visibility === 'selected'" class="flex shrink-0 items-center gap-2">
               <Transition name="ds-pop">
                 <span v-if="post.isPinned" class="inline-flex items-center text-[var(--ds-color-accent-text)]" role="img" title="置顶" aria-label="置顶">
                   <IconSvg name="pin" :size="15" />

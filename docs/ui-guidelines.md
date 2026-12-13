@@ -13,7 +13,7 @@
 | 发帖 | ≥1024px 正文与发布设置并排；分栏预览只在正文区域展开 | 标题、正文、工具和设置按阅读顺序排列，发布按钮在顶部 |
 | 私信、个人页 | 会话列表与对话、主要内容与个人工具分区 | 会话与聊天分屏，个人页按内容顺序排列 |
 | 游戏、玩具 | 游戏区和排行并排；快传收发、答题与排行优先并列 | 游戏保留比例，快传切换收发，答题优先 |
-| 政策、公约 | ≥1024px 使用 264px 目录 + 32px 间距 + 阅读栏，总宽不超过 1180px | 目录折为章节选择；表格只在自身区域横滑 |
+| 政策、规则 | ≥1024px 使用 264px 目录 + 32px 间距 + 阅读栏，总宽不超过 1180px | 目录折为章节选择；表格只在自身区域横滑 |
 
 - 手机小于 768px，列表使用 `ds-mobile-flat`，配合外层 12px 页边距和内容 16px 内边距。不在平铺列表中重新叠加卡片。
 - 桌面“游戏”“玩具”在主导航分隔线之后，字号和颜色略弱于帖子。手机首页和板块标题行直接显示两个入口，其余有顶栏的页面保留更多菜单入口。底部主导航不超过五项。
@@ -46,7 +46,7 @@
 - 列表复用 `ResponsiveTable`，依据**容器可用宽度与列宽之和**切换表格或键值行。窄屏保留身份、状态、操作和字段名称。工具栏允许换行，长名称不能挤掉操作。
 - 表单弹窗复用 `AdminDialog`，弹窗居中、正文可滚动、底部操作可见。开关复用 `AdminSwitch`，状态与标签必须能被读屏识别。
 
-## 4. 隐私政策与社区公约
+## 4. 隐私政策与社区规则
 
 - 唯一正文来源是 [privacy-policy.md](./privacy-policy.md) 与 [community-guidelines.md](./community-guidelines.md)。独立页和认证弹窗复用 `LegalReader`，不要在模板手抄条款或日期。
 - Markdown 结构：一级标题、空行、版本及日期信息、空行、引言、二级章节标题；三级标题属于当前章节。目录从二级标题生成，不另维护一套章节编号。
@@ -63,6 +63,8 @@
 ```sh
 npm run typecheck
 npm run build
-npx vitest run test/community-layout.test.ts test/legal-reader.test.ts test/post-list-row.test.ts test/views-regression.test.ts test/web-stores.test.ts test/invite-panel.test.ts
+npm run test -- test/legal-reader.test.ts test/post-list-row.test.ts test/post-stream.test.ts test/site-refresh.test.ts test/workspace-interactions.test.ts test/blog-view.test.ts
+# 已安装 GXSC 扩展时追加：
+npm run test -- GXSC-plugin/test/community-layout.test.ts GXSC-plugin/test/views-regression.test.ts GXSC-plugin/test/invite-panel.test.ts test/with-gxsc/web-stores.test.ts
 git diff --check
 ```

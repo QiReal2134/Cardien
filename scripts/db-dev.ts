@@ -24,14 +24,14 @@ async function openDevDb(databaseUrl: string, pgliteDir: string): Promise<DbHand
   });
 }
 
+const seedSummary = '已填充本地演示数据。演示账号：admin、lin_stu、zhou_stu。';
+
 async function runSeedCommand(databaseUrl: string, pgliteDir: string): Promise<void> {
   const handle = await openDevDb(databaseUrl, pgliteDir);
   try {
     const seeded = await ensureSeeded(handle.db, { force: true, env: process.env });
     if (seeded) {
-      console.info(
-        `[db:seed] 已填充本地演示数据 (driver=${handle.driver})。默认演示账号: admin / admin123456, lin_stu / student123456`,
-      );
+      console.info(`[db:seed] ${seedSummary} (driver=${handle.driver})`);
     } else {
       console.info(`[db:seed] 站点已初始化，跳过演示数据填充 (driver=${handle.driver})。`);
     }
@@ -63,7 +63,7 @@ async function runResetCommand(databaseUrl: string, pgliteDir: string, withSeed:
     console.info('[db:reset] 已重新初始化 PGlite schema。');
     if (withSeed) {
       await ensureSeeded(handle.db, { force: true, env: process.env });
-      console.info('[db:reset] 已填充本地演示数据。默认演示账号: admin / admin123456, lin_stu / student123456');
+      console.info(`[db:reset] ${seedSummary}`);
     }
   } finally {
     await handle.close();

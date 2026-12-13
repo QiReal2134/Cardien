@@ -63,6 +63,22 @@ it('keeps bookmark and report in the overflow and restores focus after each acti
   expect(router.currentRoute.value.path).toBe('/articles');
 });
 
+it('returns focus before the chosen action opens a dialog and does not steal it back', async () => {
+  const { trigger, open, onReport } = await mountRow();
+  const dialogButton = document.body.appendChild(document.createElement('button'));
+  let focusWhenOpening: Element | null = null;
+  onReport.mockImplementation(() => {
+    focusWhenOpening = document.activeElement;
+    dialogButton.focus();
+  });
+  const [, report] = await open();
+  report.click();
+  await nextTick();
+  expect(focusWhenOpening).toBe(trigger);
+  expect(document.activeElement).toBe(dialogButton);
+  expect(trigger.getAttribute('aria-expanded')).toBe('false');
+});
+
 it('closes the overflow with Escape or an outside tap without acting on the post', async () => {
   const { trigger, open, onBookmark, onReport } = await mountRow();
   const [first] = await open();

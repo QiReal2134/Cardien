@@ -203,6 +203,7 @@ async function handleAction(action: 'approve' | 'reject' | 'delete', banAuthor =
             ? '已删除并封禁作者'
             : '已删除';
     site.notify(label, 'success', 2000);
+    if (!isCommentItem(item) && site.config.siteMode !== 'blog') void site.refreshBlocks(true);
     notes.value.delete(item.id);
     const idx = items.value.findIndex((x) => x.id === item.id);
     if (idx !== -1) {
@@ -443,13 +444,8 @@ onUnmounted(() => {
 
               <!-- Reason Input & Fast Action Buttons -->
               <div class="pt-4 border-t border-[var(--ds-color-border)] flex flex-col gap-3">
-                <t-input
-                  v-model="rejectReason"
-                  :disabled="acting"
-                  aria-label="审核备注"
-                  placeholder="审核备注"
-                  :maxlength="120"
-                />
+                <input v-model="rejectReason" class="ds-input" type="text" :disabled="acting"
+                  aria-label="审核备注" placeholder="审核备注" maxlength="120" />
                 <div class="grid grid-cols-2 sm:flex items-center gap-2 flex-wrap">
                   <t-button theme="primary" aria-keyshortcuts="A" :loading="acting" @click="handleAction('approve', false)">
                     通过<kbd>A</kbd>

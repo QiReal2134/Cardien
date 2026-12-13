@@ -2,9 +2,10 @@
 import { computed } from 'vue';
 import { RouterLink, useRoute } from 'vue-router';
 import { isPluginEnabled } from '@shared/plugins';
+import { usePostNavigation } from '@web/composables/usePostNavigation';
 import { useMediaQuery } from '@web/composables/useMediaQuery';
 import { useSiteStore } from '@web/stores/site';
-import { CheckinHeroWidget } from '@web/installed';
+import { CheckinHeroWidget, getVisiblePlayLinks } from '@web/installed';
 import PosterCarousel from './PosterCarousel.vue';
 import IconSvg, { type IconName } from './IconSvg.vue';
 
@@ -44,20 +45,17 @@ const toolsLabel = computed(() =>
   gameEnabled.value && toysEnabled.value ? '游戏与小工具' : gameEnabled.value ? '游戏' : '小工具'
 );
 const showAside = computed(() =>
-  (wide.value || home.value) && (checkinEnabled.value || showTools.value || posters.value.length > 0)
+  (desktop.value || home.value) && (checkinEnabled.value || showTools.value || posters.value.length > 0)
 );
 
-// Keep an article search or sort in place when switching boards.
-function articles(block?: string) {
-  const { sort, q } = route.query;
-  return { path: '/articles', query: { block, sort: sort === 'hot' && isPluginEnabled(site.config, 'recommend') ? sort : undefined, q } };
-}
+const { articles, activeBlock } = usePostNavigation();
+const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site.config));
 </script>
 
 <template>
   <div v-if="site.config.siteMode === 'blog'" class="blog-reading"><slot /></div>
-  <div v-else class="community" :class="{ 'community--with-aside': wide && showAside }">
-    <div v-if="desktop" class="community-nav">
+  <div v-else class="community" :class="{ 'community--with-aside': desktop && showAside }">
+    <div v-if="wide" class="community-nav">
       <nav aria-label="主要导航">
         <RouterLink to="/" class="entry"><IconSvg name="home" :size="18" /> 首页</RouterLink>
         <RouterLink to="/messages" class="entry">
@@ -68,33 +66,40 @@ function articles(block?: string) {
         </RouterLink>
         <RouterLink to="/saved" class="entry"><IconSvg name="bookmark" :size="18" /> 收藏</RouterLink>
         <RouterLink to="/boards" class="entry section-link">
-          板块 <IconSvg name="chevron-right" :size="15" class="ml-auto" />
+          <IconSvg name="grid" :size="18" /> 板块 <IconSvg name="chevron-right" :size="15" class="ml-auto" />
         </RouterLink>
       </nav>
       <nav v-if="!directory" aria-label="板块">
         <RouterLink v-if="route.name === 'articles'" :to="articles()" class="entry board"
-          :aria-current-value="route.query.block ? 'false' : 'page'">
+          :aria-current-value="activeBlock ? 'false' : 'page'">
           <IconSvg name="article" :size="16" /> 全部帖子
         </RouterLink>
         <RouterLink v-for="board in site.blocks" :key="board.id" :to="articles(board.slug)"
-          :aria-current-value="route.query.block === board.slug ? 'page' : 'false'" class="entry board">
+          :aria-current-value="activeBlock === board.slug ? 'page' : 'false'" class="entry board">
           <IconSvg v-if="board.isPrivate" name="lock" :size="16" />
           <span v-else aria-hidden="true" class="hash" />
           <span class="truncate">{{ board.name }}</span>
           <span v-if="board.postCount != null" class="ml-auto text-xs tabular-nums text-[var(--ds-color-text-3)]">{{ board.postCount }}<span class="sr-only"> 帖</span></span>
         </RouterLink>
       </nav>
+      <nav v-if="shortcuts.length" :aria-label="toolsLabel" class="nav-shortcuts">
+        <RouterLink v-for="item in shortcuts" :key="item.id" :to="item.to" class="entry">
+          <IconSvg :name="item.icon" :size="18" /> {{ item.label }}
+        </RouterLink>
+      </nav>
       <footer class="nav-legal">
         <RouterLink to="/privacy">隐私政策</RouterLink>
-        <RouterLink to="/guidelines">社区公约</RouterLink>
+        <RouterLink to="/guidelines">社区规则</RouterLink>
       </footer>
     </div>
 
-    <div class="min-w-0"><slot /></div>
+    <div class="min-w-0" :class="{ 'reading-pane': route.name === 'post-detail' || route.name === 'credits' }">
+      <slot />
+    </div>
 
     <aside v-if="showAside" class="side flex flex-col gap-4">
-      <CheckinHeroWidget v-if="checkinEnabled" />
-      <nav v-if="showTools" :aria-label="toolsLabel" class="tools">
+      <CheckinHeroWidget v-if="checkinEnabled" class="checkin-strip" />
+      <nav v-if="showTools" :aria-label="toolsLabel" class="tools ds-card">
         <RouterLink v-if="toysEnabled" to="/toys" class="entry font-semibold">
           {{ toolsLabel }} <IconSvg name="chevron-right" :size="15" class="ml-auto" />
         </RouterLink>
@@ -114,69 +119,97 @@ function articles(block?: string) {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   align-items: start;
-  gap: 20px;
+  gap: var(--workspace-gap, 16px);
   max-width: var(--reading-width);
   margin-inline: auto;
 }
 .community-nav {
-  position: fixed;
-  inset: var(--ds-topbar) auto 0 0;
-  width: var(--nav-width);
+  position: sticky;
+  top: calc(var(--ds-topbar) + var(--workspace-gap));
   display: flex;
   flex-direction: column;
-  overflow-y: auto;
-  padding: 16px 12px;
-  border-right: 1px solid var(--ds-color-border);
-  background: var(--ds-color-surface-soft);
-}
-.entry {
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  padding-inline: 12px;
-  min-height: 40px;
-  font-size: var(--ds-text-sm);
-  color: var(--ds-color-text);
-  border-radius: 9px;
-  text-decoration: none;
-}
-.entry:hover {
-  background: color-mix(in srgb, var(--ds-color-text) 5%, transparent);
-}
-.entry[aria-current="page"] {
-  background: color-mix(in srgb, var(--ds-color-text) 8%, transparent);
-  font-weight: 600;
-}
-.section-link {
-  margin-top: 22px;
-  font-size: var(--ds-text-xs);
-  color: var(--ds-color-muted);
-}
-.board { color: var(--ds-color-text-2); min-height: 38px; }
-.hash::before { content: '#'; }
-.hash { flex: 0 0 18px; color: var(--ds-color-muted); text-align: center; font-size: 1rem; }
-.nav-legal {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 14px;
-  margin-top: auto;
-  padding: 24px 12px 4px;
-  font-size: .75rem;
-  color: var(--ds-color-muted);
-}
-.nav-legal a:hover { color: var(--ds-color-text); }
-.community--with-aside {
-  grid-template-columns: minmax(0, 1fr) 256px;
-  gap: 48px;
-}
-.community--with-aside .side {
-  position: sticky;
-  top: 72px;
   min-width: 0;
-  max-height: calc(100dvh - 92px);
+  max-height: calc(100vh - var(--ds-topbar) - 2 * var(--workspace-gap));
+  max-height: calc(100dvh - var(--ds-topbar) - 2 * var(--workspace-gap));
   overflow-y: auto;
   scrollbar-width: thin;
 }
+.entry {
+  display: flex;
+  position: relative;
+  align-items: center;
+  gap: 12px;
+  padding-inline: 14px;
+  min-height: 44px;
+  font-size: var(--ds-text-base);
+  color: var(--ds-color-text-2);
+  border-radius: var(--ds-radius-sm);
+  text-decoration: none;
+  transition: color var(--dur-fast) var(--ds-ease), background-color var(--dur-fast) var(--ds-ease);
+}
+.entry > svg { flex: none; }
+.entry:hover { background: var(--ds-color-surface); color: var(--ds-color-brand-text); }
+.entry:focus-visible { outline-offset: -2px; }
+.entry[aria-current="page"] {
+  background: var(--ds-color-brand-soft);
+  color: var(--ds-color-brand-strong);
+  font-weight: 600;
+}
+.entry[aria-current="page"]::before {
+  content: '';
+  position: absolute;
+  inset-inline-start: 0;
+  width: 3px;
+  height: 18px;
+  border-radius: 2px;
+  background: var(--ds-color-brand);
+}
+.section-link { margin-top: 16px; }
+.board { min-height: 40px; font-size: var(--ds-text-sm); }
+.hash::before { content: '#'; }
+.hash { flex: 0 0 18px; color: var(--ds-color-muted); text-align: center; font: 500 16px var(--ds-mono); }
+.board[aria-current="page"] .hash { color: inherit; }
+.nav-shortcuts, .nav-legal { margin-top: 16px; border-top: 1px solid var(--ds-color-border); }
+.nav-shortcuts { padding-top: 12px; }
+.nav-legal {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 16px;
+  padding: 8px 14px;
+  font-size: var(--ds-text-xs);
+  color: var(--ds-color-muted);
+}
+.nav-legal a { display: inline-flex; align-items: center; min-height: 40px; }
+.nav-legal a:hover { color: var(--ds-color-brand-text); }
+.side { min-width: 0; }
 .side > * { flex-shrink: 0; }
-.tools { padding-block: 4px; }
+.tools { padding: 8px; }
+.tools .entry:hover { background: var(--ds-color-surface-soft); }
+.tools .entry:first-child { font-size: var(--ds-text-sm); }
+@media (min-width: 768px) {
+  .reading-pane, .side .checkin-strip {
+    background: var(--ds-color-surface);
+    border: 1px solid var(--ds-color-border);
+    border-radius: var(--ds-radius-md);
+  }
+  .reading-pane { padding: 4px var(--stream-gutter) 12px; }
+  .side .checkin-strip { padding: 8px 16px; }
+}
+@media (min-width: 1024px) {
+  .community--with-aside {
+    grid-template-columns: minmax(0, 1fr) var(--aside-width);
+    max-width: calc(var(--reading-width) + var(--aside-width) + var(--workspace-gap));
+  }
+  .community--with-aside .side {
+    position: sticky;
+    top: calc(var(--ds-topbar) + var(--workspace-gap));
+    max-height: calc(100dvh - var(--ds-topbar) - 2 * var(--workspace-gap));
+    overflow-y: auto;
+    scrollbar-width: thin;
+  }
+}
+@media (min-width: 1280px) {
+  .community { grid-template-columns: var(--nav-width) minmax(0, 1fr); max-width: none; }
+  .community--with-aside { grid-template-columns: var(--nav-width) minmax(0, 1fr) var(--aside-width); }
+}
 </style>

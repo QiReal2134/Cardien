@@ -28,7 +28,7 @@ useModalA11y(toRef(props, 'open'), dialogRef, {
         class="ds-modal-backdrop"
         role="dialog"
         aria-modal="true"
-        :aria-label="doc === 'privacy' ? '隐私政策' : '社区公约'"
+        :aria-label="doc === 'privacy' ? '隐私政策' : '社区规则'"
         @click.self="emit('close')"
       >
         <div ref="dialogRef" tabindex="-1" class="ds-modal legal-modal outline-none">

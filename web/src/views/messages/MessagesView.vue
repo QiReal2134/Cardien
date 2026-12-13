@@ -40,6 +40,15 @@ const auth = useAuthStore();
 const site = useSiteStore();
 
 const conversations = ref<ConvItem[]>([]);
+const conversationFilter = ref('');
+const filteredConversations = computed(() => {
+  const q = conversationFilter.value.trim().toLowerCase();
+  if (!q) return conversations.value;
+  return conversations.value.filter(c =>
+    [c.peerName, c.peerUsername ? '@' + c.peerUsername : '', c.lastMessage]
+      .some(value => value?.toLowerCase().includes(q))
+  );
+});
 const initialPeerQuery = typeof route.query.peer === 'string' ? route.query.peer.trim() : '';
 const activePeerId = ref<string>(initialPeerQuery);
 const desktop = useMediaQuery('(min-width: 768px)');
@@ -75,6 +84,7 @@ const threadReady = computed(() =>
   route.query.peer === activePeerId.value
 );
 
+const newMessageButton = ref<HTMLButtonElement | null>(null);
 const recipientEl = ref<HTMLInputElement | null>(null);
 const newPeerAccount = ref('');
 const selectedRecipient = ref('');
@@ -208,7 +218,12 @@ function toggleNewDm() {
     return;
   }
   newModalOpen.value = !newModalOpen.value;
-  if (newModalOpen.value) void nextTick(() => recipientEl.value?.focus());
+  if (newModalOpen.value) {
+    conversationFilter.value = '';
+    void nextTick(() => recipientEl.value?.focus());
+  } else {
+    newMessageButton.value?.focus({ preventScroll: true });
+  }
 }
 
 const threadRows = computed(() => {
@@ -249,11 +264,11 @@ async function sendThreadMessage() {
     }
     void loadConversations();
   } catch (err) {
-    if (!isUnmounted) {
+    if (!isUnmounted && auth.isLoggedIn && auth.currentUid === owner) {
       site.notify(err instanceof ApiError ? err.message : '发送失败', 'error');
     }
   } finally {
-    if (!isUnmounted) sending.value = false;
+    if (!isUnmounted && auth.currentUid === owner) sending.value = false;
   }
 }
 
@@ -263,7 +278,7 @@ async function sendNewMessage() {
   const account = (forcedUserId ?? newPeerAccount.value).trim();
   const text = newMessageDraft.value.trim();
   if (!account || !text || sending.value) return;
-
+  const owner = auth.currentUid;
   sending.value = true;
   try {
     const res = await api.sendDirectMessage(
@@ -271,12 +286,14 @@ async function sendNewMessage() {
         ? { toUserId: forcedUserId, content: text }
         : { toAccount: account, content: text }
     );
-    if (isUnmounted || !auth.isLoggedIn) return;
+    if (isUnmounted || !auth.isLoggedIn || auth.currentUid !== owner) return;
+    // A late reply must not take the reader back from a different conversation.
+    const stillComposing = newModalOpen.value;
     peerCandidates.value = [];
     newMessageDraft.value = '';
     newModalOpen.value = false;
     newPeerAccount.value = '';
-    if (res.peerId) {
+    if (stillComposing && res.peerId) {
       if (res.peerId === activePeerId.value && res.message) {
         messages.value = mergeMessages(messages.value, [res.message]);
         await nextTick();
@@ -289,7 +306,7 @@ async function sendNewMessage() {
     }
     void loadConversations();
   } catch (err) {
-    if (isUnmounted) return;
+    if (isUnmounted || !auth.isLoggedIn || auth.currentUid !== owner) return;
     if (err instanceof ApiError && err.status === 409) {
       const details = err.details as { candidates?: Array<{ id: string; name: string; username: string }> } | undefined;
       if (details?.candidates?.length) {
@@ -299,7 +316,7 @@ async function sendNewMessage() {
     }
     site.notify(err instanceof ApiError ? err.message : '发送失败', 'error');
   } finally {
-    if (!isUnmounted) sending.value = false;
+    if (!isUnmounted && auth.currentUid === owner) sending.value = false;
   }
 }
 
@@ -362,6 +379,11 @@ async function pollActiveThread() {
           const newest = messages.value[messages.value.length - 1]!;
           target.lastMessage = newest.content;
           target.lastAt = newest.createdAt;
+          if (conversations.value[0] !== target) {
+            conversations.value = [target, ...conversations.value.filter(c => c !== target)];
+          }
+        } else {
+          void loadConversations();
         }
         void site.refreshUnread(true);
         pollDelayMs = DM_POLL_MIN_MS;
@@ -449,18 +471,15 @@ watch([newPeerAccount, newModalOpen], () => {
 });
 
 watch(
-  () => auth.isLoggedIn,
-  (loggedIn) => {
-    if (loggedIn) {
-      if (!activePeerId.value && typeof route.query.peer === 'string' && route.query.peer.trim()) {
-        activePeerId.value = route.query.peer.trim();
-      }
-      bootstrapMessagesView();
-    } else {
+  () => auth.isLoggedIn ? auth.currentUid : null,
+  (uid, previous) => {
+    const oldPeer = activePeerId.value;
+    if (previous) {
       convReqSeq += 1;
       threadReqSeq += 1;
       stopThreadPoll();
       conversations.value = [];
+      conversationFilter.value = '';
       activePeerId.value = '';
       activePeer.value = null;
       messages.value = [];
@@ -471,6 +490,16 @@ watch(
       newModalOpen.value = false;
       listError.value = '';
       threadError.value = '';
+      loadingList.value = false;
+      loadingThread.value = false;
+      sending.value = false;
+    }
+    if (uid) {
+      const peer = typeof route.query.peer === 'string' ? route.query.peer.trim() : '';
+      // A change to activePeerId already starts loadThread through its watcher.
+      activePeerId.value = peer;
+      if (peer && peer === oldPeer) void loadThread(peer);
+      void loadConversations();
     }
   }
 );
@@ -511,7 +540,7 @@ onUnmounted(() => {
           <button
             type="button"
             class="flex items-center h-11 px-2 gap-1 text-sm font-medium text-[var(--ds-color-brand-text)] cursor-pointer"
-            :aria-expanded="newModalOpen"
+            ref="newMessageButton" :aria-expanded="newModalOpen"
             @click="toggleNewDm"
           >
             <IconSvg v-if="!newModalOpen" name="pen" :size="16" />
@@ -519,13 +548,20 @@ onUnmounted(() => {
           </button>
         </div>
 
+        <div v-if="conversations.length && !newModalOpen" class="filter-wrap">
+          <label class="conversation-filter">
+            <IconSvg name="search" :size="16" />
+            <input v-model="conversationFilter" type="search" aria-label="筛选会话" placeholder="筛选会话"
+              maxlength="100" @keydown.esc.stop="!$event.isComposing && (conversationFilter = '')" />
+          </label>
+        </div>
         <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain">
           <Transition name="ds-expand">
             <form
               v-if="newModalOpen && auth.isLoggedIn"
               class="p-4 border-b border-[var(--ds-color-border)] flex flex-col gap-3"
               @submit.prevent="sendNewMessage()"
-              @keydown.esc="toggleNewDm"
+              @keydown.esc.stop="!$event.isComposing && toggleNewDm()"
             >
               <input ref="recipientEl" v-model="newPeerAccount" :disabled="sending" type="text" class="ds-input" placeholder="对方手机号或昵称" aria-label="对方手机号或昵称" required />
               <div v-if="peerCandidates.length" class="flex flex-col gap-1.5">
@@ -572,12 +608,14 @@ onUnmounted(() => {
             <span class="text-sm text-[var(--ds-color-danger)]">{{ listError }}</span>
             <button type="button" class="ds-btn ds-btn--sm" @click="loadConversations">重试</button>
           </div>
-          <div v-else-if="!conversations.length" class="p-6 text-center text-sm text-[var(--ds-color-text-3)]">
-            暂无私信
+          <div v-else-if="!filteredConversations.length && !newModalOpen && (conversations.length || !desktop || chatEnabled)"
+            class="conversation-empty" role="status">
+            <IconSvg :name="conversationFilter.trim() ? 'search' : 'mail'" :size="28" />
+            {{ conversationFilter.trim() ? '未找到会话' : '暂无私信' }}
           </div>
           <TransitionGroup v-else name="ds-list" tag="div" class="relative">
             <button
-              v-for="c in conversations"
+              v-for="c in filteredConversations"
               :key="c.peerId"
               type="button"
               class="conversation"
@@ -677,8 +715,15 @@ onUnmounted(() => {
           </form>
         </template>
 
-        <div v-else class="flex-1 flex items-center justify-center p-6 text-sm text-[var(--ds-color-text-3)]">
-          选择或发起私信
+        <div v-else class="conversation-empty empty-thread flex-1">
+          <IconSvg name="mail" :size="36" />
+          <span v-if="conversations.length || newModalOpen">{{ newModalOpen ? '新私信' : '选择会话' }}</span>
+          <template v-else-if="!loadingList && !listError">
+            <span>暂无私信</span>
+            <button type="button" class="ds-btn ds-btn--primary ds-btn--sm" @click="toggleNewDm">
+              <IconSvg name="pen" :size="15" /> 写私信
+            </button>
+          </template>
         </div>
       </section>
     </div>
@@ -704,6 +749,45 @@ onUnmounted(() => {
   }
 }
 
+.conversation-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 48px 16px;
+  color: var(--ds-color-text-3);
+  font-size: var(--ds-text-sm);
+}
+.conversation-empty > svg { color: var(--ds-color-muted); }
+.empty-thread { background: var(--ds-color-surface-soft); }
+.filter-wrap { padding: 12px 16px 4px; }
+.conversation-filter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-inline: 12px;
+  color: var(--ds-color-muted);
+  background: var(--ds-color-surface-soft);
+  border: 1px solid var(--ds-color-border);
+  border-radius: var(--ds-radius-sm);
+}
+.conversation-filter:focus-within {
+  border-color: var(--ds-color-focus);
+  box-shadow: 0 0 0 2px var(--ds-color-focus-ring);
+}
+.conversation-filter input {
+  min-width: 0;
+  width: 100%;
+  height: 36px;
+  outline: none;
+  color: var(--ds-color-text);
+  font-size: var(--ds-text-sm);
+}
+.conversation-filter input::placeholder { color: var(--ds-color-muted); }
+@media (max-width: 767px) {
+  .conversation-filter input { font-size: 16px; height: 44px; }
+}
 .conversation {
   position: relative;
   display: flex;
@@ -728,6 +812,14 @@ onUnmounted(() => {
 }
 .conversation[aria-current] {
   background: var(--ds-color-brand-soft);
+}
+.conversation[aria-current]::before {
+  content: '';
+  position: absolute;
+  inset: 18% auto 18% 0;
+  width: 3px;
+  background: var(--ds-color-brand);
+  border-radius: 2px;
 }
 .conversation:focus-visible {
   outline-offset: -2px;

@@ -20,6 +20,10 @@ html {
   scrollbar-color: var(--td-scrollbar-color) transparent;
 }
 
+@media (max-width: 767px) {
+  html { scrollbar-gutter: auto; }
+}
+
 body {
   margin: 0;
   overflow-x: hidden;
@@ -141,24 +145,49 @@ body {
   border-color: var(--ds-color-border-hover);
 }
 
-/* The list is the reading surface, not a card on top of it. */
-.reading-list {
-  background: var(--ds-color-surface);
-}
-@media (min-width: 768px) {
-  .reading-list { margin-inline: -24px; }
-}
-.reading-list-bar {
+/* Shared reading surface: headings, list rows and pagination use the same inset. */
+.stream-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   min-height: 52px;
-  margin-inline: 16px;
+  margin-inline: var(--stream-gutter);
   border-bottom: 1px solid var(--ds-color-border);
 }
+.stream-heading :is(h1, h2) {
+  font-size: 1.125rem;
+  font-weight: 600;
+  line-height: 1.45;
+}
+.stream-total {
+  display: inline-block;
+  font-size: var(--ds-text-xs);
+  font-weight: 400;
+  color: var(--ds-color-text-3);
+  font-variant-numeric: tabular-nums;
+  margin-inline-start: 6px;
+}
+.stream-query {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 44px;
+  font-size: var(--ds-text-sm);
+  color: var(--ds-color-text-2);
+  cursor: pointer;
+}
+.stream-query > svg { flex-shrink: 0; }
+.stream-query:hover { color: var(--ds-color-brand-text); }
 @media (min-width: 768px) {
-  .reading-list-bar { margin-inline: 24px; }
+  .stream-heading { min-height: 58px; }
+  .post-stream, .board-directory {
+    background: var(--ds-color-surface);
+    border: 1px solid var(--ds-color-border);
+    border-radius: var(--ds-radius-md);
+  }
 }
 
 /* ---------- Buttons ---------- */
@@ -456,6 +485,15 @@ body {
   color: var(--ds-color-brand-text);
   font-weight: 600;
 }
+.rail-btn[aria-current='page']::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  width: 28px;
+  height: 3px;
+  border-radius: 0 0 2px 2px;
+  background: var(--ds-color-indicator);
+}
 @media (max-width: 767px) {
   :root { --ds-tabbar: max(60px, 1.25rem + 32px); }
   .app-page {
@@ -484,6 +522,7 @@ body {
 
 /* Comfortable touch targets on phones */
 @media (max-width: 767px) {
+  .ds-btn--lg { min-height: 44px; }
   .ds-btn--sm {
     min-height: 44px;
     height: auto;

@@ -1,28 +1,34 @@
 <script setup lang="ts">
 import { RouterLink } from 'vue-router';
+import IconSvg from './IconSvg.vue';
 import { extractPlainExcerpt } from '@shared/excerpt';
 import { postHeading } from '@shared/seo';
 import type { PostItem } from '@web/api/client';
 
 defineProps<{ siteName: string; intro: string; items: PostItem[]; canWrite: boolean;
-  loading: boolean; error: string; moreError?: string; searching: boolean; hasMore: boolean; loadingMore: boolean }>();
-defineEmits<{ retry: []; more: [] }>();
+  loading: boolean; error: string; moreError?: string; searching: boolean; query?: string; hasMore: boolean; loadingMore: boolean }>();
+defineEmits<{ retry: []; more: []; clear: [] }>();
 const date = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'long' });
 </script>
 <template>
   <section class="blog-index">
-    <header>
-      <p class="eyebrow">个人博客</p>
+    <header :class="{ compact: searching }">
+      <p v-if="!searching" class="eyebrow">个人博客</p>
       <h1>{{ siteName }}</h1>
-      <p v-if="intro" class="intro">{{ intro }}</p>
-      <RouterLink v-if="canWrite" to="/compose" class="ds-btn ds-btn--primary ds-btn--sm">写文章</RouterLink>
+      <p v-if="intro && !searching" class="intro">{{ intro }}</p>
+      <RouterLink v-if="canWrite && !searching" to="/compose" class="ds-btn ds-btn--primary ds-btn--sm">写文章</RouterLink>
     </header>
-    <h2 class="section-label">{{ searching ? '搜索结果' : '最新文章' }}</h2>
+    <div class="section-label">
+      <h2>{{ searching ? '搜索结果' : '最新文章' }}</h2>
+      <button v-if="query" type="button" class="stream-query" aria-label="清除搜索" @click="$emit('clear')">
+        <span class="truncate">{{ query }}</span><IconSvg name="x" :size="16" />
+      </button>
+    </div>
     <p v-if="error" role="alert">{{ error }} <button class="ds-btn ds-btn--sm" @click="$emit('retry')">重试</button></p>
     <p v-else-if="loading" role="status">加载中…</p>
     <p v-else-if="!items.length" class="empty">{{ searching ? '未找到文章' : '暂无文章' }}</p>
     <template v-else>
-      <article v-for="post in items" :key="post.id">
+      <article v-for="post in items" :key="post.id" :data-article="post.id">
         <time :datetime="post.createdAt">{{ date.format(new Date(post.createdAt)) }}</time>
         <h3><RouterLink :to="'/post/' + post.id">{{ postHeading(post) }}</RouterLink></h3>
         <p>{{ extractPlainExcerpt(post.content, 150) }}</p>
@@ -33,17 +39,26 @@ const date = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateS
   </section>
 </template>
 <style scoped>
-.blog-index { width: min(100%, 44rem); margin: 0 auto; padding: 0 1rem 4rem; overflow-wrap: anywhere; }
+.blog-index { width: min(100%, 44rem); margin: 0 auto; padding: 0 1rem 2rem; overflow-wrap: anywhere; }
 header { padding: clamp(2.5rem, 7vw, 5rem) 0 2rem; }
 .eyebrow,.section-label,time,.empty { color: var(--ds-color-muted); font-size: .8125rem; }
 h1,h3 { font-family: ui-serif, 'Songti SC', 'SimSun', serif; color: var(--ds-color-text); }
 h1 { font-size: clamp(2.2rem, 7vw, 4rem); font-weight: 650; line-height: 1.2; margin: .6rem 0; }
 .intro,article p { color: var(--ds-color-text-2); line-height: 1.8; }
 header a { margin-top: 1rem; }
-.section-label { border-bottom: 1px solid var(--ds-color-border); padding-bottom: .75rem; }
+.eyebrow { display: flex; align-items: center; gap: 10px; color: var(--ds-color-brand-text); }
+.eyebrow::before { content: ''; width: 24px; height: 2px; background: var(--ds-color-indicator); }
+.compact { padding-block: 24px 12px; }
+.compact h1 { font-size: 1.5rem; }
+.section-label { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 44px; border-bottom: 1px solid var(--ds-color-border); }
+.section-label h2 { font-weight: 600; flex: none; }
+.blog-index > p { padding-block: 1.5rem; font-size: var(--ds-text-sm); }
+[role="alert"] { color: var(--ds-color-danger); }
+[role="alert"] button { margin-left: .75rem; }
+@media (max-width: 767px) { .blog-index { padding-inline: 4px; } }
 article,.empty { padding-block: 1.65rem; }
 article { border-bottom: 1px solid var(--ds-color-border); }
 h3 { font-size: clamp(1.25rem, 4vw, 1.6rem); font-weight: 650; margin-block: .45rem; }
-h3 a:hover { text-decoration: underline; }
+h3 a:hover { color: var(--ds-color-brand-text); text-decoration: underline; text-underline-offset: .2em; }
 .blog-index > button { margin-top: 1rem; }
 </style>

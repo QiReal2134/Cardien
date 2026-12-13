@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { usePageEnd } from '@web/composables/usePageEnd';
+import { useReadingPosition } from '@web/composables/useReadingPosition';
 import { computed, defineAsyncComponent, nextTick, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { api, ApiError, uploadFileToPresignedUrl, type PostItem } from '@web/api/client';
@@ -59,7 +60,14 @@ const userBio = ref<string | null>(null);
 const tabListRef = ref<HTMLElement | null>(null);
 let loadSeq = 0;
 let statsSeq = 0;
-const { loadSentinel, moreError } = usePageEnd(() => void loadList(false));
+const loadMore = () => void loadList(false);
+const { loadSentinel, moreError } = usePageEnd(loadMore);
+const listEl = useReadingPosition({
+  count: computed(() => items.value.length),
+  busy: computed(() => loading.value || loadingMore.value),
+  hasMore, moreError, loadMore,
+  controls: { activeTab, sortMode, searchText },
+});
 
 // Settings: Profile form
 const profileNickname = ref('');
@@ -156,13 +164,14 @@ const visibleItems = computed(() => {
 
 let searchTimer: number | undefined;
 watch(searchText, () => {
+  if (!auth.isLoggedIn || activeTab.value === 'settings') return;
   ++loadSeq;
   loading.value = true;
   errorMsg.value = '';
   window.clearTimeout(searchTimer);
   searchTimer = window.setTimeout(() => void loadList(), 300);
 });
-watch(sortMode, () => void loadList());
+watch(sortMode, () => { if (auth.isLoggedIn) void loadList(); });
 
 function selectTab(tab: SpaceTab) {
   if (tab === activeTab.value) return;
@@ -413,8 +422,18 @@ function postCoverUrl(post: PostItem): string | null {
 
 watch(
   () => auth.isLoggedIn ? auth.currentUid : null,
-  (loggedIn) => {
+  (loggedIn, previous) => {
     visitorPreview.value = false;
+    if (previous) {
+      activeTab.value = 'posts';
+      searchText.value = '';
+      sortMode.value = 'latest';
+      currentPassword.value = '';
+      newPassword.value = '';
+      pwdError.value = '';
+      userBio.value = null;
+      postCount.value = likeCount.value = followerCount.value = followingCount.value = myTotalViews.value = 0;
+    }
     ++loadSeq;
     ++statsSeq;
     window.clearTimeout(searchTimer);
@@ -429,6 +448,8 @@ watch(
 );
 
 onUnmounted(() => {
+  ++loadSeq;
+  ++statsSeq;
   window.clearTimeout(searchTimer);
 });
 </script>
@@ -496,7 +517,7 @@ onUnmounted(() => {
                 </div>
 
                 <p class="mt-1 text-[0.8125rem] text-white/90 flex items-center gap-x-2.5 gap-y-0.5 flex-wrap">
-                  <span>@{{ auth.user.username || '—' }}</span>
+                  <span class="truncate max-w-full">@{{ auth.user.username || '—' }}</span>
                   <span v-if="userBio" class="truncate max-w-full sm:max-w-[360px]">· {{ userBio }}</span>
                   <button
                     v-else
@@ -739,11 +760,14 @@ onUnmounted(() => {
                 <p class="text-[0.9375rem] text-[var(--ds-color-text-3)]">
                   {{ searchText.trim() ? '未找到帖子' : activeTab === 'saved' ? '暂无收藏' : activeTab === 'liked' ? '暂无点赞' : '暂无帖子' }}
                 </p>
-                <RouterLink v-if="!searchText.trim() && activeTab === 'saved'" to="/articles" class="ds-btn ds-btn--primary ds-btn--sm no-underline">
+                <button v-if="searchText.trim()" type="button" class="ds-btn ds-btn--sm" @click="searchText = ''">
+                  清除搜索
+                </button>
+                <RouterLink v-else-if="activeTab === 'saved'" to="/articles" class="ds-btn ds-btn--primary ds-btn--sm no-underline">
                   浏览帖子
                 </RouterLink>
                 <RouterLink
-                  v-else-if="!searchText.trim() && activeTab === 'posts' && (site.config.siteMode !== 'blog' || auth.user?.role === 'super_admin')"
+                  v-else-if="activeTab === 'posts' && (site.config.siteMode !== 'blog' || auth.user?.role === 'super_admin')"
                   to="/compose"
                   class="ds-btn ds-btn--primary ds-btn--sm no-underline"
                 >
@@ -751,10 +775,10 @@ onUnmounted(() => {
                 </RouterLink>
               </div>
 
-              <div v-else class="px-4 md:px-6 divide-y divide-[var(--ds-color-border)]">
+              <div v-else ref="listEl" class="px-4 md:px-6 divide-y divide-[var(--ds-color-border)]">
                 <article
                   v-for="post in visibleItems"
-                  :key="post.id"
+                  :key="post.id" :data-article="post.id"
                   v-memo="[post.title, post.content, post.blockName, post.status, post.isPinned, post.likeCount, post.commentCount, post.viewCount, post.createdAt, postCoverUrl(post)]"
                   class="ds-cv-row group relative py-4 flex items-start gap-3 focus-within:outline-2 focus-within:outline-[var(--ds-color-focus)]"
                 >
@@ -781,7 +805,7 @@ onUnmounted(() => {
                         {{ post.title || '无标题' }}
                       </RouterLink>
                     </h3>
-                    <p class="text-[0.9375rem] text-[var(--ds-color-text-2)] line-clamp-2 leading-relaxed">
+                    <p class="text-[0.9375rem] text-[var(--ds-color-text-2)] line-clamp-2 leading-relaxed [overflow-wrap:anywhere]">
                       {{ extractPlainExcerpt(post.content, 90) }}
                     </p>
                     <div
@@ -905,6 +929,7 @@ onUnmounted(() => {
 }
 @media (max-width: 767px) {
   .profile-aside { border-top: 1px solid var(--ds-color-border); }
+  button.me-hero-pill { min-height: 44px; }
 }
 
 .me-hero-scrim {
