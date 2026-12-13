@@ -39,9 +39,14 @@ it('runs a complete forum lifecycle with the installed component set', async () 
     expect((await request('/api/auth/register', { nickname: '核心读者', username: 'corereader', password: 'ReaderPass123!' })).status).toBe(200);
     const reader = await request('/api/auth/login', { account: 'corereader', password: 'ReaderPass123!' });
     expect(reader.cookie).toBeTruthy();
-    const post = await request('/api/post', { block: 'core-news', title: '图书馆开放', content: '周三照常开放' }, reader.cookie);
+    const source = '## 本周安排\n\n周三**照常开放**。\n\n- [ ] 借书\n\n[阅览室](/articles)';
+    const post = await request('/api/post', { block: 'core-news', title: '图书馆开放', content: source }, reader.cookie);
     expect(post.status).toBe(200);
     const id = post.data.id as string;
+    expect((await request('/api/post?id=' + id)).data.post).toMatchObject({ title: '图书馆开放', content: source });
+    const revised = source.replace('[ ]', '[x]') + '\n\n| 日期 | 时间 |\n| --- | --- |\n| 周三 | 9:00 |';
+    expect((await request('/api/post', { id, content: revised }, reader.cookie, 'PATCH')).status).toBe(200);
+    expect((await request('/api/post?id=' + id)).data.post).toMatchObject({ title: '图书馆开放', content: revised });
     expect((await request('/api/post/comments', { postId: id, content: '收到通知' }, reader.cookie)).status).toBe(200);
     expect((await request('/api/post?id=' + id)).data.post.commentCount).toBe(1);
 

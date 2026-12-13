@@ -4,8 +4,6 @@ import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import {
   MAX_IMAGES_PER_POST,
-  MAX_POST_CONTENT_LENGTH,
-  MAX_POST_TITLE_LENGTH,
   MAX_POLL_OPTIONS,
   MIN_POLL_OPTIONS,
   RECOMMENDED_COMPRESSED_IMAGE_BYTES,
@@ -16,10 +14,9 @@ import { api, ApiError, uploadFileToPresignedUrl } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
-import { renderSafeMarkdown } from '@web/utils/markdown';
+import MarkdownEditor from './MarkdownEditor.vue';
 import { compressImageForUpload, formatBytes } from '@web/utils/image-compress';
 import { formatShanghaiTime } from '@web/utils/format';
-import { useMediaQuery } from '@web/composables/useMediaQuery';
 import { useFieldError } from '@web/composables/useFieldError';
 import { useUnsavedChanges } from '@web/composables/useUnsavedChanges';
 import { confirmAction } from '@web/composables/useConfirm';
@@ -65,13 +62,7 @@ const pollEnabled = ref(false);
 const pollMultiple = ref(false);
 const pollExpireHours = ref('');
 const pollOptions = ref<string[]>(['', '']);
-const editorMode = ref<'write' | 'preview' | 'split'>('write');
-const formatOpen = ref(false);
-const canSplit = useMediaQuery('(min-width: 768px)');
-watch(canSplit, (wide) => {
-  if (!wide && editorMode.value === 'split') editorMode.value = 'write';
-});
-const textareaEl = ref<HTMLTextAreaElement | null>(null);
+const editorSession = ref(0);
 const fileInputEl = ref<HTMLInputElement | null>(null);
 
 const images = ref<UploadedImageEntry[]>([]);
@@ -131,8 +122,6 @@ const noLocalDraft = computed(() =>
 const requiredMediaVisibility = computed<MediaVisibility>(() =>
   visibility.value === 'public' && !selectedBlock.value?.isPrivate ? 'public' : 'private'
 );
-
-const renderedPreview = computed(() => renderSafeMarkdown(content.value));
 
 const readyMediaIds = computed(() =>
   images.value
@@ -242,8 +231,8 @@ function resetComposeFields() {
     }
   }
   images.value = [];
-  formatOpen.value = false;
-  editorMode.value = 'write';
+  editorSession.value++;
+  clearError();
   blockId.value = defaultBlockId();
   title.value = '';
   content.value = '';
@@ -258,13 +247,16 @@ function resetComposeFields() {
 }
 
 async function discardDraft() {
+  const session = editorSession.value;
   const ok = await confirmAction({
     title: '清空草稿',
     message: '确定清空当前草稿吗？',
     confirmText: '清空',
     danger: true,
   });
-  if (!ok) return;
+  if (!ok || isUnmounted || session !== editorSession.value) return;
+  editorSession.value++;
+  clearError();
   cancelDraftSave();
   const ownerUid = auth.currentUid ?? auth.lastKnownUid;
   prefs.clearComposeDraft(ownerUid);
@@ -305,44 +297,28 @@ function cancelCompose() {
   }
 }
 
-function insertMarkdown(before: string, after = '', placeholder = '文本') {
-  const el = textareaEl.value;
-  if (!el || submitting.value) return;
-  const start = el.selectionStart ?? content.value.length;
-  const end = el.selectionEnd ?? start;
-  const selected = content.value.slice(start, end) || placeholder;
-  const formatted = content.value.slice(0, start) + before + selected + after + content.value.slice(end);
-  if (formatted.length > MAX_POST_CONTENT_LENGTH) {
-    fail('compose-body', '正文不能超过 ' + MAX_POST_CONTENT_LENGTH + ' 字');
-    return;
-  }
-  content.value = formatted;
-  requestAnimationFrame(() => {
-    if (!el.isConnected) return;
-    el.focus();
-    el.setSelectionRange(start + before.length, start + before.length + selected.length);
-  });
-}
-
-async function handleFilesSelected(evt: Event) {
+function handleFilesSelected(evt: Event) {
   const input = evt.target as HTMLInputElement;
   const files = Array.from(input.files || []);
   input.value = '';
-  if (!files.length) return;
+  void addImages(files);
+}
 
+async function addImages(files: File[]) {
+  if (!files.length || submitting.value) return;
+  const session = editorSession.value;
   if (!auth.isLoggedIn) {
     auth.openAuthModal('login', '请先登录');
     return;
   }
 
   const remaining = MAX_IMAGES_PER_POST - images.value.length;
-  if (remaining <= 0) {
+  if (files.length > remaining) {
     site.notify(`最多附加 ${MAX_IMAGES_PER_POST} 张图片`, 'warning');
-    return;
   }
 
   for (const file of files.slice(0, remaining)) {
-    if (isUnmounted) return;
+    if (isUnmounted || session !== editorSession.value || images.value.length >= MAX_IMAGES_PER_POST) return;
     const mediaVisibility = requiredMediaVisibility.value;
     const entry = reactive<UploadedImageEntry>({
       localId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
@@ -464,11 +440,10 @@ async function submitPost() {
   const trimmedTitle = title.value.trim();
   const trimmedContent = content.value.trim();
   if (!trimmedTitle) {
-    fail('compose-title', '请填写帖子标题');
+    fail('compose-title', blog.value ? '请填写文章标题' : '请填写帖子标题');
     return;
   }
   if (!trimmedContent) {
-    if (editorMode.value === 'preview') editorMode.value = 'write';
     fail('compose-body', '请填写正文');
     return;
   }
@@ -657,25 +632,7 @@ watch(postableBlocks, list => {
   else if (!hasDraftContent() && !images.value.length) blockId.value = defaultBlockId();
 });
 
-function focusInvalidBody() {
-  if (invalidId.value === 'compose-body') {
-    textareaEl.value?.focus();
-    textareaEl.value?.scrollIntoView?.({ block: 'center' });
-  }
-}
-
 watch([visibility, pollEnabled, pollsAvailable], clearError);
-
-function onEditorKeydown(e: KeyboardEvent) {
-  if (e.isComposing || e.altKey || e.shiftKey || !(e.metaKey || e.ctrlKey)) return;
-  const key = e.key.toLowerCase();
-  if (key !== 'enter' && key !== 'b' && key !== 'i') return;
-  e.preventDefault();
-  if (e.repeat) return;
-  if (key === 'enter') void submitPost();
-  else if (key === 'b') insertMarkdown('**', '**', '加粗文本');
-  else insertMarkdown('*', '*', '斜体文本');
-}
 
 async function loadEditPost() {
   if (!editPostId) return;
@@ -817,87 +774,13 @@ onUnmounted(() => {
       <div v-if="isEditMode && loadingEdit" role="status">加载中…</div>
       <fieldset v-if="editReady" class="min-w-0 border-0 p-0 m-0" :disabled="submitting">
         <div class="compose-grid">
-          <div class="min-w-0 flex flex-col">
-            <div class="flex items-center gap-3">
-              <input
-                v-bind="field('compose-title')"
-                v-model="title"
-                type="text"
-                :maxlength="MAX_POST_TITLE_LENGTH"
-                class="compose-title min-w-0 flex-1"
-                aria-label="帖子标题"
-                placeholder="标题"
-              />
-              <span v-if="title.length" class="text-[0.8125rem] text-[var(--ds-color-text-3)] tabular-nums">{{ title.length }}/{{ MAX_POST_TITLE_LENGTH }}</span>
-            </div>
-            <p v-if="invalidId === 'compose-title'" id="compose-error" role="alert" class="ds-field-error">{{ submitError }}</p>
-
-            <p v-if="invalidId === 'compose-body'" id="compose-error" role="alert" class="ds-field-error">{{ submitError }}</p>
-            <Transition name="ds-fade" mode="out-in" @after-enter="focusInvalidBody">
-              <div
-                :key="editorMode"
-                class="grid gap-3"
-                :class="editorMode === 'split' ? 'grid-cols-1 md:grid-cols-2' : 'grid-cols-1'"
-              >
-                <textarea
-                  v-if="editorMode !== 'preview'"
-                  ref="textareaEl" v-bind="field('compose-body')"
-                  v-model="content"
-                  rows="7"
-                  :maxlength="MAX_POST_CONTENT_LENGTH"
-                  class="compose-body"
-                  aria-label="帖子正文"
-                  placeholder="正文…"
-                  @keydown="onEditorKeydown"
-                />
-
-                <div
-                  v-if="editorMode !== 'write'"
-                  class="compose-preview"
-                  :class="{ 'border-l border-[var(--ds-color-border)] pl-4': editorMode === 'split' }"
-                >
-                  <Transition name="ds-fade" mode="out-in">
-                    <div v-if="content.trim()" key="preview-body" class="md-prose" v-html="renderedPreview" />
-                    <div v-else key="preview-empty" class="text-[0.8125rem] text-[var(--ds-color-text-3)]">暂无预览</div>
-                  </Transition>
-                </div>
-              </div>
-            </Transition>
-
-            <div class="flex items-center justify-between flex-wrap gap-x-3 border-b border-[var(--ds-color-border)]">
-              <div class="flex items-center gap-1">
-                <button v-if="editorMode !== 'preview'" type="button" class="compose-tool"
-                  :aria-expanded="formatOpen" aria-controls="compose-format" @click="formatOpen = !formatOpen">
-                  格式
-                </button>
-                <span class="px-1 text-[0.8125rem] text-[var(--ds-color-muted)] tabular-nums">{{ content.length }} 字</span>
-              </div>
-              <div class="flex items-center gap-2">
-                <button
-                  v-for="m in [
-                    { key: 'write', label: '编辑' },
-                    { key: 'preview', label: '预览' },
-                    { key: 'split', label: '分栏' },
-                  ] as const"
-                  v-show="m.key !== 'split' || canSplit"
-                  :key="m.key"
-                  type="button"
-                  class="compose-tool mode-option"
-                  :aria-pressed="editorMode === m.key"
-                  @click="editorMode = m.key"
-                >{{ m.label }}</button>
-              </div>
-            </div>
-            <div v-show="formatOpen && editorMode !== 'preview'" id="compose-format"
-              class="flex flex-wrap gap-1 py-1 border-b border-[var(--ds-color-border)]">
-                <button type="button" class="compose-tool" aria-label="加粗" title="加粗" aria-keyshortcuts="Control+B Meta+B" @click="insertMarkdown('**', '**', '加粗文本')"><strong>B</strong></button>
-                <button type="button" class="compose-tool" aria-label="斜体" title="斜体" aria-keyshortcuts="Control+I Meta+I" @click="insertMarkdown('*', '*', '斜体文本')"><em>I</em></button>
-                <button type="button" class="compose-tool" aria-label="二级标题" title="二级标题" @click="insertMarkdown('\n## ', '', '小标题')">H2</button>
-                <button type="button" class="compose-tool" aria-label="引用" title="引用" @click="insertMarkdown('\n> ', '', '引用内容')">引用</button>
-                <button type="button" class="compose-tool" aria-label="行内代码" title="行内代码" @click="insertMarkdown('`', '`', '代码')">代码</button>
-                <button type="button" class="compose-tool" aria-label="无序列表" title="无序列表" @click="insertMarkdown('\n- ', '', '列表项')">列表</button>
-            </div>
-          </div>
+          <MarkdownEditor
+            :key="editorSession" v-model="content" v-model:title="title"
+            :article="blog" :disabled="submitting" :can-upload="images.length < MAX_IMAGES_PER_POST"
+            :field="field" :invalid-id="invalidId" :error="submitError"
+            @invalid="fail('compose-body', $event)" @submit="submitPost"
+            @upload="fileInputEl?.click()" @images="addImages"
+          />
 
           <section aria-label="发布设置" class="min-w-0 lg:border-l lg:border-[var(--ds-color-border)] lg:pl-6">
             <h2 class="hidden lg:block font-semibold pt-2">发布设置</h2>
@@ -1030,44 +913,12 @@ onUnmounted(() => {
     grid-template-columns: minmax(0, 1fr) clamp(320px, 29%, 400px);
     gap: 24px;
   }
-  .compose-grid :is(.compose-body, .compose-preview) {
-    min-height: clamp(300px, 42dvh, 520px);
-  }
 }
 
-.compose-title,
-.compose-body,
 .compose-board {
   background: transparent;
   color: var(--ds-color-text);
   border: 0;
-}
-.compose-title {
-  min-height: 48px;
-  font-size: 1.25rem;
-  font-weight: 600;
-}
-.compose-title::placeholder,
-.compose-body::placeholder { color: var(--td-text-color-placeholder); }
-.compose-title:focus:not([aria-invalid]),
-.compose-body:focus:not([aria-invalid]) {
-  outline: 2px solid transparent;
-  box-shadow: inset 0 -1px var(--ds-color-brand);
-}
-.compose-body,
-.compose-preview {
-  width: 100%;
-  min-height: 200px;
-  font-size: 1rem;
-  line-height: 1.75;
-  padding-block: 8px;
-}
-.compose-body { resize: vertical; }
-.compose-preview {
-  max-height: 440px;
-  overflow-y: auto;
-}
-.compose-board {
   min-width: 0;
   max-width: min(70%, 240px);
   min-height: 44px;
@@ -1093,15 +944,7 @@ onUnmounted(() => {
   accent-color: var(--ds-color-brand);
 }
 .compose-tool:disabled { opacity: 0.5; cursor: default; }
-.compose-tool:hover:not(:disabled),
-.mode-option[aria-pressed="true"] { color: var(--ds-color-brand-text); }
-.mode-option[aria-pressed="true"] {
-  font-weight: 600;
-  box-shadow: inset 0 -2px currentColor;
-}
-@media (min-width: 768px) {
-  .compose-title { font-size: 1.5rem; }
-  .compose-body,
-  .compose-preview { min-height: 280px; }
+@media (hover: hover) {
+  .compose-tool:hover:not(:disabled) { color: var(--ds-color-brand-text); }
 }
 </style>

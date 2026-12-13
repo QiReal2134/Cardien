@@ -9,6 +9,7 @@ import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { confirmAction } from '@web/composables/useConfirm';
 import { renderSafeMarkdown } from '@web/utils/markdown';
+import MarkdownBody from '@web/components/MarkdownBody.vue';
 import { setPostMetadata } from '@web/utils/seo';
 import { postHeading } from '@shared/seo';
 import { formatRelativeTime, formatShanghaiFull, isValidPostId, displayAuthorName } from '@web/utils/format';
@@ -185,8 +186,6 @@ let rafPending = false;
 let scrollRafId = 0;
 
 const postId = computed(() => String(route.params.id || '').trim());
-
-const sanitizedBody = computed(() => renderSafeMarkdown(post.value?.content || ''));
 
 const MAX_COMMENT_HTML_CACHE_ENTRIES = 200;
 const commentHtmlCache = new Map<string, { content: string; html: string }>();
@@ -932,7 +931,7 @@ onUnmounted(() => {
           </h1>
 
           <!-- Sanitized Markdown Body (Editorial Reading Experience) -->
-          <div class="md-prose !text-base !leading-[1.8]" v-html="sanitizedBody" />
+          <MarkdownBody :source="post.content || ''" />
 
           <!-- Post Images -->
           <div

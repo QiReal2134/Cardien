@@ -5,7 +5,7 @@ import { isPluginEnabled } from '@shared/plugins';
 import { usePostNavigation } from '@web/composables/usePostNavigation';
 import { useMediaQuery } from '@web/composables/useMediaQuery';
 import { useSiteStore } from '@web/stores/site';
-import { CheckinHeroWidget, getVisiblePlayLinks } from '@web/installed';
+import { CheckinHeroWidget, extensionRoutes, getVisiblePlayLinks } from '@web/installed';
 import PosterCarousel from './PosterCarousel.vue';
 import IconSvg, { type IconName } from './IconSvg.vue';
 
@@ -35,8 +35,10 @@ const visibleTools = computed<Array<{ to: string; icon: IconName; label: string 
       { to: '/toys/transfer', icon: 'upload', label: '极速快传' },
       { to: '/toys/quiz', icon: 'users', label: '默契考验' },
       { to: '/toys/ama', icon: 'comment', label: '真心话挑战' },
-      { to: '/toys/christmas', icon: 'comment', label: '圣诞树留言箱' },
     );
+    if (extensionRoutes.some(record => record.name === 'toys-christmas')) {
+      list.push({ to: '/toys/christmas', icon: 'comment', label: '圣诞树留言箱' });
+    }
   }
   return list;
 });

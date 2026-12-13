@@ -167,6 +167,110 @@ it('formats the current selection, respects IME and enforces the same limit as t
   expect(get('#compose-error').textContent).toContain(String(MAX_POST_CONTENT_LENGTH));
 });
 
+it('preserves selected text across preview and keeps rendered tables and tasks accessible', async () => {
+  await mount(Compose, '/compose');
+  const input = fill('#compose-body', '## 阅读\n\n- [x] 签到\n\n| 日期 | 活动 |\n| --- | --- |\n| 周五 | 分享 |');
+  await flush();
+  input.setSelectionRange(3, 5);
+  const modes = document.querySelectorAll<HTMLButtonElement>('.mode-switch button');
+  modes[1].click();
+  await flush();
+  expect(get('.compose-preview h2').textContent).toBe('阅读');
+  expect(get('.compose-preview input:checked').getAttribute('aria-label')).toBe('签到');
+  expect(get('.compose-preview .table-scroll td').textContent).toBe('周五');
+  modes[0].click();
+  await flush();
+  expect(get('#compose-body')).toBe(input);
+  expect([input.selectionStart, input.selectionEnd]).toEqual([3, 5]);
+  expect(document.activeElement).toBe(input);
+});
+
+it('keeps formatting and typing undoable, and forgets history on an account change', async () => {
+  await mount(Compose, '/compose');
+  const input = fill('#compose-body', '阅读\n写作');
+  input.select();
+  get('[data-tool="bullet"]').click();
+  await flush();
+  expect(input.value).toBe('- 阅读\n- 写作');
+  key(input, 'z', { ctrlKey: true });
+  await flush();
+  expect(input.value).toBe('阅读\n写作');
+  key(input, 'z', { metaKey: true, shiftKey: true });
+  await flush();
+  expect(input.value).toBe('- 阅读\n- 写作');
+  useAuthStore().applySessionUser({ ...user, id: 'second' });
+  await flush();
+  const next = get<HTMLTextAreaElement>('#compose-body');
+  key(next, 'z', { ctrlKey: true });
+  await flush();
+  expect(next.value).toBe('');
+  expect(get<HTMLButtonElement>('[data-tool="undo"]').disabled).toBe(true);
+});
+
+it('keeps composition intact and supports mobile line breaks without a keydown event', async () => {
+  const create = vi.spyOn(api, 'createPost');
+  await mount(Compose, '/compose');
+  fill('#compose-title', '活动');
+  const input = fill('#compose-body', '1. 读');
+  await flush();
+  input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+  input.value = '1. 读书';
+  input.dispatchEvent(new InputEvent('input', { isComposing: true, bubbles: true }));
+  key(input, 'Enter', { ctrlKey: true });
+  key(input, 'Enter');
+  expect(create).not.toHaveBeenCalled();
+  input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+  await flush();
+  expect(input.value).toBe('1. 读书');
+  const lineBreak = new InputEvent('beforeinput', { inputType: 'insertLineBreak', bubbles: true, cancelable: true });
+  input.dispatchEvent(lineBreak);
+  await flush();
+  expect(lineBreak.defaultPrevented).toBe(true);
+  expect(input.value).toBe('1. 读书\n2. ');
+  key(input, 'z', { ctrlKey: true });
+  await flush();
+  expect(input.value).toBe('1. 读书');
+  key(input, 'z', { ctrlKey: true });
+  await flush();
+  expect(input.value).toBe('1. 读');
+});
+
+it('opens a link dialog for the selection, validates the URL, and restores the editor', async () => {
+  await mount(Compose, '/compose');
+  const input = fill('#compose-body', '活动');
+  input.select();
+  key(input, 'k', { ctrlKey: true });
+  await flush();
+  const url = get<HTMLInputElement>('[role=dialog] input[inputmode=url]');
+  expect(document.activeElement).toBe(url);
+  const form = get('[role=dialog] form');
+  form.dispatchEvent(new Event('submit', { cancelable: true }));
+  await flush();
+  expect(url.getAttribute('aria-invalid')).toBe('true');
+  fill('[role=dialog] input[inputmode=url]', '/articles');
+  form.dispatchEvent(new Event('submit', { cancelable: true }));
+  await flush();
+  expect(document.querySelector('[role=dialog]')).toBeNull();
+  expect(input.value).toBe('[活动](/articles)');
+  expect(document.activeElement).toBe(input);
+});
+
+it.each(['type', 'switch'])('ignores a delayed file read after a %s', async change => {
+  await mount(Compose, '/compose');
+  let finish!: (data: ArrayBuffer) => void;
+  const pending = new Promise<ArrayBuffer>(resolve => { finish = resolve; });
+  const picker = get<HTMLInputElement>('.editor input[type=file]');
+  Object.defineProperty(picker, 'files', { value: [{ name: '旧文章.md', size: 20, arrayBuffer: () => pending }] });
+  picker.dispatchEvent(new Event('change'));
+  if (change === 'switch') useAuthStore().applySessionUser({ ...user, id: 'second' });
+  await flush();
+  fill('#compose-body', '新的草稿');
+  finish(new TextEncoder().encode('# 旧标题\n\n旧正文').buffer);
+  await flush();
+  expect(get<HTMLInputElement>('#compose-title').value).toBe('');
+  expect(get<HTMLTextAreaElement>('#compose-body').value).toBe('新的草稿');
+});
+
 it('does not replace a new writer’s draft or navigate on late publish success', async () => {
   let finish!: (value: Awaited<ReturnType<typeof api.createPost>>) => void;
   vi.spyOn(api, 'createPost').mockReturnValue(new Promise(resolve => { finish = resolve; }));
