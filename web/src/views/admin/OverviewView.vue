@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { GXSC_INSTALLED } from '@shared/plugins';
+import type { UpdateComponent } from '@shared/updates';
 import ResponsiveTable from './ResponsiveTable.vue';
 import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue';
 import {
@@ -37,10 +39,12 @@ const canViewIpLogs = computed(() => auth.canAdmin('ipLogs'));
 
 /* 系统更新：仅站长可见（manageConfig 为 owner-only 能力） */
 const canCheckUpdate = computed(() => auth.canAdmin('manageConfig'));
-const updateChecking = ref(false);
-const updateResult = ref<UpdateCheckResult | null>(null);
+const components: UpdateComponent[] = GXSC_INSTALLED ? ['core', 'gxsc'] : ['core'];
+const labels = { core: 'Cardien', gxsc: 'GXSC-plugin' };
+const updateChecking = ref({ core: false, gxsc: false });
+const results = ref<Partial<Record<UpdateComponent, UpdateCheckResult>>>({});
+const checkErrors = ref({ core: '', gxsc: '' });
 const updateError = ref('');
-const safeReleaseUrl = computed(() => sanitizeUrl(updateResult.value?.releaseUrl || '', false));
 
 /* 一键更新：API 只写触发文件，进度由 update-runner.sh 写回 status.json */
 const updateConfigured = ref<boolean | null>(null);
@@ -95,40 +99,40 @@ async function downloadBackup() {
 
 const updateInProgress = computed(() => {
   const state = updateStatus.value?.state;
-  return updateApplying.value || state === 'queued' || state === 'running';
+  return updateApplying.value || (!updateStatus.value?.stale && (state === 'queued' || state === 'running'));
 });
 
-const updateStatusText = computed(() => {
-  const r = updateResult.value;
-  if (!r) return '';
+function updateStatusText(component: UpdateComponent) {
+  const r = results.value[component];
+  if (!r) return checkErrors.value[component];
   if (!r.reachable) return r.error || '检查失败';
-  if (r.hasUpdate) return `发现新版本 v${r.latestVersion}`;
-  return '已是最新版本';
-});
+  if (!r.hasUpdate) return '已是最新版本';
+  return r.assetUrl ? '可更新至 v' + r.latestVersion : '未发布匹配的安装包';
+}
 
 const applyStateTag = computed(() => {
   const s = updateStatus.value;
   if (!s || s.state === 'idle') return null;
+  if (s.stale) return { theme: 'warning' as const, text: '更新超时' };
   if (s.state === 'failed') return { theme: 'danger' as const, text: s.message || '更新失败' };
   if (s.state === 'success') return { theme: 'success' as const, text: s.message || '更新完成' };
   if (updateRestarting.value) return { theme: 'primary' as const, text: '服务重启中' };
   return { theme: 'primary' as const, text: s.message || '更新中' };
 });
 
-async function checkUpdate() {
-  if (!canCheckUpdate.value || updateChecking.value || isUnmounted) return;
-  updateChecking.value = true;
-  updateError.value = '';
+async function checkUpdate(component: UpdateComponent) {
+  if (!canCheckUpdate.value || updateChecking.value[component] || isUnmounted) return;
+  updateChecking.value[component] = true;
+  checkErrors.value[component] = '';
   try {
-    const result = await api.adminCheckUpdate();
-    if (isUnmounted) return;
-    updateResult.value = result;
+    const result = await api.adminCheckUpdate(component);
+    if (!isUnmounted && result.component === component) results.value[component] = result;
   } catch (err) {
     if (isUnmounted) return;
-    updateResult.value = null;
-    updateError.value = err instanceof ApiError ? err.message : '检查更新失败';
+    delete results.value[component];
+    checkErrors.value[component] = err instanceof ApiError ? err.message : '检查更新失败';
   } finally {
-    if (!isUnmounted) updateChecking.value = false;
+    if (!isUnmounted) updateChecking.value[component] = false;
   }
 }
 
@@ -141,7 +145,7 @@ async function loadUpdateStatus(fromPolling = false) {
     updateConfigured.value = res.configured;
     updateStatus.value = res.status;
     updateRestarting.value = false;
-    return res.status.state;
+    return res.status.stale ? 'failed' as const : res.status.state;
   } catch (err) {
     if (isUnmounted) return null;
     if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
@@ -194,19 +198,22 @@ function startUpdatePolling() {
         if (state === 'success') {
           site.notify('更新完成', 'success');
           /* 重启后版本已变化，重新比对一次 */
-          void checkUpdate();
+          results.value = {};
+          components.forEach(component => void checkUpdate(component));
         }
       }
     })();
   }, 2000);
 }
 
-async function applyUpdate() {
+async function applyUpdate(component: UpdateComponent) {
   if (!canCheckUpdate.value || updateInProgress.value) return;
-  const latest = updateResult.value?.latestVersion;
+  const result = results.value[component];
+  const latest = result?.latestVersion;
+  if (!result?.hasUpdate || !result.assetUrl || !latest || !updateConfigured.value) return;
   const confirmed = await confirmAction({
-    title: '立即更新',
-    message: latest ? `将更新到 v${latest}，期间服务会短暂重启` : '将更新到最新版本，期间服务会短暂重启',
+    title: '更新 ' + labels[component],
+    message: '更新至 v' + latest + '，服务将短暂重启',
     confirmText: '更新',
     danger: true,
   });
@@ -215,17 +222,18 @@ async function applyUpdate() {
   updateApplying.value = true;
   updateError.value = '';
   try {
-    await api.adminApplyUpdate(latest ? { targetTag: `v${latest}` } : {});
+    const { request } = await api.adminApplyUpdate({ component, targetTag: 'v' + latest });
     if (isUnmounted) return;
     updateStatus.value = {
+      component,
       state: 'queued',
       step: 'queued',
       message: '已提交更新请求',
-      requestId: null,
+      requestId: request.id,
       startedAt: null,
       finishedAt: null,
       updatedAt: new Date().toISOString(),
-      fromVersion: updateResult.value?.currentVersion ?? null,
+      fromVersion: result.currentVersion,
       toVersion: latest ?? null,
       logTail: null,
       stale: false,
@@ -392,75 +400,29 @@ onUnmounted(() => {
     <div v-if="canCheckUpdate" class="overview-pair">
       <!-- 系统更新（站长专属） -->
       <t-card title="系统更新" :bordered="true">
-        <template #actions>
-          <div class="flex items-center gap-2">
-            <t-button
-              size="small"
-              variant="outline"
-              :loading="updateChecking"
-              :disabled="updateInProgress"
-              @click="checkUpdate"
-            >
-              检查更新
-            </t-button>
-            <t-button
-              v-if="updateResult?.hasUpdate"
-              size="small"
-              theme="primary"
-              :loading="updateApplying"
-              :disabled="updateInProgress || updateConfigured === false"
-              @click="applyUpdate"
-            >
-              立即更新
-            </t-button>
+        <div v-for="component in components" :key="component" class="flex flex-wrap items-center justify-between gap-2 py-2">
+          <div class="min-w-0">
+            <strong>{{ labels[component] }}</strong>
+            <span v-if="results[component]?.currentVersion" class="ml-2 tabular-nums">v{{ results[component]?.currentVersion }}</span>
+            <div v-if="updateStatusText(component)" class="text-sm text-[var(--ds-color-text-3)]">
+              {{ updateStatusText(component) }}
+              <a v-if="sanitizeUrl(results[component]?.releaseUrl || '', false)"
+                :href="sanitizeUrl(results[component]?.releaseUrl || '', false)" target="_blank" rel="noopener noreferrer"
+                class="ml-1 text-[var(--ds-color-brand-text)]">更新说明</a>
+            </div>
           </div>
-        </template>
-
-        <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-[0.8125rem]">
-          <span class="text-[var(--ds-color-text-3)]">
-            当前版本
-            <span class="text-[var(--ds-color-text)] font-semibold tabular-nums">
-              {{ updateResult?.currentVersion ? `v${updateResult.currentVersion}` : '—' }}
-            </span>
-          </span>
-
-          <template v-if="updateResult">
-            <span class="text-[var(--ds-color-text-3)]">
-              最新版本
-              <span class="text-[var(--ds-color-text)] font-semibold tabular-nums">
-                {{ updateResult.latestVersion ? `v${updateResult.latestVersion}` : '—' }}
-              </span>
-            </span>
-            <t-tag
-              :theme="!updateResult.reachable ? 'warning' : updateResult.hasUpdate ? 'primary' : 'success'"
-              variant="light"
-              size="small"
-            >
-              {{ updateStatusText }}
-            </t-tag>
-            <a
-              v-if="safeReleaseUrl"
-              :href="safeReleaseUrl"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="text-[var(--ds-color-brand-text)] no-underline hover:underline"
-            >
-              更新说明
-            </a>
-            <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
-              {{ formatShanghaiFull(updateResult.checkedAt) }}
-            </span>
-          </template>
-
-          <t-tag v-if="updateConfigured === false" theme="warning" variant="light" size="small">
-            自动更新未部署
-          </t-tag>
+          <t-button v-if="results[component]?.hasUpdate && results[component]?.assetUrl"
+            size="small" theme="primary" :disabled="updateInProgress || !updateConfigured || updateChecking[component]"
+            @click="applyUpdate(component)">更新 {{ labels[component] }}</t-button>
+          <t-button v-else size="small" variant="outline" :loading="updateChecking[component]"
+            :disabled="updateInProgress" @click="checkUpdate(component)">检查 {{ labels[component] }} 更新</t-button>
         </div>
+        <t-tag v-if="updateConfigured === false" theme="warning" variant="light" size="small">自动更新未部署</t-tag>
 
         <!-- 更新进度 -->
         <div v-if="applyStateTag" class="mt-3 flex flex-wrap items-center gap-2 text-[0.8125rem]">
           <t-tag :theme="applyStateTag.theme" variant="light" size="small">
-            {{ applyStateTag.text }}
+            {{ labels[updateStatus?.component ?? 'core'] }} · {{ applyStateTag.text }}
           </t-tag>
           <span v-if="updateStatus?.toVersion" class="text-[var(--ds-color-text-3)] tabular-nums">
             {{ updateStatus.fromVersion ? `v${updateStatus.fromVersion} → ` : '' }}v{{ updateStatus.toVersion }}

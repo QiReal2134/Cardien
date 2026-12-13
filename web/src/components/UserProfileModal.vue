@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
-import { resolveUserTitles } from '@shared/levels';
 import { api, ApiError, type PostItem, type SessionUser } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
@@ -9,7 +8,7 @@ import { useModalA11y } from '@web/composables/useModalA11y';
 import { formatRelativeTime, resolveAdaptiveNameColor } from '@web/utils/format';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
 import { formatBannedLabel } from '@shared/ban';
-import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
+import { CustomTitleBadges } from '@web/installed';
 import VerifiedBadges from '@web/components/VerifiedBadges.vue';
 import IconSvg from '@web/components/IconSvg.vue';
 
@@ -46,15 +45,7 @@ useModalA11y(computed(() => props.open), dialogRef, {
 
 const isSelf = computed(() => Boolean(auth.currentUid && props.userId && auth.currentUid === props.userId));
 
-const userTitles = computed(() =>
-  profileUser.value
-    ? resolveUserTitles({
-        level: profileUser.value.level,
-        role: profileUser.value.role,
-        specialTitle: profileUser.value.specialTitle ?? null,
-      })
-    : null
-);
+const levelsEnabled = computed(() => site.isPluginEnabled('levels'));
 
 async function loadProfile() {
   const uid = props.userId?.trim();
@@ -195,13 +186,13 @@ watch(
                   :level="profileUser.level"
                   :name-color="profileUser.nameColor"
                   size="xl"
-                  show-level
+                  :show-level="levelsEnabled"
                 />
                 <div class="min-w-0">
                   <div class="flex items-center gap-1.5 flex-wrap">
                     <span
                       class="text-[1.0625rem] font-semibold truncate"
-                      :style="profileUser.nameColor ? { color: resolveAdaptiveNameColor(profileUser.nameColor, profileUser.role, profileUser.level) } : undefined"
+                      :style="levelsEnabled && profileUser.nameColor ? { color: resolveAdaptiveNameColor(profileUser.nameColor, profileUser.role, profileUser.level) } : undefined"
                     >
                       {{ profileUser.name }}
                     </span>
@@ -212,7 +203,7 @@ watch(
                     >
                       {{ formatBannedLabel(profileUser.isBanned, profileUser.bannedUntil) }}
                     </span>
-                    <CustomTitleBadges :titles="profileUser.customTitles" size="sm" />
+                    <CustomTitleBadges v-if="levelsEnabled" :titles="profileUser.customTitles" size="sm" />
                   </div>
                   <p v-if="profileUser.username" class="text-[0.8125rem] text-[var(--ds-color-text-3)] mt-0.5">
                     @{{ profileUser.username }}

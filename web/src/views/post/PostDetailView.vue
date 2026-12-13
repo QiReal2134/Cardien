@@ -1,13 +1,16 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { api, ApiError, type CommentItem, type PollData, type PostItem } from '@web/api/client';
+import { PollPanel } from '@web/installed';
+import { api, ApiError, type CommentItem, type PostItem } from '@web/api/client';
 import type { PostVisibility } from '@shared/constants';
 import { PERM } from '@shared/permissions';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { confirmAction } from '@web/composables/useConfirm';
 import { renderSafeMarkdown } from '@web/utils/markdown';
+import { setPostMetadata } from '@web/utils/seo';
+import { postHeading } from '@shared/seo';
 import { formatRelativeTime, formatShanghaiFull, isValidPostId, displayAuthorName } from '@web/utils/format';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
 import PostOverflow from '@web/components/PostOverflow.vue';
@@ -22,6 +25,7 @@ const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
 const site = useSiteStore();
+const pollsEnabled = computed(() => site.isPluginEnabled('polls'));
 
 const post = ref<PostItem | null>(null);
 const comments = ref<CommentItem[]>([]);
@@ -74,15 +78,12 @@ const visSaving = ref(false);
 const visError = ref('');
 const deleting = ref(false);
 const hiding = ref(false);
-const votingIdx = ref<number | null>(null);
-const hasVoted = ref(false);
-const votedOptionIdx = ref<number | null>(null);
-const votedOptionIndices = ref<number[]>([]);
-const multiPollSelection = ref<number[]>([]);
 const serverCanPin = ref(false);
 const liking = ref(false);
 const bookmarking = ref(false);
 let loadSeq = 0;
+
+const detail = ref<PostDetailResponse | null>(null);
 
 type PostDetailResponse = Awaited<ReturnType<typeof api.getPost>> & {
   hasVoted?: boolean;
@@ -90,11 +91,6 @@ type PostDetailResponse = Awaited<ReturnType<typeof api.getPost>> & {
   votedIndex?: number | null;
   votedIndices?: number[] | null;
   isOwner?: boolean;
-};
-
-type CastVoteResponse = Awaited<ReturnType<typeof api.castVote>> & {
-  votedIndex?: number;
-  votedIndices?: number[];
 };
 
 async function loadMoreComments() {
@@ -244,58 +240,6 @@ const canModerate = computed(() => auth.canAdmin('moderatePost'));
 
 const showAdminHide = computed(() => canModerate.value && post.value?.status === 'published');
 
-const pollTotal = computed(() => {
-  const p = post.value?.poll;
-  if (!p) return 0;
-  if (typeof p.totalVotes === 'number') return p.totalVotes;
-  return (p.options || []).reduce((acc, o) => acc + Number(o.votes ?? o.count ?? 0), 0);
-});
-
-const myPollVote = computed(
-  () => votedOptionIdx.value ?? post.value?.poll?.userVote ?? post.value?.poll?.myVote ?? null
-);
-
-const myPollVotes = computed<number[]>(() => {
-  if (votedOptionIndices.value.length > 0) return votedOptionIndices.value;
-  if (post.value?.poll?.votedIndices?.length) return post.value.poll.votedIndices;
-  return myPollVote.value !== null ? [myPollVote.value] : [];
-});
-
-const isPollExpired = ref(false);
-watch(
-  () => [post.value?.poll?.expiresAt, post.value?.poll?.expired] as const,
-  ([expiresAt, expired], _, onCleanup) => {
-    const deadline = expiresAt ? Date.parse(expiresAt) : NaN;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    function update() {
-      if (timer !== undefined) clearTimeout(timer);
-      const remaining = deadline - Date.now();
-      isPollExpired.value = Boolean(expired) || remaining <= 0;
-      if (!isPollExpired.value && Number.isFinite(remaining)) {
-        timer = setTimeout(update, Math.min(remaining, 2_147_483_647));
-      }
-    }
-    update();
-    if (Number.isFinite(deadline)) document.addEventListener('visibilitychange', update);
-    onCleanup(() => {
-      if (timer !== undefined) clearTimeout(timer);
-      document.removeEventListener('visibilitychange', update);
-    });
-  },
-  { immediate: true }
-);
-
-const pollShowResults = computed(
-  () => hasVoted.value || myPollVotes.value.length > 0 || isPollExpired.value
-);
-
-function isOptionSelected(idx: number): boolean {
-  if (pollShowResults.value) {
-    return myPollVotes.value.includes(idx);
-  }
-  return multiPollSelection.value.includes(idx);
-}
-
 async function resolvePrivateMedia(p: PostItem, seq: number) {
   if (!p.media?.length) return;
   await Promise.all(
@@ -348,14 +292,10 @@ async function loadPostAndComments() {
     void loadComments(seq);
     const postRes = await api.getPost(postId.value) as PostDetailResponse;
     if (seq !== loadSeq) return;
+    detail.value = postRes;
     post.value = postRes.post;
+    setPostMetadata(post.value);
     isOwner.value = Boolean(postRes.isOwner);
-    hasVoted.value = Boolean(postRes.hasVoted ?? postRes.post?.hasVoted);
-    votedOptionIdx.value =
-      postRes.votedIndex ?? postRes.post?.votedIndex ?? postRes.post?.poll?.votedIndex ?? null;
-    votedOptionIndices.value =
-      postRes.votedIndices ?? postRes.post?.votedIndices ?? postRes.post?.poll?.votedIndices ?? [];
-    multiPollSelection.value = [];
     serverCanPin.value = Boolean(postRes.canPin ?? postRes.post?.canPin);
     if (post.value) {
       void resolvePrivateMedia(post.value, seq);
@@ -363,6 +303,7 @@ async function loadPostAndComments() {
   } catch (err) {
     if (seq !== loadSeq) return;
     errorMsg.value = err instanceof ApiError ? err.message : '加载帖子详情失败';
+    setPostMetadata(null);
   } finally {
     if (seq === loadSeq) {
       loading.value = false;
@@ -421,80 +362,6 @@ async function onPin() {
   }
 }
 
-function toggleMultiOption(idx: number) {
-  if (pollShowResults.value || votingIdx.value !== null) return;
-  const cur = multiPollSelection.value;
-  if (cur.includes(idx)) {
-    multiPollSelection.value = cur.filter((i) => i !== idx);
-  } else {
-    multiPollSelection.value = [...cur, idx];
-  }
-}
-
-async function onVote(idx: number) {
-  if (!post.value?.poll) return;
-  if (post.value.poll.multiple) {
-    toggleMultiOption(idx);
-    return;
-  }
-  if (!auth.isLoggedIn) {
-    auth.openAuthModal('login', '请先登录');
-    return;
-  }
-  if (votingIdx.value !== null || pollShowResults.value) return;
-  votingIdx.value = idx;
-  try {
-    const res = (await api.castVote({ postId: post.value.id, optionIndex: idx })) as CastVoteResponse;
-    if (res.poll) post.value.poll = res.poll as PollData;
-    hasVoted.value = true;
-    votedOptionIdx.value = res.votedIndex ?? idx;
-    votedOptionIndices.value = res.votedIndices ?? [res.votedIndex ?? idx];
-    site.notify('投票成功', 'success', 2000);
-  } catch (err) {
-    if (err instanceof ApiError && (err.status === 409 || err.code === 'ALREADY_VOTED')) {
-      hasVoted.value = true;
-      try {
-        const fresh = (await api.getPost(post.value.id)) as PostDetailResponse;
-        if (fresh.post?.poll) post.value.poll = fresh.post.poll;
-        if (typeof fresh.hasVoted === 'boolean') hasVoted.value = fresh.hasVoted;
-        const freshIdx = fresh.votedIndex ?? fresh.post?.votedIndex ?? fresh.post?.poll?.votedIndex ?? null;
-        if (freshIdx !== null) votedOptionIdx.value = freshIdx;
-        const freshIndices = fresh.votedIndices ?? fresh.post?.votedIndices ?? fresh.post?.poll?.votedIndices;
-        if (freshIndices?.length) votedOptionIndices.value = freshIndices;
-      } catch {
-        // ignore follow-up refresh error
-      }
-      site.notify('你已经投过票，已同步最新结果', 'info');
-    } else {
-      site.notify(err instanceof ApiError ? err.message : '投票失败', 'error');
-    }
-  } finally {
-    votingIdx.value = null;
-  }
-}
-
-async function submitMultiVote() {
-  if (!post.value?.poll || !post.value.poll.multiple) return;
-  if (!auth.isLoggedIn) {
-    auth.openAuthModal('login', '请先登录');
-    return;
-  }
-  if (votingIdx.value !== null || pollShowResults.value || !multiPollSelection.value.length) return;
-  votingIdx.value = -1;
-  try {
-    const indices = [...multiPollSelection.value].sort((a, b) => a - b);
-    const res = (await api.castVote({ postId: post.value.id, optionIndices: indices })) as CastVoteResponse;
-    if (res.poll) post.value.poll = res.poll as PollData;
-    hasVoted.value = true;
-    votedOptionIndices.value = res.votedIndices ?? indices;
-    site.notify('投票成功', 'success', 2000);
-  } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '投票失败', 'error');
-  } finally {
-    votingIdx.value = null;
-  }
-}
-
 async function submitComment() {
   if (!post.value || commentSubmitting.value || commentsLoading.value) return;
   if (!auth.isLoggedIn) {
@@ -524,7 +391,7 @@ async function submitComment() {
       } else {
         await loadComments();
       }
-      const awarded = typeof res.expAwarded === 'number' ? res.expAwarded : 5;
+      const awarded = site.isPluginEnabled('levels') ? res.expAwarded ?? 5 : 0;
       if (awarded > 0 && auth.user) {
         auth.updateLocalExpLevel({ exp: (auth.user.exp ?? 0) + awarded });
       }
@@ -605,7 +472,7 @@ async function submitReply() {
     } else if (res.comment) {
       appendReplyToTree(res.comment);
       post.value.commentCount = Number(post.value.commentCount ?? 0) + 1;
-      const awarded = typeof res.expAwarded === 'number' ? res.expAwarded : 5;
+      const awarded = site.isPluginEnabled('levels') ? res.expAwarded ?? 5 : 0;
       if (awarded > 0 && auth.user) {
         auth.updateLocalExpLevel({ exp: (auth.user.exp ?? 0) + awarded });
       }
@@ -668,7 +535,12 @@ async function saveVisibility() {
       visibility: visDraft.value,
       allowedUserIds,
     });
-    if (post.value) post.value.visibility = res.visibility;
+    if (post.value?.id !== res.id) return;
+    post.value.visibility = res.visibility;
+    // PATCH returns a count only. Keep the accepted input for this editor;
+    // the next detail load supplies the server's canonical list.
+    post.value.allowedUserIds = res.visibility === 'selected' ? allowedUserIds : [];
+    if (res.visibility !== 'public') post.value.isPinned = false;
     visPanelOpen.value = false;
     site.notify('可见范围已更新', 'success');
   } catch (err) {
@@ -763,10 +635,6 @@ async function copyShareLink() {
   }
 }
 
-function optionPct(votes: number): number {
-  if (pollTotal.value <= 0) return 0;
-  return Math.round((votes / pollTotal.value) * 100);
-}
 
 function onScroll() {
   if (rafPending) return;
@@ -805,16 +673,14 @@ watch(
     }
     reportTarget.value = null;
     lightboxSrc.value = null;
-    hasVoted.value = false;
-    votedOptionIdx.value = null;
-    votedOptionIndices.value = [];
-    multiPollSelection.value = [];
-    votingIdx.value = null;
     serverCanPin.value = false;
     void loadPostAndComments();
   },
   { immediate: true }
 );
+
+// A post loaded while polls were disabled has no poll data in its response.
+watch(pollsEnabled, enabled => { if (enabled) void loadPostAndComments(); });
 
 let wasAuthInitialized = auth.initialized;
 
@@ -847,7 +713,7 @@ onUnmounted(() => {
     <!-- Reading Progress Bar -->
     <div
       ref="progressBarRef"
-      class="fixed top-14 left-0 right-0 h-[2px] z-20 origin-left pointer-events-none"
+      class="fixed top-14 left-0 lg:left-[var(--nav-width)] right-0 h-[2px] z-20 origin-left pointer-events-none"
       style="background: var(--ds-color-indicator); transform: scaleX(0)"
     />
 
@@ -861,7 +727,7 @@ onUnmounted(() => {
           {{ shareCopied ? '已复制' : '分享' }}
         </button>
         <PostOverflow direction="down" @report="openReport('post', post.id)">
-          <RouterLink v-if="isOwner" :to="`/compose?edit=${encodeURIComponent(post.id)}`">
+          <RouterLink v-if="isOwner && (site.config.siteMode !== 'blog' || auth.user?.role === 'super_admin')" :to="`/compose?edit=${encodeURIComponent(post.id)}`">
             <IconSvg name="pen" :size="17" /> 编辑
           </RouterLink>
           <RouterLink
@@ -887,7 +753,7 @@ onUnmounted(() => {
     </div>
 
     <Transition name="ds-fade" type="transition" mode="out-in">
-      <div v-if="loading" key="loading" class="ds-card ds-mobile-flat p-4 md:p-8 animate-pulse flex flex-col gap-4">
+      <div v-if="loading" key="loading" class="ds-mobile-flat p-4 md:px-0 animate-pulse flex flex-col gap-4">
           <div class="flex items-center gap-3">
             <div class="w-10 h-10 rounded-full" style="background: var(--ds-color-surface-sink)" />
             <div class="flex flex-col gap-1.5 flex-1">
@@ -903,13 +769,13 @@ onUnmounted(() => {
           </div>
       </div>
 
-      <div v-else-if="errorMsg || !post" key="error" class="ds-card ds-mobile-flat p-8 text-center flex flex-col items-center gap-3">
+      <div v-else-if="errorMsg || !post" key="error" class="ds-mobile-flat p-8 text-center flex flex-col items-center gap-3">
         <p class="text-[0.9375rem] text-[var(--ds-color-danger)]">{{ errorMsg || '帖子不存在或无权查看' }}</p>
         <button type="button" class="ds-btn ds-btn--sm" @click="router.push('/')">返回首页</button>
       </div>
 
-      <div v-else key="content" class="ds-card ds-mobile-flat px-4 md:px-8">
-        <article class="flex min-w-0 flex-col gap-4 pt-2 md:pt-7 pb-3">
+      <div v-else key="content" class="ds-mobile-flat px-4 md:px-0">
+        <article class="flex min-w-0 flex-col gap-4 pt-2 md:pt-4 pb-3" :class="{ 'blog-article': site.config.siteMode === 'blog' }">
           <!-- Visibility Editor (author only) -->
           <div
             v-if="visPanelOpen && isOwner"
@@ -919,9 +785,9 @@ onUnmounted(() => {
             <div class="flex flex-wrap items-center gap-2">
               <label
                 v-for="opt in [
-                  { val: 'public', label: '全校公开' },
+                  { val: 'public', label: '公开' },
                   { val: 'private', label: '仅自己可见' },
-                  { val: 'selected', label: '指定同学可见' },
+                  { val: 'selected', label: '指定用户可见' },
                 ] as const"
                 :key="opt.val"
                 class="inline-flex items-center gap-1.5 min-h-11 text-sm cursor-pointer"
@@ -980,7 +846,7 @@ onUnmounted(() => {
               </button>
               <AvatarBadge
                 v-else
-                :name="post.isAnonymous ? '匿名同学' : post.authorName"
+                :name="post.isAnonymous ? '匿名用户' : post.authorName"
                 :avatar-url="post.isAnonymous ? null : post.authorAvatarUrl"
                 :role="post.authorRole"
                 :level="post.authorLevel"
@@ -1011,9 +877,9 @@ onUnmounted(() => {
                   />
                 </div>
                 <div class="flex flex-wrap items-center gap-x-2 text-[0.8125rem] text-[var(--ds-color-text-3)]">
-                  <time class="tabular-nums">{{ formatShanghaiFull(post.createdAt) }}</time>
+                  <time :datetime="post.createdAt" class="tabular-nums">{{ formatShanghaiFull(post.createdAt) }}</time>
                   <span v-if="post.viewCount != null" class="min-[420px]:hidden tabular-nums">{{ post.viewCount }} 次浏览</span>
-                  <span v-if="post.blockName" class="[overflow-wrap:anywhere]">{{ post.blockName }}</span>
+                  <span v-if="post.blockName && site.config.siteMode !== 'blog'" class="[overflow-wrap:anywhere]">{{ post.blockName }}</span>
                 </div>
               </div>
             </div>
@@ -1032,7 +898,7 @@ onUnmounted(() => {
           </div>
 
           <h1 class="text-[1.25rem] sm:text-[1.5rem] font-semibold leading-[1.45] text-[var(--ds-color-text)] break-words pt-1">
-            {{ post.title || '无标题' }}
+            {{ postHeading(post) }}
           </h1>
 
           <!-- Sanitized Markdown Body (Editorial Reading Experience) -->
@@ -1072,65 +938,7 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <!-- Embedded Poll -->
-          <div
-            v-if="post.poll && post.poll.options?.length"
-            class="flex flex-col gap-2.5"
-          >
-            <div class="flex items-center justify-between text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums flex-wrap gap-2">
-              <span class="text-base font-semibold text-[var(--ds-color-text)] inline-flex items-center gap-1.5 [overflow-wrap:anywhere]">
-                <IconSvg name="poll" :size="15" /> {{ post.poll.question || post.poll.title || '帖子投票' }}
-                <span v-if="post.poll.multiple" class="ds-badge !h-[18px] !text-[0.6875rem]">多选</span>
-              </span>
-              <span class="inline-flex items-center gap-2">
-                <span v-if="isPollExpired" class="text-[var(--ds-color-danger)]">已截止</span>
-                <span v-else-if="post.poll.expiresAt">截止 {{ formatShanghaiFull(post.poll.expiresAt) }}</span>
-                <span>{{ pollTotal }} 票</span>
-              </span>
-            </div>
-            <button
-              v-for="(opt, idx) in post.poll.options"
-              :key="idx"
-              type="button"
-              class="relative w-full min-h-[44px] px-3.5 py-2 rounded-[var(--ds-radius-sm)] border text-left flex items-center justify-between gap-2 overflow-hidden cursor-pointer disabled:cursor-default transition-colors duration-200"
-              :style="{
-                background: 'var(--ds-color-surface)',
-                borderColor: isOptionSelected(idx) ? 'var(--ds-color-brand)' : 'var(--ds-color-border)',
-              }"
-              :disabled="votingIdx !== null || pollShowResults"
-              @click="onVote(idx)"
-            >
-              <span
-                class="absolute inset-0 origin-left pointer-events-none transition-transform duration-300 ease-[var(--ds-ease)]"
-                :style="{
-                  transform: `scaleX(${pollShowResults ? optionPct(Number(opt.votes ?? opt.count ?? 0)) / 100 : 0})`,
-                  background: isOptionSelected(idx) ? 'var(--ds-color-brand-soft)' : 'var(--ds-color-surface-sink)',
-                }"
-              />
-              <span class="relative z-10 text-[0.875rem] min-w-0 break-words text-left flex items-center gap-2">
-                <IconSvg v-if="post.poll.multiple && !pollShowResults && isOptionSelected(idx)" name="check" :size="14" class="text-[var(--ds-color-brand)]" />
-                {{ opt.text || opt.label }}
-              </span>
-              <Transition name="ds-fade">
-                <span
-                  v-if="pollShowResults"
-                  class="relative z-10 text-[0.75rem] font-semibold tabular-nums shrink-0"
-                >
-                  {{ Number(opt.votes ?? opt.count ?? 0) }} 票 ({{ optionPct(Number(opt.votes ?? opt.count ?? 0)) }}%)
-                </span>
-              </Transition>
-            </button>
-            <div v-if="post.poll.multiple && !pollShowResults" class="flex justify-end pt-1">
-              <button
-                type="button"
-                class="ds-btn ds-btn--primary ds-btn--sm"
-                :disabled="votingIdx !== null || !multiPollSelection.length"
-                @click="submitMultiVote"
-              >
-                {{ votingIdx !== null ? '提交中…' : '投票' }}
-              </button>
-            </div>
-          </div>
+          <PollPanel v-if="pollsEnabled && post.poll?.options?.length && detail" :key="post.id" :detail="detail" />
 
           <div class="flex items-center flex-wrap gap-x-3 max-[420px]:justify-between text-[var(--ds-color-text-3)]">
             <span v-if="post.viewCount != null" class="mr-auto text-[0.8125rem] tabular-nums max-[420px]:hidden">{{ post.viewCount }} 次浏览</span>
@@ -1236,7 +1044,7 @@ onUnmounted(() => {
               >
                 <div class="flex gap-3">
                   <AvatarBadge
-                    :name="c.isAnonymous ? '匿名同学' : c.authorName"
+                    :name="c.isAnonymous ? '匿名用户' : c.authorName"
                     :avatar-url="c.isAnonymous ? null : c.authorAvatarUrl"
                     :role="c.authorRole"
                     :level="c.authorLevel"
@@ -1272,7 +1080,7 @@ onUnmounted(() => {
                 >
                   <div v-for="r in c.replies" :key="r.id" class="flex gap-2.5">
                     <AvatarBadge
-                      :name="r.isAnonymous ? '匿名同学' : r.authorName"
+                      :name="r.isAnonymous ? '匿名用户' : r.authorName"
                       :avatar-url="r.isAnonymous ? null : r.authorAvatarUrl"
                       :role="r.authorRole"
                       :level="r.authorLevel"
@@ -1388,6 +1196,7 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.blog-article h1 { font-family: ui-serif, 'Songti SC', 'SimSun', serif; font-size: clamp(1.75rem, 5vw, 2.5rem); }
 .post-action {
   display: inline-flex;
   align-items: center;

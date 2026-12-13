@@ -37,7 +37,7 @@ const badges = computed<BadgeItem[]>(() => {
     list.push({ key: 'admin', color: '#E53935', label: '管理员 (Admin)' });
   }
   if (props.isVerified) {
-    list.push({ key: 'verified', color: '#F5A623', label: '同学认证' });
+    list.push({ key: 'verified', color: '#F5A623', label: '用户认证' });
   }
   return list;
 });

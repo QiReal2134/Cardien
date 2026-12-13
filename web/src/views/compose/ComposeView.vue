@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { PollEditor } from '@web/installed';
 import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import {
@@ -38,6 +39,8 @@ const router = useRouter();
 const auth = useAuthStore();
 const prefs = usePrefsStore();
 const site = useSiteStore();
+const blog = computed(() => site.config.siteMode === 'blog');
+const blogReadOnly = computed(() => blog.value && (!auth.isLoggedIn || auth.user?.role !== 'super_admin'));
 
 // App keys the editor by edit ID. Keep the outgoing editor's mode stable
 // during the leave transition so it never writes a post into the new draft.
@@ -54,13 +57,11 @@ const isAnonymous = ref(false);
 const visibility = ref<PostVisibility>('public');
 const allowedUserIdsText = ref('');
 
+const pollsAvailable = computed(() => site.isPluginEnabled('polls'));
 const pollEnabled = ref(false);
 const pollMultiple = ref(false);
 const pollExpireHours = ref('');
 const pollOptions = ref<string[]>(['', '']);
-let nextPollKey = 2;
-const pollOptionKeys = ref<number[]>([0, 1]);
-
 const editorMode = ref<'write' | 'preview' | 'split'>('write');
 const formatOpen = ref(false);
 const canSplit = useMediaQuery('(min-width: 768px)');
@@ -103,7 +104,7 @@ const draftStatus = computed(() => {
 let isUnmounted = false;
 
 const postableBlocks = computed(() =>
-  site.blocks.filter((b) => b.canPost !== false)
+  site.blocks.filter((b) => b.canPost !== false && (!blog.value || !b.isPrivate))
 );
 
 const selectedBlock = computed(
@@ -156,7 +157,6 @@ function loadDraftForCurrentUser() {
   pollMultiple.value = Boolean(saved.pollMultiple);
   pollExpireHours.value = saved.pollExpiresHours ? String(saved.pollExpiresHours) : '';
   pollOptions.value = saved.pollOptions.length >= 2 ? [...saved.pollOptions] : ['', ''];
-  pollOptionKeys.value = pollOptions.value.map(() => ++nextPollKey);
   draftSavedAt.value = saved.updatedAt;
 }
 
@@ -241,7 +241,6 @@ function resetComposeFields() {
   pollMultiple.value = false;
   pollExpireHours.value = '';
   pollOptions.value = ['', ''];
-  pollOptionKeys.value = [++nextPollKey, ++nextPollKey];
   draftSavedAt.value = null;
 }
 
@@ -271,7 +270,6 @@ async function discardDraft() {
   pollMultiple.value = false;
   pollExpireHours.value = '';
   pollOptions.value = ['', ''];
-  pollOptionKeys.value = [++nextPollKey, ++nextPollKey];
   draftSavedAt.value = null;
   site.notify('已清空草稿', 'info', 2000);
 }
@@ -299,20 +297,6 @@ function insertMarkdown(before: string, after = '', placeholder = '文本') {
     el.focus();
     el.setSelectionRange(start + before.length, start + before.length + selected.length);
   });
-}
-
-function addPollOption() {
-  if (pollOptions.value.length < MAX_POLL_OPTIONS) {
-    pollOptions.value.push('');
-    pollOptionKeys.value.push(++nextPollKey);
-  }
-}
-
-function removePollOption(idx: number) {
-  if (pollOptions.value.length > MIN_POLL_OPTIONS) {
-    pollOptions.value.splice(idx, 1);
-    pollOptionKeys.value.splice(idx, 1);
-  }
 }
 
 async function handleFilesSelected(evt: Event) {
@@ -442,7 +426,7 @@ function removeImage(localId: string) {
 }
 
 async function submitPost() {
-  if (submitting.value || !editReady.value || loadingEdit.value) return;
+  if (blogReadOnly.value || submitting.value || !editReady.value || loadingEdit.value) return;
   clearError();
   careNotice.value = '';
   pendingSubmittedWithCare.value = false;
@@ -475,14 +459,14 @@ async function submitPost() {
     submitError.value = '部分图片与当前帖子或板块的可见范围不匹配，请移除后重新上传';
     return;
   }
-  if (!blockId.value) {
+  if (!blockId.value && !blog.value) {
     fail('compose-block', '暂无可用板块');
     return;
   }
 
   let validPollOptions: string[] | undefined;
   let pollExpiresAt: string | null | undefined;
-  if (!isEditMode && pollEnabled.value) {
+  if (!isEditMode && pollsAvailable.value && pollEnabled.value) {
     validPollOptions = pollOptions.value.map((o) => o.trim()).filter(Boolean);
     if (validPollOptions.length < MIN_POLL_OPTIONS) {
       fail('compose-option-' + pollOptions.value.findIndex(o => !o.trim()), '投票至少需要 ' + MIN_POLL_OPTIONS + ' 个非空选项');
@@ -535,22 +519,21 @@ async function submitPost() {
 
     const blk = selectedBlock.value;
     const res = await api.createPost({
-      blockId: blk?.id || blockId.value || undefined,
-      block: blk?.slug || undefined,
+      blockId: blog.value ? undefined : blk?.id || blockId.value || undefined,
+      block: blog.value ? undefined : blk?.slug || undefined,
       title: trimmedTitle,
       content: trimmedContent,
-      isAnonymous: isAnonymous.value,
+      isAnonymous: !blog.value && isAnonymous.value,
       visibility: visibility.value,
       allowedUserIds,
       mediaIds: readyMediaIds.value.length ? readyMediaIds.value : undefined,
-      pollOptions: validPollOptions,
-      ...(validPollOptions ? { pollMultiple: pollMultiple.value, pollExpiresAt } : {}),
+      ...(validPollOptions ? { pollOptions: validPollOptions, pollMultiple: pollMultiple.value, pollExpiresAt } : {}),
     });
 
     submitted.value = true;
     cancelDraftSave();
     prefs.clearComposeDraft(auth.currentUid);
-    if (res.expAwarded && auth.user) {
+    if (site.isPluginEnabled('levels') && res.expAwarded && auth.user) {
       auth.updateLocalExpLevel({ exp: (auth.user.exp ?? 0) + res.expAwarded });
     }
 
@@ -567,7 +550,7 @@ async function submitPost() {
         router.push('/me');
       }
     } else {
-      const awarded = typeof res.expAwarded === 'number' ? res.expAwarded : 10;
+      const awarded = site.isPluginEnabled('levels') ? res.expAwarded ?? 10 : 0;
       site.notify(awarded > 0 ? `发布成功！+${awarded} EXP` : '发布成功', 'success');
       router.push(res.post?.id ? `/post/${res.post.id}` : '/');
     }
@@ -641,7 +624,7 @@ function focusInvalidBody() {
   }
 }
 
-watch([visibility, pollEnabled], clearError);
+watch([visibility, pollEnabled, pollsAvailable], clearError);
 
 function onEditorKeydown(e: KeyboardEvent) {
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
@@ -721,7 +704,10 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div v-if="!auth.currentUid" class="ds-card ds-mobile-flat max-w-[800px] mx-auto p-8 text-center">
+  <div v-if="blogReadOnly" class="ds-card ds-mobile-flat max-w-[800px] mx-auto p-8 text-center">
+    <p class="mb-3">仅站长可写文章</p><RouterLink to="/" class="ds-btn">返回首页</RouterLink>
+  </div>
+  <div v-else-if="!auth.currentUid" class="ds-card ds-mobile-flat max-w-[800px] mx-auto p-8 text-center">
     <p v-if="!auth.initialized && site.loading" role="status">加载中…</p>
     <button v-else-if="!auth.initialized && !site.bootstrapped" type="button" class="ds-btn" @click="site.loadBootstrap()">重试</button>
     <button v-else type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">登录后发帖</button>
@@ -732,7 +718,7 @@ onUnmounted(() => {
         <button type="button" class="compose-tool justify-self-start" @click="cancelCompose">
           取消
         </button>
-        <h1 class="text-lg font-semibold">{{ isEditMode ? '编辑帖子' : '发帖' }}</h1>
+        <h1 class="text-lg font-semibold">{{ blog ? (isEditMode ? '编辑文章' : '写文章') : (isEditMode ? '编辑帖子' : '发帖') }}</h1>
         <button
           type="button" class="ds-btn ds-btn--primary justify-self-end min-h-11 md:min-h-10"
           :disabled="submitting || hasUploadingImage || loadingEdit || !editReady"
@@ -871,7 +857,7 @@ onUnmounted(() => {
 
           <section aria-label="发布设置" class="min-w-0 lg:border-l lg:border-[var(--ds-color-border)] lg:pl-6">
             <h2 class="hidden lg:block font-semibold pt-2">发布设置</h2>
-            <div class="flex flex-wrap gap-x-3 items-center justify-between pt-2">
+            <div v-if="!blog" class="flex flex-wrap gap-x-3 items-center justify-between pt-2">
               <div class="flex min-w-0 flex-1 gap-3 items-center">
                 <label for="compose-block" class="shrink-0 text-sm text-[var(--ds-color-text-3)]">板块</label>
                 <select v-bind="field('compose-block')" v-model="blockId" class="compose-board" :disabled="isEditMode">
@@ -889,9 +875,9 @@ onUnmounted(() => {
             <div class="flex flex-wrap items-center gap-x-4" role="radiogroup" aria-label="可见范围">
               <label
                 v-for="opt in [
-                  { val: 'public', label: '全校公开' },
+                  { val: 'public', label: '公开' },
                   { val: 'private', label: '仅自己' },
-                  { val: 'selected', label: '指定同学' },
+                  { val: 'selected', label: '指定用户' },
                 ] as const"
                 :key="opt.val" class="compose-choice"
               >
@@ -929,7 +915,7 @@ onUnmounted(() => {
                 <IconSvg name="image" :size="18" /> 添加图片
                 <span v-if="images.length" class="tabular-nums text-[0.8125rem]">{{ images.length }}/{{ MAX_IMAGES_PER_POST }}</span>
               </button>
-              <label v-if="!isEditMode" class="compose-choice">
+              <label v-if="!isEditMode && pollsAvailable" class="compose-choice">
                 <input v-model="pollEnabled" type="checkbox" />
                 <IconSvg name="poll" :size="17" /> 添加投票
               </label>
@@ -969,58 +955,9 @@ onUnmounted(() => {
 
             </TransitionGroup>
 
-            <div v-if="!isEditMode && pollEnabled" class="flex flex-col gap-2">
-              <div class="flex items-center gap-4 flex-wrap">
-                <label class="compose-choice">
-                  <input v-model="pollMultiple" type="checkbox" class="accent-[var(--ds-color-brand)]" />
-                  多选
-                </label>
-                <select v-model="pollExpireHours" class="ds-select !w-auto !py-1 !text-[0.8125rem]" aria-label="投票有效期">
-                  <option value="">不限期</option>
-                  <option value="24">24 小时</option>
-                  <option value="72">3 天</option>
-                  <option value="168">7 天</option>
-                  <option value="720">30 天</option>
-                </select>
-              </div>
-              <div class="flex flex-col gap-2">
-                <p v-if="invalidId.startsWith('compose-option-')" id="compose-error" role="alert" class="ds-field-error">{{ submitError }}</p>
-                <TransitionGroup name="ds-list" tag="div" class="flex flex-col gap-2 relative">
-                  <div v-for="(_, idx) in pollOptions" :key="pollOptionKeys[idx] ?? idx" class="flex items-center gap-2">
-                    <input
-                      v-model="pollOptions[idx]" v-bind="field('compose-option-' + idx)"
-                      type="text"
-                      maxlength="60"
-                      class="ds-input"
-                      :aria-label="`投票选项 ${idx + 1}`"
-                      :placeholder="`选项 ${idx + 1}`"
-                    />
-                    <Transition name="ds-pop">
-                      <button
-                        v-if="pollOptions.length > MIN_POLL_OPTIONS"
-                        type="button"
-                        class="ds-btn ds-btn--ghost ds-btn--sm !px-2"
-                        aria-label="删除选项"
-                        @click="removePollOption(idx)"
-                      >
-                        <IconSvg name="trash" :size="15" />
-                      </button>
-                    </Transition>
-                  </div>
-                </TransitionGroup>
-
-                <Transition name="ds-fade">
-                  <button
-                    v-if="pollOptions.length < MAX_POLL_OPTIONS"
-                    type="button"
-                    class="ds-btn ds-btn--sm self-start"
-                    @click="addPollOption"
-                  >
-                    <IconSvg name="plus" :size="14" /> 添加选项
-                  </button>
-                </Transition>
-              </div>
-            </div>
+            <PollEditor v-if="!isEditMode && pollsAvailable && pollEnabled"
+              v-model:options="pollOptions" v-model:multiple="pollMultiple" v-model:hours="pollExpireHours"
+              :field="field" :invalid-id="invalidId" :submit-error="submitError" />
           </section>
         </div>
       </fieldset>

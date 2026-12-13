@@ -14,6 +14,7 @@
  *                     保证产物与 tag 指向的提交完全一致，不受工作区未提交改动影响。
  *   --no-publish      跳过 gh release create。
  *   --keep-artifacts  发布后保留根目录临时产物（.tar.gz 与 .sha256），默认自动清理。
+ *   --serial          串行执行类型检查、测试及构建，默认按可用资源并行。
  *   --skip-tests      跳过 vitest（不推荐）。
  *   --allow-dirty     允许工作区有未提交改动（仅在配合 --clean-build 时安全）。
  *   --notes <file>    自定义 Release 说明文件；省略则按 git log 自动生成。
@@ -28,10 +29,11 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, wr
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
+import { runChecks } from './run-checks.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
-const ASSET_TEMPLATE = (version) => `cardien-web-dist-v${version}.tar.gz`;
+const ASSET_TEMPLATE = (version) => `cardien-core-web-dist-v${version}.tar.gz`;
 const MIN_TAR_BYTES = 200 * 1024;
 const MAX_TAR_BYTES = 12 * 1024 * 1024;
 
@@ -42,6 +44,7 @@ function parseArgs(argv) {
     cleanBuild: false,
     publish: true,
     keepArtifacts: false,
+    serial: false,
     skipTests: false,
     allowDirty: false,
     notes: null,
@@ -54,6 +57,7 @@ function parseArgs(argv) {
     else if (arg === '--clean-build') opts.cleanBuild = true;
     else if (arg === '--no-publish') opts.publish = false;
     else if (arg === '--keep-artifacts') opts.keepArtifacts = true;
+    else if (arg === '--serial') opts.serial = true;
     else if (arg === '--skip-tests') opts.skipTests = true;
     else if (arg === '--allow-dirty') opts.allowDirty = true;
     else if (arg === '--notes') opts.notes = argv[++i] ?? null;
@@ -73,9 +77,8 @@ function step(title) {
 }
 
 const IS_WIN = process.platform === 'win32';
-const WIN_SHELL_CMDS = new Set(['npm', 'npx']);
 
-// Windows 下仅 npm/npx 为 .cmd 批处理垫片，需要经由 shell 执行；git/node/tar/gh 均为原生可执行文件，
+// Windows 下仅 npm 为 .cmd 批处理垫片，需要经由 shell 执行；git/node/tar/gh 均为原生可执行文件，
 // 直接 shell:false 传参可彻底避免 cmd.exe 对双引号与元字符的二次解析风险。
 function quoteCmdArg(arg) {
   const s = String(arg);
@@ -86,7 +89,7 @@ function quoteCmdArg(arg) {
 }
 
 function run(cmd, args, { capture = false, allowFail = false, cwd = ROOT } = {}) {
-  const useShell = IS_WIN && WIN_SHELL_CMDS.has(cmd);
+  const useShell = IS_WIN && cmd === 'npm';
   const finalArgs = useShell ? args.map(quoteCmdArg) : args.map(String);
   const res = spawnSync(cmd, finalArgs, {
     cwd,
@@ -265,9 +268,9 @@ function removeCleanWorktree(dir) {
   activeWorktree = null;
 }
 
-function main() {
+async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const pkg = readPkg();
+  const pkg = opts.cleanBuild ? JSON.parse(git(['show', 'HEAD:package.json']).stdout) : readPkg();
   const current = normalizeVersion(pkg.version);
   const target = opts.version ? normalizeVersion(opts.version) : current;
 
@@ -276,10 +279,9 @@ function main() {
   console.log(`[release] 模式：${opts.dryRun ? 'dry-run（不提交不发布）' : opts.publish ? '完整发布' : '提交并推送（不创建 Release）'}`);
   console.log(`[release] 构建方式：${opts.cleanBuild ? '干净 worktree（HEAD 检出）' : '当前工作区'}`);
 
-  step('0. 环境与前置检查');
+  step('环境与前置检查');
   requireCmd('git');
-  requireCmd('npm');
-  requireCmd('node');
+  if (opts.cleanBuild) requireCmd('npm');
   requireCmd('tar');
   if (opts.publish && !opts.dryRun) requireCmd('gh');
 
@@ -308,33 +310,28 @@ function main() {
     const sha = remoteTag.stdout.trim().split(/\s+/)[0].slice(0, 7);
     die(`远端已存在 tag ${target.tag}（指向 ${sha}）。产物必须与 tag 指向的提交一致，请改用新的版本号`);
   }
+  if (!remoteTag.ok && remoteTag.status !== 2 && !opts.dryRun) {
+    die(`无法确认远端 tag 状态：${remoteTag.stderr.trim()}`);
+  }
 
   const buildRoot = opts.cleanBuild ? createCleanWorktree() : ROOT;
   let tarPath = null;
   let shaPath = null;
   try {
     if (opts.cleanBuild) {
-      step('1. 干净 worktree 装依赖（npm ci）');
+      step('干净 worktree 装依赖（npm ci）');
       console.log(`  worktree：${buildRoot}`);
-      run('npm', ['ci', '--no-audit', '--no-fund'], { cwd: buildRoot });
+      run('npm', ['ci', '--prefer-offline', '--no-audit', '--no-fund'], { cwd: buildRoot });
     }
 
-    step(`${opts.cleanBuild ? '2' : '1'}. 类型检查（tsc --noEmit）`);
-    run('npx', ['tsc', '--noEmit'], { cwd: buildRoot });
-    console.log('  0 error');
-
-    if (opts.skipTests) {
-      step('测试（已按 --skip-tests 跳过）');
-    } else {
-      step(`${opts.cleanBuild ? '3' : '2'}. 全量测试（vitest run）`);
-      run('npx', ['vitest', 'run'], { cwd: buildRoot });
-    }
-
-    step(`${opts.cleanBuild ? '4' : '3'}. 编译前端（npm run build）`);
-    run('npm', ['run', 'build'], { cwd: buildRoot });
+    if (existsSync(join(buildRoot, 'GXSC-plugin'))) die('纯核心发布请使用干净检出；组合包按 RELEASE.md 分别构建');
+    step('发布检查与前端构建');
+    if (opts.skipTests) console.log('[release][WARN] 已按 --skip-tests 跳过测试');
+    const status = await runChecks({ cwd: buildRoot, test: !opts.skipTests, serial: opts.serial });
+    if (status !== 0) die('发布检查失败，未打包、未提交、未推送');
     if (!existsSync(join(buildRoot, 'web', 'dist', 'index.html'))) die('构建产物缺少 web/dist/index.html');
 
-    step(`${opts.cleanBuild ? '5' : '4'}. 打包产物 + SHA-256`);
+    step('打包产物 + SHA-256');
     const assetName = ASSET_TEMPLATE(target.version);
     tarPath = join(ROOT, assetName);
     shaPath = `${tarPath}.sha256`;
@@ -347,7 +344,7 @@ function main() {
     console.log(`  ${assetName}`);
     console.log(`  sha256 ${digest}`);
 
-    step(`${opts.cleanBuild ? '6' : '5'}. 产物自检（正斜杠 / dist 范围 / 无符号链接 / 体积）`);
+    step('产物自检（正斜杠 / dist 范围 / 无符号链接 / 体积）');
     verifyTarball(assetName, buildRoot);
 
     if (buildRoot !== ROOT) {
@@ -366,21 +363,27 @@ function main() {
 
     // ---- 校验/测试/构建全部通过后再提交版本号，避免失败时在 main 上留下 bump 提交 ----
     if (target.version !== current.version) {
-      step(`${opts.cleanBuild ? '7' : '6'}. 写入版本号并提交`);
-      const pkgPath = join(ROOT, 'package.json');
-      const raw = readFileSync(pkgPath, 'utf8');
-      const next = raw.replace(/("version"\s*:\s*")[^"]+(")/, `$1${target.version}$2`);
-      if (next === raw) die('未能更新 package.json 的 version 字段');
-      writeFileSync(pkgPath, next, 'utf8');
-      console.log(`  package.json: ${current.version} → ${target.version}`);
-      git(['add', 'package.json']);
-      git(['commit', '-m', `chore(release): bump version to ${target.tag}`]);
+      step('写入版本号并提交');
+      // A clean build may coexist with unrelated staged work. Never include
+      // that index in the release commit, or overwrite edited manifests.
+      const files = ['package.json', 'package-lock.json'];
+      if (git(['status', '--porcelain', '--', ...files]).stdout.trim()) {
+        die('版本文件有本地修改，请先提交或另存 package.json 与 package-lock.json');
+      }
+      const pkg = readPkg();
+      const lock = JSON.parse(readFileSync(join(ROOT, files[1]), 'utf8'));
+      if (pkg.version !== current.version || !lock.packages?.['']) die('版本文件已变化或锁文件格式不兼容');
+      pkg.version = lock.version = lock.packages[''].version = target.version;
+      for (const [index, obj] of [pkg, lock].entries()) {
+        writeFileSync(join(ROOT, files[index]), JSON.stringify(obj, null, 2) + '\n', 'utf8');
+      }
+      console.log(`  package.json / package-lock.json: ${current.version} → ${target.version}`);
+      git(['commit', '--only', '-m', `chore(release): bump version to ${target.tag}`, '--', ...files]);
     }
 
     step('打 tag 并推送');
     git(['tag', '-a', target.tag, '-m', `Cardien ${target.tag}`]);
-    git(['push', 'origin', 'main']);
-    git(['push', 'origin', target.tag]);
+    git(['push', '--atomic', 'origin', 'refs/heads/main', `refs/tags/${target.tag}`]);
     console.log(`  已推送 main 与 ${target.tag}`);
 
     if (!opts.publish) {
@@ -435,4 +438,4 @@ function main() {
   }
 }
 
-main();
+await main();

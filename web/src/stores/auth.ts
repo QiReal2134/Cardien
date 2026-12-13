@@ -81,7 +81,7 @@ export const useAuthStore = defineStore('auth', () => {
   function markSessionExpired(notice?: string): void {
     clearApiCache();
     if (!user.value && !lastKnownUid.value) {
-      openAuthModal('login', notice || '请先登录校园账号');
+      openAuthModal('login', notice || '请先登录');
       return;
     }
     sessionExpired.value = true;
@@ -169,20 +169,24 @@ export const useAuthStore = defineStore('auth', () => {
   async function register(payload: {
     name: string;
     username?: string;
-    phone: string;
-    smsCode: string;
+    phone?: string;
+    smsCode?: string;
     password: string;
     inviteCode?: string;
+    remember?: boolean;
   }): Promise<SessionUser> {
     loading.value = true;
     try {
+      const phone = payload.phone?.trim();
+      const smsCode = payload.smsCode?.trim();
       const res = await api.register({
         name: payload.name.trim(),
         ...(payload.username ? { username: payload.username.trim().toLowerCase() } : {}),
-        phone: payload.phone.trim(),
-        smsCode: payload.smsCode.trim(),
+        ...(phone ? { phone } : {}),
+        ...(smsCode ? { smsCode } : {}),
         password: payload.password,
         ...(payload.inviteCode?.trim() ? { inviteCode: payload.inviteCode.trim() } : {}),
+        ...(payload.remember !== undefined ? { remember: payload.remember } : {}),
       });
       applySessionUser(res.user, res.permissions);
       pendingInviteCode.value = '';
@@ -206,7 +210,7 @@ export const useAuthStore = defineStore('auth', () => {
 
   /**
    * Explicit user-initiated logout: revokes server session AND clears persisted compose drafts
-   * so the next user on a shared campus computer cannot read them (P1-6 + P1-7).
+   * so the next user on a shared computer cannot read them (P1-6 + P1-7).
    */
   async function explicitLogout(): Promise<void> {
     const prevUid = user.value?.id ?? lastKnownUid.value;
@@ -240,6 +244,7 @@ export const useAuthStore = defineStore('auth', () => {
     exp?: number;
     level?: number;
     checkedInToday?: boolean;
+    lastCheckinDate?: string | null;
     checkinStreak?: number;
     totalCheckins?: number;
     todayLuck?: number | null;
@@ -252,6 +257,7 @@ export const useAuthStore = defineStore('auth', () => {
       ...(patch.exp !== undefined ? { exp: patch.exp } : {}),
       ...(patch.level !== undefined ? { level: patch.level } : {}),
       ...(patch.checkedInToday !== undefined ? { checkedInToday: patch.checkedInToday } : {}),
+      ...(patch.lastCheckinDate !== undefined ? { lastCheckinDate: patch.lastCheckinDate } : {}),
       ...(patch.checkinStreak !== undefined ? { checkinStreak: patch.checkinStreak } : {}),
       ...(patch.totalCheckins !== undefined ? { totalCheckins: patch.totalCheckins } : {}),
       ...(patch.todayLuck !== undefined ? { todayLuck: patch.todayLuck } : {}),

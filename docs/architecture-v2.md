@@ -1,16 +1,23 @@
-# 三初校园墙（Cardien）v2 架构说明
+# Cardien 核心与 GXSC 扩展架构
 
 > **文档状态**：实现现状说明（以当前代码为准，非设计蓝图）
 > **部署栈**：单机部署 — Nginx（TLS / 静态资源 / `/api` 反代）+ Node.js 22 常驻进程（Hono）+ 自建 PostgreSQL + Cloudflare R2；前端 Vite 6 / Vue 3，ORM 为 Drizzle
 > **代码入口**：`server/prod-server.ts`（生产常驻入口）、`server/app.ts`（Hono 应用工厂）、`web/src/api/client.ts`（前端请求客户端）
+> **可选扩展**：物理安装、模块开关和兼容策略见 [docs/plugins.md](plugins.md)
 
 ---
+
+## 组件边界与站点模式
+
+Cardien 核心独立提供论坛与博客、内容存储、评论、账号及审核。GXSC-plugin 是编译时可选的本地源码组件，不是独立服务。主工作区包含两者；`npm run components:pack` 产出独立的 `dist/Cardien` 和 `dist/GXSC-plugin`。核心通过共享、服务端、前端的 installed 入口接入扩展；无扩展时由空实现接替。新能力不应从核心直接静态导入扩展目录。
+
+站点模式持久化在 `site_config.siteMode`（缺失为 `forum`）。博客的根帖写入要求原发帖权限与 `super_admin` 身份；访问与评论沿用原权限。首页按文章时间请求 `/api/post?ownerOnly=1&sort=latest`，复用帖子详情与评论，不复制内容表；SEO 对应 Blog/BlogPosting，公开目录不收录论坛板块。切换模式不会重新发布旧帖或改变私密板块。
 
 ## 1. 总体架构
 
 ```mermaid
 flowchart TB
-    User["同学 / 管理员（微信 / QQ WebView / 手机 / PC）"]
+    User["用户 / 管理员（微信 / QQ WebView / 手机 / PC）"]
 
     subgraph Server["单台服务器"]
         Nginx["Nginx：TLS 终止 / 静态资源 / 安全响应头 / /api 反代"]
@@ -62,12 +69,13 @@ flowchart TB
 │
 ├── shared/                          # 前后端单一数据源
 │   ├── permissions.ts               # 38 位 BigInt 权限位、ADMIN_CAPS、canAdminCap（owner-only fail-closed）
+│   ├── plugins.ts                   # 可选 GXSC 注册表接口、默认开关与 API 前缀 / 精确路径匹配
 │   ├── levels.ts                    # 等级阈值、称号、昵称色、签到经验
 │   ├── constants.ts                 # 错误码、板块/聊天常量、默认站点配置、文件白名单
 │   └── schemas/                     # Zod 入参 Schema（auth / post / chat / upload / admin / …）
 │
 ├── server/
-│   ├── app.ts                       # 7 层中间件 + 13 组路由挂载 + notFound / onError
+│   ├── app.ts                       # 中间件管线（含插件门禁）+ 16 组路由挂载 + notFound / onError
 │   ├── env.ts                       # 环境变量 Zod 校验、resolveTrustedOrigins、启动校验
 │   ├── local-dev.ts                 # 本地 Node 开发服务器（可回退 PGlite）
 │   ├── prod-server.ts               # 生产常驻入口（强制 DATABASE_URL、严格启动校验、优雅关闭）
@@ -77,8 +85,8 @@ flowchart TB
 │   │   ├── escape.ts                # LIKE/ILIKE 单源转义（拒绝 % _ ' \ 作转义符）
 │   │   ├── seed.ts                  # 开发态演示数据（生产禁用）
 │   │   └── queries/                 # config / exp / pinned / recommend 事务封装
-│   ├── middleware/                  # security / rate-limit / csrf / auth / login-wall / etag
-│   ├── routes/                      # 13 组业务路由模块（见 §4）
+│   ├── middleware/                  # security / rate-limit / csrf / auth / login-wall / body-limit / etag
+│   ├── routes/                      # 16 组业务与 SEO 路由模块（见 §4）
 │   └── services/
 │       ├── password.ts              # scrypt 新哈希 + pbkdf2 旧哈希兼容与升级
 │       ├── storage-r2.ts            # R2 预签名直传、隔离区转正、私密图读取
@@ -120,19 +128,21 @@ flowchart TB
 
 ## 4. 后端：中间件管线与路由
 
-### 4.1 请求生命周期（`server/app.ts`，共 7 层 + 路由）
+### 4.1 请求生命周期（`server/app.ts`）
 
 | 顺序 | 中间件 | 职责 |
 | :---: | :--- | :--- |
-| 1 | `createSecurityMiddleware` | 安全响应头、Body 256KB 上限、可信 IP 提取（`EO-Connecting-IP` / socket） |
+| 1 | `createSecurityMiddleware` | 安全响应头、可信 IP 提取（`EO-Connecting-IP` / socket，不预读请求体） |
 | 2 | `createIpRateLimitMiddleware` | KV 滑动窗口限流（`IP_RATE_LIMIT` / `IP_RATE_WINDOW_MS`）；IP 访问计数内存聚合后批量落库 |
 | 3 | `createCsrfMiddleware` | 同源校验（`Sec-Fetch-Site` / `Origin` / `Referer`）+ 严格 JSON Content-Type |
 | 4 | 开发态自动播种 | 仅 `AUTO_SEED=true` 且 `NODE_ENV !== 'production'` 时执行 `ensureSeeded` |
 | 5 | `createAuthMiddleware` | HttpOnly Cookie 会话解析、封禁校验、会话续期 |
-| 6 | `createLoginWallMiddleware` | 三档登录墙（`none` / `soft` / `hard`，默认 `hard` fail-closed） |
-| 7 | `compress()` + `createEtagMiddleware` | gzip/deflate 压缩、弱 ETag 与 `If-None-Match` → 304 |
+| 6 | `createLoginWallMiddleware` | 三档登录墙（`none` / `soft` / `hard`；新建站点初始化默认 `none` 公开浏览，存量站点保留既有 `loginWall`） |
+| 7 | `createPluginGateMiddleware` | 内置插件开关门禁：按 `shared/plugins.ts` 与缓存站点配置拦截已关闭模块，返回 `404` 且保留数据 |
+| 8 | `createBodyLimitMiddleware` | Body 256KB 上限与预读缓冲（置于限流 / CSRF / 登录墙之后） |
+| 9 | `compress()` + `createEtagMiddleware` | gzip/deflate 压缩（跳过认证 / 管理 / 私密 / 私信 / SSE 接口防 BREACH）、弱 ETag 与 `If-None-Match` → 304 |
 
-### 4.2 13 组路由模块
+### 4.2 16 组路由模块
 
 | 模块 | 挂载前缀 | 主要接口 |
 | :--- | :--- | :--- |
@@ -140,15 +150,25 @@ flowchart TB
 | `auth` | `/api/auth` | `login`、`register`、`sms/send`、`password`、`logout`、`get-session`、`invites` |
 | `blocks` | `/api` | `block/list`、`block` |
 | `follows` | `/api` | 关注/取消关注、粉丝与关注列表 |
-| `recommend` | `/api/recommend` | 推荐流 `GET /`、`pin`、`DELETE /pin` |
+| `recommend` | `/api/recommend` | 仅 `GET /` 由推荐开关控制；`/pin` 按目标类型处理，投票置顶受投票开关控制 |
 | `posts` | `/api` | `post`、`post/pin`、`post/comments`、`like`、`bookmark`、`vote/cast`、`search`、`user/profile` |
-| `chat` | `/api/chat` | `rooms`、`messages`（GET/POST/DELETE 撤回） |
-| `checkin` | `/api` | `checkin/status`、`checkin` |
+| `chat` | `/api/chat` | 公共聊天室（内置插件 `chat`）：`rooms`、`messages`（GET/POST/DELETE 撤回） |
+| `checkin` | `/api` | 每日签到（内置插件 `checkin`）：`checkin/status`、`checkin` |
 | `upload` | `/api/upload` | `presign`、`complete`、`private/:id` |
 | `report` | `/api` | `report`（去重举报与自动折叠） |
 | `feedback` | `/api` | `feedback` |
-| `messages` | `/api` | `messages/unread`、`messages/conversations`、`messages/with/:peerId`、`POST messages`、`notifications`、`notifications/read` |
-| `admin` | `/api/admin` | `overview`、`review-queue`、`ip-logs`、`post-status`、`config`、`forbidden-words`（含 `test`）、`users`（GET/PATCH/PUT）、`blocks`（POST/PATCH/DELETE） |
+| `messages` | `/api` | 私信与系统通知（核心功能，不受 `chat` 开关影响）：`messages/unread`、`messages/conversations`、`messages/with/:peerId`、`POST messages`、`notifications`、`notifications/read` |
+| `toys` | `/api/toys` | 小工具（内置插件 `toys`）：转账、问答、挑战等接口 |
+| `game` | `/api/game` | 游戏（内置插件 `game`）：匹配、对战与 SSE 中继 |
+| `admin` | `/api/admin` | `overview`、`review-queue`、`ip-logs`、`post-status`、`config`（含插件开关）、`forbidden-words`（含 `test`）、`users`（GET/PATCH/PUT）、`blocks`（POST/PATCH/DELETE） |
+| `seo` | `/` | 访客首屏 HTML、`/robots.txt`、`/sitemap.xml`、`/llms.txt` |
+
+### 4.3 站点默认配置、注册模式与扩展
+
+- **新建站点默认（通用论坛预设）**：初始化默认公开浏览（`loginWall: "none"`）、昵称与密码注册（`registrationMode: "account"`），关闭匿名发帖与轮播海报。已安装 GXSC 时，8 个开关中，`game`、`toys`、`chat`、`checkin` 关闭；`levels`、`invites`、`polls`、`recommend` 开启。可切换为短信验证码注册，仅绑定手机号的账号可通过手机号找回密码。
+- **存量站点兼容**：安装 GXSC 后，无 `plugins` 字段的老站点及显式选择 legacy 预设的站点，8 个插件默认全开。已有开关对象保留显式值；缺失键按通用论坛预设补齐。无 `registrationMode` 字段时保持短信注册（`sms`）；不改变已有 `loginWall`。
+- **内置插件管理**：`/admin/plugins`（`manageConfig`）保存局部开关。插件专属 API 由统一中间件返回 `404`；混合路由仅禁止插件操作，不阻断普通发帖、搜索、置顶或私信。注册强制邀请码与停用邀请码插件不可并存。暂停等级奖励、投票交互或推荐排序均不删除历史数据。详见 [内置插件说明](plugins.md)。
+- **存储边界**：插件开关不是存储适配器。生产环境仍依赖 Cloudflare R2，切换对象存储后端待实现。
 
 统一响应信封：`{ success: true, data }` / `{ success: false, error: { code, message, details? } }`。
 
@@ -290,7 +310,7 @@ SEED_USER_PASSWORD=
 客户端 ──HTTPS──> Nginx（443）
                     ├─ /assets/*、根级静态文件 ──> web/dist（直接返回，不进 Node）
                     ├─ /api/*  ──反代──> Node 127.0.0.1:8788（Hono）
-                    └─ 其余路径 ──> index.html（SPA 回退）
+                    └─ 页面、robots.txt、sitemap.xml、llms.txt ──> Hono（访客首屏与发现文件）
 ```
 
 Node 进程只监听 `127.0.0.1`，公网无法直连；`systemd` 负责守护与开机自启。
@@ -313,6 +333,8 @@ Node 进程只监听 `127.0.0.1`，公网无法直连；`systemd` 负责守护�
 6. **R2 为生产必需**：`R2_ENDPOINT` / `R2_BUCKET` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` 四项必须齐全，否则启动即报错。图片预签名直传依赖 S3 协议，这是当前唯一保留的外部服务。
 
 ### 10.4 更新与数据安全
+
+**组件交付目录不运行上游 Release 更新器。** 按 [README 的更新步骤](../README.md#更新与回滚) 备份、用匹配的本地核心和扩展构建、迁移并重启；以下传统发布脚本只适用于维护同版本完整 Release 的环境。
 
 - `deploy/update.sh` 只做「拉代码 → 装运行时依赖 → 替换预编译前端 → 运行时迁移 → 重启」，**不触碰任何业务数据**：
   - `drizzle/*.sql` 全部幂等（`IF NOT EXISTS` / `ON CONFLICT` / `DO $$ … EXCEPTION`），只新增结构与索引，不删除或截断既有表；

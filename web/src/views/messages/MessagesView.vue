@@ -3,12 +3,13 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useMediaQuery } from '@web/composables/useMediaQuery';
 import { useRoute, useRouter } from 'vue-router';
 import { api, ApiError } from '@web/api/client';
+import { isPluginEnabled } from '@shared/plugins';
 import { mergeMessages, pageCursor, type MessageCursor } from '@web/utils/message-page';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { formatRelativeTime, formatShanghaiFull, formatShanghaiTime } from '@web/utils/format';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
-import ChatRoomPanel from '@web/components/ChatRoomPanel.vue';
+import { ChatRoomPanel } from '@web/installed';
 import IconSvg from '@web/components/IconSvg.vue';
 
 interface ConvItem {
@@ -42,11 +43,12 @@ const conversations = ref<ConvItem[]>([]);
 const initialPeerQuery = typeof route.query.peer === 'string' ? route.query.peer.trim() : '';
 const activePeerId = ref<string>(initialPeerQuery);
 const desktop = useMediaQuery('(min-width: 768px)');
+const chatEnabled = computed(() => isPluginEnabled(site.config, 'chat'));
 const activeRoom = computed(() =>
-  !activePeerId.value && (route.query.room === '1' || desktop.value)
+  chatEnabled.value && !activePeerId.value && (route.query.room === '1' || desktop.value)
 );
 const hasActivePane = computed(() => activeRoom.value || Boolean(activePeerId.value));
-const canViewSoftRoom = computed(() => !auth.isLoggedIn && site.config.loginWall === 'soft');
+const canViewSoftRoom = computed(() => chatEnabled.value && !auth.isLoggedIn && site.config.loginWall === 'soft');
 const showGuestWall = computed(() => !auth.isLoggedIn && !canViewSoftRoom.value);
 const activePeer = ref<{ id: string; name: string; username?: string | null; role?: string | null; level: number; nameColor: string | null; avatarUrl?: string | null } | null>(null);
 const messages = ref<DmItem[]>([]);
@@ -178,6 +180,7 @@ async function loadOlder() {
 }
 
 function selectRoom() {
+  if (!chatEnabled.value) return;
   activePeerId.value = '';
   activePeer.value = null;
   messages.value = [];
@@ -397,6 +400,18 @@ function bootstrapMessagesView() {
 }
 
 watch(
+  () => [chatEnabled.value, route.query.room] as const,
+  ([enabled, room]) => {
+    if (!enabled && room) {
+      const nextQuery = { ...route.query };
+      delete nextQuery.room;
+      void router.replace({ path: '/messages', query: nextQuery });
+    }
+  },
+  { immediate: true }
+);
+
+watch(
   () => route.query.peer,
   (peerVal) => {
     const nextPeer = typeof peerVal === 'string' ? peerVal.trim() : '';
@@ -534,6 +549,7 @@ onUnmounted(() => {
           </Transition>
 
           <button
+            v-if="chatEnabled"
             type="button"
             class="conversation"
             :aria-current="activeRoom ? 'true' : undefined"
@@ -660,6 +676,10 @@ onUnmounted(() => {
             </button>
           </form>
         </template>
+
+        <div v-else class="flex-1 flex items-center justify-center p-6 text-sm text-[var(--ds-color-text-3)]">
+          选择或发起私信
+        </div>
       </section>
     </div>
   </div>

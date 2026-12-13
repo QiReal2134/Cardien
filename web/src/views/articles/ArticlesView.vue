@@ -1,8 +1,15 @@
 <script lang="ts">
 // Keep only position metadata, not personal article content, across a detail visit.
-let readingPosition: {
+type ReadingPosition = {
   path: string; position: number; uid: string | null; id: string; offset: number; count: number;
-} | null = null;
+};
+let readingPosition: ReadingPosition | null = null;
+
+function takeReadingPosition(): ReadingPosition | null {
+  const saved = readingPosition;
+  readingPosition = null;
+  return saved;
+}
 </script>
 
 <script setup lang="ts">
@@ -24,6 +31,8 @@ const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
 const site = useSiteStore();
+const recommendEnabled = computed(() => site.bootstrapped && site.isPluginEnabled('recommend'));
+const pollsEnabled = computed(() => site.isPluginEnabled('polls'));
 
 const items = ref<PostItem[]>([]);
 const nextCursor = ref<string | null>(null);
@@ -32,7 +41,7 @@ const hasMore = ref(false);
 const loading = ref(false);
 const loadingMore = ref(false);
 const errorMsg = ref('');
-const sortBy = computed<'latest' | 'hot'>(() => route.query.sort === 'hot' ? 'hot' : 'latest');
+const sortBy = computed<'latest' | 'hot'>(() => recommendEnabled.value && route.query.sort === 'hot' ? 'hot' : 'latest');
 function selectSort(value: 'latest' | 'hot') {
   const query = { ...route.query };
   if (value === 'latest') delete query.sort;
@@ -40,16 +49,17 @@ function selectSort(value: 'latest' | 'hot') {
   void router.replace({ path: route.path, query });
 }
 function moveSort() {
+  if (!recommendEnabled.value) return;
   const next = sortBy.value === 'latest' ? 'hot' : 'latest';
   selectSort(next);
   sortListRef.value?.querySelectorAll('button')[next === 'hot' ? 1 : 0]?.focus();
 }
 
 const listEl = ref<HTMLElement | null>(null);
-let restore = readingPosition?.path === route.fullPath &&
-  readingPosition.position === window.history.state?.position &&
-  readingPosition.uid === auth.currentUid ? readingPosition : null;
-readingPosition = null;
+const saved = takeReadingPosition();
+let restore = saved?.path === route.fullPath &&
+  saved.position === window.history.state?.position &&
+  saved.uid === auth.currentUid ? saved : null;
 
 onBeforeRouteLeave((to, from) => {
   if (to.name !== 'post-detail' || !listEl.value) return;
@@ -189,13 +199,6 @@ function selectBlock(slug: string) {
   });
 }
 
-function clearSearch() {
-  router.push({
-    path: '/articles',
-    query: { ...route.query, q: undefined },
-  });
-}
-
 const blockSlugByName = computed(() => {
   const map = new Map<string, string>();
   for (const b of site.blocks) {
@@ -331,6 +334,8 @@ async function loadArticles(reset = true) {
   }
 }
 
+watch(pollsEnabled, enabled => { if (enabled && route.path === '/articles') void loadArticles(true); });
+
 let wasAuthInitialized = auth.initialized;
 
 watch(
@@ -353,7 +358,7 @@ watch(
 );
 
 watch(
-  () => [activeBlock.value, searchQuery.value, site.blocks.length],
+  () => [activeBlock.value, site.blocks.length],
   () => {
     void nextTick(() => updateBlockIndicator());
   },
@@ -379,12 +384,12 @@ onUnmounted(() => {
 
 <template>
   <div class="min-w-0">
-    <section class="reading-list ds-mobile-flat">
-      <div v-if="!activeBlock && !searchQuery" class="reading-list-bar">
+    <section class="ds-mobile-flat">
+      <div v-if="recommendEnabled && !activeBlock && !searchQuery" class="reading-list-bar">
         <h1 class="sr-only">全部帖子</h1>
         <FeedTabs :hot="sortBy === 'hot'" />
       </div>
-      <div v-else class="reading-list-bar py-2">
+      <div v-else class="flex items-start justify-between gap-3 mx-4 md:mx-0 pt-4 pb-2 lg:pb-4 lg:border-b lg:border-[var(--ds-color-border)]">
         <div class="min-w-0">
           <h1 class="text-[1.125rem] font-semibold [overflow-wrap:anywhere]">
             {{ activeBlockInfo?.name || (searchQuery ? '搜索结果' : '全部帖子') }}
@@ -407,18 +412,19 @@ onUnmounted(() => {
             role="tab"
             :aria-selected="sortBy === 'latest'"
             class="text-sm min-h-11 min-w-11 px-2 cursor-pointer transition-colors"
-            :class="sortBy === 'latest' ? 'font-semibold text-[var(--ds-color-brand-text)]' : 'text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)]'"
+            :class="sortBy === 'latest' ? 'font-semibold text-[var(--ds-color-text)]' : 'text-[var(--ds-color-muted)] hover:text-[var(--ds-color-text)]'"
             :tabindex="sortBy === 'latest' ? 0 : -1"
             @click="selectSort('latest')"
           >
             最新
           </button>
           <button
+            v-if="recommendEnabled"
             type="button"
             role="tab"
             :aria-selected="sortBy === 'hot'"
             class="text-sm min-h-11 min-w-11 px-2 cursor-pointer transition-colors"
-            :class="sortBy === 'hot' ? 'font-semibold text-[var(--ds-color-brand-text)]' : 'text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)]'"
+            :class="sortBy === 'hot' ? 'font-semibold text-[var(--ds-color-text)]' : 'text-[var(--ds-color-muted)] hover:text-[var(--ds-color-text)]'"
             :tabindex="sortBy === 'hot' ? 0 : -1"
             @click="selectSort('hot')"
           >
@@ -428,7 +434,7 @@ onUnmounted(() => {
       </div>
 
       <!-- Wide screens use CommunityLayout for board selection. -->
-      <div v-if="activeBlock || searchQuery" class="lg:hidden px-4 md:px-6 border-b border-[var(--ds-color-border)]">
+      <div class="lg:hidden px-4 md:px-0 border-b border-[var(--ds-color-border)]">
         <div ref="blockListRef" class="relative flex items-center gap-5 overflow-x-auto no-scrollbar max-w-full">
           <button
             type="button"
@@ -467,17 +473,6 @@ onUnmounted(() => {
             }"
           />
         </div>
-
-        <button
-          v-if="searchQuery"
-          type="button"
-          class="flex items-center max-w-full min-h-11 gap-2 cursor-pointer text-sm text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)]"
-          aria-label="清除搜索"
-          @click="clearSearch"
-        >
-          <span class="truncate">“{{ searchQuery }}”</span>
-          <IconSvg name="x" :size="16" />
-        </button>
       </div>
 
       <!-- Error / Loading / Empty / List -->
@@ -489,7 +484,7 @@ onUnmounted(() => {
           </button>
         </div>
 
-        <div v-else-if="loading" key="loading" class="px-4 md:px-6 py-2">
+        <div v-else-if="loading" key="loading" class="px-4 md:px-0 py-2">
           <div v-for="i in 5" :key="i" class="py-5 animate-pulse flex flex-col gap-2.5 border-b border-[var(--ds-color-border)] last:border-b-0">
             <div class="h-4.5 w-2/5 rounded" style="background: var(--ds-color-surface-sink)" />
             <div class="h-3.5 w-4/5 rounded" style="background: var(--ds-color-surface-soft)" />
@@ -512,6 +507,7 @@ onUnmounted(() => {
               v-for="post in items"
               :key="post.id"
               :post="post"
+              :show-poll="pollsEnabled"
               :query="searchQuery"
               @author="openUserProfile"
               @preview="openLightbox"
@@ -527,7 +523,7 @@ onUnmounted(() => {
             <div
               v-if="items.length"
               ref="loadSentinel"
-              class="px-4 sm:px-5 py-4 flex justify-center"
+              class="mx-4 md:mx-0 py-5 border-t border-[var(--ds-color-border)] flex justify-center"
             >
               <span v-if="moreError" role="alert" class="self-center text-sm text-[var(--ds-color-danger)] mr-3">{{ moreError }}</span>
               <Transition name="ds-fade" mode="out-in">

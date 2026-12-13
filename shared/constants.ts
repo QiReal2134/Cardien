@@ -2,10 +2,20 @@
    Shared Domain Constants · 登录墙、审核档位、举报编码、聊天室、媒体白名单与错误码
    ========================================================================== */
 
-/* ---------- 登录墙与主题 ---------- */
+import { FORUM_PLUGINS, type PluginFlags } from './plugins';
+
+/* ---------- 登录墙、主题与注册模式 ---------- */
 
 export const LOGIN_WALL_MODES = ['none', 'soft', 'hard'] as const;
 export type LoginWallMode = (typeof LOGIN_WALL_MODES)[number];
+
+export const REGISTRATION_MODES = ['account', 'sms'] as const;
+export type RegistrationMode = (typeof REGISTRATION_MODES)[number];
+
+export const SETUP_PRESETS = ['forum', 'legacy'] as const;
+export type SetupPreset = (typeof SETUP_PRESETS)[number];
+export const SITE_MODES = ['forum', 'blog'] as const;
+export type SiteMode = (typeof SITE_MODES)[number];
 
 export const SITE_THEMES = ['light', 'dark'] as const;
 export type SiteTheme = (typeof SITE_THEMES)[number];
@@ -103,8 +113,8 @@ export const RESERVED_NICKNAMES: readonly string[] = [
   '系统',
   '官方',
   '匿名',
-  '匿名同学',
-  '校内公告',
+  '匿名用户',
+  '官方公告',
   'admin',
   'administrator',
   'ownner',
@@ -165,7 +175,7 @@ export type ReportReasonCode = (typeof REPORT_REASON_CODES)[number];
 export const REPORT_REASON_LABELS: Readonly<Record<ReportReasonCode, string>> = {
   spam: '广告刷屏 / 引流推广',
   abuse: '人身攻击 / 辱骂引战',
-  bullying: '校园霸凌 / 造谣挂人',
+  bullying: '霸凌骚扰 / 造谣挂人',
   doxxing: '隐私泄露 / 开盒曝光',
   nsfw: '色情低俗 / 不适内容',
   illegal: '违法违规 / 违禁交易',
@@ -317,6 +327,7 @@ export const MAX_CREDIT_NAME_LENGTH = 24;
 export const MAX_CREDIT_DESCRIPTION_LENGTH = 300;
 
 export interface SiteConfig {
+  siteMode: SiteMode;
   siteName: string;
   siteIntro: string;
   siteTheme: SiteTheme;
@@ -344,7 +355,13 @@ export interface SiteConfig {
   credits: CreditEntry[];
   /** 注册是否必须填写邀请码（关闭后邀请码为选填） */
   requireInviteCode: boolean;
+  /** 注册模式（账号密码 / 手机短信验证码） */
+  registrationMode: RegistrationMode;
+  /** 内置功能模块开关 */
+  plugins: PluginFlags;
 }
+
+export const LEGACY_POSTER_SLIDES: readonly PosterSlide[] = [{ url: '/poster-default.png', link: '' }];
 
 export const DEFAULT_RECOMMEND_WEIGHTS: Readonly<RecommendWeights> = {
   like: 2,
@@ -363,14 +380,15 @@ export const DEFAULT_RECOMMEND_TYPE_BONUS: Readonly<RecommendTypeBonus> = {
 };
 
 export const DEFAULT_SITE_CONFIG: Readonly<SiteConfig> = {
-  siteName: '三初校园墙',
-  siteIntro: '三初同学自己的日常交流、表白、寻物与校园动态墙',
+  siteMode: 'forum',
+  siteName: 'Cardien',
+  siteIntro: '分享与讨论的社区',
   siteTheme: 'light',
-  loginWall: 'hard',
-  allowAnonymous: true,
+  loginWall: 'none',
+  allowAnonymous: false,
   perPage: 20,
-  posterEnabled: true,
-  posterSlides: [{ url: '/poster-default.png', link: '' }],
+  posterEnabled: false,
+  posterSlides: [],
   archiveDays: 365,
   moderationMode: DEFAULT_MODERATION_MODE,
   nightGuardWindow: DEFAULT_NIGHT_GUARD_WINDOW,
@@ -383,6 +401,8 @@ export const DEFAULT_SITE_CONFIG: Readonly<SiteConfig> = {
   creditsTitle: '鸣谢',
   credits: [],
   requireInviteCode: false,
+  registrationMode: 'account',
+  plugins: { ...FORUM_PLUGINS },
 };
 
 /* ---------- 统一错误码 ---------- */
@@ -458,9 +478,9 @@ export const ERROR_CODES = {
 export type ErrorCode = (typeof ERROR_CODES)[keyof typeof ERROR_CODES];
 
 export const ERROR_CODE_MESSAGES: Readonly<Record<ErrorCode, string>> = {
-  UNAUTHORIZED: '请先登录校园账号',
+  UNAUTHORIZED: '请先登录',
   FORBIDDEN: '当前账号无权执行该操作',
-  LOGIN_WALL_REQUIRED: '请先登录校园账号后继续浏览',
+  LOGIN_WALL_REQUIRED: '请先登录后继续浏览',
   INVALID_CREDENTIALS: '账号或密码不正确，请核对后重试',
   USER_BANNED: '该账号已被限制登录',
   ACCOUNT_EXISTS: '该用户名或手机号已被占用，请更换',

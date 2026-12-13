@@ -5,6 +5,8 @@ import IconSvg, { type IconName } from '@web/components/IconSvg.vue';
 
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router';
+import { hasGxscPlugin } from '@web/installed';
+import type { PluginId } from '@shared/plugins';
 import type { AdminCapKey } from '@shared/permissions';
 import { useAuthStore } from '@web/stores/auth';
 import { usePrefsStore } from '@web/stores/prefs';
@@ -17,6 +19,8 @@ interface AdminNavItem {
   to: string;
   label: string;
   cap: AdminCapKey;
+  plugin?: PluginId;
+  extension?: boolean;
   icon: IconName;
 }
 
@@ -71,12 +75,13 @@ const allTabs: AdminNavItem[] = [
   { to: '/admin/words', icon: 'flag', label: '违禁词', cap: 'forbiddenWords' },
   { to: '/admin/blocks', icon: 'grid', label: '板块', cap: 'manageBlocks' },
   { to: '/admin/users', icon: 'users', label: '用户', cap: 'manageUsers' },
-  { to: '/admin/titles', icon: 'award', label: '称号库', cap: 'manageTitles' },
+  { to: '/admin/titles', icon: 'award', label: '称号库', cap: 'manageTitles', plugin: 'levels' },
+  { to: '/admin/plugins', icon: 'grid', label: 'GXSC 扩展', cap: 'manageConfig', extension: true },
   { to: '/admin/config', icon: 'settings', label: '站点配置', cap: 'manageConfig' },
 ];
 
 const visibleTabs = computed(() =>
-  allTabs.filter((tab) => auth.canAdmin(tab.cap))
+  allTabs.filter((tab) => auth.canAdmin(tab.cap) && (!tab.extension || hasGxscPlugin) && (!tab.plugin || site.isPluginEnabled(tab.plugin)))
 );
 
 const currentTab = computed(() =>
@@ -84,6 +89,7 @@ const currentTab = computed(() =>
 );
 
 const hasCurrentRouteCap = computed(() => {
+  if (route.meta.plugin && !site.isPluginEnabled(route.meta.plugin)) return false;
   const cap = route.meta.adminCap as AdminCapKey | undefined;
   return cap ? auth.canAdmin(cap) : auth.canAdmin('overview');
 });

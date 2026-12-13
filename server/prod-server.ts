@@ -6,6 +6,7 @@
    ========================================================================== */
 
 import { serve } from '@hono/node-server';
+import { readFileSync } from 'node:fs';
 import { eq } from 'drizzle-orm';
 import { parseEnv, validateStartupEnv, type RawEnvInput } from './env';
 import { createPgDb, type DbHandle } from './db/client';
@@ -71,6 +72,7 @@ async function startProdServer(): Promise<void> {
 
   const socketIpMap = new WeakMap<Request, string>();
   const app = createApp({
+    pageTemplate: readFileSync(new URL('../web/dist/index.html', import.meta.url), 'utf8'),
     db: dbHandle.db,
     env,
     resolveSocketIp: (req) => socketIpMap.get(req),

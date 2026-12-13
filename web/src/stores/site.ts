@@ -1,9 +1,29 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
 import { DEFAULT_SITE_CONFIG, type SiteConfig } from '@shared/constants';
-import { api, ApiError, type BlockItem, type PinnedItem } from '@web/api/client';
+import {
+  FORUM_PLUGINS,
+  LEGACY_PLUGINS,
+  PLUGIN_DEFINITIONS,
+  isPluginEnabled as checkPluginEnabled,
+  type PluginFlags,
+  type PluginId,
+} from '@shared/plugins';
+import { api, ApiError, clearApiCache, type BlockItem, type PinnedItem } from '@web/api/client';
 import { useAuthStore } from './auth';
 import { usePrefsStore } from './prefs';
+
+export type RegistrationMode = 'account' | 'sms';
+
+export type SiteConfigState = SiteConfig & {
+  plugins: PluginFlags;
+  registrationMode: RegistrationMode;
+};
+
+export type PartialSiteConfigInput = Omit<Partial<SiteConfig>, 'plugins' | 'registrationMode'> & {
+  plugins?: Partial<PluginFlags>;
+  registrationMode?: RegistrationMode;
+};
 
 export interface ToastItem {
   id: number;
@@ -20,9 +40,34 @@ interface PublicSiteMetaCache {
   expiresAt: number;
   siteName: string;
   siteTheme: SiteConfig['siteTheme'];
+  posterEnabled?: boolean;
   posterSlides: SiteConfig['posterSlides'];
   perPage: number;
+  plugins?: PluginFlags;
+  registrationMode?: RegistrationMode;
   blocks: BlockItem[];
+}
+
+function resolvePluginFlags(plugins?: Partial<PluginFlags>): PluginFlags {
+  const resolved = { ...FORUM_PLUGINS };
+  for (const def of PLUGIN_DEFINITIONS) {
+    resolved[def.id] = checkPluginEnabled({ plugins }, def.id);
+  }
+  return resolved;
+}
+
+function resolveRegistrationMode(mode?: unknown): RegistrationMode {
+  return mode === 'account' ? 'account' : 'sms';
+}
+
+function getDefaultPlugins(): PluginFlags {
+  const defaults = DEFAULT_SITE_CONFIG as PartialSiteConfigInput;
+  return defaults.plugins ? resolvePluginFlags(defaults.plugins) : { ...FORUM_PLUGINS };
+}
+
+function getDefaultRegistrationMode(): RegistrationMode {
+  const defaults = DEFAULT_SITE_CONFIG as PartialSiteConfigInput;
+  return defaults.registrationMode === 'sms' ? 'sms' : 'account';
 }
 
 function readSiteMetaCache(): PublicSiteMetaCache | null {
@@ -44,7 +89,7 @@ function readSiteMetaCache(): PublicSiteMetaCache | null {
   }
 }
 
-function writeSiteMetaCache(cfg: SiteConfig, blockList: BlockItem[]): void {
+function writeSiteMetaCache(cfg: SiteConfigState, blockList: BlockItem[]): void {
   if (typeof window === 'undefined') return;
   try {
     const publicBlocks = blockList
@@ -63,8 +108,11 @@ function writeSiteMetaCache(cfg: SiteConfig, blockList: BlockItem[]): void {
       expiresAt: Date.now() + SITE_META_CACHE_TTL_MS,
       siteName: cfg.siteName,
       siteTheme: cfg.siteTheme,
+      posterEnabled: cfg.posterEnabled,
       posterSlides: cfg.posterSlides,
       perPage: cfg.perPage,
+      plugins: { ...cfg.plugins },
+      registrationMode: cfg.registrationMode,
       blocks: publicBlocks,
     };
     window.localStorage?.setItem(SITE_META_CACHE_KEY, JSON.stringify(payload));
@@ -84,16 +132,24 @@ function clearSiteMetaCache(): void {
 
 export const useSiteStore = defineStore('site', () => {
   const cachedMeta = readSiteMetaCache();
-  const config = ref<SiteConfig>({
+  const config = ref<SiteConfigState>({
     ...DEFAULT_SITE_CONFIG,
     ...(cachedMeta
       ? {
           siteName: cachedMeta.siteName,
           siteTheme: cachedMeta.siteTheme,
+          ...(typeof cachedMeta.posterEnabled === 'boolean'
+            ? { posterEnabled: cachedMeta.posterEnabled }
+            : {}),
           posterSlides: cachedMeta.posterSlides,
           perPage: cachedMeta.perPage,
         }
       : {}),
+    plugins: cachedMeta?.plugins ? resolvePluginFlags(cachedMeta.plugins) : getDefaultPlugins(),
+    registrationMode:
+      cachedMeta?.registrationMode === 'account' || cachedMeta?.registrationMode === 'sms'
+        ? cachedMeta.registrationMode
+        : getDefaultRegistrationMode(),
     recommendWeights: { ...DEFAULT_SITE_CONFIG.recommendWeights },
     recommendTypeBonus: { ...DEFAULT_SITE_CONFIG.recommendTypeBonus },
     posterSlides: [...(cachedMeta?.posterSlides ?? DEFAULT_SITE_CONFIG.posterSlides)],
@@ -131,11 +187,34 @@ export const useSiteStore = defineStore('site', () => {
     if (idx !== -1) toasts.value.splice(idx, 1);
   }
 
-  function applyConfig(partial?: Partial<SiteConfig>): void {
+  function isPluginEnabled(id: PluginId): boolean {
+    return checkPluginEnabled(config.value, id);
+  }
+
+  function applyConfig(partial?: PartialSiteConfigInput, opts?: { fromServer?: boolean }): void {
     if (!partial) return;
+    const nextPlugins =
+      partial.plugins !== undefined
+        ? resolvePluginFlags(partial.plugins)
+        : opts?.fromServer
+          ? { ...LEGACY_PLUGINS }
+          : { ...config.value.plugins };
+    // Cached post/profile responses can omit data for disabled plugins.
+    if (bootstrapped.value && PLUGIN_DEFINITIONS.some(({ id }) => nextPlugins[id] !== config.value.plugins[id])) {
+      clearApiCache();
+    }
+    const nextRegistrationMode =
+      partial.registrationMode === 'account' || partial.registrationMode === 'sms'
+        ? partial.registrationMode
+        : opts?.fromServer
+          ? resolveRegistrationMode(undefined)
+          : config.value.registrationMode;
+
     config.value = {
       ...config.value,
       ...partial,
+      plugins: nextPlugins,
+      registrationMode: nextRegistrationMode,
       recommendWeights: {
         ...config.value.recommendWeights,
         ...(partial.recommendWeights || {}),
@@ -144,6 +223,9 @@ export const useSiteStore = defineStore('site', () => {
         ...config.value.recommendTypeBonus,
         ...(partial.recommendTypeBonus || {}),
       },
+      posterSlides: Array.isArray(partial.posterSlides)
+        ? partial.posterSlides.map((s) => ({ ...s }))
+        : config.value.posterSlides,
       reportReasonLabels: {
         ...config.value.reportReasonLabels,
         ...(partial.reportReasonLabels || {}),
@@ -152,25 +234,23 @@ export const useSiteStore = defineStore('site', () => {
         ...config.value.feedbackCategoryLabels,
         ...(partial.feedbackCategoryLabels || {}),
       },
+      credits: Array.isArray(partial.credits)
+        ? partial.credits.map((c) => ({ ...c }))
+        : config.value.credits,
     };
-    if (typeof document !== 'undefined' && config.value.siteName) {
-      syncDocumentTitle();
-    }
     usePrefsStore().syncSiteDefaultTheme(config.value.siteTheme);
-  }
-
-  const currentPageTitle = ref('');
-
-  function syncDocumentTitle(pageTitle?: string): void {
-    if (pageTitle !== undefined) {
-      currentPageTitle.value = pageTitle;
+    if (bootstrapped.value && !setupRequired.value) {
+      const auth = useAuthStore();
+      if (!auth.isLoggedIn) {
+        if (config.value.loginWall === 'hard') wallBlocked.value = true;
+        else if (config.value.loginWall === 'none') wallBlocked.value = false;
+      }
+      if (wallBlocked.value || config.value.loginWall !== 'none') {
+        clearSiteMetaCache();
+      } else {
+        writeSiteMetaCache(config.value, blocks.value);
+      }
     }
-    if (typeof document === 'undefined') return;
-    const siteName = config.value.siteName || '三初校园墙';
-    const isHome = !currentPageTitle.value || currentPageTitle.value === '首页';
-    document.title = isHome
-      ? `${siteName} · 三初表白墙 · 高新三初（西安高新区第三初级中学）`
-      : `${currentPageTitle.value} · ${siteName}`;
   }
 
   /**
@@ -185,7 +265,7 @@ export const useSiteStore = defineStore('site', () => {
       try {
         const data = await api.bootstrap();
         if (data.config) {
-          applyConfig(data.config);
+          applyConfig(data.config as PartialSiteConfigInput, { fromServer: true });
         }
         auth.applySessionUser(data.user ?? null, data.permissions);
         blocks.value = Array.isArray(data.blocks) ? data.blocks : [];
@@ -299,8 +379,8 @@ export const useSiteStore = defineStore('site', () => {
     toasts,
     notify,
     dismissToast,
+    isPluginEnabled,
     applyConfig,
-    syncDocumentTitle,
     loadBootstrap,
     syncUnreadCounts,
     refreshUnread,

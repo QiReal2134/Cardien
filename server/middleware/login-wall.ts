@@ -168,7 +168,7 @@ export function createLoginWallMiddleware(deps: LoginWallMiddlewareDeps): Middle
         success: false,
         error: {
           code: ERROR_CODES.LOGIN_WALL_REQUIRED,
-          message: '当前社区访问受限，请先登录校园账号',
+          message: '当前社区访问受限，请先登录',
         },
       },
       401

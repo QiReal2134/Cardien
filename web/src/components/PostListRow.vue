@@ -9,7 +9,7 @@ import IconSvg from './IconSvg.vue';
 import VerifiedBadges from './VerifiedBadges.vue';
 import PostOverflow from './PostOverflow.vue';
 
-const props = defineProps<{ post: PostItem; query: string }>();
+const props = withDefaults(defineProps<{ post: PostItem; query: string; showPoll?: boolean }>(), { showPoll: true });
 const emit = defineEmits<{
   author: [uid: string];
   preview: [url: string];
@@ -50,7 +50,7 @@ function openPost(event: MouseEvent) {
           />
           <span v-if="post.status === 'pending'" class="ds-badge ds-badge--accent ml-1">审核中</span>
           <span v-else-if="post.status === 'folded'" class="ds-badge ds-badge--danger ml-1">已折叠</span>
-          <span v-if="post.poll?.options?.length" role="img" class="inline-flex align-middle ml-1 text-[var(--ds-color-muted)]" title="含投票" aria-label="含投票">
+          <span v-if="showPoll && post.poll?.options?.length" role="img" class="inline-flex align-middle ml-1 text-[var(--ds-color-muted)]" title="含投票" aria-label="含投票">
             <IconSvg name="poll" :size="15" />
           </span>
         </h3>

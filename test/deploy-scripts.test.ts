@@ -119,8 +119,18 @@ describe.skipIf(!BASH)('deploy/*.sh bash execution tests', () => {
     const trace = readFileSync(join(dir, 'trace'), 'utf8');
     expect(trace).toContain('git fetch --no-tags origin refs/tags/v2.1.0');
     expect(trace).toContain('git reset --hard newcommit');
-    expect(trace).toContain('download/v2.1.0/cardien-web-dist-v2.1.0.tar.gz');
+    expect(trace).toContain('download/v2.1.0/cardien-core-web-dist-v2.1.0.tar.gz');
     expect(trace).toMatch(/reset --hard oldcommit\s+npm --prefix .* ci --omit=dev/);
+  });
+
+  it('routes the plugin through a pinned checkout after verifying the paired asset', () => {
+    const runner = readFileSync(resolve(DEPLOY_DIR, 'update-runner.sh'), 'utf8');
+    const update = readFileSync(resolve(DEPLOY_DIR, 'update.sh'), 'utf8');
+    expect(runner).toContain('UPDATE_COMPONENT="$COMPONENT"');
+    expect(update).toContain('gxsc) REPO=QiReal2134/GXSC-plugin');
+    expect(update).toContain('cardien-web-dist-v${CORE_VERSION}-gxsc-v${GXSC_VERSION}.tar.gz');
+    expect(update.indexOf('node scripts/components.mjs replace "$TMP_DIR/plugin"')).toBeGreaterThan(update.indexOf('校验产物 SHA-256'));
+    expect(update).toContain('node scripts/components.mjs relink');
   });
 
   it('all deploy/*.sh scripts pass bash -n syntax check', () => {

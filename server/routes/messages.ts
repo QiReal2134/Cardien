@@ -167,7 +167,7 @@ export function createMessageRoutes(deps: AppDeps) {
               : new Date(String(conv.created_at)).toISOString();
           return {
             peerId: conv.peer_id,
-            peerName: peer.name || '校园同学',
+            peerName: peer.name || '用户',
             ...(canManageUsers ? { peerUsername: peer.username || '' } : {}),
             ...(canSeeRole || conv.peer_id === user.id ? { peerRole: peer.role || 'user' } : {}),
             peerLevel: peer.level || 1,

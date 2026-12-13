@@ -65,22 +65,39 @@ describe('update-check · checkForUpdate', () => {
           published_at: '2026-12-06T10:00:00Z',
           body: 'notes',
           assets: [
+            { name: 'cardien-core-web-dist-v9.9.9.tar.gz.sha256' },
             {
-              name: 'cardien-web-dist-v9.9.9.tar.gz',
+              name: 'cardien-core-web-dist-v9.9.9.tar.gz',
               browser_download_url:
-                'https://github.com/QiReal2134/Cardien/releases/download/v9.9.9/cardien-web-dist-v9.9.9.tar.gz',
+                'https://github.com/QiReal2134/Cardien/releases/download/v9.9.9/cardien-core-web-dist-v9.9.9.tar.gz',
             },
           ],
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       )) as unknown as typeof fetch;
 
-    const result = await checkForUpdate({ fetchFn, currentVersion: '2.3.0' });
+    const result = await checkForUpdate({ fetchFn, currentVersion: '2.3.0', pluginInstalled: false });
     expect(result.reachable).toBe(true);
     expect(result.latestVersion).toBe('9.9.9');
     expect(result.hasUpdate).toBe(true);
-    expect(result.assetUrl).toContain('cardien-web-dist-v9.9.9.tar.gz');
+    expect(result.assetUrl).toContain('cardien-core-web-dist-v9.9.9.tar.gz');
     expect(result.error).toBeNull();
+  });
+
+  it('checks the plugin repository and requires the installed core version plus a checksum', async () => {
+    const core = await readCurrentVersion();
+    const name = 'cardien-web-dist-v' + core + '-gxsc-v1.2.0.tar.gz';
+    const url = 'https://github.com/QiReal2134/GXSC-plugin/releases/download/v1.2.0/' + name;
+    const assets = [{ name, browser_download_url: url }];
+    const fetchFn: typeof fetch = async input => {
+      expect(String(input)).toBe('https://api.github.com/repos/QiReal2134/GXSC-plugin/releases/latest');
+      return Response.json({ tag_name: 'v1.2.0', assets });
+    };
+    const opts = { fetchFn, component: 'gxsc' as const, pluginInstalled: true, currentVersion: '1.0.0' };
+    expect((await checkForUpdate(opts)).assetUrl).toBeNull();
+    assets.push({ name: name + '.sha256', browser_download_url: url + '.sha256' });
+    expect(await checkForUpdate(opts)).toMatchObject({ component: 'gxsc', hasUpdate: true, assetUrl: url });
+    expect((await checkForUpdate({ ...opts, pluginInstalled: false })).reachable).toBe(false);
   });
 
   it('同版本时 hasUpdate 为 false', async () => {

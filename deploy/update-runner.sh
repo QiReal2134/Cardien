@@ -83,7 +83,7 @@ write_status() {
   local state="$1" step="$2" message="$3"
   run_as_cardien env \
     S_FILE="$STATUS_FILE" S_STATE="$state" S_STEP="$step" S_MSG="$message" \
-    S_REQ="${REQ_ID:-}" S_FROM="${FROM_VERSION:-}" S_TO="${TO_VERSION:-}" \
+    S_COMPONENT="$COMPONENT" S_REQ="${REQ_ID:-}" S_FROM="${FROM_VERSION:-}" S_TO="${TO_VERSION:-}" \
     S_STARTED="${STARTED_AT:-}" S_FINISHED="${FINISHED_AT:-}" S_LOG="$LOG_FILE" \
     node -e '
       const fs = require("fs");
@@ -109,6 +109,7 @@ write_status() {
       }
       const next = {
         ...cur,
+        component: process.env.S_COMPONENT,
         state: process.env.S_STATE,
         step: process.env.S_STEP,
         message: process.env.S_MSG,
@@ -132,21 +133,24 @@ write_status() {
     '
 }
 
-read_request_field() {
-  run_as_cardien env REQ_FILE="$REQUEST_FILE" REQ_KEY="$1" node -e '
+read_request() {
+  run_as_cardien env REQ_FILE="$REQUEST_FILE" node -e '
     const fs = require("fs");
-    try {
-      const st = fs.lstatSync(process.env.REQ_FILE);
-      if (!st.isFile()) process.exit(0);
-      const data = JSON.parse(fs.readFileSync(process.env.REQ_FILE, "utf8"));
-      const val = data ? data[process.env.REQ_KEY] : null;
-      if (typeof val === "string") process.stdout.write(val);
-    } catch { /* 文件缺失或损坏时返回空串 */ }
-  ' 2>/dev/null || true
+    const file = process.env.REQ_FILE;
+    if (!fs.lstatSync(file).isFile()) process.exit(1);
+    const data = JSON.parse(fs.readFileSync(file, "utf8"));
+    const { id, targetTag, component = "core" } = data;
+    if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) process.exit(1);
+    if (component !== "core" && component !== "gxsc") process.exit(1);
+    if (targetTag != null && (typeof targetTag !== "string" || !/^[a-zA-Z0-9.-]+$/.test(targetTag))) process.exit(1);
+    console.log([id, component, targetTag || ""].join(" "));
+  '
 }
 
 read_version() {
-  run_as_cardien env PKG_FILE="$APP_DIR/package.json" node -e '
+  local manifest=package.json
+  if [ "$COMPONENT" = gxsc ]; then manifest=GXSC-plugin/manifest.json; fi
+  run_as_cardien env PKG_FILE="$APP_DIR/$manifest" node -e '
     const fs = require("fs");
     try {
       const st = fs.lstatSync(process.env.PKG_FILE);
@@ -168,8 +172,12 @@ reset_log_file() {
   '
 }
 
-REQ_ID="$(read_request_field id)"
-TARGET_TAG="$(read_request_field targetTag)"
+COMPONENT=core
+if ! REQUEST="$(read_request)"; then
+  write_status failed validate "更新请求无效"
+  exit 1
+fi
+read -r REQ_ID COMPONENT TARGET_TAG <<< "$REQUEST"
 FROM_VERSION="$(read_version)"
 STARTED_AT="$(node -e 'process.stdout.write(new Date().toISOString())')"
 
@@ -203,6 +211,7 @@ set +e
 run_as_cardien env \
   APP_DIR="$APP_DIR" \
   SERVICE="$SERVICE" \
+  UPDATE_COMPONENT="$COMPONENT" \
   RELEASE_TAG="$TARGET_TAG" \
   UPDATE_STATUS_FILE="$STATUS_FILE" \
   SKIP_RESTART=1 \
@@ -251,6 +260,16 @@ systemctl restart "$SERVICE"
 RESTART_EXIT=$?
 set -e
 
+if [ "$RESTART_EXIT" -eq 0 ]; then
+  for attempt in {1..30}; do
+    if curl -fsS --max-time 2 "${HEALTH_URL:-http://127.0.0.1:8788/api/health}" >/dev/null 2>&1; then
+      RESTART_EXIT=0
+      break
+    fi
+    RESTART_EXIT=1
+    sleep 1
+  done
+fi
 if [ "$RESTART_EXIT" -ne 0 ]; then
   write_status "failed" "restart" "API 重启失败（退出码 $RESTART_EXIT）"
   exit "$RESTART_EXIT"

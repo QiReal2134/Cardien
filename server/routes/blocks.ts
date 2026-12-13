@@ -5,8 +5,9 @@
 import { Hono } from 'hono';
 import { eq, or } from 'drizzle-orm';
 import { ERROR_CODES } from '../../shared/constants';
-import { BLOCK_PERM, PERM, canManageAllBlocks, hasBlockPerm, hasPerm } from '../../shared/permissions';
+import { BLOCK_PERM, canManageAllBlocks, canPublishRootPost, hasBlockPerm } from '../../shared/permissions';
 import { getBlockQuerySchema } from '../../shared/schemas/post';
+import { getCachedSiteConfigRow } from '../db/queries/config';
 import { canUserViewPrivateBlock } from '../db/queries/pinned';
 import { blockMembers, blocks } from '../db/schema';
 import { fail, loadBlocksWithPostCounts, ok, parseQuery, type AppDeps, type AppHonoEnv } from './context';
@@ -18,10 +19,9 @@ export function createBlockRoutes(deps: AppDeps) {
     .get('/block/list', async (c) => {
       const user = c.get('user');
       const canManageAll = Boolean(user && canManageAllBlocks(user.permissions, user.role));
-      const canGlobalPost = Boolean(user && hasPerm(user.permissions, PERM.CREATE_POST));
       const memberPermsByBlock = new Map<string, bigint>();
 
-      const [rows, bmRows] = await Promise.all([
+      const [rows, bmRows, { config }] = await Promise.all([
         loadBlocksWithPostCounts(db, kv),
         user && !canManageAll
           ? db
@@ -29,7 +29,9 @@ export function createBlockRoutes(deps: AppDeps) {
               .from(blockMembers)
               .where(eq(blockMembers.userId, user.id))
           : Promise.resolve([]),
+        getCachedSiteConfigRow(db, kv),
       ]);
+      const canGlobalPost = canPublishRootPost(user, config.siteMode);
 
       for (const r of bmRows) {
         memberPermsByBlock.set(r.blockId, r.permissions);

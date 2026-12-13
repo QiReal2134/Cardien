@@ -11,7 +11,6 @@ export interface KvPutOptions {
   expirationTtl?: number;
 }
 
-import { sql } from 'drizzle-orm';
 import type { DbClient } from '../db/client.js';
 
 export interface KvStore {
@@ -377,7 +376,7 @@ function getCounterMutexMap(store: KvStore): Map<string, Promise<unknown>> {
 export class AtomicCounterKvStore implements KvStore {
   constructor(
     private readonly base: KvStore,
-    private readonly _db?: DbClient,
+    _db?: DbClient,
     private readonly now: () => number = Date.now
   ) {}
 

@@ -10,6 +10,7 @@
      以 root 拉起 `cardien-update.service` → `deploy/update-runner.sh` 执行。
    ========================================================================== */
 
+import { updateComponent, type UpdateComponent } from '../../shared/updates';
 import { randomBytes } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { access, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
@@ -40,6 +41,7 @@ const LOG_TAIL_MAX_LENGTH = 4000;
 export type UpdateState = 'idle' | 'queued' | 'running' | 'success' | 'failed';
 
 export interface UpdateStatus {
+  component: UpdateComponent;
   state: UpdateState;
   step: string | null;
   message: string | null;
@@ -55,6 +57,7 @@ export interface UpdateStatus {
 }
 
 export interface UpdateRequestPayload {
+  component: UpdateComponent;
   id: string;
   requestedAt: string;
   requestedBy: string;
@@ -68,6 +71,7 @@ export type RequestUpdateResult =
   | { ok: false; reason: 'write_failed'; message: string };
 
 const IDLE_STATUS: UpdateStatus = {
+  component: 'core',
   state: 'idle',
   step: null,
   message: null,
@@ -130,6 +134,7 @@ export async function readUpdateStatus(dir: string, nowMs = Date.now()): Promise
     : false;
 
   return {
+    component: updateComponent(parsed.component) ?? 'core',
     state,
     step: asString(parsed.step),
     message: asString(parsed.message),
@@ -171,6 +176,7 @@ async function atomicWriteJson(targetPath: string, payload: unknown): Promise<vo
 const pendingUpdateRequests = new Map<string, Promise<RequestUpdateResult>>();
 
 export interface RequestUpdateOptions {
+  component?: UpdateComponent;
   dir: string;
   requestedBy: string;
   targetTag?: string | null;
@@ -219,6 +225,8 @@ async function executeRequestUpdate(opts: RequestUpdateOptions): Promise<Request
     };
   }
 
+  const component = updateComponent(opts.component);
+  if (!component) return { ok: false, reason: 'write_failed', message: '无效的更新组件' };
   const trimmedTag = opts.targetTag?.trim() || null;
   if (trimmedTag && !isValidUpdateTargetTag(trimmedTag)) {
     return {
@@ -234,6 +242,7 @@ async function executeRequestUpdate(opts: RequestUpdateOptions): Promise<Request
   const requestedAt = new Date(nowMs).toISOString();
   const request: UpdateRequestPayload = {
     id,
+    component,
     requestedAt,
     requestedBy: opts.requestedBy,
     targetTag: trimmedTag,
@@ -243,6 +252,7 @@ async function executeRequestUpdate(opts: RequestUpdateOptions): Promise<Request
     /* 先原子写入 queued 状态，消除 systemd 异步接管前并发触发竞态 */
     const statusTarget = join(dir, UPDATE_STATUS_FILE);
     await atomicWriteJson(statusTarget, {
+      component,
       state: 'queued',
       step: 'queued',
       message: '已提交更新请求，等待更新服务接管',
@@ -250,14 +260,21 @@ async function executeRequestUpdate(opts: RequestUpdateOptions): Promise<Request
       startedAt: null,
       finishedAt: null,
       updatedAt: requestedAt,
-      fromVersion: current.fromVersion,
-      toVersion: trimmedTag,
+      fromVersion: null,
+      toVersion: trimmedTag?.replace(/^v/, '') ?? null,
       logTail: null,
     });
 
     /* 原子替换 request.json：systemd PathChanged 监测 inode 变化，rename 稳定触发 */
     const requestTarget = join(dir, UPDATE_REQUEST_FILE);
-    await atomicWriteJson(requestTarget, request);
+    try {
+      await atomicWriteJson(requestTarget, request);
+    } catch (err) {
+      await atomicWriteJson(statusTarget, {
+        component, state: 'failed', requestId: id, updatedAt: requestedAt, message: '提交更新失败',
+      });
+      throw err;
+    }
   } catch {
     return {
       ok: false,

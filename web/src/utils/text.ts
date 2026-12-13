@@ -4,6 +4,9 @@
    `marked` (~40 KB) or `dompurify` (~32 KB) into initial page bundles.
    ========================================================================== */
 
+import { escapeHtml } from '@shared/excerpt';
+export { extractPlainExcerpt, escapeHtml } from '@shared/excerpt';
+
 const UNSAFE_URL_CHARS = /[\\\x00-\x20\x7F<>"'`]/;
 const SENTINEL_ORIGIN = 'https://cardien.invalid';
 
@@ -39,53 +42,6 @@ export function sanitizeUrl(raw: string, forImage = false): string {
   if (trimmed.startsWith('#')) return trimmed;
   if (isSafeRelativePath(trimmed, false)) return trimmed;
   return '';
-}
-
-const MAX_EXCERPT_CACHE_ENTRIES = 200;
-const MAX_EXCERPT_INPUT_LEN = 16_384;
-const excerptCache = new Map<string, string>();
-
-export function extractPlainExcerpt(markdown: string, maxLen = 180): string {
-  const raw = String(markdown || '');
-  if (!raw.trim()) return '';
-  const canCache = raw.length <= MAX_EXCERPT_INPUT_LEN;
-  const cacheKey = canCache ? `${maxLen}\0${raw}` : '';
-  if (canCache) {
-    const cached = excerptCache.get(cacheKey);
-    if (cached !== undefined) {
-      excerptCache.delete(cacheKey);
-      excerptCache.set(cacheKey, cached);
-      return cached;
-    }
-  }
-
-  const text = raw
-    .replace(/```[\s\S]*?```/g, ' [代码] ')
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, (_, alt: string) => (alt ? `[图片:${alt}]` : '[图片]'))
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-    .replace(/^[#>*\-\s]+/gm, '')
-    .replace(/[`*_~]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  const result = text.length <= maxLen ? text : `${text.slice(0, maxLen).trimEnd()}…`;
-
-  if (canCache) {
-    if (excerptCache.size >= MAX_EXCERPT_CACHE_ENTRIES) {
-      const oldest = excerptCache.keys().next().value;
-      if (oldest !== undefined) excerptCache.delete(oldest);
-    }
-    excerptCache.set(cacheKey, result);
-  }
-  return result;
-}
-
-export function escapeHtml(str: string): string {
-  return String(str || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
 }
 
 const MAX_SEARCH_REGEX_CACHE = 32;

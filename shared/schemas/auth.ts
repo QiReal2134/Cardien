@@ -8,7 +8,9 @@ import {
   MAX_PASSWORD_INPUT_LENGTH,
   MAX_PASSWORD_LENGTH,
   MIN_PASSWORD_LENGTH,
+  SETUP_PRESETS,
   SITE_THEMES,
+  SITE_MODES,
   USERNAME_PATTERN,
 } from '../constants';
 
@@ -27,7 +29,7 @@ export const usernameSchema = z
   );
 
 export const loginSchema = z.object({
-  account: z.string().trim().min(1, '请输入手机号或用户名').max(64, '账号长度不能超过 64 位'),
+  account: z.string().trim().min(1, '请输入用户名或手机号').max(64, '账号长度不能超过 64 位'),
   password: z.string().min(1, '请输入密码').max(MAX_PASSWORD_INPUT_LENGTH, '密码长度超出上限'),
   remember: z.boolean().optional(),
 });
@@ -37,6 +39,22 @@ export const phoneSchema = z
   .trim()
   .regex(/^1[3-9]\d{9}$/, '请输入有效的 11 位手机号');
 
+export const smsCodeSchema = z.string().trim().regex(/^\d{6}$/, '请输入 6 位短信验证码');
+
+const optionalPhoneSchema = z
+  .string()
+  .trim()
+  .transform((v) => (v === '' ? undefined : v))
+  .pipe(phoneSchema.optional())
+  .optional();
+
+const optionalSmsCodeSchema = z
+  .string()
+  .trim()
+  .transform((v) => (v === '' ? undefined : v))
+  .pipe(smsCodeSchema.optional())
+  .optional();
+
 export const sendPhoneCodeSchema = z.object({
   phone: phoneSchema,
   purpose: z.enum(['register', 'reset']).default('register'),
@@ -44,7 +62,7 @@ export const sendPhoneCodeSchema = z.object({
 
 export const resetPasswordSchema = z.object({
   phone: phoneSchema,
-  code: z.string().trim().regex(/^\d{6}$/, '请输入 6 位短信验证码'),
+  code: smsCodeSchema,
   newPassword: z
     .string()
     .min(MIN_PASSWORD_LENGTH, `新密码长度需为 ${MIN_PASSWORD_LENGTH}–${MAX_PASSWORD_LENGTH} 位`)
@@ -55,8 +73,8 @@ export const registerSchema = z
   .object({
     /** 可省略：省略时由昵称自动派生 @handle */
     username: usernameSchema.optional(),
-    phone: phoneSchema,
-    smsCode: z.string().trim().regex(/^\d{6}$/, '请输入 6 位短信验证码'),
+    phone: optionalPhoneSchema,
+    smsCode: optionalSmsCodeSchema,
     password: z
       .string()
       .min(MIN_PASSWORD_LENGTH, `密码长度需为 ${MIN_PASSWORD_LENGTH}–${MAX_PASSWORD_LENGTH} 位`)
@@ -70,6 +88,22 @@ export const registerSchema = z
   .refine((data) => Boolean(data.nickname || data.name), {
     message: '请输入有效昵称（1–24 个字符）',
     path: ['nickname'],
+  })
+  .superRefine((data, ctx) => {
+    if (data.phone && !data.smsCode) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: '请输入 6 位短信验证码',
+        path: ['smsCode'],
+      });
+    }
+    if (!data.phone && data.smsCode) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: '请输入有效的 11 位手机号',
+        path: ['phone'],
+      });
+    }
   });
 
 /** 用户自助修改昵称（name）与 @handle（username，30 天一次） */
@@ -120,8 +154,11 @@ export const setupInitializeSchema = z.object({
     .min(MIN_PASSWORD_LENGTH, `管理员密码需为 ${MIN_PASSWORD_LENGTH}–${MAX_PASSWORD_LENGTH} 位`)
     .max(MAX_PASSWORD_LENGTH, `管理员密码需为 ${MIN_PASSWORD_LENGTH}–${MAX_PASSWORD_LENGTH} 位`),
   siteName: z.string().trim().min(1).max(40).optional(),
+  siteMode: z.enum(SITE_MODES).optional(),
+  siteIntro: z.string().trim().max(160).optional(),
   siteTheme: z.enum(SITE_THEMES).optional(),
   loginWall: z.enum(LOGIN_WALL_MODES).optional(),
+  preset: z.enum(SETUP_PRESETS).optional(),
 });
 
 export const createInviteCodeSchema = z.object({

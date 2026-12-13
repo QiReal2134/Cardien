@@ -103,6 +103,8 @@ export const envSchema = z.object({
   IP_RATE_LIMIT: numberWithDefault(10, 0, 100_000),
   IP_RATE_WINDOW_MS: numberWithDefault(1_000, 100, 600_000),
 
+  GAME_STUN_URLS: optionalTrimmedString('stun:stun.cloudflare.com:3478'),
+
   /* 数据库与 Supabase Realtime */
   DATABASE_URL: optionalTrimmedString(''),
   DB_POOL_MAX: numberWithDefault(10, 1, 50),

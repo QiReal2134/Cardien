@@ -150,6 +150,7 @@ export interface SerializePostUserState {
 
 export interface SerializePostOptions {
   excerptLimit?: number;
+  pollsEnabled?: boolean;
   includeReviewReason?: boolean;
   /** 按 authorId 预加载好的自定义称号映射 */
   customTitleMap?: ReadonlyMap<string, CustomTitleBadge[]>;
@@ -222,7 +223,7 @@ export function formatPostAuthor(
   if (row.isAnonymous) {
     return {
       id: null,
-      name: '匿名同学',
+      name: '匿名用户',
       nameColor: null,
       avatarUrl: null,
       badge: null,
@@ -245,7 +246,7 @@ export function formatPostAuthor(
   });
   return {
     id: row.authorId,
-    name: row.authorName || '校园用户',
+    name: row.authorName || '用户',
     nameColor: row.authorColor || '#5E5E5E',
     avatarUrl: row.authorAvatarUrl ?? null,
     badge: row.authorBadge || null,
@@ -389,7 +390,7 @@ export function serializePostItem(
     ...(contentTruncated ? { contentTruncated: true } : {}),
     mediaIds,
     media: Array.isArray(userState.media) ? userState.media : [],
-    poll: row.pollJson ?? null,
+    poll: opts.pollsEnabled !== false ? row.pollJson ?? null : null,
     block: row.blockId
       ? { id: row.blockId, name: row.blockName || '未分类', slug: row.blockSlug || '' }
       : null,
@@ -406,8 +407,8 @@ export function serializePostItem(
     reportCount: Number(row.reportCount ?? 0),
     liked: Boolean(userState.liked),
     bookmarked: Boolean(userState.bookmarked),
-    hasVoted: userState.votedIndex !== undefined && userState.votedIndex !== null,
-    votedIndex: userState.votedIndex ?? null,
+    hasVoted: opts.pollsEnabled !== false && userState.votedIndex != null,
+    votedIndex: opts.pollsEnabled !== false ? userState.votedIndex ?? null : null,
     createdAt: toIsoString(row.createdAt),
     updatedAt: toIsoString(row.updatedAt),
   };
@@ -516,7 +517,7 @@ export async function listActivePinned(
       )
       .orderBy(desc(posts.createdAt))
       .limit(100),
-    db
+    opts.pollsEnabled === false ? [] : db
       .select()
       .from(pinnedItems)
       .where(or(isNull(pinnedItems.expiresAt), gt(pinnedItems.expiresAt, now)))
@@ -531,7 +532,7 @@ export async function listActivePinned(
     excerptLimit: opts.excerptLimit ?? 600,
   };
 
-  const votedMap = await preloadUserPollVotes(db, postRows, user?.id);
+  const votedMap = opts.pollsEnabled === false ? new Map<string, number>() : await preloadUserPollVotes(db, postRows, user?.id);
   const customTitleMap =
     effectiveOpts.customTitleMap ?? (await loadCustomTitlesForUsers(db, postRows.map((r) => r.authorId)));
   const optsWithTitles: SerializePostOptions = { ...effectiveOpts, customTitleMap };

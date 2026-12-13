@@ -70,6 +70,15 @@ describe('update-apply · 状态目录与触发', () => {
     expect(raw.targetTag).toBe('v2.6.0');
   });
 
+  it('persists GXSC separately and serializes both components', async () => {
+    const dir = await makeStateDir();
+    const result = await requestUpdate({ dir, requestedBy: 'owner', component: 'gxsc', targetTag: 'v1.2.0' });
+    expect(result.ok).toBe(true);
+    expect(JSON.parse(await readFile(join(dir, UPDATE_REQUEST_FILE), 'utf8'))).toMatchObject({ component: 'gxsc', targetTag: 'v1.2.0' });
+    expect(await readUpdateStatus(dir)).toMatchObject({ component: 'gxsc', toVersion: '1.2.0', state: 'queued' });
+    expect(await requestUpdate({ dir, requestedBy: 'owner', component: 'core' })).toMatchObject({ ok: false, reason: 'in_progress' });
+  });
+
   it('已有 running 任务时拒绝重复触发', async () => {
     const dir = await makeStateDir();
     await writeFile(
@@ -267,6 +276,11 @@ describe('一键更新路由 · 鉴权与触发', () => {
     expect(res.status).toBe(200);
     expect(res.body.data.configured).toBe(true);
     expect(res.body.data.status.state).toBe('idle');
+  });
+
+  it('rejects arbitrary components before enqueuing', async () => {
+    const res = await req('/api/admin/update-apply', { cookie: ownerCookie, ip: '203.0.113.101', body: { component: 'other' } });
+    expect(res.status).toBe(400);
   });
 
   it('站长触发更新返回 202 并写入触发文件', async () => {

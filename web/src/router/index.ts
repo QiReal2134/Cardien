@@ -1,5 +1,7 @@
+import { extensionRoutes, extensionAdminRoutes } from '@web/installed';
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router';
 import type { AdminCapKey } from '@shared/permissions';
+import { isPluginEnabled, type PluginId } from '@shared/plugins';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import FeedView from '@web/views/feed/FeedView.vue';
@@ -8,6 +10,7 @@ declare module 'vue-router' {
   interface RouteMeta {
     layout?: 'app' | 'admin';
     adminCap?: AdminCapKey;
+    plugin?: PluginId;
     title?: string;
   }
 }
@@ -58,41 +61,7 @@ const routes: RouteRecordRaw[] = [
     component: () => import('@web/views/compose/ComposeView.vue'),
     meta: { layout: 'app', title: '发布新帖' },
   },
-  {
-    path: '/chat',
-    name: 'chat',
-    redirect: '/messages?room=1',
-  },
-  {
-    path: '/toys',
-    name: 'toys',
-    component: () => import('@web/views/toys/ToysView.vue'),
-    meta: { layout: 'app', title: '玩具' },
-  },
-  {
-    path: '/toys/transfer/:code?',
-    name: 'toys-transfer',
-    component: () => import('@web/views/toys/QuickTransferView.vue'),
-    meta: { layout: 'app', title: '机房快传' },
-  },
-  {
-    path: '/toys/quiz/:code?',
-    name: 'toys-quiz',
-    component: () => import('@web/views/toys/CompatibilityQuizView.vue'),
-    meta: { layout: 'app', title: '默契考验' },
-  },
-  {
-    path: '/toys/ama/:code?',
-    name: 'toys-ama',
-    component: () => import('@web/views/toys/TruthChallengeView.vue'),
-    meta: { layout: 'app', title: '真心话挑战' },
-  },
-  {
-    path: '/game',
-    name: 'game',
-    component: () => import('@web/views/game/GameView.vue'),
-    meta: { layout: 'app', title: '游戏' },
-  },
+  ...extensionRoutes,
   {
     path: '/privacy',
     name: 'privacy',
@@ -132,6 +101,7 @@ const routes: RouteRecordRaw[] = [
     meta: { layout: 'admin', adminCap: 'overview', title: '管理后台' },
     redirect: '/admin/overview',
     children: [
+      ...extensionAdminRoutes,
       {
         path: 'overview',
         name: 'admin-overview',
@@ -155,12 +125,6 @@ const routes: RouteRecordRaw[] = [
         name: 'admin-users',
         component: () => import('@web/views/admin/UsersView.vue'),
         meta: { layout: 'admin', adminCap: 'manageUsers', title: '用户与权限' },
-      },
-      {
-        path: 'titles',
-        name: 'admin-titles',
-        component: () => import('@web/views/admin/TitlesView.vue'),
-        meta: { layout: 'admin', adminCap: 'manageTitles', title: '称号库' },
       },
       {
         path: 'config',
@@ -195,14 +159,36 @@ router.beforeEach(async (to) => {
   const site = useSiteStore();
   const auth = useAuthStore();
   const requiredCap = to.meta.adminCap;
+  const requiredPlugin = to.meta.plugin;
+  const wantsChatRoom = to.name === 'messages' && Boolean(to.query.room);
 
   if (!site.bootstrapped) {
-    if (requiredCap) {
+    const wantsHot = (to.name === 'feed' || to.name === 'articles') && to.query.sort === 'hot';
+    if (requiredCap || requiredPlugin || wantsChatRoom || wantsHot || to.name === 'compose') {
       await site.loadBootstrap();
     } else {
       // Do not block foreground route chunks & data fetches on /api/bootstrap
       void site.loadBootstrap();
     }
+  }
+
+  if (to.name === 'compose' && site.config.siteMode === 'blog' && auth.user?.role !== 'super_admin') {
+    return { path: '/', replace: true };
+  }
+
+  if (requiredPlugin) {
+    if (!isPluginEnabled(site.config, requiredPlugin)) {
+      return { path: requiredCap && auth.canAdmin('overview') ? '/admin/overview' : '/', replace: true };
+    }
+    if (to.name === 'chat') {
+      return { path: '/messages', query: { room: '1' }, replace: true };
+    }
+  }
+
+  if (wantsChatRoom && !isPluginEnabled(site.config, 'chat')) {
+    const nextQuery = { ...to.query };
+    delete nextQuery.room;
+    return { path: '/messages', query: nextQuery, replace: true };
   }
 
   // Unified capability guard using `@shared/permissions` `canAdminCap` (fixes P1-8)
@@ -253,6 +239,11 @@ export function prefetchRouteByName(name: string): void {
   if (!name || prefetchedRoutes.has(name)) return;
   if (!isPrefetchFriendlyConnection()) return;
   const record = router.getRoutes().find((r) => r.name === name);
+  const plugin = record?.meta?.plugin;
+  if (plugin) {
+    const site = useSiteStore();
+    if (!site.bootstrapped || !isPluginEnabled(site.config, plugin)) return;
+  }
   const loader = record?.components?.default;
   if (typeof loader === 'function') {
     prefetchedRoutes.add(name);
@@ -271,10 +262,6 @@ let foregroundPrefetchScheduled = false;
 
 router.afterEach((to) => {
   if (typeof document === 'undefined') return;
-  const site = useSiteStore();
-  const pageTitle = typeof to.meta.title === 'string' ? to.meta.title : '';
-  site.syncDocumentTitle(pageTitle);
-
   if (ARTICLE_LISTS.has(String(to.name)) && !foregroundPrefetchScheduled) {
     foregroundPrefetchScheduled = true;
     scheduleIdle(() => prefetchRouteByName('post-detail'));

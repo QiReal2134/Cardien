@@ -27,7 +27,22 @@ const agreed = ref(false);
 const legalOpen = ref(false);
 const legalDoc = ref<LegalDocKey>('privacy');
 const errorMsg = ref('');
-const inviteRequired = computed(() => site.config.requireInviteCode === true);
+const invitesEnabled = computed(() => site.isPluginEnabled('invites'));
+const inviteRequired = computed(() => invitesEnabled.value && site.config.requireInviteCode === true);
+watch(invitesEnabled, enabled => {
+  if (!enabled) {
+    inviteCode.value = '';
+    auth.pendingInviteCode = '';
+    if (errorMsg.value === '请输入有效邀请码') errorMsg.value = '';
+  }
+});
+const registrationMode = computed(() =>
+  site.config.registrationMode === 'account' ? 'account' : 'sms'
+);
+const isSmsRegistration = computed(() => registrationMode.value === 'sms');
+const showPhoneFields = computed(
+  () => auth.authModalTab === 'reset' || (auth.authModalTab === 'register' && isSmsRegistration.value)
+);
 const dialogRef = ref<HTMLElement | null>(null);
 const accountInputEl = ref<HTMLInputElement | null>(null);
 const phoneInputEl = ref<HTMLInputElement | null>(null);
@@ -49,7 +64,7 @@ watch(
         account.value = auth.user.username;
       }
       if (tab === 'register' && pendingInvite) {
-        inviteCode.value = pendingInvite;
+        inviteCode.value = invitesEnabled.value ? pendingInvite : '';
         auth.pendingInviteCode = '';
       }
       nextTick(() => {
@@ -154,7 +169,7 @@ async function submit() {
   try {
     if (auth.authModalTab === 'login') {
       if (!account.value.trim() || !password.value) {
-        errorMsg.value = '请输入手机号/用户名与密码';
+        errorMsg.value = isSmsRegistration.value ? '请输入手机号或用户名与密码' : '请输入用户名或手机号与密码';
         return;
       }
       await auth.login(account.value, password.value, remember.value);
@@ -189,29 +204,37 @@ async function submit() {
         return;
       }
       if (inviteRequired.value && !inviteCode.value.trim()) {
-        errorMsg.value = '请输入有效的用户邀请码';
+        errorMsg.value = '请输入有效邀请码';
         return;
       }
-      if (!/^1[3-9]\d{9}$/.test(phone.value.trim())) {
-        errorMsg.value = '请输入有效的 11 位手机号';
-        return;
-      }
-      if (!/^\d{6}$/.test(smsCode.value.trim())) {
-        errorMsg.value = '请输入 6 位短信验证码';
-        return;
+      if (isSmsRegistration.value) {
+        if (!/^1[3-9]\d{9}$/.test(phone.value.trim())) {
+          errorMsg.value = '请输入有效的 11 位手机号';
+          return;
+        }
+        if (!/^\d{6}$/.test(smsCode.value.trim())) {
+          errorMsg.value = '请输入 6 位短信验证码';
+          return;
+        }
       }
       if (!agreed.value) {
         errorMsg.value = '请先阅读并同意隐私政策与社区公约';
         return;
       }
-      await auth.register({
+      const created = await auth.register({
         name: nickname.value,
-        phone: phone.value.trim(),
-        smsCode: smsCode.value.trim(),
+        ...(isSmsRegistration.value
+          ? { phone: phone.value.trim(), smsCode: smsCode.value.trim() }
+          : {}),
         password: password.value,
-        inviteCode: inviteCode.value.trim() || undefined,
+        ...(invitesEnabled.value && inviteCode.value.trim() ? { inviteCode: inviteCode.value.trim() } : {}),
       });
-      site.notify('注册成功', 'success');
+      site.notify(
+        !isSmsRegistration.value && created.username
+          ? `注册成功，用户名：${created.username}`
+          : '注册成功',
+        'success'
+      );
     }
     clearSensitiveFields(!auth.sessionExpired);
     await site.loadBootstrap();
@@ -233,7 +256,7 @@ async function submit() {
         class="ds-modal-backdrop"
         role="dialog"
         aria-modal="true"
-        aria-label="账号认证"
+        aria-label="用户认证"
         @click.self="auth.closeAuthModal()"
       >
       <div ref="dialogRef" tabindex="-1" class="ds-modal outline-none">
@@ -326,7 +349,9 @@ async function submit() {
 
           <Transition name="ds-expand">
             <div v-if="auth.authModalTab === 'login'" class="flex flex-col gap-1.5">
-              <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-account">手机号或用户名</label>
+              <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-account">
+                {{ isSmsRegistration ? '手机号或用户名' : '用户名或手机号' }}
+              </label>
               <input
                 id="auth-account"
                 ref="accountInputEl"
@@ -335,14 +360,14 @@ async function submit() {
                 maxlength="64"
                 autocomplete="username"
                 class="ds-input"
-                placeholder="手机号或 @用户名"
+                :placeholder="isSmsRegistration ? '手机号或用户名' : '用户名或手机号'"
                 required
               />
             </div>
           </Transition>
 
           <Transition name="ds-expand">
-            <div v-if="auth.authModalTab === 'register' || auth.authModalTab === 'reset'" class="flex flex-col gap-1.5">
+            <div v-if="showPhoneFields" class="flex flex-col gap-1.5">
               <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-phone">手机号</label>
               <input
                 id="auth-phone" ref="phoneInputEl"
@@ -359,7 +384,7 @@ async function submit() {
           </Transition>
 
           <Transition name="ds-expand">
-            <div v-if="auth.authModalTab === 'register' || auth.authModalTab === 'reset'" class="flex flex-col gap-1.5">
+            <div v-if="showPhoneFields" class="flex flex-col gap-1.5">
               <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-sms-code">短信验证码</label>
               <div class="flex items-center gap-2">
                 <input
@@ -414,7 +439,7 @@ async function submit() {
           </div>
 
           <Transition name="ds-expand">
-            <div v-if="auth.authModalTab === 'register'" class="flex flex-col gap-1.5">
+            <div v-if="auth.authModalTab === 'register' && invitesEnabled" class="flex flex-col gap-1.5">
               <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-invite">
                 邀请码 <span v-if="inviteRequired" class="font-normal text-[var(--ds-color-danger)]">*</span>
               </label>

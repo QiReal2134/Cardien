@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import AdminSwitch from './AdminSwitch.vue';
+import { hasGxscPlugin } from '@web/installed';
 import { confirmAction } from '@web/composables/useConfirm';
 import { useUnsavedChanges } from '@web/composables/useUnsavedChanges';
 import { computed, onMounted, ref, toRaw } from 'vue';
+import { RouterLink } from 'vue-router';
 import {
   DEFAULT_NIGHT_GUARD_WINDOW,
   DEFAULT_SITE_CONFIG,
@@ -17,19 +19,33 @@ import {
   type ModerationMode,
   type PosterSlide,
   type ReportReasonCode,
-  type SiteConfig,
 } from '@shared/constants';
-import { api, ApiError, uploadFileToPresignedUrl } from '@web/api/client';
+import {
+  api,
+  ApiError,
+  uploadFileToPresignedUrl,
+  type SiteConfigUpdatePayload,
+} from '@web/api/client';
 import { compressImageForUpload } from '@web/utils/image-compress';
-import { useSiteStore } from '@web/stores/site';
+import {
+  useSiteStore,
+  type PartialSiteConfigInput,
+  type RegistrationMode,
+  type SiteConfigState,
+} from '@web/stores/site';
 
 const MAX_POSTER_SLIDES = 10;
 
-const site = useSiteStore();
+type ConfigFormState = Omit<SiteConfigState, 'plugins'>;
 
-function cloneConfig(cfg: SiteConfig): SiteConfig {
+const site = useSiteStore();
+const chatEnabled = computed(() => site.isPluginEnabled('chat'));
+const invitesEnabled = computed(() => site.isPluginEnabled('invites'));
+
+function cloneConfig(cfg: ConfigFormState): ConfigFormState {
   return {
     ...cfg,
+    registrationMode: cfg.registrationMode,
     recommendWeights: { ...cfg.recommendWeights },
     recommendTypeBonus: { ...cfg.recommendTypeBonus },
     posterSlides: (cfg.posterSlides || []).map((s) => ({ ...s })),
@@ -39,7 +55,7 @@ function cloneConfig(cfg: SiteConfig): SiteConfig {
   };
 }
 
-const form = ref<SiteConfig>(cloneConfig(DEFAULT_SITE_CONFIG));
+const form = ref<ConfigFormState>(hydrateFormConfig(DEFAULT_SITE_CONFIG as PartialSiteConfigInput));
 
 const loading = ref(false);
 const saving = ref(false);
@@ -48,6 +64,11 @@ const LOGIN_WALL_OPTIONS: Array<{ value: LoginWallMode; label: string }> = [
   { value: 'none', label: '开放浏览' },
   { value: 'soft', label: '软登录墙' },
   { value: 'hard', label: '硬登录墙' },
+];
+
+const REGISTRATION_MODE_OPTIONS: Array<{ value: RegistrationMode; label: string }> = [
+  { value: 'account', label: '账号密码' },
+  { value: 'sms', label: '短信验证码' },
 ];
 
 const MODERATION_OPTIONS: Array<{ value: ModerationMode; label: string }> = [
@@ -69,10 +90,17 @@ function isSafePosterUrl(raw: string): boolean {
   }
 }
 
-function hydrateFormConfig(cfg: Partial<SiteConfig>): SiteConfig {
+function hydrateFormConfig(cfg: PartialSiteConfigInput): ConfigFormState {
+  const { plugins: _defaultPlugins, ...baseDefaults } = DEFAULT_SITE_CONFIG as PartialSiteConfigInput;
+  const { plugins: _cfgPlugins, ...restCfg } = cfg;
+  const registrationMode: RegistrationMode =
+    cfg.registrationMode === 'account' || cfg.registrationMode === 'sms'
+      ? cfg.registrationMode
+      : 'sms';
   return cloneConfig({
-    ...DEFAULT_SITE_CONFIG,
-    ...cfg,
+    ...(baseDefaults as ConfigFormState),
+    ...(restCfg as Partial<ConfigFormState>),
+    registrationMode,
     recommendWeights: {
       ...DEFAULT_SITE_CONFIG.recommendWeights,
       ...(cfg.recommendWeights || {}),
@@ -287,6 +315,7 @@ async function loadConfig() {
   loadError.value = '';
   try {
     const cfg = await api.getConfig();
+    site.applyConfig(cfg, { fromServer: true });
     form.value = hydrateFormConfig(cfg);
     original.value = JSON.stringify(form.value);
     configLoaded.value = true;
@@ -341,33 +370,38 @@ async function saveConfig() {
 
   saving.value = true;
   try {
-    const res = await api.adminUpdateConfig({
+    const payload: PartialSiteConfigInput = {
       siteName: form.value.siteName,
+      siteMode: form.value.siteMode,
       siteIntro: form.value.siteIntro,
       siteTheme: form.value.siteTheme,
       loginWall: form.value.loginWall,
+      registrationMode: form.value.registrationMode,
       allowAnonymous: form.value.allowAnonymous,
       perPage: form.value.perPage,
       posterEnabled: form.value.posterEnabled,
       posterSlides: cleanedSlides,
       moderationMode: form.value.moderationMode,
       nightGuardWindow: win,
-      chatRoomName: form.value.chatRoomName,
+      ...(chatEnabled.value ? { chatRoomName: form.value.chatRoomName } : {}),
       reportReasonLabels: { ...form.value.reportReasonLabels },
       feedbackCategoryLabels: { ...form.value.feedbackCategoryLabels },
       creditsEnabled: form.value.creditsEnabled,
       creditsTitle: form.value.creditsTitle.trim() || '鸣谢',
       credits: cleanedCredits,
-      requireInviteCode: form.value.requireInviteCode,
-    });
-    if (res.config) {
-      form.value = hydrateFormConfig(res.config);
-      site.applyConfig(res.config);
-    } else {
-      form.value.posterSlides = cleanedSlides;
-      form.value.credits = cleanedCredits;
-      site.applyConfig({ ...form.value, posterSlides: cleanedSlides, credits: cleanedCredits });
-    }
+      ...(invitesEnabled.value || (!hasGxscPlugin && site.config.requireInviteCode)
+        ? { requireInviteCode: form.value.requireInviteCode } : {}),
+    };
+    // Only send edited fields; another admin may have changed a different setting.
+    const baseline: ConfigFormState = JSON.parse(original.value);
+    const changed = Object.fromEntries(Object.entries(payload).filter(([key]) => {
+      const k = key as keyof ConfigFormState;
+      return JSON.stringify(form.value[k]) !== JSON.stringify(baseline[k]);
+    }));
+    const res = await api.adminUpdateConfig(changed as SiteConfigUpdatePayload);
+    if (!res.config) throw new Error('保存失败');
+    form.value = hydrateFormConfig(res.config);
+    site.applyConfig(res.config, { fromServer: true });
     original.value = JSON.stringify(form.value);
     site.notify('已保存', 'success');
   } catch (err) {
@@ -396,11 +430,18 @@ onMounted(loadConfig);
           <section>
             <h2>基础信息</h2>
             <div class="site-fields">
-              <label>
+              <div class="col-span-full">
+                <span class="field-label">站点模式</span>
+                <t-radio-group v-model="form.siteMode" aria-label="站点模式">
+                  <t-radio-button value="forum">社区论坛</t-radio-button>
+                  <t-radio-button value="blog">个人博客</t-radio-button>
+                </t-radio-group>
+              </div>
+              <label :class="{ 'col-span-full': !chatEnabled }">
                 <span class="field-label">站点名称</span>
                 <t-input v-model="form.siteName" :maxlength="40" />
               </label>
-              <label>
+              <label v-if="chatEnabled">
                 <span class="field-label">聊天室名称</span>
                 <t-input v-model="form.chatRoomName" :maxlength="24" />
               </label>
@@ -430,6 +471,14 @@ onMounted(loadConfig);
                 </t-radio-group>
               </div>
               <div>
+                <span class="field-label">注册方式</span>
+                <t-radio-group v-model="form.registrationMode" aria-label="注册方式" class="options">
+                  <t-radio v-for="opt in REGISTRATION_MODE_OPTIONS" :key="opt.value" :value="opt.value">
+                    {{ opt.label }}
+                  </t-radio>
+                </t-radio-group>
+              </div>
+              <div>
                 <span class="field-label">内容审核</span>
                 <t-radio-group v-model="form.moderationMode" aria-label="内容审核" class="options">
                   <t-radio v-for="opt in MODERATION_OPTIONS" :key="opt.value" :value="opt.value">
@@ -449,10 +498,17 @@ onMounted(loadConfig);
             <span>允许匿名</span>
             <AdminSwitch v-model="form.allowAnonymous" aria-label="允许匿名" />
           </div>
-          <div>
+          <div v-if="invitesEnabled || (!hasGxscPlugin && site.config.requireInviteCode)">
             <span>注册需邀请码</span>
             <AdminSwitch v-model="form.requireInviteCode" aria-label="注册需邀请码" />
           </div>
+        </div>
+      </t-card>
+
+      <t-card v-if="hasGxscPlugin" :bordered="true">
+        <div class="flex items-center justify-between gap-3">
+          <span class="text-sm font-medium text-[var(--ds-color-text)]">GXSC 扩展</span>
+          <RouterLink to="/admin/plugins" class="ds-btn ds-btn--sm">前往配置</RouterLink>
         </div>
       </t-card>
 

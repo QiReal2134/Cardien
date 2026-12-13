@@ -15,9 +15,12 @@ import {
   MAX_CREDIT_ENTRIES,
   MAX_CREDIT_NAME_LENGTH,
   MODERATION_MODES,
+  REGISTRATION_MODES,
   REPORT_REASON_CODES,
   SITE_THEMES,
+  SITE_MODES,
 } from '../constants';
+import { GXSC_INSTALLED, PLUGIN_DEFINITIONS, type PluginId } from '../plugins';
 import { commentIdSchema, postIdSchema } from './post';
 
 const optionalIntParam = (min: number, max: number) =>
@@ -92,7 +95,15 @@ export const nightGuardWindowSchema = z
   .trim()
   .regex(/^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/, '夜间托管时段格式需为 HH:MM-HH:MM');
 
+const pluginFlagsShape = Object.fromEntries(
+  PLUGIN_DEFINITIONS.map((p) => [p.id, z.boolean()]),
+) as Record<PluginId, z.ZodBoolean>;
+
+export const pluginFlagsSchema = z.object(pluginFlagsShape).strict();
+export const partialPluginFlagsSchema = pluginFlagsSchema.partial().strict();
+
 export const siteConfigSchema = z.object({
+  siteMode: z.enum(SITE_MODES).default('forum'),
   siteName: z.string().trim().min(1).max(40),
   siteIntro: z.string().trim().max(160),
   siteTheme: z.enum(SITE_THEMES),
@@ -113,9 +124,12 @@ export const siteConfigSchema = z.object({
   creditsTitle: z.string().trim().min(1).max(24),
   credits: z.array(creditEntrySchema).max(MAX_CREDIT_ENTRIES),
   requireInviteCode: z.boolean(),
+  registrationMode: z.enum(REGISTRATION_MODES),
+  plugins: pluginFlagsSchema,
 });
 
 export const adminUpdateConfigSchema = z.object({
+  siteMode: z.enum(SITE_MODES).optional(),
   siteName: z.string().trim().min(1).max(40).optional(),
   siteIntro: z.string().trim().max(160).optional(),
   siteTheme: z.enum(SITE_THEMES).optional(),
@@ -147,7 +161,9 @@ export const adminUpdateConfigSchema = z.object({
   creditsEnabled: z.boolean().optional(),
   creditsTitle: z.string().trim().min(1).max(24).optional(),
   credits: z.array(creditEntrySchema).max(MAX_CREDIT_ENTRIES).optional(),
-  requireInviteCode: z.boolean().optional(),
+  requireInviteCode: z.boolean().refine(v => !v || GXSC_INSTALLED, '请先安装 GXSC 扩展').optional(),
+  registrationMode: z.enum(REGISTRATION_MODES).optional(),
+  plugins: partialPluginFlagsSchema.optional(),
 });
 
 export { commentIdSchema };

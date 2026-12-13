@@ -11,11 +11,13 @@ import {
   DEFAULT_RECOMMEND_WEIGHTS,
   DEFAULT_SITE_CONFIG,
   FEEDBACK_CATEGORIES,
+  LEGACY_POSTER_SLIDES,
   LOGIN_WALL_MODES,
   MAX_CREDIT_DESCRIPTION_LENGTH,
   MAX_CREDIT_ENTRIES,
   MAX_CREDIT_NAME_LENGTH,
   MODERATION_MODES,
+  REGISTRATION_MODES,
   REPORT_REASON_CODES,
   type CreditEntry,
   type FeedbackCategory,
@@ -24,12 +26,19 @@ import {
   type PosterSlide,
   type RecommendTypeBonus,
   type RecommendWeights,
+  type RegistrationMode,
   type ReportReasonCode,
   type SiteConfig,
 } from '@shared/constants';
+import {
+  PLUGIN_DEFINITIONS,
+  GXSC_INSTALLED,
+  normalizePluginFlags,
+  type PluginFlags,
+} from '@shared/plugins';
 import type { DbExecutor } from '../client.js';
 import type { KvStore } from '../../services/cache-kv.js';
-import { siteConfig } from '../schema.js';
+import { blocks, siteConfig } from '../schema.js';
 
 export const SITE_CONFIG_KEY = 'site_config';
 export const SITE_CONFIG_CACHE_KEY = 'site:config:v1';
@@ -44,9 +53,11 @@ export type {
   CreditEntry,
   LoginWallMode,
   ModerationMode,
+  PluginFlags,
   PosterSlide,
   RecommendTypeBonus,
   RecommendWeights,
+  RegistrationMode,
   SiteConfig,
 };
 
@@ -57,13 +68,22 @@ export interface SiteConfigRow {
 }
 
 export type SiteConfigPatch = Partial<
-  Omit<SiteConfig, 'recommendWeights' | 'recommendTypeBonus' | 'reportReasonLabels' | 'feedbackCategoryLabels' | 'credits'>
+  Omit<
+    SiteConfig,
+    | 'recommendWeights'
+    | 'recommendTypeBonus'
+    | 'reportReasonLabels'
+    | 'feedbackCategoryLabels'
+    | 'credits'
+    | 'plugins'
+  >
 > & {
   recommendWeights?: Partial<RecommendWeights>;
   recommendTypeBonus?: Partial<RecommendTypeBonus>;
   reportReasonLabels?: Partial<Record<ReportReasonCode, string>>;
   feedbackCategoryLabels?: Partial<Record<FeedbackCategory, string>>;
   credits?: CreditEntry[];
+  plugins?: Partial<PluginFlags>;
   /** Legacy v1.x single poster fields (auto-converted to posterSlides). */
   posterUrl?: string;
   posterLink?: string;
@@ -172,7 +192,21 @@ function normalizePosterSlides(rawSlides: unknown, legacyUrl: unknown, legacyLin
     const url = sanitizePosterUrl(legacyUrl, '');
     return url ? [{ url, link: sanitizePosterUrl(legacyLink, '') }] : [];
   }
-  return DEFAULT_SITE_CONFIG.posterSlides.map((s) => ({ ...s }));
+  return LEGACY_POSTER_SLIDES.map((s) => ({ ...s }));
+}
+
+function mergePluginFlags(current: PluginFlags, patch?: Partial<PluginFlags>): PluginFlags {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    return { ...current };
+  }
+  const next: PluginFlags = { ...current };
+  for (const def of PLUGIN_DEFINITIONS) {
+    const val = patch[def.id];
+    if (typeof val === 'boolean') {
+      next[def.id] = val;
+    }
+  }
+  return next;
 }
 
 function normalizeCredits(raw: unknown): CreditEntry[] {
@@ -206,6 +240,11 @@ export function normalizeConfig(raw: unknown): SiteConfig {
     ? (modCandidate as ModerationMode)
     : DEFAULT_MODERATION_MODE;
 
+  const regCandidate = String(src.registrationMode ?? '');
+  const registrationMode: RegistrationMode = (REGISTRATION_MODES as readonly string[]).includes(regCandidate)
+    ? (regCandidate as RegistrationMode)
+    : 'sms';
+
   const siteTheme = src.siteTheme === 'dark' ? 'dark' : 'light';
   const perPageNum = Number(src.perPage);
   const perPage = [10, 20, 30, 50].includes(perPageNum) ? perPageNum : 20;
@@ -220,6 +259,7 @@ export function normalizeConfig(raw: unknown): SiteConfig {
 
   return {
     siteName: (cleanName || DEFAULT_SITE_CONFIG.siteName).slice(0, 40),
+    siteMode: src.siteMode === 'blog' ? 'blog' : 'forum',
     siteIntro: cleanIntro.slice(0, 160),
     siteTheme,
     loginWall,
@@ -241,13 +281,15 @@ export function normalizeConfig(raw: unknown): SiteConfig {
     credits: normalizeCredits(src.credits),
     /* 缺省视为「不强制」：老配置未写入该字段时不阻断注册 */
     requireInviteCode: src.requireInviteCode === true,
+    registrationMode,
+    plugins: normalizePluginFlags(src.plugins),
   };
 }
 
 const EPOCH_ISO = new Date(0).toISOString();
 
-export async function getSiteConfigRow(db: DbExecutor): Promise<SiteConfigRow> {
-  const rows = await db
+export async function getSiteConfigRow(db: DbExecutor, lock?: 'share'): Promise<SiteConfigRow> {
+  const query = db
     .select({
       value: siteConfig.value,
       initialized: siteConfig.initialized,
@@ -257,7 +299,7 @@ export async function getSiteConfigRow(db: DbExecutor): Promise<SiteConfigRow> {
     .where(eq(siteConfig.key, SITE_CONFIG_KEY))
     .limit(1);
 
-  const row = rows[0];
+  const [row] = await (lock ? query.for(lock) : query);
   if (!row) {
     return {
       initialized: false,
@@ -327,14 +369,33 @@ export async function getCachedSiteConfigRow(
 
 const SITE_CONFIG_ADVISORY_LOCK_ID = 72839104;
 
+export class InvitePluginConflictError extends Error {}
+
+/** Never change an existing board's visibility. Called in the setup/config transaction. */
+export async function ensurePublicWritingBlock(db: DbExecutor, mode: 'blog' | 'forum') {
+  const existing = await db.select({ id: blocks.id }).from(blocks).where(eq(blocks.isPrivate, false)).limit(1);
+  if (existing.length) return;
+  const base = mode === 'blog' ? 'articles' : 'general';
+  const id = crypto.randomUUID();
+  const values = { id, name: mode === 'blog' ? '文章' : '综合讨论', slug: base };
+  const created = await db.insert(blocks).values(values).onConflictDoNothing().returning({ id: blocks.id });
+  if (!created.length) await db.insert(blocks).values({ ...values, slug: base + '-' + id });
+}
+
 export async function saveSiteConfig(
   db: DbExecutor,
   partial: SiteConfigPatch,
   markInitialized = true,
   kv?: KvStore | null,
 ): Promise<SiteConfigRow> {
-  const normalizedPartial: SiteConfigPatch =
-    partial && typeof partial === 'object' && !Array.isArray(partial) ? { ...partial } : {};
+  const normalizedPartial: SiteConfigPatch = {};
+  if (partial && typeof partial === 'object' && !Array.isArray(partial)) {
+    for (const [k, v] of Object.entries(partial)) {
+      if (v !== undefined) {
+        (normalizedPartial as Record<string, unknown>)[k] = v;
+      }
+    }
+  }
 
   if (!Array.isArray(normalizedPartial.posterSlides) && Object.hasOwn(normalizedPartial, 'posterUrl')) {
     const legacyUrl = sanitizePosterUrl(normalizedPartial.posterUrl, '');
@@ -377,23 +438,37 @@ export async function saveSiteConfig(
       feedbackCategoryLabels: normalizedPartial.feedbackCategoryLabels
         ? { ...currentConfig.feedbackCategoryLabels, ...normalizedPartial.feedbackCategoryLabels }
         : currentConfig.feedbackCategoryLabels,
+      plugins: mergePluginFlags(currentConfig.plugins, normalizedPartial.plugins),
     });
+    if (merged.requireInviteCode && !merged.plugins.invites &&
+        (GXSC_INSTALLED || normalizedPartial.requireInviteCode === true)) {
+      throw new InvitePluginConflictError(
+        currentConfig.requireInviteCode ? '请先关闭强制邀请码' : '请先启用邀请码插件',
+      );
+    }
 
     const now = new Date();
     const initVal = Boolean(markInitialized || existing?.initialized);
+    if (normalizedPartial.siteMode === 'blog') await ensurePublicWritingBlock(tx, 'blog');
+    const persisted: Record<string, unknown> = { ...merged };
+    if (!GXSC_INSTALLED) {
+      // The extension is absent, not disabled: its persisted configuration belongs to it.
+      if (existing?.value && Object.hasOwn(existing.value, 'plugins')) persisted.plugins = existing.value.plugins;
+      else delete persisted.plugins;
+    }
 
     await tx
       .insert(siteConfig)
       .values({
         key: SITE_CONFIG_KEY,
-        value: merged as unknown as Record<string, unknown>,
+        value: persisted,
         initialized: initVal,
         updatedAt: now,
       })
       .onConflictDoUpdate({
         target: siteConfig.key,
         set: {
-          value: merged as unknown as Record<string, unknown>,
+          value: persisted,
           initialized: sql`(${siteConfig.initialized} OR CAST(${initVal} AS BOOLEAN))`,
           updatedAt: now,
         },

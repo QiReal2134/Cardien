@@ -157,7 +157,7 @@ onUnmounted(() => {
     v-if="safeSlides.length"
     :tabindex="multi ? 0 : undefined"
     role="region" aria-roledescription="轮播"
-    aria-label="校园精选海报"
+    aria-label="精选海报"
     class="home-poster flex flex-col min-w-0 w-full max-w-md mx-auto"
     @mouseenter="onMouseEnter"
     @mouseleave="onMouseLeave"

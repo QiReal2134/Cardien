@@ -40,6 +40,7 @@ export const getPostQuerySchema = z.object({
   saved: z.enum(['0', '1']).optional(),
   mine: z.enum(['0', '1']).optional(),
   liked: z.enum(['0', '1']).optional(),
+  ownerOnly: z.enum(['0', '1']).optional(),
   block: z.string().trim().max(64).optional(),
   limit: optionalIntParam(1, 50),
   offset: optionalIntParam(0, 2000),

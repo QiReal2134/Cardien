@@ -21,6 +21,14 @@ APP_DIR="${APP_DIR:-/var/www/cardien}"
 SERVICE="${SERVICE:-cardien-api}"
 ENV_FILE="${ENV_FILE:-/etc/cardien/api.env}"
 REPO="${REPO:-QiReal2134/Cardien}"
+COMPONENT="${UPDATE_COMPONENT:-core}"
+GXSC_VERSION=""
+PLUGIN_UPDATED=0
+case "$COMPONENT" in
+  core) ;;
+  gxsc) REPO=QiReal2134/GXSC-plugin ;;
+  *) echo "无效的更新组件" >&2; exit 1 ;;
+esac
 # 留空则自动取远端最新 release tag
 RELEASE_TAG="${RELEASE_TAG:-}"
 # 设为 1 时即使 PREV_SHA == TARGET_SHA 也强制执行（用于重试与指定 tag 更新）
@@ -28,7 +36,7 @@ FORCE_UPDATE="${FORCE_UPDATE:-0}"
 # 默认强制校验 .sha256；仅在回滚极早期无 .sha256 的历史版本时可显式设为 1
 ALLOW_UNSIGNED_ASSET="${ALLOW_UNSIGNED_ASSET:-0}"
 # 产物文件名模板，%s 会被替换为版本号（去掉前缀 v）
-ASSET_TEMPLATE="${ASSET_TEMPLATE:-cardien-web-dist-v%s.tar.gz}"
+ASSET_TEMPLATE="cardien-core-web-dist-v%s.tar.gz"
 # 声明式更新步骤清单（随代码一起分发；缺失则跳过整个步骤阶段）
 STEPS_FILE="${UPDATE_STEPS_FILE:-}"
 # 已执行步骤状态文件；留空则自动选择（优先 /var/lib/cardien/update，其次 $APP_DIR）
@@ -133,9 +141,18 @@ on_exit() {
       log "检测到失败，回滚更新步骤状态 $STEPS_STATE …"
       steps_restore_state || log "[WARN] 更新步骤状态回滚失败：$STEPS_STATE"
     fi
+    if [ "$PLUGIN_UPDATED" -eq 1 ]; then
+      node scripts/components.mjs replace "$TMP_DIR/plugin.previous" || {
+        log "[WARN] 扩展恢复失败，保留备份：$TMP_DIR/plugin.previous"
+        TMP_DIR=""
+      }
+    fi
     if [ "$GIT_UPDATED" -eq 1 ] && [ -n "$PREV_SHA" ]; then
       log "检测到失败，回滚代码至 $PREV_SHA …"
-      git -C "$APP_DIR" reset --hard "$PREV_SHA" >/dev/null 2>&1 || true
+      git -C "$APP_DIR" reset --hard "$PREV_SHA" >/dev/null 2>&1 || log "[WARN] 核心回滚失败"
+      if [ -n "$GXSC_VERSION" ]; then
+        node scripts/components.mjs relink || log "[WARN] 扩展入口恢复失败"
+      fi
     fi
     if [ "$DEPS_ATTEMPTED" -eq 1 ]; then
       log "按回滚后的锁文件恢复运行时依赖（npm ci --omit=dev）…"
@@ -190,6 +207,14 @@ if ! validate_repo "$REPO"; then
   fail "非法的 REPO 格式：$REPO"
 fi
 
+if [ -e GXSC-plugin ] || [ -e .gxsc-install.json ]; then
+  [ -f .gxsc-install.json ] || fail "扩展不受安装器管理，拒绝覆盖"
+  node scripts/components.mjs status || fail "扩展校验失败"
+  GXSC_VERSION="$(node -p "require('./GXSC-plugin/manifest.json').version")"
+elif [ "$COMPONENT" = gxsc ]; then
+  fail "GXSC-plugin 未安装"
+fi
+
 EXPLICIT_TAG="$RELEASE_TAG"
 status_step "fetch" "解析发布版本"
 if [ -z "$RELEASE_TAG" ]; then
@@ -212,6 +237,10 @@ PREV_SHA="$(git rev-parse HEAD)"
 PREV_SHORT="$(git rev-parse --short HEAD)"
 
 # ---- 1. 后端代码、迁移与前端产物必须来自同一个 Release --------------------
+if [ "$COMPONENT" = core ]; then
+# The installer owns exactly three tracked entry points; preserve local edits elsewhere.
+git diff --quiet HEAD -- . ':!server/installed.ts' ':!shared/installed.ts' ':!web/src/installed.ts' || fail "本地代码已修改，拒绝覆盖"
+if [ -f scripts/components.mjs ]; then node scripts/components.mjs status; fi
 log "拉取 origin 的发布标签 $RELEASE_TAG …"
 git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
 TARGET_SHA="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
@@ -229,8 +258,9 @@ fi
 
 if [ "$PREV_SHA" != "$TARGET_SHA" ]; then
   log "发现新版本：$PREV_SHORT -> $TARGET_SHORT"
-  git reset --hard "$TARGET_SHA"
   GIT_UPDATED=1
+  git reset --hard "$TARGET_SHA"
+  if [ -n "$GXSC_VERSION" ]; then node scripts/components.mjs relink; fi
 else
   log "代码已在最新提交（$PREV_SHORT），继续执行依赖、产物与迁移校验"
 fi
@@ -255,10 +285,21 @@ DEPS_ATTEMPTED=1
 npm ci --omit=dev --no-audit --no-fund
 stop_heartbeat
 
+else
+  [ ! -f "$INCOMPLETE_MARKER" ] || fail "请先完成核心更新"
+  TARGET_SHORT="$RELEASE_TAG"
+  GXSC_VERSION="${RELEASE_TAG#v}"
+fi
+
 # ---- 3. 下载 Release 预编译前端产物、校验完整性与安全条目、原子替换 ---------
 status_step "dist" "下载并替换前端产物"
 VERSION="${RELEASE_TAG#v}"
 ASSET_NAME="${ASSET_TEMPLATE//%s/$VERSION}"
+if [ -n "$GXSC_VERSION" ]; then
+  CORE_VERSION="$(node -p "require('./package.json').version")"
+  validate_semver_tag "$CORE_VERSION" || fail "核心版本无效"
+  ASSET_NAME="cardien-web-dist-v${CORE_VERSION}-gxsc-v${GXSC_VERSION}.tar.gz"
+fi
 ASSET_URL="https://github.com/$REPO/releases/download/$RELEASE_TAG/$ASSET_NAME"
 SHA_URL="${ASSET_URL}.sha256"
 
@@ -330,6 +371,20 @@ tar --no-same-owner --no-same-permissions -xzf "$TMP_DIR/dist.tar.gz" -C "$TMP_D
 [ -f "$TMP_DIR/dist/index.html" ] && [ ! -L "$TMP_DIR/dist/index.html" ] \
   || fail "解压结果异常：未找到普通文件 dist/index.html"
 
+if [ -n "$GXSC_VERSION" ]; then
+  [ -f "$TMP_DIR/dist/game/js/engine.js" ] || fail "组合包缺少 GXSC 资源"
+fi
+if [ "$COMPONENT" = gxsc ]; then
+  status_step "plugin" "更新 GXSC-plugin"
+  git init -q "$TMP_DIR/plugin"
+  git -C "$TMP_DIR/plugin" fetch -q --depth=1 --no-tags "https://github.com/$REPO.git" "refs/tags/$RELEASE_TAG"
+  git -C "$TMP_DIR/plugin" checkout -q --detach FETCH_HEAD
+  [ "$(node -p "require(process.argv[1]).version" "$TMP_DIR/plugin/manifest.json")" = "$GXSC_VERSION" ] || fail "插件标签与版本不符"
+  cp -a GXSC-plugin "$TMP_DIR/plugin.previous"
+  node scripts/components.mjs replace "$TMP_DIR/plugin"
+  PLUGIN_UPDATED=1
+fi
+
 # 原子替换：先暂存旧目录，待数据库迁移成功后才删除，确保迁移失败时可回滚
 log "替换 web/dist …"
 OLD_DIR="$APP_DIR/web/dist.old.$$"
@@ -343,6 +398,7 @@ fi
 DIST_SWAPPED=1
 stop_heartbeat
 
+if [ "$COMPONENT" = core ]; then
 # ---- 4. 应用数据库迁移（安全读取 api.env，绝不 shell source）-----------------
 status_step "migrate" "应用数据库迁移"
 log "应用数据库迁移 …"
@@ -355,6 +411,7 @@ stop_heartbeat
 
 # ---- 4.5 声明式更新步骤：post 阶段（迁移成功后、重启前）--------------------
 run_update_steps "post"
+fi
 
 # ---- 5. 重启 API ------------------------------------------------------------
 if [ "${SKIP_RESTART:-0}" = "1" ]; then
@@ -370,7 +427,8 @@ else
   fi
 fi
 
-rm -f "$INCOMPLETE_MARKER"
+if [ "$COMPONENT" = core ]; then rm -f "$INCOMPLETE_MARKER"; fi
+PLUGIN_UPDATED=0
 DEPS_ATTEMPTED=0
 DIST_SWAPPED=0
 GIT_UPDATED=0

@@ -35,3 +35,10 @@ cardien-web-dist-*.zip
 
 # 本地 PGlite 验证库（临时目录，勿入库）
 .tmp-pglite-verify/
+
+/GXSC-plugin/
+/.gxsc-install.json
+/.cardien-stage-*/
+/.cardien-components.lock/
+/.update-incomplete
+/cardien-core-web-dist-*.tar.gz

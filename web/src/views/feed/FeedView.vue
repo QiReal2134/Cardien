@@ -7,7 +7,8 @@ import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import PostListRow from '@web/components/PostListRow.vue';
 import FeedTabs from '@web/components/FeedTabs.vue';
-import PlayLinks from '@web/components/PlayLinks.vue';
+import BlogArticleIndex from '@web/components/BlogArticleIndex.vue';
+import { PlayLinks } from '@web/installed';
 
 import IconSvg from '@web/components/IconSvg.vue';
 
@@ -26,6 +27,9 @@ const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
 const site = useSiteStore();
+const blog = computed(() => props.mode === 'feed' && site.config.siteMode === 'blog');
+const recommendEnabled = computed(() => !blog.value && site.bootstrapped && site.isPluginEnabled('recommend'));
+const pollsEnabled = computed(() => site.isPluginEnabled('polls'));
 
 const items = ref<PostItem[]>([]);
 const nextCursor = ref<string | null>(null);
@@ -62,23 +66,14 @@ const activeBlock = computed(() =>
 const searchQuery = computed(() =>
   typeof route.query.q === 'string' ? route.query.q.trim() : ''
 );
+const homeSort = computed(() => recommendEnabled.value && route.query.sort !== 'latest' ? 'hot' : 'latest');
+function clearSearch() {
+  const query = { ...route.query };
+  delete query.q;
+  void router.replace({ path: route.path, query });
+}
 
-const HOME_HOT_LIMIT = 6;
-
-const hotItems = computed(() =>
-  [...items.value]
-    .sort((a, b) => {
-      const scoreA = (a.likeCount ?? 0) * 2 + (a.commentCount ?? 0);
-      const scoreB = (b.likeCount ?? 0) * 2 + (b.commentCount ?? 0);
-      if (scoreB !== scoreA) return scoreB - scoreA;
-      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
-    })
-    .slice(0, HOME_HOT_LIMIT)
-);
-
-const visibleItems = computed(() =>
-  props.mode === 'feed' && !searchQuery.value ? hotItems.value : items.value
-);
+const visibleItems = computed(() => items.value);
 
 const { loadSentinel, moreError } = usePageEnd(() => void loadFeed(false));
 let loadSeq = 0;
@@ -95,16 +90,10 @@ function selectBlock(slug: string) {
   router.push({
     path: '/articles',
     query: {
+      ...(props.mode === 'feed' && homeSort.value === 'hot' ? { sort: 'hot' } : {}),
       ...(slug ? { block: slug } : {}),
       ...(searchQuery.value ? { q: searchQuery.value } : {}),
     },
-  });
-}
-
-function clearSearch() {
-  router.push({
-    path: '/',
-    query: activeBlock.value ? { block: activeBlock.value } : {},
   });
 }
 
@@ -210,7 +199,7 @@ async function loadFeed(reset = true) {
   }
 
   try {
-    if (props.mode === 'feed' && searchQuery.value) {
+    if (props.mode === 'feed' && searchQuery.value && !blog.value) {
       const res = await api.search({
         q: searchQuery.value,
         block: activeBlock.value || undefined,
@@ -236,18 +225,36 @@ async function loadFeed(reset = true) {
       items.value = nextItems;
       nextOffset.value = res.nextOffset ?? null;
       hasMore.value = Boolean(res.hasMore && res.nextOffset !== null && fetched.length > 0 && added > 0);
+    } else if (props.mode === 'feed' && homeSort.value === 'latest') {
+      const res = await api.listPosts({
+        ...(blog.value ? { ownerOnly: 1 as const, sort: 'latest' as const, q: searchQuery.value || undefined }
+          : { block: activeBlock.value || undefined }),
+        offset: reset ? 0 : (nextOffset.value ?? items.value.length),
+        limit: site.config.perPage || 20,
+      });
+      if (seq !== loadSeq) return;
+      const fetched = res.items || res.posts || [];
+      const nextItems = reset ? fetched : appendUniquePosts(items.value, fetched);
+      const added = reset ? nextItems.length : nextItems.length - items.value.length;
+      items.value = nextItems;
+      nextCursor.value = null;
+      nextOffset.value = res.nextOffset ?? null;
+      hasMore.value = Boolean(res.hasMore && res.nextOffset !== null && fetched.length > 0 && added > 0);
     } else {
       const res = await api.getRecommend({
         block: activeBlock.value || undefined,
         cursor: reset ? undefined : nextCursor.value || undefined,
-        limit: props.mode === 'feed' ? 20 : site.config.perPage || 20,
+        limit: site.config.perPage || 20,
         includePinned: 0,
       });
       if (seq !== loadSeq) return;
       const fetched = res.items || [];
-      items.value = reset ? fetched : appendUniquePosts(items.value, fetched);
-      nextCursor.value = props.mode === 'feed' ? null : (res.nextCursor ?? null);
-      hasMore.value = props.mode === 'feed' ? false : Boolean(res.hasMore && res.nextCursor);
+      const nextItems = reset ? fetched : appendUniquePosts(items.value, fetched);
+      const added = reset ? nextItems.length : nextItems.length - items.value.length;
+      items.value = nextItems;
+      nextCursor.value = res.nextCursor ?? null;
+      nextOffset.value = null;
+      hasMore.value = Boolean(res.hasMore && res.nextCursor && added > 0);
     }
   } catch (err) {
     if (seq !== loadSeq) return;
@@ -272,16 +279,22 @@ function openReport(postId: string) {
   reportOpen.value = true;
 }
 
+watch(pollsEnabled, enabled => { if (enabled && props.mode !== 'boards') void loadFeed(true); });
+
 let wasAuthInitialized = auth.initialized;
 
 watch(
-  () => [props.mode, activeBlock.value, searchQuery.value, auth.isLoggedIn] as const,
+  () => [props.mode, activeBlock.value, searchQuery.value, homeSort.value, auth.isLoggedIn, blog.value] as const,
   (next, prev) => {
     const initializedBefore = wasAuthInitialized;
     wasAuthInitialized = auth.initialized;
     if (prev) {
       const onlyAuthChanged =
-        next[0] === prev[0] && next[1] === prev[1] && next[2] === prev[2] && next[3] !== prev[3];
+        next[0] === prev[0] &&
+        next[1] === prev[1] &&
+        next[2] === prev[2] &&
+        next[3] === prev[3] &&
+        next[4] !== prev[4] && next[5] === prev[5];
       if (onlyAuthChanged && !initializedBefore && next[0] !== 'saved') {
         return;
       }
@@ -294,10 +307,14 @@ watch(
 </script>
 
 <template>
-  <div class="min-w-0">
+  <BlogArticleIndex v-if="blog" :site-name="site.config.siteName" :intro="site.config.siteIntro"
+    :items="visibleItems" :can-write="auth.isLoggedIn && auth.user?.role === 'super_admin'"
+    :loading="loading" :error="errorMsg" :more-error="moreError" :searching="Boolean(searchQuery)" :has-more="hasMore"
+    :loading-more="loadingMore" @retry="loadFeed(true)" @more="loadFeed(false)" />
+  <div v-else class="min-w-0">
     <!-- 板块与未登录的收藏页 -->
     <Transition name="ds-fade" mode="out-in">
-      <div v-if="mode === 'boards'" key="mode-boards" class="reading-list ds-mobile-flat px-4 md:px-6">
+      <div v-if="mode === 'boards'" key="mode-boards" class="ds-mobile-flat px-4 md:px-0">
         <div class="min-h-14 flex items-center justify-between gap-2 border-b border-[var(--ds-color-border)]">
           <h1 class="text-[1.125rem] font-semibold">板块</h1>
           <PlayLinks />
@@ -320,6 +337,9 @@ watch(
           </div>
 
           <div v-else key="boards-list" class="grid md:grid-cols-2 gap-x-8">
+            <RouterLink to="/articles" class="flex items-center justify-between py-4 md:col-span-2 border-b border-[var(--ds-color-border)] font-medium hover:text-[var(--ds-color-brand-text)]">
+              全部帖子 <IconSvg name="chevron-right" :size="16" class="text-[var(--ds-color-muted)]" />
+            </RouterLink>
             <button
               v-for="b in site.blocks"
               :key="b.id"
@@ -344,7 +364,7 @@ watch(
       </div>
 
       <!-- Mode: Saved (/saved) -->
-      <div v-else-if="mode === 'saved' && !auth.isLoggedIn" key="mode-saved-guest" class="ds-card ds-mobile-flat p-8 text-center flex flex-col items-center gap-3">
+      <div v-else-if="mode === 'saved' && !auth.isLoggedIn" key="mode-saved-guest" class="ds-mobile-flat p-8 text-center flex flex-col items-center gap-3">
         <p class="text-[0.875rem] text-[var(--ds-color-text-3)]">请先登录</p>
         <button type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">登录</button>
       </div>
@@ -352,22 +372,16 @@ watch(
 
     <Transition name="ds-fade">
       <div v-if="mode !== 'boards' && (mode === 'feed' || auth.isLoggedIn)" class="min-w-0">
-        <h1 v-if="mode === 'feed'" class="sr-only">三初校园墙 · 西安高新区第三初级中学校园墙与表白墙</h1>
-        <section class="reading-list ds-mobile-flat min-w-0">
-          <div class="reading-list-bar">
-            <FeedTabs v-if="mode === 'feed' && !searchQuery" hot />
+        <h1 v-if="mode === 'feed'" class="sr-only">{{ site.config.siteName }}</h1>
+        <section class="ds-mobile-flat min-w-0">
+          <div class="feed-heading mx-4 md:mx-0 flex items-center justify-between gap-3">
+            <FeedTabs v-if="mode === 'feed' && !searchQuery && recommendEnabled" :hot="homeSort === 'hot'" />
+            <h2 v-else-if="mode === 'feed' && !searchQuery" class="font-semibold">最新</h2>
             <h2 v-else class="shrink-0 text-[1.125rem] font-semibold">
               {{ mode === 'saved' ? '收藏' : '搜索结果' }}
             </h2>
-            <button
-              v-if="searchQuery"
-              type="button"
-              class="flex items-center min-w-0 min-h-11 gap-2 cursor-pointer text-sm text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)]"
-              aria-label="清除搜索"
-              @click="clearSearch"
-            >
-              <span class="truncate">“{{ searchQuery }}”</span>
-              <IconSvg name="x" :size="16" />
+            <button v-if="searchQuery" type="button" class="flex min-w-0 items-center gap-2 min-h-11 text-sm" aria-label="清除搜索" @click="clearSearch">
+              <span class="truncate">“{{ searchQuery }}”</span><IconSvg name="x" :size="16" />
             </button>
           </div>
 
@@ -380,7 +394,7 @@ watch(
               </button>
             </div>
 
-            <div v-else-if="loading" key="loading" class="px-4 md:px-6 py-2">
+            <div v-else-if="loading" key="loading" class="px-4 md:px-0 py-2">
               <div v-for="i in 4" :key="i" class="py-5 animate-pulse flex flex-col gap-2.5 border-b border-[var(--ds-color-border)] last:border-b-0">
                 <div class="h-4.5 w-2/5 rounded" style="background: var(--ds-color-surface-sink)" />
                 <div class="h-3.5 w-4/5 rounded" style="background: var(--ds-color-surface-soft)" />
@@ -403,6 +417,7 @@ watch(
                   v-for="post in visibleItems"
                   :key="post.id"
                   :post="post"
+                  :show-poll="pollsEnabled"
                   :query="searchQuery"
                   @author="openUserProfile"
                   @preview="openLightbox"
@@ -418,20 +433,12 @@ watch(
                 <div
                   v-if="visibleItems.length"
                   ref="loadSentinel"
-                  class="px-4 sm:px-5 py-1.5 border-t border-[var(--ds-color-border)] flex justify-center"
+                  class="mx-4 md:mx-0 py-5 border-t border-[var(--ds-color-border)] flex justify-center"
                 >
                   <span v-if="moreError" role="alert" class="self-center text-sm text-[var(--ds-color-danger)] mr-3">{{ moreError }}</span>
                   <Transition name="ds-fade" mode="out-in">
-                    <RouterLink
-                      v-if="mode === 'feed' && !searchQuery"
-                      key="footer-all"
-                      to="/articles"
-                      class="inline-flex min-h-11 items-center gap-1 text-sm text-[var(--ds-color-brand-text)] hover:underline"
-                    >
-                      全部帖子 <IconSvg name="arrow-right" :size="15" />
-                    </RouterLink>
                     <button
-                      v-else-if="hasMore"
+                      v-if="hasMore"
                       key="footer-more"
                       type="button"
                       class="ds-btn ds-btn--sm"
@@ -467,3 +474,28 @@ watch(
     />
   </div>
 </template>
+
+<style scoped>
+.feed-heading {
+  min-height: 46px;
+  border-bottom: 1px solid var(--ds-color-border);
+}
+.feed-heading [role="tab"] {
+  min-height: 46px;
+  font-size: var(--ds-text-md);
+}
+@media (min-width: 768px) {
+  .feed-heading, .feed-heading [role="tab"] { min-height: 58px; }
+  .feed-heading [role="tab"] { font-size: var(--ds-text-lg); }
+}
+[role="tab"][aria-selected="true"]::after {
+  content: '';
+  position: absolute;
+  inset: auto 50% -1px;
+  width: 1.35em;
+  transform: translateX(-50%);
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: currentColor;
+}
+</style>

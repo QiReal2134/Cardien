@@ -2,7 +2,7 @@
 import AdminDialog from './AdminDialog.vue';
 import AdminSwitch from './AdminSwitch.vue';
 import ResponsiveTable from './ResponsiveTable.vue';
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import {
   ADMIN_CAPABILITY_PERMS,
   ADMIN_PERMISSIONS,
@@ -20,13 +20,15 @@ import { useSiteStore } from '@web/stores/site';
 import { useAuthStore } from '@web/stores/auth';
 import { confirmAction } from '@web/composables/useConfirm';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
-import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
+import { CustomTitleBadges } from '@web/installed';
 import VerifiedBadges from '@web/components/VerifiedBadges.vue';
 
 const site = useSiteStore();
 const auth = useAuthStore();
 const canManageIdentity = computed(() => auth.user?.role === 'super_admin');
-const canManageTitles = computed(() => auth.canAdmin('manageTitles'));
+const levelsEnabled = computed(() => site.isPluginEnabled('levels'));
+const invitesEnabled = computed(() => site.isPluginEnabled('invites'));
+const canManageTitles = computed(() => levelsEnabled.value && auth.canAdmin('manageTitles'));
 
 const PAGE_SIZE = 50;
 const users = ref<AdminUserItem[]>([]);
@@ -96,12 +98,16 @@ const PERM_LABELS: Array<{ key: PermKey; label: string }> = [
   { key: 'MANAGE_CONFIG', label: '修改站点配置' },
 ];
 
+const visiblePerms = computed(() => PERM_LABELS.filter(p =>
+  (p.key !== 'MANAGE_TITLE' || levelsEnabled.value) && (p.key !== 'CREATE_VOTE' || site.isPluginEnabled('polls'))
+));
+
 const columns = computed(() => [
   { colKey: 'user', title: '用户', minWidth: 200 },
-  { colKey: 'role', title: '角色与称号', minWidth: 144 },
-  { colKey: 'level', title: '等级 / 经验', width: 110 },
-  { colKey: 'inviter', title: '邀请人', minWidth: 130 },
-  { colKey: 'isVerified', title: '同学认证', width: 88 },
+  { colKey: 'role', title: levelsEnabled.value ? '角色与称号' : '角色', minWidth: 144 },
+  ...(levelsEnabled.value ? [{ colKey: 'level', title: '等级 / 经验', width: 110 }] : []),
+  ...(invitesEnabled.value ? [{ colKey: 'inviter', title: '邀请人', minWidth: 130 }] : []),
+  { colKey: 'isVerified', title: '用户认证', width: 88 },
   { colKey: 'isMuted', title: '禁言', width: 68 },
   { colKey: 'isBanned', title: '封禁', width: 120 },
   { colKey: 'ops', title: '操作', width: 72 },
@@ -192,10 +198,10 @@ async function toggleMute(row: AdminUserItem, nextMuted: boolean) {
 
 async function toggleVerify(row: AdminUserItem, nextVerified: boolean) {
   const ok = await confirmAction({
-    title: nextVerified ? '同学认证' : '取消同学认证',
+    title: nextVerified ? '用户认证' : '取消用户认证',
     message: nextVerified
-      ? `确定将「${row.name}」设为已认证同学吗？`
-      : `确定取消「${row.name}」的同学认证吗？`,
+      ? `确定将「${row.name}」设为认证用户吗？`
+      : `确定取消「${row.name}」的用户认证吗？`,
     confirmText: nextVerified ? '认证' : '取消认证',
     danger: !nextVerified,
   });
@@ -208,10 +214,10 @@ async function toggleVerify(row: AdminUserItem, nextVerified: boolean) {
     if (res.user) {
       row.isVerified = Boolean(res.user.isVerified);
     }
-    site.notify(nextVerified ? `已认证 ${row.name}` : `已取消 ${row.name} 的同学认证`, 'success');
+    site.notify(nextVerified ? `已认证 ${row.name}` : `已取消 ${row.name} 的用户认证`, 'success');
   } catch (err) {
     row.isVerified = prev;
-    site.notify(err instanceof ApiError ? err.message : '更新同学认证状态失败', 'error');
+    site.notify(err instanceof ApiError ? err.message : '更新用户认证状态失败', 'error');
   }
 }
 
@@ -342,7 +348,7 @@ async function loadTitleLibrary() {
 
 async function grantTitle() {
   const target = editingUser.value;
-  if (!target || !selectedTitleId.value || granting.value) return;
+  if (!canManageTitles.value || !target || !selectedTitleId.value || granting.value) return;
   if (target.canGrantTitle === false) {
     site.notify('仅可授予权限等级低于自己的账号', 'warning');
     return;
@@ -365,7 +371,7 @@ async function grantTitle() {
 
 async function revokeTitle(titleId: string) {
   const target = editingUser.value;
-  if (!target || granting.value) return;
+  if (!canManageTitles.value || !target || granting.value) return;
   if (target.canGrantTitle === false) {
     site.notify('仅可收回权限等级低于自己的账号的称号', 'warning');
     return;
@@ -399,8 +405,8 @@ async function saveEdit() {
     const target = editingUser.value;
     const nextName = editName.value.trim();
     const roleChanged = editRole.value !== target.role;
-    const levelChanged = editLevel.value !== (target.level ?? 1);
-    const expChanged = editExp.value !== (target.exp ?? 0);
+    const levelChanged = levelsEnabled.value && editLevel.value !== (target.level ?? 1);
+    const expChanged = levelsEnabled.value && editExp.value !== (target.exp ?? 0);
     const verifiedChanged = editVerified.value !== Boolean(target.isVerified);
     const shouldSendPerms =
       canManageIdentity.value && (permsDirty.value || (roleChanged && editRole.value === 'super_admin'));
@@ -413,7 +419,7 @@ async function saveEdit() {
       ...(nextName && nextName !== target.name ? { name: nextName } : {}),
       ...(canManageIdentity.value
         ? {
-            specialTitle: editSpecialTitle.value || null,
+            ...(levelsEnabled.value ? { specialTitle: editSpecialTitle.value || null } : {}),
             role: editRole.value,
             ...(shouldSendPerms ? { permissions: nextMask.toString() } : {}),
           }
@@ -436,8 +442,8 @@ async function saveEdit() {
 
 onMounted(() => {
   void loadUsers();
-  void loadTitleLibrary();
 });
+watch(canManageTitles, loadTitleLibrary, { immediate: true });
 </script>
 
 <template>
@@ -500,7 +506,7 @@ onMounted(() => {
               >
                 {{ row.role === 'super_admin' ? '站长' : row.role === 'admin' ? '管理员' : '普通用户' }}
               </t-tag>
-              <CustomTitleBadges :titles="row.customTitles" size="sm" />
+              <CustomTitleBadges v-if="levelsEnabled" :titles="row.customTitles" size="sm" />
             </div>
           </template>
           <template #level="{ row }">
@@ -524,7 +530,7 @@ onMounted(() => {
             <AdminSwitch
               :model-value="Boolean(row.isVerified)"
               :disabled="row.canEdit === false"
-              :aria-label="`${row.isVerified ? '取消同学认证' : '同学认证'} ${row.name}`"
+              :aria-label="`${row.isVerified ? '取消用户认证' : '用户认证'} ${row.name}`"
               @update:model-value="(val: unknown) => toggleVerify(row, Boolean(val))"
             />
           </template>
@@ -599,11 +605,11 @@ onMounted(() => {
         </div>
 
         <div class="flex items-center justify-between py-1">
-          <span class="text-[0.8125rem] text-[var(--ds-color-text)]">同学认证</span>
-          <AdminSwitch v-model="editVerified" aria-label="同学认证" />
+          <span class="text-[0.8125rem] text-[var(--ds-color-text)]">用户认证</span>
+          <AdminSwitch v-model="editVerified" aria-label="用户认证" />
         </div>
 
-        <div>
+        <div v-if="invitesEnabled">
           <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">邀请人</div>
           <div class="text-[0.8125rem]">
             <template v-if="editingUser?.inviter">
@@ -618,7 +624,7 @@ onMounted(() => {
           </div>
         </div>
 
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div v-if="levelsEnabled" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">等级（1–6）</div>
             <t-input-number v-model="editLevel" :min="1" :max="6" style="width: 100%" />
@@ -638,7 +644,7 @@ onMounted(() => {
               <t-option value="super_admin" label="站长" />
             </t-select>
           </div>
-          <div>
+          <div v-if="levelsEnabled">
             <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">特殊称号</div>
             <t-select v-model="editSpecialTitle" :disabled="!canManageIdentity" clearable placeholder="无特殊称号">
               <t-option v-for="t in SPECIAL_TITLE_VALUES" :key="t" :value="t" :label="t" />
@@ -650,7 +656,7 @@ onMounted(() => {
           <div class="text-[0.75rem] mb-2 text-[var(--ds-color-text-3)]">权限</div>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <label
-              v-for="p in PERM_LABELS"
+              v-for="p in visiblePerms"
               :key="p.key"
               class="inline-flex items-center gap-2 text-[0.8125rem] cursor-pointer"
             >

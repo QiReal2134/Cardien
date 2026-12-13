@@ -81,9 +81,17 @@ it('closes the overflow with Escape or an outside tap without acting on the post
 it('omits profile access, personal avatars and verification for anonymous authors', async () => {
   await mountRow({ isAnonymous: true, authorRole: 'admin' });
   const header = document.querySelector('article header')!;
-  expect(header.textContent).toContain('匿名同学');
+  expect(header.textContent).toContain('匿名用户');
   expect(header.textContent).not.toContain('小林');
   expect(header.querySelector('button, img, [role="img"]')).toBeNull();
+  expect(header.querySelector('[data-tone]')).toBeNull();
+});
+
+it('gives missing avatars a stable tone without overriding an actual image', async () => {
+  await mountRow({ authorAvatarUrl: null });
+  const initial = document.querySelector('article header .av[data-tone]')!;
+  expect(initial.textContent?.trim()).toBe('小');
+  expect(initial.getAttribute('style')).toContain('--av-color');
 });
 
 it('preserves author, thumbnail, highlight and comment links on the shared row', async () => {
@@ -91,6 +99,7 @@ it('preserves author, thumbnail, highlight and comment links on the shared row',
   document.querySelector<HTMLButtonElement>('article header button')!.click();
   document.querySelector<HTMLButtonElement>('button[aria-label="预览图片"]')!.click();
   expect(onAuthor).toHaveBeenCalledWith('7');
+  expect(document.querySelector('article header .av[data-tone]')).toBeNull();
   expect(onPreview).toHaveBeenCalledWith('/photo.jpg');
   expect(document.querySelector('article mark')?.textContent).toBe('晚霞');
   expect(document.querySelector('a[aria-label="评论"]')?.getAttribute('href')).toBe('/post/123#comments');

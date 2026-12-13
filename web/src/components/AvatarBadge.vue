@@ -51,8 +51,13 @@ const initialChar = computed(() => {
 });
 
 const toneColor = computed(() => {
-  if (props.ghost || props.anonymous || !props.showLevel) return null;
-  return resolveAdaptiveNameColor(props.nameColor, props.role, safeLevel.value) ?? null;
+  if (showImage.value || props.ghost || props.anonymous) return null;
+  if (props.showLevel) return resolveAdaptiveNameColor(props.nameColor, props.role, safeLevel.value) ?? null;
+  // Keep the same initials recognizable across the feed, detail and replies.
+  let hash = 0;
+  for (const char of props.name?.trim() || '') hash = (hash * 31 + char.codePointAt(0)!) >>> 0;
+  const tint = ['#6380ab', '#b67b4e', '#498977', '#9072a3', '#a6606a'][hash % 5];
+  return `color-mix(in srgb, ${tint} 60%, var(--ds-color-text))`;
 });
 </script>
 
@@ -64,8 +69,8 @@ const toneColor = computed(() => {
         `av--${size}`,
         { 'av--anon': anonymous && !ghost, 'av--ghost': ghost },
       ]"
-      :data-tone="!showImage && toneColor ? '1' : undefined"
-      :style="!showImage && toneColor ? { '--av-color': toneColor } : undefined"
+      :data-tone="toneColor ? '1' : undefined"
+      :style="toneColor ? { '--av-color': toneColor } : undefined"
       aria-hidden="true"
     >
       <img

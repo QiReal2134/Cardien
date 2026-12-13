@@ -8,6 +8,7 @@ import { useAuthStore } from '@web/stores/auth';
 import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
 import { computeLevelInfo } from '@shared/levels';
+import { isPluginEnabled } from '@shared/plugins';
 import { extractPlainExcerpt } from '@web/utils/text';
 import { formatRelativeTime } from '@web/utils/format';
 import {
@@ -16,12 +17,11 @@ import {
   requestNotificationPermission,
 } from '@web/utils/system-notification';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
-import CustomTitleBadges from '@web/components/CustomTitleBadges.vue';
+import { CustomTitleBadges, InviteCodesPanel } from '@web/installed';
 import VerifiedBadges from '@web/components/VerifiedBadges.vue';
 import IconSvg from '@web/components/IconSvg.vue';
 
 const UserProfileModal = defineAsyncComponent(() => import('@web/components/UserProfileModal.vue'));
-const InviteCodesPanel = defineAsyncComponent(() => import('@web/components/InviteCodesPanel.vue'));
 
 type SpaceTab = 'posts' | 'saved' | 'liked' | 'settings';
 type SortMode = 'latest' | 'likes' | 'views';
@@ -32,6 +32,8 @@ const router = useRouter();
 const auth = useAuthStore();
 const prefs = usePrefsStore();
 const site = useSiteStore();
+const levelsEnabled = computed(() => site.isPluginEnabled('levels'));
+const checkinEnabled = computed(() => isPluginEnabled(site.config, 'checkin'));
 
 const activeTab = ref<SpaceTab>('posts');
 const sortMode = ref<SortMode>('latest');
@@ -132,7 +134,7 @@ async function toggleSystemNotification() {
 }
 
 const levelInfo = computed(() =>
-  auth.user ? computeLevelInfo(auth.user.exp ?? 0, auth.user.level ?? 1) : null
+  levelsEnabled.value && auth.user ? computeLevelInfo(auth.user.exp ?? 0, auth.user.level ?? 1) : null
 );
 
 const usernameCooldownDays = computed(() => {
@@ -484,12 +486,13 @@ onUnmounted(() => {
                     {{ auth.user.name }}
                   </h1>
                   <span
+                    v-if="levelsEnabled"
                     class="me-hero-pill inline-flex items-center px-2 py-0.5 rounded-[var(--ds-radius-sm)] text-[0.75rem] font-semibold leading-none tracking-wide text-white border border-white/25"
                   >
                     Lv{{ auth.user.level ?? 1 }}
                   </span>
                   <VerifiedBadges :role="auth.user.role" :is-verified="auth.user.isVerified" size="md" />
-                  <CustomTitleBadges :titles="auth.user.customTitles" />
+                  <CustomTitleBadges v-if="levelsEnabled" :titles="auth.user.customTitles" />
                 </div>
 
                 <p class="mt-1 text-[0.8125rem] text-white/90 flex items-center gap-x-2.5 gap-y-0.5 flex-wrap">
@@ -688,7 +691,7 @@ onUnmounted(() => {
               </div>
             </section>
 
-            <InviteCodesPanel class="ds-mobile-flat" />
+            <InviteCodesPanel v-if="site.bootstrapped && site.isPluginEnabled('invites')" :key="String(levelsEnabled)" class="ds-mobile-flat" />
           </template>
 
           <template v-else>
@@ -740,11 +743,11 @@ onUnmounted(() => {
                   浏览帖子
                 </RouterLink>
                 <RouterLink
-                  v-else-if="!searchText.trim() && activeTab === 'posts'"
+                  v-else-if="!searchText.trim() && activeTab === 'posts' && (site.config.siteMode !== 'blog' || auth.user?.role === 'super_admin')"
                   to="/compose"
                   class="ds-btn ds-btn--primary ds-btn--sm no-underline"
                 >
-                  发帖
+                  {{ site.config.siteMode === 'blog' ? '写文章' : '发帖' }}
                 </RouterLink>
               </div>
 
@@ -808,10 +811,15 @@ onUnmounted(() => {
         <!-- Right Sidebar -->
         <aside class="profile-aside min-w-0 flex flex-col">
           <!-- Level & Check-in Card -->
-          <section class="ds-card ds-mobile-flat p-4 sm:p-5 flex flex-col gap-3">
+          <section v-if="levelsEnabled || checkinEnabled" class="ds-card ds-mobile-flat p-4 sm:p-5 flex flex-col gap-3">
             <div class="flex items-center justify-between gap-2">
-              <h2 class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)]">等级与打卡</h2>
-              <span class="text-[0.75rem] font-medium text-[var(--ds-color-brand-text)] tabular-nums">
+              <h2 class="text-[0.9375rem] font-semibold text-[var(--ds-color-text)]">
+                {{ !levelsEnabled ? '打卡' : checkinEnabled ? '等级与打卡' : '等级' }}
+              </h2>
+              <span
+                v-if="checkinEnabled"
+                class="text-[0.75rem] font-medium text-[var(--ds-color-brand-text)] tabular-nums"
+              >
                 连续 {{ auth.user.checkinStreak ?? 0 }} 天
               </span>
             </div>
@@ -839,7 +847,7 @@ onUnmounted(() => {
               <span class="text-[var(--ds-color-text-3)]">累计阅读</span>
               <span class="text-[var(--ds-color-text)] font-medium tabular-nums">{{ myTotalViews }}</span>
             </div>
-            <div class="flex items-center justify-between text-[0.8125rem]">
+            <div v-if="checkinEnabled" class="flex items-center justify-between text-[0.8125rem]">
               <span class="text-[var(--ds-color-text-3)]">累计打卡</span>
               <span class="text-[var(--ds-color-text)] font-medium tabular-nums">{{ auth.user.totalCheckins ?? 0 }} 天</span>
             </div>
@@ -847,7 +855,7 @@ onUnmounted(() => {
               <span class="text-[var(--ds-color-text-3)]">身份</span>
               <span class="text-[var(--ds-color-text)] font-medium inline-flex items-center gap-1.5">
                 <VerifiedBadges :role="auth.user.role" :is-verified="auth.user.isVerified" size="xs" />
-                {{ auth.user.role === 'super_admin' ? '站长' : auth.user.role === 'admin' ? '管理员' : auth.user.isVerified ? '已认证同学' : '普通用户' }}
+                {{ auth.user.role === 'super_admin' ? '站长' : auth.user.role === 'admin' ? '管理员' : auth.user.isVerified ? '认证用户' : '普通用户' }}
               </span>
             </div>
           </section>

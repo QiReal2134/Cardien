@@ -17,7 +17,6 @@ Description=Cardien 一键更新触发器（监测 request.json）
 [Path]
 PathChanged=/var/lib/cardien/update/request.json
 Unit=cardien-update.service
-AccuracySec=1s
 
 [Install]
 WantedBy=multi-user.target

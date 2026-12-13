@@ -1,4 +1,4 @@
-/* 校园墙 · 色阶、主题与界面语义 */
+/* Cardien · 色阶、主题与界面语义 */
 
 :root {
   --ds-workspace-width: 1440px;
@@ -137,7 +137,7 @@
   --td-brand-color-10: #12355d;
   --ds-color-indicator: var(--td-brand-color-6);
 
-  /* 校徽金 / 琥珀金 1–10 */
+  /* 琥珀金 1–10 */
   --td-warning-color-1: #fff9e6;
   --td-warning-color-2: #ffefc2;
   --td-warning-color-3: #ffe08a;
@@ -174,16 +174,16 @@
   --td-success-color-10: #002515;
 
   /* 内容区中性色 */
-  --td-gray-color-1: #f4f5f7;
+  --td-gray-color-1: #f7f7f8;
   --td-gray-color-2: #ebebef;
   --td-gray-color-3: #e4e4e9;
   --td-gray-color-4: #d2d2d7;
   --td-gray-color-5: #c2c2c7;
   --td-gray-color-6: #aeaeb2;
   --td-gray-color-7: #86868b;
-  --td-gray-color-8: #656f7a;
+  --td-gray-color-8: #6b6b70;
   --td-gray-color-9: #515154;
-  --td-gray-color-10: #39434d;
+  --td-gray-color-10: #515155;
   --td-gray-color-11: #323236;
   --td-gray-color-12: #262629;
   --td-gray-color-13: #1c1c1e;
@@ -193,8 +193,8 @@
   --td-font-white-2: rgba(245, 245, 247, 0.68);
   --td-font-white-3: rgba(245, 245, 247, 0.48);
   --td-font-white-4: rgba(245, 245, 247, 0.28);
-  --td-font-gray-1: #1c252e;
-  --td-font-gray-2: #656f7a;
+  --td-font-gray-1: #202023;
+  --td-font-gray-2: #6b6b70;
   --td-font-gray-3: #86868b;
   --td-font-gray-4: #aeaeb2;
 
@@ -219,7 +219,7 @@
   --td-mask-active: rgba(0, 0, 0, 0.56);
   --td-bg-color-page: var(--td-gray-color-1);
   --td-bg-color-container: #ffffff;
-  --td-bg-color-container-hover: #f7f9fb;
+  --td-bg-color-container-hover: #f7f7f8;
   --td-bg-color-container-active: #ececf1;
   --td-bg-color-container-select: #ffffff;
   --td-bg-color-secondarycontainer: var(--td-gray-color-1);
@@ -270,7 +270,7 @@
   --ds-color-surface-elevated: var(--td-bg-color-container);
   --ds-color-surface-soft: var(--td-bg-color-secondarycontainer);
   --ds-color-surface-sink: var(--td-bg-color-component);
-  --ds-color-border: rgba(26, 55, 82, 0.10);
+  --ds-color-border: rgba(30, 30, 35, 0.09);
   --ds-color-border-hover: rgba(60, 60, 67, 0.22);
   --ds-color-backdrop: var(--td-mask-active);
   --ds-glass-bg: rgba(255, 255, 255, 0.72);

@@ -40,7 +40,7 @@ function parsePeerName(title: string): string {
   const text = String(title || '').trim();
   const idx = text.indexOf(' 发来');
   const name = idx > 0 ? text.slice(0, idx) : text;
-  return name || '同学';
+  return name || '用户';
 }
 
 export const useDmStore = defineStore('dm', () => {

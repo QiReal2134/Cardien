@@ -1,6 +1,26 @@
-# Cardien v2（三初校园墙）
+# Cardien · 论坛与个人博客
 
-> 单机部署的校园墙：**Nginx（TLS / 静态资源 / 反代）+ Node.js 22 常驻进程（Hono / Zod / Drizzle ORM）+ 自建 PostgreSQL + Cloudflare R2**，前端为 Vite 6 / Vue 3。架构说明见 [docs/architecture-v2.md](docs/architecture-v2.md)。
+> 单机部署的论坛与个人博客：**Nginx（TLS / 静态资源 / 反代）+ Node.js 22 常驻进程（Hono / Zod / Drizzle ORM）+ 自建 PostgreSQL + Cloudflare R2**，前端为 Vite 6 / Vue 3。架构说明见 [docs/architecture-v2.md](docs/architecture-v2.md)，可选 GXSC 扩展说明见 [docs/plugins.md](docs/plugins.md)。
+
+## 选择交付组件
+
+| 组件 | 可独立启动 | 用途 |
+| --- | --- | --- |
+| Cardien | 是 | 社区论坛或个人博客，含账号、内容、评论、审核、媒体、私信和后台 |
+| GXSC-plugin | 否 | 安装到兼容的 Cardien，提供游戏、小工具、聊天室、签到、等级称号、邀请码、投票与推荐 |
+
+本仓库仅包含核心。[GXSC-plugin](https://github.com/QiReal2134/GXSC-plugin) 独立发布；需要时将它检出到同级目录。以下操作在核心目录执行，不改数据库：
+
+```bash
+cd Cardien
+npm run gxsc:status
+npm run gxsc:install -- ../GXSC-plugin   # 可选
+# 或：npm run gxsc:uninstall
+npm ci
+npm run build
+```
+
+更换组件后，部署匹配的后端源码与新构建的 `web/dist` 并重启 API。安装扩展和在后台启停其八项功能是两件事。详见 [组件说明](docs/plugins.md)。
 
 ## 目录结构
 
@@ -11,15 +31,16 @@
 ├── drizzle.config.ts     # Drizzle Kit PostgreSQL 迁移配置
 ├── vitest.config.ts      # Vitest 单元测试与 PGlite 集成测试配置
 ├── .env.example          # 环境变量模板（复制为 .env 后填写）
-├── shared/               # 前后端单一数据源（38 位权限、等级/称号、常量、Zod Schema）
+├── GXSC-plugin/          # 可选扩展（独立核心分发包不含此目录）
+├── shared/               # 前后端单一数据源（38 位权限、插件注册表、等级/称号、常量、Zod Schema）
 ├── server/               # Hono 后端应用、Drizzle 数据层与四层内容审查服务
-│   ├── app.ts            # 7 层中间件 + 13 组路由挂载
+│   ├── app.ts            # 中间件管线（含插件门禁）+ 16 组路由挂载
 │   ├── env.ts            # 环境变量 Zod 启动期校验
 │   ├── prod-server.ts    # 生产常驻入口（systemd 守护，只监听回环）
 │   ├── local-dev.ts      # 本地开发入口（可回退 PGlite）
 │   ├── db/               # client.ts / schema.ts（33 张表）/ queries/
-│   ├── middleware/       # security / rate-limit / csrf / auth / login-wall / etag
-│   ├── routes/           # 13 组业务路由模块
+│   ├── middleware/       # security / rate-limit / csrf / auth / login-wall / body-limit / etag
+│   ├── routes/           # 16 组业务与 SEO 路由模块
 │   └── services/         # password / storage-r2 / cache-kv / sms / notify / moderation / update-*
 ├── deploy/               # 单机部署产物
 │   ├── nginx.conf                    # TLS、静态资源、/api 反代
@@ -33,7 +54,7 @@
 ├── drizzle/              # 版本化 PostgreSQL DDL 迁移 SQL + meta/_journal.json
 ├── scripts/              # migrate-runtime.ts（生产运行时迁移）与 migrate-from-v1.ts
 ├── web/                  # Vite 6 + Vue 3 前端（前台轻量分包，/admin 懒加载 TDesign）
-├── docs/                 # 架构文档
+├── docs/                 # 架构与内置插件文档（architecture-v2.md / plugins.md）
 └── test/                 # Vitest 单元、安全回归与 PGlite 全栈集成测试
 ```
 
@@ -43,7 +64,7 @@
 客户端 ──HTTPS──> Nginx（443）
                     ├─ /assets/*、根级静态文件 ──> web/dist（直接返回）
                     ├─ /api/*  ──反代──> Node 127.0.0.1:8788（Hono）
-                    └─ 其余路径 ──> index.html（SPA 回退）
+                    └─ 页面、robots.txt、sitemap.xml、llms.txt ──> Hono（访客首屏与发现文件）
 ```
 
 Node 进程只监听 `127.0.0.1`，不直接暴露公网；TLS、静态资源与安全响应头（含 CSP）全部由 Nginx 承担。
@@ -85,32 +106,14 @@ sudo mkdir -p /var/www/cardien /etc/cardien
 
 ### 2. 部署代码与依赖
 
+从本仓库对应的 Release 标签检出独立核心；如需扩展，先在构建机按上面的命令安装。用 Node.js 22.22.2+（22.x）或 24.15.0+（24.x）运行 `npm ci && npm run build`，将**同一构建目录的源码、锁文件、部署脚本和 web/dist** 一起放到服务器 `/var/www/cardien`。不要复制开发机的 `.env`、`.pglite-data` 或 `node_modules`。在部署目录安装运行依赖：
+
 ```bash
-# 首次安装也固定到同一个发布标签
-TAG="$(curl -fsSL https://api.github.com/repos/QiReal2134/Cardien/releases/latest \
-  | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(d.tag_name)')"
-sudo git clone --branch "$TAG" https://github.com/QiReal2134/Cardien.git /var/www/cardien
 cd /var/www/cardien
-sudo npm ci --omit=dev      # 仅运行时依赖，不需要 vite / tsc / vitest
-
-# 下载同一标签的预编译包并校验 SHA-256
-VER="${TAG#v}"
-ASSET="cardien-web-dist-v${VER}.tar.gz"
-sudo mkdir -p /tmp/dist-new
-sudo curl -fsSL -o "/tmp/dist-new/${ASSET}" \
-  "https://github.com/QiReal2134/Cardien/releases/download/${TAG}/${ASSET}"
-sudo curl -fsSL -o "/tmp/dist-new/${ASSET}.sha256" \
-  "https://github.com/QiReal2134/Cardien/releases/download/${TAG}/${ASSET}.sha256"
-(cd /tmp/dist-new && sha256sum -c "${ASSET}.sha256")
-sudo tar --no-same-owner --no-same-permissions -xzf "/tmp/dist-new/${ASSET}" -C /tmp/dist-new
-sudo rm -rf web/dist && sudo mv /tmp/dist-new/dist web/dist
-sudo rm -rf /tmp/dist-new
-
-sudo chown -R cardien:cardien /var/www/cardien
+sudo -u cardien npm ci --omit=dev
 ```
 
-> 首次部署同样**不在服务器编译前端**：产物由发布方在本地/CI 编译后随 Release 上传。
-> 完整发布流程与打包规范见 [`RELEASE.md`](./RELEASE.md)。
+不要用 GitHub 上的旧版本源码、预编译前端或自动更新包覆盖组件分发目录。无网络的服务器需另行准备与目标平台匹配的依赖或 npm 缓存。
 
 ### 3. 配置环境变量
 
@@ -130,6 +133,8 @@ sudo nano /etc/cardien/api.env
 | `SITE_ORIGIN` | 完整 `https://` 站点地址（CSRF 同源判定必需，缺失则启动失败） |
 | `SETUP_TOKEN` | 首次初始化令牌，建议 `openssl rand -hex 24`；初始化完成后可移除 |
 | `R2_ENDPOINT` / `R2_BUCKET` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` | 图片对象存储，四项必须齐全（生产缺失会启动失败） |
+
+在线双人对战默认优先使用 WebRTC 数据通道。直连会向对手暴露网络地址，玩家可在匹配前关闭「P2P 直连」。协商期间或直连不可用时，角色状态走 HTTP/SSE 中继；匹配、回合和积分仍由服务器处理。可选环境变量 `GAME_STUN_URLS` 默认为 `stun:stun.cloudflare.com:3478`，多个 STUN 地址用逗号分隔，置空则不使用外部 STUN。
 
 ### 4. 初始化数据库
 
@@ -166,47 +171,22 @@ sudo nginx -t && sudo systemctl reload nginx
 
 浏览器访问站点，按引导创建站长账号（需提供 `SETUP_TOKEN`）。初始化完成后可从环境变量中移除 `SETUP_TOKEN` 并重启服务。
 
-## 更新
+**站点模式**：初始化向导或后台「站点配置 → 站点模式」可选社区论坛和个人博客。存量站点缺少 `siteMode` 时保持论坛。博客首页按时间展示站长文章；只有站长（`super_admin`）能写文章，读者按原有权限评论。私密范围、登录墙和原有链接保持不变；切换模式不会搬迁或清空帖子、文章、评论。首次开设博客没有公开板块时会创建「文章」。建议公开博客选择「开放浏览」，并填写站点名称、简介。
 
-```bash
-sudo -u cardien /var/www/cardien/deploy/update.sh
-```
+**注册与扩展**：新建站点默认账号注册，无需手机号；旧站缺少 `registrationMode` 时维持短信模式。纯核心不需要 GXSC。安装后可在「GXSC 扩展」分别启停八项功能；升级与邀请码强制策略见 [组件说明](docs/plugins.md)。
 
-脚本先解析最新 Release（或指定的 `RELEASE_TAG`），按同一标签检出代码、安装运行时依赖、校验并替换前端产物、应用迁移，最后重启 API。脚本失败时尝试恢复原代码、依赖和前端产物；已提交的迁移不会自动撤销。后台更新由 runner 另行重启 API。
+### 搜索收录与 AI 搜索（SEO / GEO）
 
-**服务器不编译前端**：产物由发布方在本地/CI 编译后随 Release 上传（`cardien-web-dist-v<版本>.tar.gz` 及配套 `.sha256`，顶层目录 `dist/`）。
-前端构建依赖（`vue` / `tdesign-vue-next` / `vite` / `tsc` / `vitest`）均位于 `devDependencies`，`--omit=dev` 后服务器仅保留最小后端运行时依赖；且 `cardien-api.service` 的 `MemoryMax=1G` 撑不住 Vite 编译峰值。
+- 将 `SITE_ORIGIN` 设为对外的 HTTPS 主域名。首次升级需合并 [Nginx 配置](deploy/nginx.conf) 中的发现文件、`/index.html`、`/` 和 `@cardien_page` 路由，执行 `nginx -t` 后重载。仅替换前端产物不会启用首屏渲染。
+- Node 启动时读取同版本的 `web/dist/index.html`。首页与详情页首屏只使用游客可见数据，后续导航由 Vue 接管。不要在 CDN 缓存页面 HTML；切换登录墙后同步刷新站点地图和 `llms.txt` 缓存。
+- 开放模式收录公开板块与已发布的公开主帖；软登录墙不列出板块或帖子；硬登录墙只收录首页。私信、后台、搜索结果与分享码页面不收录。`llms.txt` 只列站点级入口，不汇总用户内容。
+- 上线后检查页面源代码的标题、canonical 和 JSON-LD，核对 `/robots.txt`、`/sitemap.xml` 与 `/llms.txt` 均使用主域名，再向搜索平台提交 `/sitemap.xml`。单份站点地图最多包含 50,000 个 URL，帖子按新到旧排列。
 
-> 迁移使用 `scripts/migrate-runtime.ts`（`npm run db:migrate-runtime`，drizzle-orm 运行时 `migrate()`），**不依赖** devDependency 的 `drizzle-kit`，
-> 因此 `--omit=dev` 下可用；它会先为存量库自动校准 `drizzle.__drizzle_migrations` 基线，再按 `_journal.json` 顺序仅应用未迁移项。
-> 详见 [`RELEASE.md`](./RELEASE.md)「已知的坑」。
+## 更新与回滚
 
-**数据安全**：迁移全部幂等，只新增结构与索引，不删除既有数据；站点自定义内容（板块、聊天室名、举报理由、违禁词、轮播图）存于数据库 `site_config`，图片存于 R2，环境变量文件不在仓库内——更新过程均不触碰。
+组件分发不使用上游 Release 自动更新或后台「立即更新」。先备份 PostgreSQL、环境变量和当前部署目录，再以新交付的同版本核心与可选扩展组装，构建前端，测试后切换部署目录。沿用原数据库、R2 和 `/etc/cardien/api.env`；执行 `npm run db:migrate-runtime -- --env-file /etc/cardien/api.env`，重启 API。保留上一套程序与迁移前备份，分别用于代码回滚与数据恢复。
 
-### 后台一键更新（可选，需一次性安装触发单元）
-
-管理后台 → 概览 → 「系统更新」卡片：点「检查更新」比对版本，有新版本时点「立即更新」即可自动完成上面的整套流程，并在卡片上展示进度与日志。
-
-API 进程运行在 `NoNewPrivileges=true` + `ProtectSystem=strict` 下，**不能**自己 git / 装依赖 / 重启，所以采用「触发文件 + systemd path 单元」：
-
-```
-后台点「立即更新」→ API 原子写 /var/lib/cardien/update/request.json
-  → cardien-update.path（PathChanged）命中
-  → cardien-update.service（root）→ 以 cardien 身份跑 deploy/update.sh
-  → root 重启 cardien-api → 进度全程写回 status.json 供后台轮询
-```
-
-首次安装（只需一次，需 root）：
-
-```bash
-sudo bash /var/www/cardien/deploy/install-update-units.sh
-```
-
-脚本会创建状态目录、将 `update-runner.sh` 安装至 root 独占的 `/usr/local/libexec/cardien-update-runner.sh`（`0750`）、模板化安装 `cardien-update.service` / `cardien-update.path`、给 `cardien-api.service` 追加 `StateDirectory=cardien`（备份放 `/var/backups/cardien`）、`daemon-reload` 并启用 path 单元。
-
-未安装时后台会显示「自动更新未部署」，此时「立即更新」按钮禁用，仍可手动执行 `deploy/update.sh`。若仓库更新了 `deploy/update-runner.sh`，需人工审阅后重新执行 `install-update-units.sh` 同步至 `/usr/local/libexec/`。
-
-自定义状态目录：传入 `UPDATE_STATE_DIR=/your/path sudo -E bash /var/www/cardien/deploy/install-update-units.sh`，安装脚本会自动模板化更新单元中的 `PathChanged` 与 `Environment=UPDATE_STATE_DIR=…`。
+测试使用临时内存 PGlite。**不要在生产数据库执行 seed、reset 或用测试快照覆盖数据**。旧站保留强制邀请码时，卸载扩展不会自动放开注册；如需普通注册，须由管理员显式关闭强制邀请码。
 
 ## 常用脚本
 
@@ -219,7 +199,7 @@ sudo bash /var/www/cardien/deploy/install-update-units.sh
 | `npm run dev:api:debug` | 以 `--inspect` 模式启动本地 API 服务 |
 | `npm run dev:web` | 启动 Vite 前端开发服务器 |
 | `npm run build` | 构建前端产物至 `web/dist`（**仅本地/CI，服务器禁止执行**） |
-| `npm run typecheck` | 全仓执行 `tsc --noEmit` 类型检查（不含 `.vue`；仅本地） |
+| `npm run typecheck` | 全仓执行 `vue-tsc --noEmit` 类型检查（含 `.vue` 和已安装的 GXSC；仅本地） |
 | `npm test` | 运行全部 Vitest 单元与 PGlite 集成测试（仅本地） |
 | `npm run check` | 一键执行 `typecheck` + `test` + `build`（支持 `--quick` 跳过 build） |
 | `npm run db:generate` | 根据 `server/db/schema.ts` 生成 Drizzle 迁移 |
@@ -244,4 +224,4 @@ sudo bash /var/www/cardien/deploy/install-update-units.sh
 
 - **KV**：单机部署不注入外部 KV 绑定，`server/services/cache-kv.ts` 使用进程内内存 LRU；限流与锁定计数在进程重启后重置。如需多实例部署，需自行接入外部 KV 或改为 PostgreSQL 计数表。
 - **聊天室实时性**：默认通过增量轮询同步消息；仅在配置了 `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` 时才启用 Realtime 广播，自建 PostgreSQL 场景通常不配置。
-- **对象存储**：R2 为生产必需依赖。图片走预签名直传，不经过应用服务器，因此不占用服务器带宽。
+- **对象存储**：R2 为生产必需依赖，尚不支持切换本地磁盘或通用 S3 后端。图片走预签名直传，不经过应用服务器，因此不占用服务器带宽。

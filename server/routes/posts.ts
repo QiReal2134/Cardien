@@ -21,6 +21,7 @@ import {
   type CustomTitleBadge,
 } from '../../shared/levels';
 import { isEffectivelyBanned } from '../../shared/ban';
+import { isPluginEnabled } from '../../shared/plugins';
 import {
   BLOCK_PERM,
   PERM,
@@ -28,10 +29,10 @@ import {
   hasBlockPerm,
   hasPerm,
   isSiteOwner,
+  canPublishRootPost,
   parsePerm,
 } from '../../shared/permissions';
 import {
-  castVoteSchema,
   createCommentSchema,
   createPostSchema,
   deletePostSchema,
@@ -43,7 +44,6 @@ import {
   toggleBookmarkSchema,
   toggleLikeSchema,
   updatePostSchema,
-  updatePostVisibilitySchema,
 } from '../../shared/schemas/post';
 import { isPgUniqueViolation, type DbClient, type DbExecutor } from '../db/client';
 import { ilikeEscaped } from '../db/escape';
@@ -63,6 +63,7 @@ import {
   type SerializedPostItem,
 } from '../db/queries/pinned';
 import {
+  auditLogs,
   blockMembers,
   blocks,
   bookmarks,
@@ -75,13 +76,12 @@ import {
   postVisibilityAllow,
   posts,
   users,
-  type PostPollJson,
 } from '../db/schema';
 import type { AuthUser } from '../middleware/auth';
 import { checkRouteRateLimit } from '../middleware/rate-limit';
 import { canAdminCap, canManageAllBlocks } from '../../shared/permissions';
 import { sanitizeTextInput } from '../middleware/security';
-import { evaluateForbiddenWords } from '../services/moderation';
+import { preparePoll } from '../installed';
 import { randomId, randomNumericId } from '../services/password';
 import type { AllowedImageMime, StorageService } from '../services/storage-r2';
 import {
@@ -103,6 +103,7 @@ import {
   type HydratedMediaItem,
 } from './context';
 import { isNotEffectivelyBannedOrNullSql, isNotEffectivelyBannedSql } from './ban-filter';
+import { publicPostCondition } from './seo';
 
 interface NormalizedPollOption {
   index: number;
@@ -112,7 +113,7 @@ interface NormalizedPollOption {
   count: number;
 }
 
-interface NormalizedPollData {
+export interface NormalizedPollData {
   question: string;
   options: NormalizedPollOption[];
   totalVotes: number;
@@ -122,7 +123,7 @@ interface NormalizedPollData {
   multiple?: boolean;
 }
 
-function normalizePollObject(raw: unknown): NormalizedPollData | null {
+export function normalizePollObject(raw: unknown): NormalizedPollData | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
   if (!Array.isArray(obj.options)) return null;
@@ -274,7 +275,8 @@ function buildVisibilityWhereConditions(user: AuthUser | null): SQL[] {
 async function preloadUserPostFlags(
   db: DbExecutor,
   rowsList: readonly FeedPostQueryRow[],
-  user: AuthUser | null
+  user: AuthUser | null,
+  pollsEnabled: boolean
 ): Promise<{ likedSet: Set<string>; bmSet: Set<string>; pollVoteMap: Map<string, number> }> {
   const likedSet = new Set<string>();
   const bmSet = new Set<string>();
@@ -308,6 +310,7 @@ async function preloadUserPostFlags(
       }
     })(),
     (async () => {
+      if (!pollsEnabled) return;
       const voted = await preloadUserPollVotes(db, rowsList, user.id);
       for (const [postId, optionIndex] of voted) pollVoteMap.set(postId, optionIndex);
     })(),
@@ -320,12 +323,13 @@ async function serializeVisiblePosts(
   db: DbExecutor,
   storage: StorageService,
   rowsList: readonly FeedPostQueryRow[],
-  user: AuthUser | null
+  user: AuthUser | null,
+  pollsEnabled: boolean
 ) {
   const authCtx = toAuthCtx(user);
   const allMediaIds = rowsList.flatMap((r) => (Array.isArray(r.mediaIds) ? r.mediaIds : []));
   const [{ likedSet, bmSet, pollVoteMap }, visCtx, mediaMap, customTitleMap] = await Promise.all([
-    preloadUserPostFlags(db, rowsList, user),
+    preloadUserPostFlags(db, rowsList, user, pollsEnabled),
     preloadVisibilityContext(db, rowsList, authCtx),
     hydrateApprovedMediaMap(db, storage, allMediaIds),
     loadCustomTitlesForUsers(db, rowsList.map((r) => r.authorId)),
@@ -343,7 +347,7 @@ async function serializeVisiblePosts(
           bookmarked: bmSet.has(r.id),
           votedIndex: pollVoteMap.get(r.id) ?? null,
         },
-        { excerptLimit: 600, includeReviewReason, customTitleMap, revealAnonymousAuthor }
+        { excerptLimit: 600, includeReviewReason, customTitleMap, revealAnonymousAuthor, pollsEnabled }
       );
       items.push(toFlatPostDto(serialized, mediaMap, r.authorRole, (r as { viewCount?: number }).viewCount));
     }
@@ -351,7 +355,7 @@ async function serializeVisiblePosts(
   return items;
 }
 
-async function findVisiblePublishedPost(
+export async function findVisiblePublishedPost(
   db: DbExecutor,
   postId: string,
   user: AuthUser | null,
@@ -564,6 +568,7 @@ function toCommentDto(
 
 export function createPostRoutes(deps: AppDeps) {
   const { db, kv, storage, env, moderation } = deps;
+  const pollsEnabled = async () => isPluginEnabled((await getCachedSiteConfigRow(db, kv)).config, 'polls');
 
   return new Hono<AppHonoEnv>()
     .get('/post', async (c) => {
@@ -577,15 +582,15 @@ export function createPostRoutes(deps: AppDeps) {
           return fail(c, ERROR_CODES.INVALID_ID, '无效的帖子 ID', 400);
         }
 
+        const nowMs = deps.now ? deps.now() : Date.now();
         const rows = await db
-          .select(POST_SELECT_FIELDS)
+          .select({ ...POST_SELECT_FIELDS, publiclyVisible: publicPostCondition(new Date(nowMs)) })
           .from(posts)
           .leftJoin(users, eq(users.id, posts.authorId))
           .leftJoin(blocks, eq(blocks.id, posts.blockId))
           .where(and(eq(posts.id, id), isNull(posts.parentId)))
           .limit(1);
 
-        const nowMs = deps.now ? deps.now() : Date.now();
         const row = rows[0];
         const canBypassBan = Boolean(
           user && (user.id === row?.authorId || hasPerm(user.permissions, PERM.MODERATE_POST))
@@ -599,6 +604,7 @@ export function createPostRoutes(deps: AppDeps) {
         }
 
         let liked = false;
+        const showPoll = Boolean(row.pollJson) && await pollsEnabled();
         let bookmarked = false;
         let hasVoted = false;
         let votedIndex: number | null = null;
@@ -629,7 +635,7 @@ export function createPostRoutes(deps: AppDeps) {
                 .from(bookmarks)
                 .where(and(eq(bookmarks.userId, user.id), eq(bookmarks.postId, id)))
                 .limit(1),
-              row.pollJson
+              showPoll
                 ? db
                     .select({
                       targetType: postLikes.targetType,
@@ -724,6 +730,7 @@ export function createPostRoutes(deps: AppDeps) {
           row,
           { liked, bookmarked, votedIndex },
           {
+            pollsEnabled: showPoll,
             includeReviewReason,
             customTitleMap,
             revealAnonymousAuthor: Boolean(user && isSiteOwner(user.role)),
@@ -735,7 +742,7 @@ export function createPostRoutes(deps: AppDeps) {
 
         return ok(c, {
           id: postDto.id,
-          post: postPayload,
+          post: { ...postPayload, publiclyVisible: row.publiclyVisible === true },
           ...(allowedUserIds ? { allowedUserIds } : {}),
           canPin,
           hasVoted,
@@ -752,7 +759,7 @@ export function createPostRoutes(deps: AppDeps) {
       const mineOnly = parsed.data.mine === '1';
       const likedOnly = parsed.data.liked === '1';
       if ((savedOnly || mineOnly || likedOnly) && !user) {
-        return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录校园账号', 401);
+        return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
       }
 
       const limit = parsed.data.limit ?? 50;
@@ -774,6 +781,8 @@ export function createPostRoutes(deps: AppDeps) {
       }
 
       conds.push(...buildVisibilityWhereConditions(user));
+      // Do not let the author-role filter deanonymize past forum posts.
+      if (parsed.data.ownerOnly === '1') conds.push(eq(users.role, 'super_admin'), eq(posts.isAnonymous, false));
 
       if (blockSlug && blockSlug !== 'all') {
         conds.push(eq(blocks.slug, blockSlug));
@@ -781,7 +790,9 @@ export function createPostRoutes(deps: AppDeps) {
 
       // Filter and rank the entire personal collection before paginating.
       const { q, sort } = parsed.data;
-      if (q && (mineOnly || savedOnly || likedOnly)) {
+      if (q && parsed.data.ownerOnly === '1') {
+        conds.push(or(ilikeEscaped(posts.title, q), ilikeEscaped(posts.content, q))!);
+      } else if (q && (mineOnly || savedOnly || likedOnly)) {
         conds.push(or(ilikeEscaped(posts.title, q), ilikeEscaped(posts.content, q), ilikeEscaped(blocks.name, q))!);
       }
       const chronological = [desc(posts.createdAt), asc(posts.id)];
@@ -829,7 +840,9 @@ export function createPostRoutes(deps: AppDeps) {
           .leftJoin(users, eq(users.id, posts.authorId))
           .leftJoin(blocks, eq(blocks.id, posts.blockId))
           .where(and(...conds))
-          .orderBy(...(mineOnly && personalOrder ? personalOrder : [desc(posts.isPinned), ...chronological]))
+          .orderBy(...(parsed.data.ownerOnly === '1' && sort === 'latest'
+            ? chronological
+            : mineOnly && personalOrder ? personalOrder : [desc(posts.isPinned), ...chronological]))
           .limit(limit + 1)
           .offset(offset);
       }
@@ -837,7 +850,7 @@ export function createPostRoutes(deps: AppDeps) {
       const hasMore = rawList.length > limit;
       const sliced = hasMore ? rawList.slice(0, limit) : rawList;
       const nextOffset = hasMore && offset + limit <= 2000 ? offset + limit : null;
-      const items = await serializeVisiblePosts(db, storage, sliced, user);
+      const items = await serializeVisiblePosts(db, storage, sliced, user, await pollsEnabled());
 
       return ok(c, {
         items,
@@ -874,22 +887,21 @@ export function createPostRoutes(deps: AppDeps) {
       }
 
       const blockSlugOrId = (body.block || body.blockId || '').trim();
-      if (!blockSlugOrId) {
+      const { config } = await getCachedSiteConfigRow(db, kv);
+      if (!canPublishRootPost(user, config.siteMode)) {
+        return fail(c, ERROR_CODES.FORBIDDEN, '仅站长可发表博客文章', 403);
+      }
+      if (!blockSlugOrId && config.siteMode !== 'blog') {
         return fail(c, ERROR_CODES.INVALID_BLOCK, '请选择发布板块', 400);
       }
-      const [{ config }, blockRows] = await Promise.all([
-        getCachedSiteConfigRow(db, kv),
-        db
-          .select()
-          .from(blocks)
-          .where(or(eq(blocks.slug, blockSlugOrId), eq(blocks.id, blockSlugOrId)))
-          .limit(1),
-      ]);
+      const [block] = await db.select().from(blocks)
+        .where(blockSlugOrId
+          ? or(eq(blocks.slug, blockSlugOrId), eq(blocks.id, blockSlugOrId))
+          : eq(blocks.isPrivate, false))
+        .orderBy(asc(blocks.sortOrder), asc(blocks.id)).limit(1);
+      if (blockSlugOrId && !block) return fail(c, ERROR_CODES.INVALID_BLOCK, '指定的板块不存在', 400);
 
-      const block = blockRows[0];
-      if (!block) return fail(c, ERROR_CODES.INVALID_BLOCK, '指定的版块不存在', 400);
-
-      if (block.isPrivate && !canManageAllBlocks(user.permissions, user.role)) {
+      if (block?.isPrivate && !canManageAllBlocks(user.permissions, user.role)) {
         const bmRows = await db
           .select({ permissions: blockMembers.permissions })
           .from(blockMembers)
@@ -897,34 +909,19 @@ export function createPostRoutes(deps: AppDeps) {
           .limit(1);
         const memberPerm = bmRows[0] ? parsePerm(bmRows[0].permissions) : 0n;
         if ((memberPerm & BLOCK_PERM.VIEW) !== BLOCK_PERM.VIEW) {
-          return fail(c, ERROR_CODES.INVALID_BLOCK, '指定的版块不存在', 400);
+          return fail(c, ERROR_CODES.INVALID_BLOCK, '指定的板块不存在', 400);
         }
         if ((memberPerm & BLOCK_PERM.POST) !== BLOCK_PERM.POST) {
           return fail(c, ERROR_CODES.FORBIDDEN, '无权在该私密板块发帖', 403);
         }
       }
 
-      const rawPollLabels = (body.pollOptions ?? [])
-        .map((s) => sanitizeTextInput(s, { singleLine: true }).slice(0, 60))
-        .filter(Boolean);
-      if (rawPollLabels.length > 0) {
-        if (rawPollLabels.length < 2 || rawPollLabels.length > 6) {
-          return fail(c, ERROR_CODES.INVALID_POLL, '投票需为 2–6 个有效选项', 400);
-        }
-        if (!hasPerm(user.permissions, PERM.CREATE_VOTE)) {
-          return fail(c, ERROR_CODES.FORBIDDEN, '账号暂无发起投票权限', 403);
-        }
-        if (body.pollExpiresAt) {
-          const expMs = Date.parse(body.pollExpiresAt);
-          if (!Number.isFinite(expMs) || expMs <= nowMs) {
-            return fail(c, ERROR_CODES.INVALID_INPUT, '投票截止时间必须在当前时间之后', 400);
-          }
-        }
+      if (body.pollOptions?.length && !isPluginEnabled(config, 'polls')) {
+        return fail(c, ERROR_CODES.NOT_FOUND, '该功能模块未启用', 404);
       }
-
       /* 校验附加媒体：拒绝未完成隔离上传或已拦截媒体，防止未审先露 */
       const mediaIds = [...new Set((body.mediaIds ?? []).filter(Boolean))];
-      const requirePrivateMedia = body.visibility !== 'public' || Boolean(block.isPrivate);
+      const requirePrivateMedia = body.visibility !== 'public' || Boolean(block?.isPrivate);
       const initialMediaVisibility = new Map<string, string>();
       let hasReviewMedia = false;
       if (mediaIds.length > 0) {
@@ -962,10 +959,10 @@ export function createPostRoutes(deps: AppDeps) {
       }
 
       /* 提前计算匿名状态，防止匿名帖拦截审计泄露作者身份 */
-      const wantAnon = typeof body.isAnonymous === 'boolean' ? body.isAnonymous : block.isAnonymous;
+      const wantAnon = typeof body.isAnonymous === 'boolean' ? body.isAnonymous : block?.isAnonymous;
       const isAnon = Boolean(config.allowAnonymous && wantAnon);
       const auditActor = isAnon
-        ? { id: null, name: '匿名同学' }
+        ? { id: null, name: '匿名用户' }
         : { id: user.id, name: user.name };
 
       const [rules, userPostCountRows] = await Promise.all([
@@ -987,16 +984,24 @@ export function createPostRoutes(deps: AppDeps) {
       const now = new Date(nowMs);
       const isModerator = hasPerm(user.permissions, PERM.MODERATE_POST);
 
+      const poll = body.pollOptions?.length ? preparePoll(body, user.permissions, rules, nowMs) : null;
+      if (poll && !poll.ok) {
+        if (poll.blockedWords) {
+          await writeAudit(db, auditActor, 'block_forbidden_post', 'post', null,
+            { message: '发帖投票选项触发内容安全拦截', words: poll.blockedWords }, now);
+        }
+        return fail(c, poll.code, poll.message, poll.status);
+      }
       const modResult = await moderation.moderateContent({
         targetType: 'post',
         title: rawTitle,
         content: rawContent,
-        extraText: rawPollLabels.length > 0 ? rawPollLabels.join('\n') : undefined,
+        extraText: poll?.text,
         userId: user.id,
         isAnonymous: isAnon,
         userPostCount,
         hasImages: mediaIds.length > 0,
-        isSensitiveBlock: block.isAnonymous || block.slug === 'confession',
+        isSensitiveBlock: Boolean(block?.isAnonymous),
         nightGuardOnlyAnonAndSensitive: true,
         bypassModeHold: isModerator,
         mode: config.moderationMode,
@@ -1005,35 +1010,6 @@ export function createPostRoutes(deps: AppDeps) {
         forbiddenWords: rules,
         now,
       });
-
-      /* 同步检查投票选项 */
-      let pollHitReview = false;
-      let pollReplaced = false;
-      const finalPollLabels = [...rawPollLabels];
-      for (let i = 0; i < finalPollLabels.length; i += 1) {
-        const optMod = evaluateForbiddenWords(rules, { content: finalPollLabels[i] });
-        if (optMod.decision === 'block') {
-          await writeAudit(
-            db,
-            auditActor,
-            'block_forbidden_post',
-            'post',
-            null,
-            { message: '发帖投票选项触发内容安全拦截', words: optMod.words.slice(0, 5) },
-            now
-          );
-          return fail(c, ERROR_CODES.CONTENT_BLOCKED, '投票选项疑似包含不当信息，暂无法发布', 400);
-        }
-        if (optMod.decision === 'review') pollHitReview = true;
-        if (optMod.hits.some((h) => h.action === 'replace')) {
-          pollReplaced = true;
-          const cleanedOpt = optMod.sanitizedContent.trim();
-          if (!cleanedOpt) {
-            return fail(c, ERROR_CODES.CONTENT_BLOCKED, '投票选项疑似包含不当信息，暂无法发布', 400);
-          }
-          finalPollLabels[i] = cleanedOpt;
-        }
-      }
 
       if (modResult.decision === 'block') {
         await db.transaction(async (tx) => {
@@ -1094,7 +1070,7 @@ export function createPostRoutes(deps: AppDeps) {
       }
 
       const postStatus: Exclude<PostStatus, 'folded'> =
-        hasReviewMedia || pollHitReview || modResult.postStatus === 'pending'
+        hasReviewMedia || poll?.hitReview || modResult.postStatus === 'pending'
           ? 'pending'
           : 'published';
 
@@ -1102,29 +1078,14 @@ export function createPostRoutes(deps: AppDeps) {
       if (modResult.internalDetail.reasonSummary) {
         internalReasonParts.push(modResult.internalDetail.reasonSummary);
       }
-      if (pollHitReview) internalReasonParts.push('投票选项命中人工审核规则');
+      if (poll?.hitReview) internalReasonParts.push('投票选项命中人工审核规则');
       if (hasReviewMedia) internalReasonParts.push('附带待审核图片');
       const internalReviewReason =
         postStatus === 'pending' && internalReasonParts.length > 0
           ? internalReasonParts.join('；')
           : null;
 
-      const pollJson: PostPollJson | null =
-        finalPollLabels.length >= 2
-          ? ({
-              question: finalTitle,
-              options: finalPollLabels.map((label, index) => ({
-                index,
-                label,
-                text: label,
-                votes: 0,
-                count: 0,
-              })),
-              totalVotes: 0,
-              multiple: Boolean(body.pollMultiple),
-              expiresAt: body.pollExpiresAt ?? null,
-            } as unknown as PostPollJson)
-          : null;
+      const pollJson = poll?.build(finalTitle) ?? null;
 
       let allowedUserIds: string[] = [];
       if (body.visibility === 'selected') {
@@ -1139,6 +1100,7 @@ export function createPostRoutes(deps: AppDeps) {
       }
 
       let pid = '';
+      let postExpAwarded = false;
       for (let attempt = 0; attempt < 3; attempt += 1) {
         const candidate = randomNumericId(12);
         try {
@@ -1175,7 +1137,7 @@ export function createPostRoutes(deps: AppDeps) {
             await tx.insert(posts).values({
               id: candidate,
               authorId: user.id,
-              blockId: block.id,
+              blockId: block?.id ?? null,
               parentId: null,
               title: finalTitle,
               content: finalContent,
@@ -1212,7 +1174,9 @@ export function createPostRoutes(deps: AppDeps) {
             }
 
             if (postStatus === 'published') {
-              await bumpUserExp(tx, user.id, POST_EXP_REWARD, { now });
+              postExpAwarded = Boolean(await bumpUserExp(tx, user.id, POST_EXP_REWARD, {
+                now, levelsEnabled: isPluginEnabled(config, 'levels'),
+              }));
             }
 
             if (modResult.internalDetail.stages.length > 0) {
@@ -1230,7 +1194,7 @@ export function createPostRoutes(deps: AppDeps) {
                     reasonSummary: modResult.internalDetail.reasonSummary,
                     appliedMode: modResult.internalDetail.appliedMode,
                     modeReason: modResult.internalDetail.modeReason,
-                    expAwarded: postStatus === 'published',
+                    expAwarded: postExpAwarded,
                   },
                   operatorId: null,
                   createdAt: now,
@@ -1250,6 +1214,7 @@ export function createPostRoutes(deps: AppDeps) {
                     ? `提交帖子《${finalTitle.slice(0, 24)}》进入人工审核`
                     : `发布帖子《${finalTitle.slice(0, 24)}》`,
                 status: postStatus,
+                expAwarded: postExpAwarded,
                 ...(internalReviewReason ? { reasonSummary: internalReviewReason } : {}),
               },
               now
@@ -1319,8 +1284,8 @@ export function createPostRoutes(deps: AppDeps) {
         needsReview: postStatus === 'pending',
         message: modResult.userMessage ?? (postStatus === 'pending' ? '内容已提交，正在等待管理员审核后展示' : null),
         careNotice: modResult.careNotice,
-        expAwarded: postStatus === 'published' ? POST_EXP_REWARD : 0,
-        sanitized: modResult.decision === 'replace' || pollReplaced,
+        expAwarded: postExpAwarded ? POST_EXP_REWARD : 0,
+        sanitized: modResult.decision === 'replace' || Boolean(poll?.replaced),
       });
     })
 
@@ -1391,7 +1356,7 @@ export function createPostRoutes(deps: AppDeps) {
       return ok(c, { pinned: nextPinned });
     })
 
-    /* 作者修改帖子内容（重跑审核）或可见范围（公开 / 仅自己 / 指定同学） */
+    /* 作者修改帖子内容（重跑审核）或可见范围（公开 / 仅自己 / 指定用户） */
     .patch('/post', async (c) => {
       const user = c.get('user');
       if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
@@ -1517,7 +1482,7 @@ export function createPostRoutes(deps: AppDeps) {
 
       const now = new Date(nowMs);
       const auditActor = row.isAnonymous
-        ? { id: null, name: '匿名同学' }
+        ? { id: null, name: '匿名用户' }
         : { id: user.id, name: user.name };
 
       let finalTitle = row.title;
@@ -1551,7 +1516,7 @@ export function createPostRoutes(deps: AppDeps) {
           isAnonymous: row.isAnonymous,
           userPostCount: Number(userPostCountRows[0]?.c ?? 0),
           hasImages: nextMediaIds.length > 0,
-          isSensitiveBlock: Boolean(row.blockIsAnonymous) || row.blockSlug === 'confession',
+          isSensitiveBlock: Boolean(row.blockIsAnonymous),
           nightGuardOnlyAnonAndSensitive: true,
           bypassModeHold: isModerator,
           mode: config.moderationMode,
@@ -1956,9 +1921,10 @@ export function createPostRoutes(deps: AppDeps) {
       }
       if (row.isDeleted) return ok(c, { deleted: true, id, alreadyDeleted: true });
 
+      const { config } = await getCachedSiteConfigRow(db, kv);
       const now = new Date(nowMs);
       const auditActor = row.isAnonymous
-        ? { id: null, name: '匿名同学' }
+        ? { id: null, name: '匿名用户' }
         : { id: user.id, name: user.name };
 
       const deleted = await db.transaction(async (tx) => {
@@ -1985,11 +1951,26 @@ export function createPostRoutes(deps: AppDeps) {
           .delete(pinnedItems)
           .where(and(eq(pinnedItems.targetType, 'post'), eq(pinnedItems.targetId, id)));
 
-        if (row.status === 'published') {
+        if (row.status === 'published' && isPluginEnabled(config, 'levels')) {
+          // Legacy posts earned EXP by default. New posts explicitly record a skipped
+          // award at publication or first approval, even across plugin toggles.
           const uRows = await tx
             .select({ id: users.id, role: users.role, exp: users.exp })
             .from(users)
-            .where(eq(users.id, user.id))
+            .where(and(
+              eq(users.id, user.id),
+              sql`NOT EXISTS (
+                SELECT 1 FROM ${auditLogs}
+                WHERE ${auditLogs.targetId} = ${id} AND ${auditLogs.targetType} = 'post'
+                  AND ${auditLogs.action} = 'create_post' AND ${auditLogs.detail}->>'expAwarded' = 'false'
+              )`,
+              sql`NOT EXISTS (
+                SELECT 1 FROM ${moderationLogs}
+                WHERE ${moderationLogs.targetId} = ${id} AND ${moderationLogs.targetType} = 'post'
+                  AND ${moderationLogs.stage} = 'human' AND ${moderationLogs.decision} = 'approve'
+                  AND ${moderationLogs.detail}->>'expAwarded' = 'false'
+              )`,
+            ))
             .for('update')
             .limit(1);
           const uRow = uRows[0];
@@ -2170,8 +2151,8 @@ export function createPostRoutes(deps: AppDeps) {
         const target = rowById.get(r.replyToId ?? '');
         const replyToName = target
           ? target.isAnonymous
-            ? '匿名同学'
-            : target.authorName || '校园同学'
+            ? '匿名用户'
+            : target.authorName || '用户'
           : null;
         const list = repliesByRoot.get(rootId) ?? [];
         list.push(toCommentDto(r, postId, replyToName, customTitleMap, revealAnonymousAuthor));
@@ -2285,7 +2266,7 @@ export function createPostRoutes(deps: AppDeps) {
 
       const isAnon = Boolean(config.allowAnonymous && parsed.data.isAnonymous === true);
       const cmtAuditActor = isAnon
-        ? { id: null, name: '匿名同学' }
+        ? { id: null, name: '匿名用户' }
         : { id: user.id, name: user.name };
       const now = new Date(nowMs);
       const rules = await loadEnabledForbiddenWords(db, kv);
@@ -2295,7 +2276,7 @@ export function createPostRoutes(deps: AppDeps) {
         content: rawContent,
         userId: user.id,
         isAnonymous: isAnon,
-        isSensitiveBlock: Boolean(parent.blockIsAnonymous || parent.blockSlug === 'confession'),
+        isSensitiveBlock: Boolean(parent.blockIsAnonymous),
         nightGuardOnlyAnonAndSensitive: true,
         bypassModeHold: hasPerm(user.permissions, PERM.MODERATE_POST),
         mode: config.moderationMode,
@@ -2419,7 +2400,9 @@ export function createPostRoutes(deps: AppDeps) {
             })
             .where(eq(posts.id, postId));
 
-          expResult = await bumpUserExp(tx, user.id, COMMENT_EXP_REWARD, { now });
+          expResult = await bumpUserExp(tx, user.id, COMMENT_EXP_REWARD, {
+            now, levelsEnabled: isPluginEnabled(config, 'levels'),
+          });
         }
 
         if (commentStatus === 'pending') {
@@ -2470,7 +2453,7 @@ export function createPostRoutes(deps: AppDeps) {
             userId: replyTarget.authorId,
             actorId: isAnon ? null : user.id,
             type: 'reply',
-            title: `${isAnon ? '匿名同学' : user.name} 回复了你的评论`,
+            title: `${isAnon ? '匿名用户' : user.name} 回复了你的评论`,
             body: finalContent.slice(0, 120),
             link: `/post/${postId}`,
             isRead: false,
@@ -2505,7 +2488,7 @@ export function createPostRoutes(deps: AppDeps) {
       const author = isAnon
         ? {
             id: null,
-            name: '匿名同学',
+            name: '匿名用户',
             nameColor: null,
             avatarUrl: null,
             badge: null,
@@ -2554,8 +2537,8 @@ export function createPostRoutes(deps: AppDeps) {
         replyToId: replyTarget?.id ?? null,
         replyToName: replyTarget
           ? replyTarget.isAnonymous
-            ? '匿名同学'
-            : replyTarget.authorName || '校园同学'
+            ? '匿名用户'
+            : replyTarget.authorName || '用户'
           : null,
         createdAt: now.toISOString(),
       };
@@ -2714,137 +2697,6 @@ export function createPostRoutes(deps: AppDeps) {
       return ok(c, { bookmarked });
     })
 
-    .post('/vote/cast', async (c) => {
-      const user = c.get('user');
-      if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录后参与投票', 401);
-      if (!hasPerm(user.permissions, PERM.CREATE_VOTE)) {
-        return fail(c, ERROR_CODES.FORBIDDEN, '账号暂无投票权限', 403);
-      }
-
-      const nowMs = deps.now ? deps.now() : Date.now();
-      const rl = await checkRouteRateLimit(kv, 'vote', user.id, 60, 60_000, nowMs);
-      if (!rl.allowed) {
-        c.header('Retry-After', String(rl.retryAfterSec));
-        return fail(c, ERROR_CODES.RATE_LIMITED, '投票过于频繁，请稍后再试', 429);
-      }
-
-      const parsed = await parseJsonBody(c, castVoteSchema);
-      if (!parsed.ok) return parsed.response;
-      const { postId, optionIndex, optionIndices } = parsed.data;
-      const rawIndices =
-        optionIndices && optionIndices.length > 0
-          ? optionIndices
-          : optionIndex !== undefined
-            ? [optionIndex]
-            : [];
-      const indices = [...new Set(rawIndices)];
-      if (indices.length === 0) {
-        return fail(c, ERROR_CODES.VALIDATION_ERROR, '请选择投票选项', 400);
-      }
-
-      const visible = await findVisiblePublishedPost(db, postId, user, new Date(nowMs));
-      if (!visible || !visible.pollJson) {
-        return fail(c, ERROR_CODES.NOT_FOUND, '投票不存在', 404);
-      }
-
-      const now = new Date(nowMs);
-      type VoteOutcome =
-        | { kind: 'ok'; poll: NormalizedPollData }
-        | { kind: 'not_found' }
-        | { kind: 'expired' }
-        | { kind: 'multi_not_allowed' }
-        | { kind: 'invalid_option' }
-        | { kind: 'already_voted' };
-
-      const outcome: VoteOutcome = await db.transaction(async (tx) => {
-        const locked = await tx
-          .select({ pollJson: posts.pollJson })
-          .from(posts)
-          .where(
-            and(
-              eq(posts.id, postId),
-              eq(posts.isDeleted, false),
-              eq(posts.isArchived, false),
-              eq(posts.status, 'published')
-            )
-          )
-          .for('update')
-          .limit(1);
-
-        const poll = normalizePollObject(locked[0]?.pollJson);
-        if (!poll) return { kind: 'not_found' };
-        if (poll.expiresAt) {
-          const expMs = Date.parse(poll.expiresAt);
-          if (Number.isFinite(expMs) && expMs <= nowMs) {
-            return { kind: 'expired' };
-          }
-        }
-        if (!poll.multiple && indices.length > 1) {
-          return { kind: 'multi_not_allowed' };
-        }
-        for (const idx of indices) {
-          if (idx < 0 || idx >= poll.options.length) {
-            return { kind: 'invalid_option' };
-          }
-        }
-
-        const inserted = await tx
-          .insert(postLikes)
-          .values({
-            userId: user.id,
-            targetType: 'poll',
-            targetId: postId,
-            optionIndex: indices[0]!,
-            createdAt: now,
-          })
-          .onConflictDoNothing()
-          .returning({ targetId: postLikes.targetId });
-
-        if (inserted.length === 0) {
-          return { kind: 'already_voted' };
-        }
-
-        if (poll.multiple) {
-          for (const idx of indices) {
-            await tx
-              .insert(postLikes)
-              .values({
-                userId: user.id,
-                targetType: `poll_opt_${idx}`,
-                targetId: postId,
-                optionIndex: idx,
-                createdAt: now,
-              })
-              .onConflictDoNothing();
-          }
-        }
-
-        for (const idx of indices) {
-          const targetOpt = poll.options[idx]!;
-          targetOpt.votes += 1;
-          targetOpt.count = targetOpt.votes;
-          poll.totalVotes += 1;
-        }
-
-        await tx
-          .update(posts)
-          .set({ pollJson: poll as unknown as PostPollJson, updatedAt: now })
-          .where(eq(posts.id, postId));
-
-        return { kind: 'ok', poll };
-      });
-
-      if (outcome.kind === 'not_found') return fail(c, ERROR_CODES.NOT_FOUND, '投票不存在', 404);
-      if (outcome.kind === 'expired') return fail(c, ERROR_CODES.INVALID_INPUT, '投票已截止', 400);
-      if (outcome.kind === 'multi_not_allowed') {
-        return fail(c, ERROR_CODES.INVALID_OPTION, '该投票仅支持单选', 400);
-      }
-      if (outcome.kind === 'invalid_option') return fail(c, ERROR_CODES.INVALID_OPTION, '选项无效', 400);
-      if (outcome.kind === 'already_voted') return fail(c, ERROR_CODES.ALREADY_VOTED, '你已经参与过该投票', 409);
-
-      return ok(c, { poll: outcome.poll, votedIndex: indices[0]!, votedIndices: indices });
-    })
-
     /* 关键词与板块搜索（单源 escapeLike + ILIKE ESCAPE '!'，根治 P1-1 & P1-3） */
     .get('/search', async (c) => {
       const user = c.get('user');
@@ -2926,7 +2778,7 @@ export function createPostRoutes(deps: AppDeps) {
       const hasMore = rawList.length > limit;
       const sliced = hasMore ? rawList.slice(0, limit) : rawList;
       const nextOffset = hasMore && offset + limit <= 300 ? offset + limit : null;
-      const items = await serializeVisiblePosts(db, storage, sliced, user);
+      const items = await serializeVisiblePosts(db, storage, sliced, user, await pollsEnabled());
       const total = Math.max(items.length, Number(countRows[0]?.total ?? 0));
 
       return ok(c, {
@@ -3053,7 +2905,7 @@ export function createPostRoutes(deps: AppDeps) {
           : Promise.resolve([]),
       ]);
 
-      const recentPosts = await serializeVisiblePosts(db, storage, recentPostRows, user);
+      const recentPosts = await serializeVisiblePosts(db, storage, recentPostRows, user, await pollsEnabled());
       const followerCount = Number(followerCountRows[0]?.c ?? 0);
       const followingCount = Number(followingCountRows[0]?.c ?? 0);
       const isFollowing = followEdgeRows.length > 0;

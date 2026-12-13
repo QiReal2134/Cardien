@@ -3,11 +3,14 @@
    支持完全依赖注入（db / kv / storage / env / moderation），便于 PGlite 隔离集成测试
    ========================================================================== */
 
-import { Hono } from 'hono';
+import { Hono, type MiddlewareHandler } from 'hono';
 import { compress } from 'hono/compress';
+import { createExtensionRoutes } from './installed';
 import { ERROR_CODES } from '../shared/constants';
+import { isPluginEnabled, matchPluginForApiPath } from '../shared/plugins';
 import { parseEnv, type AppEnv, type RawEnvInput } from './env';
 import type { DbClient } from './db/client';
+import { getCachedSiteConfigRow } from './db/queries/config';
 import { ensureSeeded } from './db/seed';
 import {
   createAuthMiddleware,
@@ -33,18 +36,14 @@ import {
   createAdminRoutes,
   createAuthRoutes,
   createBlockRoutes,
-  createChatRoutes,
-  createCheckinRoutes,
   createFeedbackRoutes,
   createFollowRoutes,
-  createGameRoutes,
   createMessageRoutes,
   createPostRoutes,
-  createRecommendRoutes,
+  createUnpinRoutes,
   createReportRoutes,
-  createSitemapRoutes,
+  createSeoRoutes,
   createSystemRoutes,
-  createToysRoutes,
   createUploadRoutes,
   resolveOwnSiteHostname,
   type AppDeps,
@@ -54,6 +53,7 @@ import {
 
 export interface CreateAppOptions {
   db: DbClient;
+  pageTemplate?: string;
   kv?: KvStore | ExternalKvBinding | null;
   storage?: StorageService | null;
   smsSender?: SmsSender;
@@ -135,6 +135,32 @@ function buildDefaultStorage(env: AppEnv): StorageService {
   });
 }
 
+function createPluginGateMiddleware(
+  deps: Pick<AppDeps, 'db' | 'kv'>
+): MiddlewareHandler<AppHonoEnv> {
+  return async (c, next) => {
+    const pluginId = matchPluginForApiPath(c.req.path);
+    if (!pluginId) {
+      await next();
+      return;
+    }
+    const { config } = await getCachedSiteConfigRow(deps.db, deps.kv);
+    if (!isPluginEnabled(config, pluginId)) {
+      return c.json(
+        {
+          success: false as const,
+          error: {
+            code: ERROR_CODES.NOT_FOUND,
+            message: '该功能模块未启用',
+          },
+        },
+        404
+      );
+    }
+    await next();
+  };
+}
+
 export function createApp(options: CreateAppOptions) {
   const env: AppEnv = parseEnv(
     (options.env ?? (process.env as RawEnvInput)) as RawEnvInput
@@ -208,6 +234,8 @@ export function createApp(options: CreateAppOptions) {
     .use('/api/*', createAuthMiddleware(deps.db, deps.now))
     /* 6. 三档登录墙 (none / soft / hard) */
     .use('/api/*', createLoginWallMiddleware({ db: deps.db, kv: deps.kv }))
+    /* 6.2 内置插件开关门禁（按注册表与缓存站点配置拦截已关闭模块，返回 404 且不删除数据） */
+    .use('/api/*', createPluginGateMiddleware({ db: deps.db, kv: deps.kv }))
     /* 6.5 请求体大小限制与预读缓冲（置于限流/CSRF/登录墙之后，防止未授权大包耗尽内存） */
     .use('/api/*', createBodyLimitMiddleware())
     /* 7. HTTP 响应压缩 (gzip/deflate，跳过敏感认证/管理/私密接口防 BREACH) + 弱 ETag & If-None-Match -> 304 */
@@ -232,18 +260,15 @@ export function createApp(options: CreateAppOptions) {
     .route('/api/auth', createAuthRoutes(deps))
     .route('/api', createBlockRoutes(deps))
     .route('/api', createFollowRoutes(deps))
-    .route('/api/recommend', createRecommendRoutes(deps))
+    .route('/api/recommend', createUnpinRoutes(deps))
     .route('/api', createPostRoutes(deps))
-    .route('/api/chat', createChatRoutes(deps))
-    .route('/api', createCheckinRoutes(deps))
     .route('/api/upload', createUploadRoutes(deps))
     .route('/api', createReportRoutes(deps))
     .route('/api', createFeedbackRoutes(deps))
     .route('/api', createMessageRoutes(deps))
-    .route('/api/toys', createToysRoutes(deps))
-    .route('/api/game', createGameRoutes(deps))
     .route('/api/admin', createAdminRoutes(deps))
-    .route('/', createSitemapRoutes(deps));
+    .route('/api', createExtensionRoutes(deps))
+    .route('/', createSeoRoutes(deps, options.pageTemplate));
 
   app.notFound((c) => {
     return c.json(

@@ -1,7 +1,14 @@
+# 从 v2.19.0 起：独立组件发布
+
+- 主仓库跟踪纯核心入口，不提交安装后的三个 installed.ts。GXSC-plugin 使用独立仓库和 vX.Y.Z 标签。纯核心使用 cardien-core-web-dist-vX.Y.Z.tar.gz，刻意不复用旧版产物名。
+- 本地在干净的核心检出运行 npm ci、npm run check，打包 web/dist。再安装指定标签的插件，重新运行 npm run check，打包为 cardien-web-dist-vX.Y.Z-gxsc-vA.B.C.tar.gz。两个包都要附同名 .sha256；组合包上传至对应的两个 Release。后续单独更新时，将支持的组合包及校验上传至待更新组件的 Release。不要覆盖已发布组合。
+- 核心更新重新连接已安装且校验通过的插件；插件更新只替换插件和匹配的前端，不切换核心提交、不装依赖、不迁移数据库。无匹配包时不能更新。两者共享执行锁。非默认端口须在 cardien-update.service 指定 HEALTH_URL。
+- **旧站首次拆分**：先备份并恢复验证 PostgreSQL，保存原代码、前端、服务和环境配置。在独立目录检出核心标签、安装原站所需的插件标签，使用组合包、npm ci --omit=dev、运行时迁移。部署后重新安装经核验的 root runner 与 systemd 单元，再启用两个按钮。旧版一键更新不能代替首次迁移。禁止 seed/reset。重启后核对 /api/health、业务行数和媒体引用；异常时切回旧目录和旧单元，勿自动覆盖数据库。
+
 # 发布流程（Agent 必读）
 
 > **核心铁律：编译在本地完成，服务器只解压产物。**
-> 服务器上**禁止**执行任何编译、装依赖、跑测试的命令。违反此规则的发布视为失败。
+> 服务器上**禁止**执行编译、安装开发依赖、跑测试的命令。违反此规则的发布视为失败。
 
 ## 为什么
 
@@ -11,7 +18,7 @@
 | :--- | :--- |
 | `node_modules`（全量） | **548 MB** |
 | `web/dist`（构建产物） | **1.6 MB / 48 文件** |
-| 编译所需工具 | `vite`、`tsc`、`vitest`、`drizzle-kit` —— **全部是 devDependencies** |
+| 编译所需工具 | `vite`、`vue-tsc`、`vitest`、`drizzle-kit` —— **全部是 devDependencies** |
 
 服务端运行时真正需要的只有 `tsx`、`@hono/node-server`、`hono`、`drizzle-orm`、`postgres`、`zod`、`@aws-sdk/*`——这些都在 `dependencies` 里（前端框架与 UI 依赖已全部归入 `devDependencies`）。**编译产物比依赖小 340 倍**，把 548 MB 依赖和编译开销搬到服务器纯属浪费。
 
@@ -30,7 +37,7 @@
 
 ```bash
 # 1. 类型检查（必须 0 error）
-npx tsc --noEmit
+npm run typecheck
 
 # 2. 全量测试（必须全绿）
 npx vitest run
@@ -39,28 +46,28 @@ npx vitest run
 npm run build
 
 # 4. 打包产物并生成 SHA-256 校验文件 —— 必须用 tar，禁止用 zip（原因见「坑」）
-tar -czf cardien-web-dist-v<版本号>.tar.gz -C web dist
-sha256sum cardien-web-dist-v<版本号>.tar.gz > cardien-web-dist-v<版本号>.tar.gz.sha256
+tar -czf cardien-core-web-dist-v<版本号>.tar.gz -C web dist
+sha256sum cardien-core-web-dist-v<版本号>.tar.gz > cardien-core-web-dist-v<版本号>.tar.gz.sha256
 # （Windows PowerShell 可用：
-#  (Get-FileHash cardien-web-dist-v<版本号>.tar.gz -Algorithm SHA256).Hash.ToLower() + "  cardien-web-dist-v<版本号>.tar.gz" | Set-Content -Encoding ascii cardien-web-dist-v<版本号>.tar.gz.sha256）
+#  (Get-FileHash cardien-core-web-dist-v<版本号>.tar.gz -Algorithm SHA256).Hash.ToLower() + "  cardien-core-web-dist-v<版本号>.tar.gz" | Set-Content -Encoding ascii cardien-core-web-dist-v<版本号>.tar.gz.sha256）
 ```
 
 ### 打包后必须自检
 
 ```bash
 # a) 条目路径必须是正斜杠，且顶层为 dist/
-tar -tzf cardien-web-dist-v<版本号>.tar.gz | head -5
+tar -tzf cardien-core-web-dist-v<版本号>.tar.gz | head -5
 # 期望输出：
 #   dist/
 #   dist/index.html
 #   dist/assets/...
 
 # b) 必须包含入口与 assets 目录
-tar -tzf cardien-web-dist-v<版本号>.tar.gz | grep -c '^dist/index\.html$'   # 期望 1
-tar -tzf cardien-web-dist-v<版本号>.tar.gz | grep -c '^dist/assets/'        # 期望 > 0
+tar -tzf cardien-core-web-dist-v<版本号>.tar.gz | grep -c '^dist/index\.html$'   # 期望 1
+tar -tzf cardien-core-web-dist-v<版本号>.tar.gz | grep -c '^dist/assets/'        # 期望 > 0
 
 # c) 体积应在 1~3 MB 量级（明显偏大说明把 node_modules 打进去了）
-ls -la cardien-web-dist-v<版本号>.tar.gz
+ls -la cardien-core-web-dist-v<版本号>.tar.gz
 ```
 
 ### 提交与推送
@@ -77,8 +84,8 @@ gh release create v<版本号> \
   --title "Cardien v<版本号>" \
   --notes-file /tmp/release-notes.md \
   --target main \
-  cardien-web-dist-v<版本号>.tar.gz \
-  cardien-web-dist-v<版本号>.tar.gz.sha256
+  cardien-core-web-dist-v<版本号>.tar.gz \
+  cardien-core-web-dist-v<版本号>.tar.gz.sha256
 ```
 
 版本号取自 `package.json` 的 `version` 字段（例如 `2.12.0` 对应 tag `v2.12.0`）。
@@ -88,7 +95,7 @@ gh release create v<版本号> \
 上面的手工步骤已由 `scripts/release.mjs` 封装，**优先使用脚本**（它把易错点都做成了硬校验）：
 
 ```bash
-# 完整发布：类型检查 → 全量测试 → 构建 → 打包 + sha256 → 产物自检 → 提交版本号 → tag → 推送 → 创建 Release
+# 完整发布：类型检查 + 全量测试 + 构建 → 打包 + sha256 → 产物自检 → 提交版本号 → tag → 推送 → 创建 Release
 npm run release -- --version 2.10.0
 
 # 只验证不发布（不提交、不打 tag、不创建 Release）
@@ -96,7 +103,16 @@ npm run release -- --version 2.10.0 --dry-run
 
 # 工作区有并行 WIP 时：从 HEAD 的干净 worktree 构建，产物严格等于 tag 指向的提交
 npm run release -- --version 2.10.0 --clean-build
+
+# 资源紧张时，强制串行执行检查与构建
+npm run release -- --version 2.10.0 --serial
 ```
+
+`npm run release` 与 `npm run check` 共用本地检查流程，发布前无需再单独跑一遍 `check`。
+可用逻辑核数至少 4、可用内存至少 5 GiB 时，默认并行执行类型检查、全量测试和前端构建，否则自动串行。
+Vitest 进程数随可用资源调整。日志分别显示各项耗时和总耗时；任一项失败都不会进入打包或推送。
+
+正式发布使用一次 `git push --atomic` 同时推送 `main` 和版本标签，远端不支持原子推送时会中止。
 
 脚本会比手工流程多做的校验：
 
@@ -104,14 +120,14 @@ npm run release -- --version 2.10.0 --clean-build
 | :--- | :--- |
 | 必须在 `main` 分支 | 直接退出 |
 | 工作区脏（未加 `--clean-build` / `--allow-dirty`） | 直接退出，避免把 WIP 卷进产物 |
-| 目标版本不得低于当前版本、tag 不得已存在 | 直接退出 |
-| `tsc --noEmit` 0 error、全量 `vitest run` 全绿 | 直接退出 |
+| 目标版本不得低于当前版本、tag 不得已存在 | 正式发布无法确认远端 tag 状态时也会退出 |
+| `npm run typecheck` 0 error、全量 `vitest run` 全绿 | 直接退出 |
 | tar 条目必须正斜杠、全部在 `dist/` 下、无符号链接/硬链接/路径穿越 | 直接退出 |
 | 必须恰好 1 个 `dist/index.html`、至少 1 个 `dist/assets/` 条目 | 直接退出 |
 | 产物体积 200 KB ~ 12 MB（防把 `node_modules` 打进去） | 直接退出 |
 | Release 创建后回读资产列表，`.tar.gz` 与 `.sha256` 必须都在 | 报错提示 |
 
-`--clean-build` 的实现：在临时 `git worktree`（`HEAD` 的干净检出）里 `npm ci` → 类型检查 → 测试 → 构建 → 打包。
+`--clean-build` 在临时 `git worktree`（`HEAD` 的干净检出）里执行 `npm ci --prefer-offline`，按锁文件安装依赖，优先使用 npm 缓存，缺包时联网下载；随后执行同一套检查、构建与打包。升版提交只包含 `package.json` 和 `package-lock.json`；这两个文件若有本地改动，脚本会停止，其他暂存内容不会进入升版提交。
 这样即使你正在工作区写未完成的功能，产物也不会被污染，且**产物与 tag 指向的提交严格一致**。
 
 
@@ -129,9 +145,9 @@ git fetch --no-tags origin "refs/tags/v<版本号>" && git switch --detach 'FETC
 npm ci --omit=dev --no-audit --no-fund
 
 # 3. 校验 SHA-256 并原子替换前端产物
-sha256sum -c cardien-web-dist-v<版本号>.tar.gz.sha256
+sha256sum -c cardien-core-web-dist-v<版本号>.tar.gz.sha256
 mkdir -p /tmp/dist-new
-tar --no-same-owner --no-same-permissions -xzf cardien-web-dist-v<版本号>.tar.gz -C /tmp/dist-new
+tar --no-same-owner --no-same-permissions -xzf cardien-core-web-dist-v<版本号>.tar.gz -C /tmp/dist-new
 rm -rf /var/www/cardien/web/dist
 mv /tmp/dist-new/dist /var/www/cardien/web/dist
 
@@ -208,7 +224,7 @@ Nginx 的 `root` 直接指向 `web/dist`，`/assets/` 配了 `Cache-Control: imm
 
 发布前逐项打勾，缺一不可：
 
-- [ ] `npx tsc --noEmit` → 0 error
+- [ ] `npm run typecheck` → 0 error
 - [ ] `npx vitest run` → 全绿
 - [ ] `npm run build` → 成功
 - [ ] `tar -czf ... -C web dist` 与 `.sha256` → 已打包并生成校验文件

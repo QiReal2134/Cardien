@@ -79,7 +79,7 @@ const emptyText = computed(() => {
 });
 
 const RISK_TAG_LABELS: Record<string, { label: string; theme: 'danger' | 'warning' | 'primary' | 'default' }> = {
-  bullying: { label: '疑似校园霸凌', theme: 'danger' },
+  bullying: { label: '疑似霸凌', theme: 'danger' },
   doxxing: { label: '疑似隐私开盒', theme: 'danger' },
   self_harm: { label: '自伤高危预警', theme: 'danger' },
   nsfw: { label: '涉黄/不适', theme: 'danger' },
@@ -376,7 +376,7 @@ onUnmounted(() => {
                       </template>
                     </span>
                     <span v-else>
-                      作者：<strong>{{ currentItem.authorName || '匿名同学' }}</strong>
+                      作者：<strong>{{ currentItem.authorName || '匿名用户' }}</strong>
                     </span>
                     <t-tag v-if="currentItem.isAnonymous" size="small" theme="warning" variant="light">前端匿名</t-tag>
                     <span v-if="currentItem.blockName">板块：{{ currentItem.blockName }}</span>
@@ -420,7 +420,7 @@ onUnmounted(() => {
               />
 
               <!-- Attached Images -->
-              <div v-if="currentItem.media?.some((m) => Boolean(m.url))" class="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+              <div v-if="currentMediaUrls.length" class="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                 <template v-for="m in currentItem.media" :key="m.id">
                   <button
                     v-if="m.url"

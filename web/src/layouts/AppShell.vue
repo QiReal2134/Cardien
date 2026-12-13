@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
+import { siteDescription } from '@shared/seo';
+import { isPluginEnabled } from '@shared/plugins';
 import { prefetchRouteByName } from '@web/router';
 import { api } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
@@ -16,7 +18,7 @@ import {
 import { formatRelativeTime } from '@web/utils/format';
 import IconSvg, { type IconName } from '@web/components/IconSvg.vue';
 import CommunityLayout from '@web/components/CommunityLayout.vue';
-import { playLinks } from '@web/components/PlayLinks.vue';
+import { getVisiblePlayLinks, preloadGameAssets } from '@web/installed';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
 import ToastHost from '@web/components/ToastHost.vue';
 import DmPopupHost from '@web/components/DmPopupHost.vue';
@@ -30,6 +32,12 @@ const auth = useAuthStore();
 const prefs = usePrefsStore();
 const site = useSiteStore();
 const dm = useDmStore();
+const blog = computed(() => site.config.siteMode === 'blog');
+watch(() => [site.bootstrapped, blog.value, route.name] as const, ([ready, active, name]) => {
+  if (ready && active && (name === 'boards' || name === 'articles')) {
+    void router.replace({ path: '/', query: route.query.q ? { q: route.query.q } : {} });
+  }
+}, { immediate: true });
 
 const searchOpen = ref(Boolean(route.query.q));
 const searchInput = ref<HTMLInputElement | null>(null);
@@ -126,8 +134,8 @@ const softAllowedRoute = computed(
     site.config.loginWall === 'soft' &&
     (route.path.startsWith('/post/') ||
       route.path.startsWith('/messages') ||
-      route.path.startsWith('/toys') ||
-      route.path.startsWith('/game'))
+      (isPluginEnabled(site.config, 'toys') && route.path.startsWith('/toys')) ||
+      (isPluginEnabled(site.config, 'game') && route.path.startsWith('/game')))
 );
 
 const shouldBlockByWall = computed(
@@ -158,7 +166,7 @@ watch(
     const nextQuery = { ...route.query };
     delete nextQuery.invite;
     void router.replace({ path: route.path, query: nextQuery, hash: route.hash });
-    if (!loggedIn) {
+    if (!loggedIn && site.isPluginEnabled('invites')) {
       auth.pendingInviteCode = code;
       auth.openAuthModal('register');
     }
@@ -174,37 +182,24 @@ interface NavItem {
   match: (path: string) => boolean;
 }
 
-let gamePrefetched = false;
 function prefetchGameEntry() {
+  if (!site.isPluginEnabled('game')) return;
   prefetchRouteByName('game');
-  if (gamePrefetched || typeof document === 'undefined') return;
-  gamePrefetched = true;
-  for (const href of [
-    '/game/js/audio.js',
-    '/game/js/worlds.js',
-    '/game/js/sprites-inline.js',
-    '/game/js/engine.js',
-    '/game/js/renderer.js',
-  ]) {
-    if (document.querySelector(`link[rel="preload"][href="${href}"]`)) continue;
-    const link = document.createElement('link');
-    link.rel = 'preload';
-    link.as = 'script';
-    link.href = href;
-    document.head.appendChild(link);
-  }
+  preloadGameAssets();
 }
 
 const isMobile = useMediaQuery('(max-width: 767px)');
+const visiblePlayLinks = computed(() => blog.value ? [] : getVisiblePlayLinks(site.config));
 
 const mobileTabItems: NavItem[] = [
-  { id: 'feed', label: '首页', to: '/', icon: 'home', match: (p) => p === '/' || p === '/articles' || p.startsWith('/post/') },
-  { id: 'boards', label: '板块', to: '/boards', icon: 'grid', match: (p) => p === '/boards' },
+  { id: 'feed', label: '首页', to: '/', icon: 'home', match: (p) => p === '/' || p.startsWith('/post/') || (p === '/articles' && !route.query.block) },
+  { id: 'boards', label: '板块', to: '/boards', icon: 'grid', match: (p) => p === '/boards' || (p === '/articles' && Boolean(route.query.block)) },
   { id: 'messages', label: '私信', to: '/messages', icon: 'mail', match: (p) => p.startsWith('/messages') },
   { id: 'me', label: '我的', to: '/me', icon: 'user', match: (p) => p === '/me' },
 ];
 
-const topLinks = mobileTabItems.filter(item => item.id !== 'me');
+const navTabs = computed(() => mobileTabItems.filter(item => !blog.value || item.id !== 'boards'));
+const topLinks = computed(() => navTabs.value.filter(item => item.id !== 'me'));
 const mobileChat = computed(() => isMobile.value && route.name === 'messages' && !shouldBlockByWall.value);
 // On phones conversation, reading and writing views own their top action bar.
 const ownHeader = computed(() => mobileChat.value || (
@@ -212,14 +207,21 @@ const ownHeader = computed(() => mobileChat.value || (
   (route.name === 'post-detail' || (route.name === 'compose' && auth.isLoggedIn))
 ));
 const communityPage = computed(() => ['feed', 'boards', 'articles', 'post-detail', 'saved', 'credits'].includes(String(route.name)));
+const desktop = useMediaQuery('(min-width: 1024px)');
+const wide = useMediaQuery('(min-width: 1280px)');
+const workspace = computed(() => !blog.value && desktop.value && communityPage.value && !shouldBlockByWall.value);
 const flatPage = computed(() => communityPage.value || route.path.startsWith('/toys/') || ['compose', 'me', 'messages', 'toys', 'privacy', 'guidelines'].includes(String(route.name)));
 
 const moreLinks = computed<NavItem[]>(() => {
-  const list: NavItem[] = [
-    ...playLinks,
-    { id: 'saved', label: '收藏', to: '/saved', icon: 'bookmark', match: (p) => p === '/saved' },
-    { id: 'credits', label: '鸣谢', to: '/credits', icon: 'award', match: (p) => p === '/credits' },
-  ];
+  const list: NavItem[] = [];
+  if ((isMobile.value && (route.name !== 'boards' || shouldBlockByWall.value)) ||
+      (workspace.value && !wide.value)) {
+    list.push(...visiblePlayLinks.value);
+  }
+  if (!workspace.value) {
+    list.push({ id: 'saved', label: '收藏', to: '/saved', icon: 'bookmark', match: (p) => p === '/saved' });
+  }
+  list.push({ id: 'credits', label: '鸣谢', to: '/credits', icon: 'award', match: (p) => p === '/credits' });
   if (auth.canAdmin('overview')) {
     list.push({
       id: 'admin',
@@ -282,7 +284,7 @@ function openSearch() {
   closeMore();
   notifOpen.value = false;
   shouldFocusSearch.value = true;
-  if (searchOpen.value) {
+  if (workspace.value || searchOpen.value) {
     searchInput.value?.focus();
     shouldFocusSearch.value = false;
     return;
@@ -300,7 +302,8 @@ function onSearchAfterEnter() {
 function submitSearch() {
   const q = searchText.value.trim();
   searchOpen.value = Boolean(q);
-  router.push({ path: '/articles', query: q ? { q } : {} });
+  if (q) searchInput.value?.blur();
+  router.push({ path: blog.value ? '/' : '/articles', query: q ? { q } : {} });
 }
 
 function onSearchEsc() {
@@ -434,9 +437,9 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="min-h-dvh flex flex-col" :class="{ 'reading-shell': communityPage || route.name === 'messages' }">
+  <div class="min-h-dvh flex flex-col" :class="{ workspace, 'community-shell': communityPage && !shouldBlockByWall }">
     <header v-if="!ownHeader" class="site-header sticky top-0 z-40 h-14 flex items-center justify-between gap-3 border-b border-[var(--ds-color-border)] bg-[var(--ds-color-surface)]">
-      <div class="flex items-center gap-3 lg:gap-5 min-w-0">
+      <div class="flex items-center gap-3 lg:gap-5 min-w-0" :inert="isMobile && searchOpen">
         <RouterLink to="/" :aria-label="site.config.siteName" class="flex items-center gap-2 min-w-0 no-underline text-[var(--ds-color-text)]">
           <img src="/logo.svg" alt="" width="28" height="28" class="rounded-[7px] shrink-0" />
           <span class="text-[1rem] font-semibold tracking-[-0.015em] truncate max-w-[116px] sm:max-w-none max-[340px]:hidden">
@@ -445,6 +448,7 @@ onUnmounted(() => {
         </RouterLink>
 
         <nav
+          v-if="!workspace"
           class="hidden md:inline-flex ds-toptab-group"
           aria-label="顶部导航"
         >
@@ -466,6 +470,18 @@ onUnmounted(() => {
               {{ unreadMessages > 99 ? '99+' : unreadMessages }}
             </span>
           </RouterLink>
+          <span v-if="visiblePlayLinks.length" class="play-divider" aria-hidden="true" />
+          <RouterLink
+            v-for="link in visiblePlayLinks"
+            :key="link.id"
+            :to="link.to"
+            class="ds-toptab play-tab"
+            :aria-current="link.match(route.path) ? 'page' : undefined"
+            @pointerenter="link.id === 'game' && prefetchGameEntry()"
+            @focus="link.id === 'game' && prefetchGameEntry()"
+          >
+            {{ link.label }}
+          </RouterLink>
         </nav>
       </div>
 
@@ -473,10 +489,9 @@ onUnmounted(() => {
       <div class="site-actions flex items-center gap-1 sm:gap-1.5 shrink-0">
         <Transition name="ds-pop" mode="out-in" @after-enter="onSearchAfterEnter">
           <form
-            v-if="searchOpen"
+            v-if="workspace || searchOpen"
             key="search-form"
             class="header-search flex items-center gap-1.5 h-9 pl-3 pr-1.5 rounded-[var(--ds-radius-sm)] border border-[var(--ds-color-border)] max-sm:fixed max-sm:inset-x-3 max-sm:top-2 max-sm:z-50 max-sm:h-10 sm:w-[232px] focus-within:border-[var(--ds-color-focus)] focus-within:ring-2 focus-within:ring-[var(--ds-color-focus-ring)] transition-shadow"
-            style="background: var(--ds-color-surface)"
             @submit.prevent="submitSearch"
           >
             <IconSvg name="search" :size="15" class="text-[var(--ds-color-text-3)] shrink-0" />
@@ -484,12 +499,14 @@ onUnmounted(() => {
               ref="searchInput"
               v-model="searchText"
               type="search" maxlength="100"
-              aria-label="搜索帖子"
-              placeholder="搜索帖子"
+              :aria-label="blog ? '搜索文章' : '搜索帖子'"
+              :placeholder="blog ? '搜索文章' : '搜索帖子'"
               class="flex-1 min-w-0 bg-transparent border-0 outline-none text-[0.8125rem] max-sm:text-[16px] text-[var(--ds-color-text)]"
               @keydown.esc="onSearchEsc"
             />
+            <kbd v-if="workspace && !searchText && !route.query.q" aria-hidden="true" class="search-key">/</kbd>
             <button
+              v-else
               type="button"
               class="w-8 h-8 rounded-full inline-flex items-center justify-center border-0 bg-transparent text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-soft)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
               aria-label="关闭搜索"
@@ -511,7 +528,7 @@ onUnmounted(() => {
           </button>
         </Transition>
 
-        <div v-if="auth.isLoggedIn" ref="notifRef" class="relative">
+        <div v-if="auth.isLoggedIn" ref="notifRef" :inert="isMobile && searchOpen" class="relative">
           <button
             ref="notifBtnRef"
             type="button"
@@ -589,18 +606,18 @@ onUnmounted(() => {
         </div>
 
         <RouterLink
-          v-if="route.name !== 'compose' && (!isMobile || (['/', '/articles', '/saved', '/boards', '/me'].includes(route.path) && !searchOpen))"
+          v-if="(!blog || (auth.isLoggedIn && auth.user?.role === 'super_admin')) && route.name !== 'compose' && (!isMobile || (['/', '/articles', '/saved', '/boards', '/me'].includes(route.path) && !searchOpen))"
           to="/compose"
           class="compose-link ds-btn no-underline"
           :class="isMobile ? 'ds-btn--ghost' : 'ds-btn--primary'"
-          title="发帖"
-          aria-label="发帖"
+          :title="blog ? '写文章' : '发帖'"
+          :aria-label="blog ? '写文章' : '发帖'"
         >
           <IconSvg name="pen" :size="isMobile ? 20 : 16" />
-          <span class="hidden md:inline">发帖</span>
+          <span class="hidden md:inline">{{ blog ? '写文章' : '发帖' }}</span>
         </RouterLink>
 
-        <div ref="moreRef" class="relative">
+        <div ref="moreRef" class="relative" :inert="isMobile && searchOpen">
           <button
             ref="moreBtnRef"
             type="button"
@@ -686,6 +703,7 @@ onUnmounted(() => {
           <button
             v-else
             key="topbar-login"
+            :inert="isMobile && searchOpen"
             type="button"
             class="ml-1 ds-btn ds-btn--sm" :class="isMobile || route.name !== 'compose' ? 'ds-btn--ghost' : 'ds-btn--primary'"
             @click="auth.openAuthModal('login')"
@@ -696,10 +714,10 @@ onUnmounted(() => {
       </div>
     </header>
 
-    <!-- Mobile navigation -->
+    <!-- Compact navigation for phones -->
     <nav v-if="isMobile" class="rail" aria-label="主要导航">
       <RouterLink
-        v-for="item in mobileTabItems"
+        v-for="item in navTabs"
         :key="item.id"
         :to="item.to"
         class="rail-btn"
@@ -760,7 +778,7 @@ onUnmounted(() => {
             <img src="/logo.svg" alt="" width="48" height="48" class="rounded-[10px]" />
             <h1 class="text-[1.25rem] font-semibold">{{ site.config.siteName }}</h1>
             <p v-if="site.config.siteIntro" class="text-[0.875rem] text-[var(--ds-color-text-3)] leading-relaxed">
-              {{ site.config.siteIntro }}
+              {{ siteDescription(site.config) }}
             </p>
             <div class="flex items-center gap-2.5">
               <button type="button" class="ds-btn ds-btn--primary ds-btn--lg" @click="auth.openAuthModal('login')">
@@ -777,8 +795,10 @@ onUnmounted(() => {
             <slot v-else />
           </div>
         </Transition>
-        <footer v-if="route.name === 'feed' || route.name === 'privacy' || route.name === 'guidelines'"
+        <footer v-if="(route.name === 'feed' && !workspace) || route.name === 'privacy' || route.name === 'guidelines'"
           class="py-5 text-center text-xs text-[var(--ds-color-text-3)]">
+          <p v-if="route.name === 'feed' && !shouldBlockByWall && site.config.siteIntro"
+            class="mx-auto mb-2 max-w-[36rem] px-4 leading-relaxed">{{ siteDescription(site.config) }}</p>
           <RouterLink to="/privacy">隐私政策</RouterLink>
           <span aria-hidden="true"> · </span>
           <RouterLink to="/guidelines">社区公约</RouterLink>
@@ -809,10 +829,74 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.reading-shell {
-  --ds-workspace-width: 1080px;
+.community-shell {
+  --reading-width: 800px;
   background: var(--ds-color-surface);
 }
+.community-shell .site-header { border-bottom: none; }
+.community-shell .app-page > main { padding-block-start: 0; }
+.workspace {
+  --nav-width: clamp(212px, 18vw, 256px);
+  --page-inset: clamp(32px, 4vw, 76px);
+}
+.workspace:has(.community--with-aside) { --reading-width: 1104px; }
+.workspace .site-header {
+  display: grid;
+  grid-template-columns: var(--nav-width) minmax(0, 1fr);
+  gap: 0;
+  padding-inline: 0;
+}
+.workspace .site-header > div:first-child {
+  height: 100%;
+  padding-inline: 24px;
+  background: var(--ds-color-surface-soft);
+  border-right: 1px solid var(--ds-color-border);
+}
+.workspace .site-header > div:first-child > a { gap: 10px; }
+.workspace .site-header > div:first-child span { font-size: 1.125rem; }
+.workspace .site-actions {
+  margin-inline: auto;
+  width: min(var(--reading-width), 100% - 2 * var(--page-inset));
+}
+.workspace .header-search {
+  position: static;
+  width: min(44%, 308px);
+  height: 34px;
+  margin-right: auto;
+  padding-inline: 11px 7px;
+  background: var(--ds-color-surface-soft);
+  border-color: transparent;
+  border-radius: 9px;
+  box-shadow: none;
+}
+.workspace .header-search:focus-within {
+  background: var(--ds-color-surface);
+}
+.workspace .header-search input { font-size: var(--ds-text-sm); }
+.header-search { background: var(--ds-color-surface); }
+.header-search input:focus-visible { outline: none; }
+.header-search input::-webkit-search-cancel-button { display: none; }
+.site-header .header-search:focus-within {
+  border-color: var(--ds-color-focus);
+  box-shadow: 0 0 0 2px var(--ds-color-brand-soft);
+}
+.header-search:focus-within .search-key { visibility: hidden; }
+.search-key {
+  display: grid;
+  place-items: center;
+  width: 19px;
+  height: 20px;
+  color: var(--ds-color-muted);
+  font: 12px var(--ds-mono);
+  border: 1px solid var(--ds-color-border);
+  border-radius: 4px;
+}
+.workspace .app-page {
+  margin-left: var(--nav-width);
+  padding-inline: var(--page-inset);
+}
+.workspace .app-page > main { padding-inline: 0; }
+
 .site-header {
   padding-inline: max(12px, (100% - var(--ds-workspace-width)) / 2);
 }
@@ -823,6 +907,18 @@ onUnmounted(() => {
 }
 .back-top {
   bottom: 28px;
+}
+.play-divider {
+  height: 16px;
+  margin-inline: 6px;
+  border-left: 1px solid var(--ds-color-border-hover);
+}
+.play-tab {
+  font-size: var(--ds-text-sm);
+  padding-inline: 11px;
+}
+.play-tab:not(:hover):not([aria-current]) {
+  color: var(--ds-color-muted);
 }
 .more-menu {
   max-height: calc(100dvh - 76px - env(safe-area-inset-bottom));
@@ -835,6 +931,7 @@ onUnmounted(() => {
 @media (min-width: 768px) {
   .compose-link { order: 1; margin-inline: 6px 2px; height: 34px; font-size: 14px; }
   .site-actions > :last-child { order: 2; }
+  .workspace .compose-link { border-radius: 9px; padding-inline: 15px; }
 }
 @media (min-width: 768px) and (max-width: 1099px) {
   .header-search {
@@ -847,6 +944,8 @@ onUnmounted(() => {
 @media (max-width: 767px) {
   .site-header { gap: 6px; height: 56px; padding-inline: 16px 8px; }
   .site-actions { gap: 0; }
+  .site-actions .header-search { border: 1px solid var(--ds-color-border); }
+  .site-actions .ds-btn--ghost { color: var(--ds-color-text-2); }
   .site-actions .compose-link { padding: 0; color: var(--ds-color-brand-text); }
   .site-actions .more-menu { position: fixed; top: 52px; right: 12px; }
   .site-actions .header-search { position: absolute; inset: 6px 12px; width: auto; height: 44px; z-index: 2; }

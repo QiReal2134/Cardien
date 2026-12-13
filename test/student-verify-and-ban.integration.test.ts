@@ -106,6 +106,7 @@ describe('Student Verification & Timed Ban Integration', () => {
     const setupRes = await jsonReq('/api/setup/initialize', {
       headers: { 'x-setup-token': SETUP_TOKEN },
       body: {
+        preset: 'legacy',
         adminUsername: 'owner_user',
         adminPassword: 'OwnerPassword123!',
         siteName: '测试校园墙',

@@ -2,9 +2,11 @@
    Auth Routes · 登录、短信验证码、注册、改密与登出
    ========================================================================== */
 
-import { randomBytes, randomInt } from 'node:crypto';
+import { preflightInvite, consumeInvite } from '../installed';
+import { InviteConsumeError } from '../extension-contract';
+import { randomInt } from 'node:crypto';
 import { Hono } from 'hono';
-import { and, desc, eq, gt, isNull, lt, lte, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, isNull, lt, lte, sql } from 'drizzle-orm';
 import {
   ERROR_CODES,
   MAX_SESSIONS_PER_USER,
@@ -12,8 +14,10 @@ import {
   SESSION_REMEMBER_MAX_AGE_SEC,
   SESSION_SHORT_MAX_AGE_SEC,
   USERNAME_CHANGE_COOLDOWN_DAYS,
+  type RegistrationMode,
+  type SiteConfig,
 } from '../../shared/constants';
-import { getUserInviteQuota } from '../../shared/levels';
+import { isPluginEnabled } from '../../shared/plugins';
 import { formatBannedLabel, isEffectivelyBanned } from '../../shared/ban';
 import {
   DEFAULT_USER_PERMISSIONS,
@@ -23,7 +27,6 @@ import {
 } from '../../shared/permissions';
 import {
   changePasswordSchema,
-  createInviteCodeSchema,
   loginSchema,
   registerSchema,
   resetPasswordSchema,
@@ -31,9 +34,9 @@ import {
   updateProfileSchema,
 } from '../../shared/schemas/auth';
 import { isPgUniqueViolation, type DbTransaction } from '../db/client';
-import { getCachedSiteConfigRow } from '../db/queries/config';
+import { getCachedSiteConfigRow, getSiteConfigRow } from '../db/queries/config';
 import { loadCustomTitlesForUser } from '../db/queries/custom-titles';
-import { inviteCodes, mediaAssets, phoneVerificationCodes, sessions, userCheckins, users } from '../db/schema';
+import { mediaAssets, phoneVerificationCodes, sessions, userCheckins, users } from '../db/schema';
 import {
   buildSessionCookie,
   clearSessionCookie,
@@ -49,7 +52,7 @@ import {
   getAuthLockoutState,
   recordAuthFailure,
 } from '../middleware/rate-limit';
-import { isLoopbackIp, sanitizeTextInput } from '../middleware/security';
+import { isLoopbackIp } from '../middleware/security';
 import {
   deriveHandleBase,
   isUsableHandle,
@@ -80,15 +83,8 @@ import {
 const DUMMY_PASSWORD_HASH =
   'scrypt$16384$8$1$000102030405060708090a0b0c0d0e0f$000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f';
 
-const INVITE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
-
-function generateInviteCodeString(): string {
-  const bytes = randomBytes(8);
-  let out = '';
-  for (let i = 0; i < 8; i += 1) {
-    out += INVITE_ALPHABET[bytes[i]! % INVITE_ALPHABET.length];
-  }
-  return out;
+function resolveRegistrationMode(config: { registrationMode?: RegistrationMode }): RegistrationMode {
+  return config.registrationMode === 'account' ? 'account' : 'sms';
 }
 
 /** 为基串找一个未被占用的 @handle（冲突时追加 _序号） */
@@ -115,14 +111,14 @@ async function allocateHandle(
   return null;
 }
 
-class InviteConsumeError extends Error {
-  constructor(
-    public readonly code: string,
-    message: string,
-    public readonly status: 400 | 403 = 403,
-  ) {
-    super(message);
+function invitePolicyError(config: SiteConfig, code: string): InviteConsumeError | null {
+  if (code && !isPluginEnabled(config, 'invites')) {
+    return new InviteConsumeError(ERROR_CODES.INVALID_INVITE_CODE, '邀请码插件未启用');
   }
+  if (!code && config.requireInviteCode) {
+    return new InviteConsumeError(ERROR_CODES.INVALID_INVITE_CODE, '请输入有效邀请码');
+  }
+  return null;
 }
 
 class PhoneVerificationError extends Error {
@@ -262,7 +258,11 @@ export function createAuthRoutes(deps: AppDeps) {
       if (!parsed.ok) return parsed.response;
       const { account: rawAcc, password, remember } = parsed.data;
 
-      const normalized = normalizeAccount(rawAcc);
+      const strippedHandle = rawAcc.startsWith('@') ? rawAcc.slice(1).trim() : '';
+      const normalized =
+        strippedHandle && !/^1[3-9]\d{9}$/.test(strippedHandle)
+          ? normalizeAccount(strippedHandle)
+          : normalizeAccount(rawAcc);
       const isDemoAdminAlias =
         env.AUTO_SEED &&
         env.NODE_ENV !== 'production' &&
@@ -612,22 +612,36 @@ export function createAuthRoutes(deps: AppDeps) {
       if (!initialized) {
         return fail(c, ERROR_CODES.NOT_INITIALIZED, '站点尚未完成初始化，暂不开放注册', 403);
       }
+      const registrationMode = resolveRegistrationMode(config);
 
       const parsed = await parseJsonBody(c, registerSchema);
       if (!parsed.ok) return parsed.response;
       const body = parsed.data;
 
-      const phoneRl = await checkRouteRateLimit(
-        kv,
-        'auth_register_phone',
-        sha256Hex(body.phone),
-        10,
-        15 * 60_000,
-        nowMs,
-      );
-      if (!phoneRl.allowed) {
-        c.header('Retry-After', String(phoneRl.retryAfterSec));
-        return fail(c, ERROR_CODES.RATE_LIMITED, '该手机号注册尝试过于频繁，请稍后再试', 429);
+      const hasPhone = Boolean(body.phone);
+      const requiresPhoneVerification = registrationMode === 'sms' || hasPhone;
+      if (requiresPhoneVerification) {
+        if (!body.phone) {
+          return fail(c, ERROR_CODES.VALIDATION_ERROR, '请输入有效的 11 位手机号', 400);
+        }
+        if (!body.smsCode) {
+          return fail(c, ERROR_CODES.VALIDATION_ERROR, '请输入 6 位短信验证码', 400);
+        }
+      }
+
+      if (body.phone) {
+        const phoneRl = await checkRouteRateLimit(
+          kv,
+          'auth_register_phone',
+          sha256Hex(body.phone),
+          10,
+          15 * 60_000,
+          nowMs,
+        );
+        if (!phoneRl.allowed) {
+          c.header('Retry-After', String(phoneRl.retryAfterSec));
+          return fail(c, ERROR_CODES.RATE_LIMITED, '该手机号注册尝试过于频繁，请稍后再试', 429);
+        }
       }
 
       const rules = await loadEnabledForbiddenWords(db, kv);
@@ -647,48 +661,13 @@ export function createAuthRoutes(deps: AppDeps) {
       }
 
       const inviteCodeInput = (body.inviteCode || '').trim().toUpperCase();
-      if (!inviteCodeInput && config.requireInviteCode) {
-        return fail(c, ERROR_CODES.INVALID_INVITE_CODE, '请输入有效邀请码', 403);
-      }
+      const policyError = invitePolicyError(config, inviteCodeInput);
+      if (policyError) return fail(c, policyError.code, policyError.message, policyError.status);
 
       /* 先校验邀请码有效性与短信验证码（防未授权手机号/用户名枚举与 scrypt 算力 DoS），再查重与哈希口令 */
       if (inviteCodeInput) {
-        const [preInvite] = await db
-          .select()
-          .from(inviteCodes)
-          .where(eq(inviteCodes.code, inviteCodeInput))
-          .limit(1);
-        if (
-          !preInvite ||
-          preInvite.isRevoked ||
-          (preInvite.expiresAt && preInvite.expiresAt.getTime() <= nowMs) ||
-          preInvite.usedCount >= preInvite.maxUses
-        ) {
-          return fail(c, ERROR_CODES.INVALID_INVITE_CODE, '邀请码无效、已过期或已达使用上限', 403);
-        }
-        const [preInviter] = await db
-          .select({
-            id: users.id,
-            level: users.level,
-            role: users.role,
-            specialTitle: users.specialTitle,
-            isBanned: users.isBanned,
-            inviteUsedCount: users.inviteUsedCount,
-          })
-          .from(users)
-          .where(eq(users.id, preInvite.creatorId))
-          .limit(1);
-        if (!preInviter || preInviter.isBanned) {
-          return fail(c, ERROR_CODES.INVALID_INVITE_CODE, '该邀请码已失效', 403);
-        }
-        const preQuota = getUserInviteQuota({
-          level: preInviter.level,
-          role: preInviter.role,
-          specialTitle: preInviter.specialTitle,
-        });
-        if (preQuota !== null && preInviter.inviteUsedCount >= preQuota) {
-          return fail(c, ERROR_CODES.INVITE_QUOTA_EXCEEDED, '邀请人可用邀请次数已用尽', 403);
-        }
+        const error = await preflightInvite(db, config, inviteCodeInput, nowMs);
+        if (error) return fail(c, error.code, error.message, error.status);
       }
 
       /* 未显式指定 @handle 时，由昵称派生（冲突自动加序号） */
@@ -712,28 +691,34 @@ export function createAuthRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.ACCOUNT_EXISTS, '该 @ 名称已被占用，请更换', 409);
       }
 
-      const phoneDup = await db
-        .select({ id: users.id })
-        .from(users)
-        .where(eq(users.phone, body.phone))
-        .limit(1);
-      if (phoneDup.length > 0) {
-        return fail(c, ERROR_CODES.PHONE_ALREADY_REGISTERED, '该手机号已注册，请直接登录', 409);
-      }
-
-      let verifiedPhoneCodeHash: string;
-      try {
-        verifiedPhoneCodeHash = await verifyAndClaimPhoneCodeAttempt(
-          db,
-          body.phone,
-          body.smsCode,
-          nowMs,
-        );
-      } catch (err) {
-        if (err instanceof PhoneVerificationError) {
-          return fail(c, err.code, err.message, err.status);
+      let verifiedPhone: string | null = null;
+      let verifiedPhoneCodeHash: string | null = null;
+      if (requiresPhoneVerification) {
+        const phone = body.phone!;
+        const smsCode = body.smsCode!;
+        const phoneDup = await db
+          .select({ id: users.id })
+          .from(users)
+          .where(eq(users.phone, phone))
+          .limit(1);
+        if (phoneDup.length > 0) {
+          return fail(c, ERROR_CODES.PHONE_ALREADY_REGISTERED, '该手机号已注册，请直接登录', 409);
         }
-        throw err;
+
+        try {
+          verifiedPhoneCodeHash = await verifyAndClaimPhoneCodeAttempt(
+            db,
+            phone,
+            smsCode,
+            nowMs,
+          );
+          verifiedPhone = phone;
+        } catch (err) {
+          if (err instanceof PhoneVerificationError) {
+            return fail(c, err.code, err.message, err.status);
+          }
+          throw err;
+        }
       }
 
       const uid = randomId('u');
@@ -749,102 +734,23 @@ export function createAuthRoutes(deps: AppDeps) {
 
       try {
         await db.transaction(async (tx) => {
-          let inviterId: string | null = null;
-          let usedInviteCode: string | null = null;
+          // Hashing and SMS verification occur before this transaction; settings may have changed.
+          const { config: currentConfig } = await getSiteConfigRow(tx, 'share');
+          const currentError = invitePolicyError(currentConfig, inviteCodeInput);
+          if (currentError) throw currentError;
 
-          /* 填写了邀请码才扣减邀请码与邀请人额度；未填写时直接无邀请人注册 */
-          if (inviteCodeInput) {
-            const [invite] = await tx
-              .select()
-              .from(inviteCodes)
-              .where(eq(inviteCodes.code, inviteCodeInput))
-              .limit(1);
+          const { inviterId, usedInviteCode } = inviteCodeInput
+            ? await consumeInvite(tx, currentConfig, inviteCodeInput, now)
+            : { inviterId: null, usedInviteCode: null };
 
-            if (
-              !invite ||
-              invite.isRevoked ||
-              (invite.expiresAt && invite.expiresAt.getTime() <= nowMs) ||
-              invite.usedCount >= invite.maxUses
-            ) {
-              throw new InviteConsumeError(
-                ERROR_CODES.INVALID_INVITE_CODE,
-                '邀请码无效、已过期或已达使用上限',
-              );
-            }
-
-            const [inviter] = await tx
-              .select({
-                id: users.id,
-                level: users.level,
-                role: users.role,
-                specialTitle: users.specialTitle,
-                isBanned: users.isBanned,
-              })
-              .from(users)
-              .where(eq(users.id, invite.creatorId))
-              .limit(1);
-
-            if (!inviter || inviter.isBanned) {
-              throw new InviteConsumeError(ERROR_CODES.INVALID_INVITE_CODE, '该邀请码已失效');
-            }
-
-            const inviterQuota = getUserInviteQuota({
-              level: inviter.level,
-              role: inviter.role,
-              specialTitle: inviter.specialTitle,
-            });
-
-            const consumedCode = await tx
-              .update(inviteCodes)
-              .set({ usedCount: sql`${inviteCodes.usedCount} + 1` })
-              .where(
-                and(
-                  eq(inviteCodes.id, invite.id),
-                  eq(inviteCodes.isRevoked, false),
-                  sql`${inviteCodes.usedCount} < ${inviteCodes.maxUses}`,
-                ),
-              )
-              .returning({ id: inviteCodes.id });
-
-            if (consumedCode.length === 0) {
-              throw new InviteConsumeError(
-                ERROR_CODES.INVALID_INVITE_CODE,
-                '邀请码已达使用上限或已失效',
-              );
-            }
-
-            const inviterCond =
-              inviterQuota === null
-                ? and(eq(users.id, inviter.id), eq(users.isBanned, false))
-                : and(
-                    eq(users.id, inviter.id),
-                    eq(users.isBanned, false),
-                    sql`${users.inviteUsedCount} < ${inviterQuota}`,
-                  );
-
-            const updatedInviter = await tx
-              .update(users)
-              .set({ inviteUsedCount: sql`${users.inviteUsedCount} + 1`, updatedAt: now })
-              .where(inviterCond)
-              .returning({ id: users.id });
-
-            if (updatedInviter.length === 0) {
-              throw new InviteConsumeError(
-                ERROR_CODES.INVITE_QUOTA_EXCEEDED,
-                '邀请人可用邀请次数已用尽',
-              );
-            }
-
-            inviterId = inviter.id;
-            usedInviteCode = invite.code;
+          if (verifiedPhone && verifiedPhoneCodeHash) {
+            await consumePhoneVerificationCode(tx, verifiedPhone, verifiedPhoneCodeHash, nowMs);
           }
-
-          await consumePhoneVerificationCode(tx, body.phone, verifiedPhoneCodeHash, nowMs);
 
           await tx.insert(users).values({
             id: uid,
             username,
-            phone: body.phone,
+            phone: verifiedPhone,
             name,
             passwordHash: pwdHash,
             role: 'user',
@@ -895,7 +801,12 @@ export function createAuthRoutes(deps: AppDeps) {
           return fail(c, err.code, err.message, err.status);
         }
         if (isPgUniqueViolation(err)) {
-          return fail(c, ERROR_CODES.ACCOUNT_EXISTS, '该用户名或手机号已被占用，请更换', 409);
+          return fail(
+            c,
+            ERROR_CODES.ACCOUNT_EXISTS,
+            verifiedPhone ? '该用户名或手机号已被占用，请更换' : '该用户名已被占用，请更换',
+            409,
+          );
         }
         throw err;
       }
@@ -1347,265 +1258,5 @@ export function createAuthRoutes(deps: AppDeps) {
       }
       c.header('Set-Cookie', clearSessionCookie(isSecure));
       return ok(c, { loggedOut: true });
-    })
-
-    .get('/invites', async (c) => {
-      const user = c.get('user');
-      if (!user) {
-        return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
-      }
-      if (!hasPerm(user.permissions, PERM.ENTER_SITE)) {
-        return fail(c, ERROR_CODES.FORBIDDEN, '当前账号无权查看邀请码', 403);
-      }
-      const [row] = await db
-        .select({
-          level: users.level,
-          role: users.role,
-          specialTitle: users.specialTitle,
-          inviteUsedCount: users.inviteUsedCount,
-        })
-        .from(users)
-        .where(eq(users.id, user.id))
-        .limit(1);
-      if (!row) {
-        return fail(c, ERROR_CODES.UNAUTHORIZED, '用户不存在', 401);
-      }
-      const quota = getUserInviteQuota({
-        level: row.level,
-        role: row.role,
-        specialTitle: row.specialTitle,
-      });
-      const remaining = quota === null ? null : Math.max(0, quota - row.inviteUsedCount);
-      const codes = await db
-        .select({
-          id: inviteCodes.id,
-          code: inviteCodes.code,
-          maxUses: inviteCodes.maxUses,
-          usedCount: inviteCodes.usedCount,
-          note: inviteCodes.note,
-          isRevoked: inviteCodes.isRevoked,
-          expiresAt: inviteCodes.expiresAt,
-          createdAt: inviteCodes.createdAt,
-        })
-        .from(inviteCodes)
-        .where(eq(inviteCodes.creatorId, user.id))
-        .orderBy(desc(inviteCodes.createdAt))
-        .limit(100);
-
-      return ok(c, {
-        quota,
-        usedCount: row.inviteUsedCount,
-        remaining,
-        codes: codes.map((item) => ({
-          ...item,
-          expiresAt: item.expiresAt ? item.expiresAt.toISOString() : null,
-          createdAt: item.createdAt.toISOString(),
-        })),
-      });
-    })
-
-    .post('/invites', async (c) => {
-      const user = c.get('user');
-      if (!user) {
-        return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
-      }
-      if (user.isBanned) {
-        return fail(c, ERROR_CODES.USER_BANNED, '账号已被封禁，无法生成邀请码', 403);
-      }
-      if (!hasPerm(user.permissions, PERM.ENTER_SITE)) {
-        return fail(c, ERROR_CODES.FORBIDDEN, '当前账号无权生成邀请码', 403);
-      }
-
-      const nowMs = deps.now ? deps.now() : Date.now();
-      const rl = await checkRouteRateLimit(kv, 'auth_create_invite', user.id, 30, 60_000, nowMs);
-      if (!rl.allowed) {
-        c.header('Retry-After', String(rl.retryAfterSec));
-        return fail(c, ERROR_CODES.RATE_LIMITED, '生成邀请码过于频繁，请稍后再试', 429);
-      }
-
-      const parsed = await parseJsonBody(c, createInviteCodeSchema);
-      if (!parsed.ok) return parsed.response;
-      const body = parsed.data;
-
-      const now = new Date(nowMs);
-      const expiresAt = body.expiresInDays
-        ? new Date(nowMs + body.expiresInDays * 86400_000)
-        : null;
-      const sanitizedNote = body.note
-        ? sanitizeTextInput(body.note, { singleLine: true }).slice(0, 64)
-        : '';
-      const note = sanitizedNote || null;
-
-      type InviteCreateOutcome =
-        | { kind: 'missing' }
-        | { kind: 'too_many_active' }
-        | { kind: 'exhausted' }
-        | { kind: 'over_allocatable'; allocatable: number; activeAllocated: number; remaining: number }
-        | { kind: 'conflict' }
-        | {
-            kind: 'created';
-            invite: typeof inviteCodes.$inferSelect;
-            quota: number | null;
-            usedCount: number;
-          };
-
-      const outcome: InviteCreateOutcome = await db.transaction(async (tx) => {
-        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`user-invites:${user.id}`}))`);
-        const [row] = await tx
-          .select({
-            id: users.id,
-            level: users.level,
-            role: users.role,
-            specialTitle: users.specialTitle,
-            inviteUsedCount: users.inviteUsedCount,
-          })
-          .from(users)
-          .where(eq(users.id, user.id))
-          .limit(1);
-        if (!row) return { kind: 'missing' };
-
-        const quota = getUserInviteQuota({
-          level: row.level,
-          role: row.role,
-          specialTitle: row.specialTitle,
-        });
-
-        const activeCodes = await tx
-          .select({
-            id: inviteCodes.id,
-            maxUses: inviteCodes.maxUses,
-            usedCount: inviteCodes.usedCount,
-          })
-          .from(inviteCodes)
-          .where(
-            and(
-              eq(inviteCodes.creatorId, user.id),
-              eq(inviteCodes.isRevoked, false),
-              sql`${inviteCodes.usedCount} < ${inviteCodes.maxUses}`,
-              or(isNull(inviteCodes.expiresAt), gt(inviteCodes.expiresAt, now)),
-            ),
-          );
-
-        if (activeCodes.length >= 20) return { kind: 'too_many_active' };
-
-        if (quota !== null) {
-          const remaining = Math.max(0, quota - row.inviteUsedCount);
-          if (remaining <= 0) return { kind: 'exhausted' };
-          const activeAllocated = activeCodes.reduce(
-            (sum, item) => sum + Math.max(0, Number(item.maxUses) - Number(item.usedCount)),
-            0,
-          );
-          const allocatable = Math.max(0, remaining - activeAllocated);
-          if (body.maxUses > allocatable) {
-            return { kind: 'over_allocatable', allocatable, activeAllocated, remaining };
-          }
-        }
-
-        for (let attempt = 0; attempt < 5; attempt += 1) {
-          const code = generateInviteCodeString();
-          const id = randomId('inv');
-          const [inserted] = await tx
-            .insert(inviteCodes)
-            .values({
-              id,
-              code,
-              creatorId: user.id,
-              maxUses: body.maxUses,
-              usedCount: 0,
-              note,
-              isRevoked: false,
-              expiresAt,
-              createdAt: now,
-            })
-            .onConflictDoNothing({ target: inviteCodes.code })
-            .returning();
-          if (inserted) {
-            return {
-              kind: 'created',
-              invite: inserted,
-              quota,
-              usedCount: row.inviteUsedCount,
-            };
-          }
-        }
-
-        return { kind: 'conflict' };
-      });
-
-      if (outcome.kind === 'missing') {
-        return fail(c, ERROR_CODES.UNAUTHORIZED, '用户不存在', 401);
-      }
-      if (outcome.kind === 'too_many_active') {
-        return fail(
-          c,
-          ERROR_CODES.INVITE_QUOTA_EXCEEDED,
-          '有效邀请码数量已达上限（20 个），请先作废未使用的邀请码',
-          400,
-        );
-      }
-      if (outcome.kind === 'exhausted') {
-        return fail(
-          c,
-          ERROR_CODES.INVITE_QUOTA_EXCEEDED,
-          '你的邀请次数已用完，升级等级可获得更多邀请名额',
-          403,
-        );
-      }
-      if (outcome.kind === 'over_allocatable') {
-        return fail(
-          c,
-          ERROR_CODES.INVITE_QUOTA_EXCEEDED,
-          outcome.activeAllocated > 0
-            ? `当前可分配邀请名额为 ${outcome.allocatable}（已有 ${outcome.activeAllocated} 个名额在有效邀请码中），请减少人数或先作废旧码`
-            : `当前剩余可用邀请次数为 ${outcome.remaining}，无法生成 ${body.maxUses} 人的邀请码`,
-          400,
-        );
-      }
-      if (outcome.kind === 'conflict') {
-        return fail(c, ERROR_CODES.CONFLICT, '生成邀请码失败，请重试', 500);
-      }
-
-      const { invite: created, quota, usedCount } = outcome;
-      return ok(c, {
-        invite: {
-          id: created.id,
-          code: created.code,
-          maxUses: created.maxUses,
-          usedCount: created.usedCount,
-          note: created.note,
-          isRevoked: created.isRevoked,
-          expiresAt: created.expiresAt ? created.expiresAt.toISOString() : null,
-          createdAt: created.createdAt.toISOString(),
-        },
-        quota,
-        usedCount,
-        remaining: quota === null ? null : Math.max(0, quota - usedCount),
-      });
-    })
-
-    .delete('/invites/:id', async (c) => {
-      const user = c.get('user');
-      if (!user) {
-        return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
-      }
-      if (!hasPerm(user.permissions, PERM.ENTER_SITE)) {
-        return fail(c, ERROR_CODES.FORBIDDEN, '当前账号无权操作邀请码', 403);
-      }
-      const inviteId = c.req.param('id')?.trim();
-      if (!inviteId) {
-        return fail(c, ERROR_CODES.MISSING_ID, '缺少邀请码 ID', 400);
-      }
-
-      const [updated] = await db
-        .update(inviteCodes)
-        .set({ isRevoked: true })
-        .where(and(eq(inviteCodes.id, inviteId), eq(inviteCodes.creatorId, user.id)))
-        .returning({ id: inviteCodes.id });
-
-      if (!updated) {
-        return fail(c, ERROR_CODES.NOT_FOUND, '未找到该邀请码或无权操作', 404);
-      }
-
-      return ok(c, { revoked: true, id: updated.id });
     });
 }

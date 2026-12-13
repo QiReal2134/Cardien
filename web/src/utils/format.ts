@@ -67,7 +67,7 @@ export function formatRelativeTime(input: string | number | Date | null | undefi
   const d = toDate(input);
   if (!d) return '';
   const diffSec = Math.floor((Date.now() - d.getTime()) / 1000);
-  if (diffSec < 45) return '刚刚';
+  if (diffSec < 60) return '刚刚';
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
   if (diffSec < 86400 * 7) return `${Math.floor(diffSec / 86400)} 天前`;
@@ -117,13 +117,13 @@ export interface AuthorNameSource {
 }
 
 /**
- * 作者显示名：匿名内容默认只显示「匿名同学」；
+ * 作者显示名：匿名内容默认只显示「匿名用户」；
  * 站长（服务端下发 authorRealName）时在后面加括号显示真实昵称。
  */
 export function displayAuthorName(item: AuthorNameSource): string {
   if (item.isAnonymous) {
     const real = String(item.authorRealName ?? '').trim();
-    return real ? `匿名同学（${real}）` : '匿名同学';
+    return real ? `匿名用户（${real}）` : '匿名用户';
   }
-  return item.authorName || '校园同学';
+  return item.authorName || '用户';
 }

@@ -385,7 +385,7 @@ export function createReportRoutes(deps: AppDeps) {
       autoFolded,
       message: autoFolded
         ? '举报已提交，该内容已达到社区保护阈值并自动折叠转待审'
-        : '举报已提交，感谢你共同维护校园社区环境',
+        : '举报已提交，感谢共同维护社区环境',
     });
   });
 }

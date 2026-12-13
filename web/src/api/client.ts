@@ -9,12 +9,23 @@ import {
   type MediaVisibility,
   type PostStatus,
   type PostVisibility,
+  type RegistrationMode,
   type ReportReasonCode,
   type ReportTargetType,
+  type SetupPreset,
   type SiteConfig,
+  type SiteTheme,
 } from '@shared/constants';
+import type { PluginFlags } from '@shared/plugins';
 import type { AdminCapKey, UserRole } from '@shared/permissions';
 import type { CustomTitleBadge } from '@shared/levels';
+import type { GameMatchSignal, GameMatchState } from '@shared/schemas/game';
+
+export type { PluginFlags, RegistrationMode, SetupPreset };
+
+export type SiteConfigUpdatePayload = Partial<Omit<SiteConfig, 'plugins'>> & {
+  plugins?: Partial<PluginFlags>;
+};
 
 export interface ApiEnvelope<T> {
   success: boolean;
@@ -123,6 +134,7 @@ export interface PostMediaItem {
 
 export interface PostItem {
   id: string;
+  publiclyVisible?: boolean;
   title?: string | null;
   content: string;
   blockId?: string | null;
@@ -233,6 +245,7 @@ export interface ChatMessageItem {
 }
 
 export interface CheckinStatusData {
+  lastCheckinDate?: string | null;
   checkedInToday: boolean;
   streak: number;
   totalCheckins: number;
@@ -309,7 +322,11 @@ export interface AdminOverviewData {
   caps?: Partial<Record<AdminCapKey, boolean>>;
 }
 
+export type { UpdateComponent } from '@shared/updates';
+import type { UpdateComponent } from '@shared/updates';
+
 export interface UpdateCheckResult {
+  component: UpdateComponent;
   repo: string;
   currentVersion: string;
   latestVersion: string | null;
@@ -327,6 +344,7 @@ export interface UpdateCheckResult {
 export type UpdateState = 'idle' | 'queued' | 'running' | 'success' | 'failed';
 
 export interface UpdateStatusPayload {
+  component: UpdateComponent;
   state: UpdateState;
   step: string | null;
   message: string | null;
@@ -495,6 +513,9 @@ const etagCache = new Map<string, EtagCacheEntry>();
 const shortCache = new Map<string, ShortCacheEntry>();
 const inFlightGets = new Map<string, Promise<unknown>>();
 let cacheEpoch = 0;
+// A forced refresh can overtake an older GET for the same URL. Only the newest
+// request may populate either cache, even after its response has been consumed.
+const latestGet = new Map<string, symbol>();
 
 function cloneCacheData<T>(value: T): T {
   if (value === null || typeof value !== 'object') return value;
@@ -530,7 +551,7 @@ const MUTATION_INVALIDATION_RULES: Array<[prefix: string, targets: string[]]> = 
   ['/api/chat', ['/api/chat']],
   ['/api/follow', ['/api/user/profile', '/api/follows']],
   ['/api/checkin', ['/api/checkin', '/api/bootstrap', '/api/auth/get-session']],
-  ['/api/admin/config', ['/api/config', '/api/bootstrap', '/api/admin/']],
+  ['/api/admin/config', ['/api/config', '/api/bootstrap', '/api/block', '/api/admin/']],
   ['/api/admin/blocks', ['/api/block', '/api/bootstrap', '/api/admin/']],
   ['/api/admin/', ['/api/admin/', '/api/post', '/api/recommend', '/api/user/', '/api/block', '/api/config', '/api/bootstrap']],
   ['/api/toys/', ['/api/toys/']],
@@ -613,7 +634,8 @@ function setEtagCache(url: string, etag: string, data: unknown): void {
 async function performApiRequest<T>(
   method: NonNullable<RequestOptions['method']>,
   url: string,
-  opts: RequestOptions
+  opts: RequestOptions,
+  requestId?: symbol
 ): Promise<T> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -631,6 +653,7 @@ async function performApiRequest<T>(
   }
 
   const reqEpoch = cacheEpoch;
+  const canCache = () => reqEpoch === cacheEpoch && latestGet.get(url) === requestId;
   const cachedEntry = method === 'GET' && !opts.fresh ? etagCache.get(url) : undefined;
   if (cachedEntry) {
     headers['If-None-Match'] = cachedEntry.etag;
@@ -690,8 +713,8 @@ async function performApiRequest<T>(
   /* 304 Not Modified -> 0 字节响应体，直接复用本地缓存数据（深拷贝隔离调用方变更） */
   if (response.status === 304 && cachedEntry) {
     const nextEtag = response.headers.get('ETag');
-    if (nextEtag && reqEpoch === cacheEpoch) setEtagCache(url, nextEtag, cachedEntry.data);
-    if (reqEpoch === cacheEpoch && (opts.cacheTtlMs ?? 0) > 0) {
+    if (nextEtag && canCache()) setEtagCache(url, nextEtag, cachedEntry.data);
+    if (canCache() && (opts.cacheTtlMs ?? 0) > 0) {
       setShortCache(url, cachedEntry.data, opts.cacheTtlMs!);
     }
     return cloneCacheData(cachedEntry.data as T);
@@ -761,8 +784,8 @@ async function performApiRequest<T>(
     const result = env.data as T;
     if (method === 'GET') {
       const etag = response.headers.get('ETag');
-      if (etag && reqEpoch === cacheEpoch) setEtagCache(url, etag, cloneCacheData(result));
-      if (reqEpoch === cacheEpoch && (opts.cacheTtlMs ?? 0) > 0) {
+      if (etag && canCache()) setEtagCache(url, etag, cloneCacheData(result));
+      if (canCache() && (opts.cacheTtlMs ?? 0) > 0) {
         setShortCache(url, cloneCacheData(result), opts.cacheTtlMs!);
       }
     } else {
@@ -785,8 +808,8 @@ async function performApiRequest<T>(
 
   if (method === 'GET') {
     const etag = response.headers.get('ETag');
-    if (etag && reqEpoch === cacheEpoch) setEtagCache(url, etag, cloneCacheData(json));
-    if (reqEpoch === cacheEpoch && (opts.cacheTtlMs ?? 0) > 0) {
+    if (etag && canCache()) setEtagCache(url, etag, cloneCacheData(json));
+    if (canCache() && (opts.cacheTtlMs ?? 0) > 0) {
       setShortCache(url, cloneCacheData(json), opts.cacheTtlMs!);
     }
   } else {
@@ -810,21 +833,19 @@ export async function apiRequest<T>(path: string, opts: RequestOptions = {}): Pr
   }
 
   /* 同 URL 并发 GET 请求去重合并（避免路由切换或组件挂载时重复拉取；按调用方克隆防共享变更） */
-  if (method === 'GET' && !opts.signal && !opts.fresh) {
-    const existing = inFlightGets.get(url);
-    if (existing) {
-      return existing.then((data) => cloneCacheData(data as T));
-    }
-    const promise = performApiRequest<T>(method, url, opts).finally(() => {
-      if (inFlightGets.get(url) === promise) {
-        inFlightGets.delete(url);
-      }
-    });
-    inFlightGets.set(url, promise);
-    return promise.then((data) => cloneCacheData(data));
-  }
+  if (method !== 'GET') return performApiRequest<T>(method, url, opts);
+  if (opts.fresh) inFlightGets.delete(url);
+  const existing = !opts.signal && inFlightGets.get(url);
+  if (existing) return existing.then((data) => cloneCacheData(data as T));
 
-  return performApiRequest<T>(method, url, opts);
+  const requestId = Symbol();
+  latestGet.set(url, requestId);
+  const promise = performApiRequest<T>(method, url, opts, requestId).finally(() => {
+    if (latestGet.get(url) === requestId) latestGet.delete(url);
+    if (inFlightGets.get(url) === promise) inFlightGets.delete(url);
+  });
+  if (!opts.signal) inFlightGets.set(url, promise);
+  return promise.then((data) => cloneCacheData(data));
 }
 
 function parseFilenameFromDisposition(header: string | null, fallback: string): string {
@@ -989,10 +1010,19 @@ export const api = {
   setupInitialize: (payload: {
     setupToken?: string;
     siteName?: string;
+    siteMode?: SiteConfig['siteMode'];
+    siteIntro?: string;
+    siteTheme?: SiteTheme;
     adminUsername: string;
     adminPassword: string;
     loginWall?: 'none' | 'soft' | 'hard';
-  }) => apiRequest<{ initialized: boolean }>('/api/setup/initialize', { method: 'POST', body: payload, silentAuth: true }),
+    preset?: SetupPreset;
+  }) =>
+    apiRequest<{ initialized: boolean; config?: SiteConfig }>('/api/setup/initialize', {
+      method: 'POST',
+      body: payload,
+      silentAuth: true,
+    }),
   bootstrap: () => apiRequest<BootstrapResponse>('/api/bootstrap', { silentAuth: true }),
   getConfig: () => apiRequest<Partial<SiteConfig>>('/api/config', { silentAuth: true, cacheTtlMs: 15_000 }),
 
@@ -1022,8 +1052,8 @@ export const api = {
   register: (payload: {
     name: string;
     username?: string;
-    phone: string;
-    smsCode: string;
+    phone?: string;
+    smsCode?: string;
     password: string;
     inviteCode?: string;
     remember?: boolean;
@@ -1034,8 +1064,8 @@ export const api = {
         ...(payload.username ? { username: payload.username } : {}),
         nickname: payload.name,
         name: payload.name,
-        phone: payload.phone,
-        smsCode: payload.smsCode,
+        ...(payload.phone ? { phone: payload.phone } : {}),
+        ...(payload.smsCode ? { smsCode: payload.smsCode } : {}),
         password: payload.password,
         ...(payload.inviteCode ? { inviteCode: payload.inviteCode } : {}),
         remember: payload.remember ?? true,
@@ -1104,13 +1134,13 @@ export const api = {
       '/api/recommend',
       { query: params, cacheTtlMs: 10_000 }
     ),
-  listPosts: (params: { q?: string; sort?: 'latest' | 'likes' | 'views'; block?: string; saved?: number; mine?: number; liked?: number; offset?: number; limit?: number } = {}) =>
+  listPosts: (params: { q?: string; sort?: 'latest' | 'likes' | 'views'; block?: string; saved?: number; mine?: number; liked?: number; ownerOnly?: 1; offset?: number; limit?: number } = {}) =>
     apiRequest<{ items: PostItem[]; posts?: PostItem[]; nextOffset?: number | null; hasMore?: boolean }>(
       '/api/post',
       { query: params, cacheTtlMs: 10_000 }
     ),
-  getPost: (id: string) =>
-    apiRequest<{ post: PostItem; canPin?: boolean; hasVoted?: boolean; votedIndex?: number | null; votedIndices?: number[] | null; isOwner?: boolean }>('/api/post', { query: { id }, cacheTtlMs: 5_000 }),
+  getPost: (id: string, opts: Pick<RequestOptions, 'fresh'> = {}) =>
+    apiRequest<{ post: PostItem; canPin?: boolean; hasVoted?: boolean; votedIndex?: number | null; votedIndices?: number[] | null; isOwner?: boolean }>('/api/post', { query: { id }, cacheTtlMs: 5_000, fresh: opts.fresh }),
   createPost: (payload: {
     blockId?: string;
     block?: string;
@@ -1158,7 +1188,7 @@ export const api = {
       body: payload,
     }),
   updatePostVisibility: (payload: { postId: string; visibility: PostVisibility; allowedUserIds?: string[] }) =>
-    apiRequest<{ id: string; visibility: PostVisibility; allowedUserIds?: string[] }>('/api/post', {
+    apiRequest<{ id: string; visibility: PostVisibility; allowedCount: number }>('/api/post', {
       method: 'PATCH',
       body: {
         id: payload.postId,
@@ -1298,9 +1328,11 @@ export const api = {
     }),
 
   // Check-in
-  getCheckinStatus: () => apiRequest<CheckinStatusData>('/api/checkin/status', { cacheTtlMs: 10_000 }),
+  getCheckinStatus: (opts: Pick<RequestOptions, 'fresh'> = {}) =>
+    apiRequest<CheckinStatusData>('/api/checkin/status', { cacheTtlMs: 10_000, fresh: opts.fresh }),
   doCheckin: () =>
     apiRequest<{
+      lastCheckinDate?: string;
       streak: number;
       totalCheckins: number;
       expAwarded: number;
@@ -1315,13 +1347,14 @@ export const api = {
   adminOverview: () => apiRequest<AdminOverviewData>('/api/admin/overview'),
   adminDownloadBackup: (options?: DownloadOptions) =>
     downloadFileRequest('/api/admin/backup', 'cardien-backup.json', options),
-  adminCheckUpdate: () => apiRequest<UpdateCheckResult>('/api/admin/update-check', { fresh: true }),
+  adminCheckUpdate: (component: UpdateComponent = 'core') => apiRequest<UpdateCheckResult>(`/api/admin/update-check?component=${component}`, { fresh: true }),
   adminUpdateStatus: () =>
     apiRequest<UpdateStatusResponse>('/api/admin/update-status', { fresh: true }),
-  adminApplyUpdate: (payload: { targetTag?: string } = {}) =>
+  adminApplyUpdate: (payload: { component?: UpdateComponent; targetTag?: string } = {}) =>
     apiRequest<{
       triggered: boolean;
       request: {
+        component: UpdateComponent;
         id: string;
         requestedAt: string;
         requestedBy: string;
@@ -1425,7 +1458,7 @@ export const api = {
       method: 'POST',
       body: payload,
     }),
-  adminUpdateConfig: (payload: Partial<SiteConfig>) =>
+  adminUpdateConfig: (payload: SiteConfigUpdatePayload) =>
     apiRequest<{ config: SiteConfig }>('/api/admin/config', { method: 'PUT', body: payload }),
   adminCreateBlock: (payload: {
     slug: string;
@@ -1806,18 +1839,10 @@ export const api = {
       };
     }>('/api/game/match/room/join', { method: 'POST', body: { code } }),
 
-  syncGameMatchState: (payload: {
-    matchId: string;
-    round: number;
-    x: number;
-    y: number;
-    vx: number;
-    vy: number;
-    facing: -1 | 1;
-    dead: boolean;
-    respawnDelay: number;
-    inputs: { left: boolean; right: boolean; jump: boolean; down: boolean };
-  }) =>
+  signalGameMatch: (payload: GameMatchSignal) =>
+    apiRequest<{ ok: boolean }>('/api/game/match/signal', { method: 'POST', body: payload }),
+
+  syncGameMatchState: (payload: GameMatchState) =>
     apiRequest<{ ok: boolean }>('/api/game/match/sync', { method: 'POST', body: payload }),
 
   claimGameRoundWin: (payload: { matchId: string; round: number }) =>

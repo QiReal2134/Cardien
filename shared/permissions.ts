@@ -3,6 +3,8 @@
    前后端单一数据源（Single Source of Truth，根治 CODE-REVIEW P1-8 / P1-13）
    ========================================================================== */
 
+import type { SiteMode } from './constants';
+
 export const PERM = {
   ENTER_SITE: 1n << 0n,
   CREATE_POST: 1n << 1n,
@@ -121,9 +123,14 @@ export function hasBlockPerm(memberPerm: PermInput, flag: bigint): boolean {
   return (parsePerm(memberPerm) & ALL_BLOCK_PERMISSIONS & flag) === flag;
 }
 
-/**
- * 站长（super_admin）身份判定：仅依据角色，不看权限位（防止权限位残留导致越权）
- */
+/** 全站发文资格；具体板块仍单独判断。 */
+export function canPublishRootPost(
+  user: { permissions: PermInput; role: string } | null, mode: SiteMode,
+): boolean {
+  return Boolean(user && hasPerm(user.permissions, PERM.CREATE_POST) && (mode !== 'blog' || isSiteOwner(user.role)));
+}
+
+/** 站长（super_admin）身份判定：仅依据角色，不看权限位。 */
 export function isSiteOwner(role?: UserRole | string | null): boolean {
   return role === 'super_admin';
 }

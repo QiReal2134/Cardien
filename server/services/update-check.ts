@@ -9,10 +9,12 @@
 
 import { readFile } from 'node:fs/promises';
 
+import { GXSC_INSTALLED } from '../../shared/plugins';
+import { webAsset, type UpdateComponent } from '../../shared/updates';
+
+export const GXSC_UPDATE_REPO = 'QiReal2134/GXSC-plugin';
 export const DEFAULT_UPDATE_REPO = 'QiReal2134/Cardien';
 
-/** 前端预编译产物命名模板，与 deploy/update.sh 的 ASSET_TEMPLATE 保持一致 */
-const ASSET_TEMPLATE = 'cardien-web-dist-v%s.tar.gz';
 const NOTES_MAX_LENGTH = 2000;
 const DEFAULT_TIMEOUT_MS = 8_000;
 const REPO_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
@@ -60,9 +62,9 @@ export function isNewerVersion(latest: unknown, current: unknown): boolean {
 }
 
 /** 读取本地 package.json 的 version 字段（读不到时返回空串，由调用方降级展示） */
-export async function readCurrentVersion(): Promise<string> {
+export async function readCurrentVersion(component: UpdateComponent = 'core'): Promise<string> {
   try {
-    const raw = await readFile(new URL('../../package.json', import.meta.url), 'utf8');
+    const raw = await readFile(new URL(component === 'gxsc' ? '../../GXSC-plugin/manifest.json' : '../../package.json', import.meta.url), 'utf8');
     const parsed = JSON.parse(raw) as { version?: unknown };
     return typeof parsed.version === 'string' ? parsed.version.trim() : '';
   } catch {
@@ -89,6 +91,7 @@ export function normalizeRepo(raw?: string | null): string {
 }
 
 export interface UpdateCheckResult {
+  component: UpdateComponent;
   repo: string;
   currentVersion: string;
   latestVersion: string | null;
@@ -106,6 +109,8 @@ export interface UpdateCheckResult {
 }
 
 export interface CheckForUpdateOptions {
+  component?: UpdateComponent;
+  pluginInstalled?: boolean;
   fetchFn?: typeof fetch;
   repo?: string | null;
   currentVersion?: string;
@@ -143,9 +148,8 @@ function isAllowedAssetDownloadUrl(raw: unknown): raw is string {
   }
 }
 
-function pickAssetUrl(assets: unknown, version: string): string | null {
-  if (!Array.isArray(assets) || !version) return null;
-  const expected = ASSET_TEMPLATE.replace('%s', version);
+function pickAssetUrl(assets: unknown, expected: string): string | null {
+  if (!Array.isArray(assets) || !assets.some(a => a?.name === expected + '.sha256')) return null;
   for (const asset of assets) {
     if (!asset || typeof asset !== 'object') continue;
     const name = (asset as { name?: unknown }).name;
@@ -162,13 +166,18 @@ function pickAssetUrl(assets: unknown, version: string): string | null {
  * 任何网络/解析失败都收敛为 `reachable: false` + error 文案，绝不抛出，避免后台按钮报错无提示。
  */
 export async function checkForUpdate(opts: CheckForUpdateOptions = {}): Promise<UpdateCheckResult> {
-  const repo = normalizeRepo(opts.repo);
+  const component = opts.component ?? 'core';
+  const repo = component === 'gxsc' ? GXSC_UPDATE_REPO : normalizeRepo(opts.repo);
+  const installed = opts.pluginInstalled ?? GXSC_INSTALLED;
   const currentVersion =
-    opts.currentVersion !== undefined ? opts.currentVersion : await readCurrentVersion();
+    opts.currentVersion !== undefined ? opts.currentVersion : await readCurrentVersion(component);
+  const otherVersion = component === 'gxsc' ? await readCurrentVersion() :
+    installed ? await readCurrentVersion('gxsc') : undefined;
   const nowMs = opts.now ? opts.now() : Date.now();
   const fetchFn = opts.fetchFn ?? fetch;
 
   const base: UpdateCheckResult = {
+    component,
     repo,
     currentVersion,
     latestVersion: null,
@@ -182,6 +191,12 @@ export async function checkForUpdate(opts: CheckForUpdateOptions = {}): Promise<
     notes: null,
     assetUrl: null,
   };
+
+  if ((component === 'gxsc' && !installed) || !parseSemver(currentVersion) ||
+      (installed && !parseSemver(otherVersion))) {
+    base.error = '组件未安装或版本不可读';
+    return base;
+  }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
@@ -233,7 +248,9 @@ export async function checkForUpdate(opts: CheckForUpdateOptions = {}): Promise<
       releaseName: typeof payload.name === 'string' && payload.name.trim() ? payload.name : tag,
       publishedAt: typeof payload.published_at === 'string' ? payload.published_at : null,
       notes: truncateNotes(payload.body),
-      assetUrl: pickAssetUrl(payload.assets, latestVersion),
+      assetUrl: pickAssetUrl(payload.assets, component === 'core'
+        ? webAsset(latestVersion, otherVersion)
+        : webAsset(otherVersion!, latestVersion)),
     };
   } catch (err) {
     const aborted = err instanceof Error && err.name === 'AbortError';

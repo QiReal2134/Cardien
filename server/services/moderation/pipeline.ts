@@ -3,7 +3,7 @@
  *
  * Orchestrates:
  * - Layer 1: Local deterministic defense (< 3ms): Aho-Corasick forbidden words,
- *   campus privacy/spam regexes (CN mobile, checksum-validated 18-digit ID card, vx/QQ/spam),
+ *   community privacy/spam regexes (CN mobile, checksum-validated 18-digit ID card, vx/QQ/spam),
  *   and 5-min KV duplicate spam detection
  * - Layer 2: AI text/image/semantic defense: Tencent Cloud TMS/IMS (+ OCR AC scan) &
  *   lightweight OpenAI-compatible LLM judge (bullying / doxxing / self_harm / spam / nsfw)
@@ -72,7 +72,7 @@ import {
 export type { ModerationDecision, ModerationMode, ModerationRiskTag, ModerationStage };
 
 export const SELF_HARM_CARE_NOTICE =
-  '如果你正在经历难过或困扰的时刻，请记得你并不孤单。可以随时联系学校心理辅导室、信任的老师或家人，或拨打全国心理援助热线 12356 / 希望24热线 400-161-9995 寻求温柔的支持。';
+  '如果你正在经历难过或困扰的时刻，请记得你并不孤单。可以随时联系信任的家人或朋友，或拨打全国心理援助热线 12356 / 希望24热线 400-161-9995 寻求专业支持。';
 
 export type ModerationTargetType = 'post' | 'comment' | 'chat' | 'media';
 
@@ -118,7 +118,7 @@ export interface ModerationPipelineInput {
   hasImages?: boolean;
   /** Optional images to submit to Tencent IMS during Layer 2. */
   images?: TencentImsInput[];
-  /** Whether the target block is a high-sensitivity block (e.g. confession/anonymous). */
+  /** Whether the target block is a high-sensitivity block (e.g. anonymous). */
   isSensitiveBlock?: boolean;
   /** Admins/moderators may bypass Layer 3 site-mode holds (never bypasses explicit blocks). */
   bypassModeHold?: boolean;

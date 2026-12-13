@@ -1,13 +1,17 @@
 {
   "name": "cardien-v2",
-  "version": "2.18.0",
+  "version": "2.19.0",
   "private": true,
   "type": "module",
-  "description": "三初校园墙（Cardien）v2 — 单机部署（Nginx + Node/Hono + 自建 PostgreSQL）+ Vue 3 + Drizzle ORM",
+  "description": "社区论坛（Cardien）v2 — 单机部署（Nginx + Node/Hono + 自建 PostgreSQL）+ Vue 3 + Drizzle ORM",
   "engines": {
     "node": ">=22.9.0"
   },
   "scripts": {
+    "components:pack": "node scripts/components.mjs pack",
+    "gxsc:install": "node scripts/components.mjs install",
+    "gxsc:uninstall": "node scripts/components.mjs uninstall",
+    "gxsc:status": "node scripts/components.mjs status",
     "start": "tsx server/prod-server.ts",
     "dev": "node scripts/dev.mjs",
     "dev:debug": "node scripts/dev.mjs --debug",
@@ -15,7 +19,7 @@
     "dev:api:debug": "tsx watch --inspect server/local-dev.ts",
     "dev:web": "vite --config web/vite.config.ts web",
     "build": "vite build --config web/vite.config.ts web",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "vue-tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
     "check": "node scripts/check.mjs",
@@ -33,6 +37,7 @@
     "@hono/node-server": "^1.13.8",
     "drizzle-orm": "^0.41.0",
     "hono": "^4.7.0",
+    "marked": "^15.0.7",
     "postgres": "^3.4.5",
     "tsx": "^4.19.3",
     "zod": "^3.24.2"
@@ -47,7 +52,6 @@
     "dompurify": "^3.2.4",
     "drizzle-kit": "^0.30.5",
     "jsdom": "^31.1.0",
-    "marked": "^15.0.7",
     "pinia": "^3.0.1",
     "tailwindcss": "^4.0.14",
     "tdesign-vue-next": "^1.12.0",
@@ -56,6 +60,7 @@
     "vite": "^6.2.0",
     "vitest": "^3.0.9",
     "vue": "^3.5.13",
-    "vue-router": "^4.5.0"
+    "vue-router": "^4.5.0",
+    "vue-tsc": "^2.2.12"
   }
 }

@@ -34,6 +34,22 @@ export const gameJoinRoomSchema = z.object({
     .regex(/^[A-Z0-9]{4,8}$/, '房间码格式无效'),
 });
 
+// ICE candidates travel in the SDP, not as separate per-candidate HTTP requests.
+export const gameMatchSignalSchema = z.object({
+  matchId: z.string().min(1).max(64),
+  sessionId: z.string().min(1).max(64),
+  type: z.enum(['offer', 'answer']),
+  sdp: z.string().min(1).max(16_384),
+});
+
+export type GameMatchSignal = z.infer<typeof gameMatchSignalSchema>;
+
+export interface GamePeerSession {
+  matchId: string;
+  sessionId: string;
+  stunUrls: string[];
+}
+
 export const gameMatchStateSyncSchema = z.object({
   matchId: z.string().trim().min(1).max(64),
   round: z.number().int().min(1).max(99),
@@ -51,6 +67,8 @@ export const gameMatchStateSyncSchema = z.object({
     down: z.boolean().default(false),
   }),
 });
+
+export type GameMatchState = z.infer<typeof gameMatchStateSyncSchema>;
 
 export const gameMatchRoundWinSchema = z.object({
   matchId: z.string().trim().min(1).max(64),

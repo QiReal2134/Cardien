@@ -15,8 +15,9 @@ import { auditLogs, blocks, posts, siteConfig, users } from './schema.js';
 
 /** 仅开发演示使用的板块，不参与正式初始化 */
 const DEV_SEED_BLOCKS = [
-  { id: 'b_discussion', slug: 'discussion', name: '讨论', description: '', isAnonymous: false, isPrivate: false, sortOrder: 1 },
-  { id: 'b_confession', slug: 'confession', name: '表白墙', description: '', isAnonymous: true, isPrivate: false, sortOrder: 2 },
+  { id: 'b_discussion', slug: 'discussion', name: '综合讨论', description: '日常话题与自由交流', isAnonymous: false, isPrivate: false, sortOrder: 1 },
+  { id: 'b_share', slug: 'share', name: '分享交流', description: '经验总结、工具推荐与好物分享', isAnonymous: false, isPrivate: false, sortOrder: 2 },
+  { id: 'b_qa', slug: 'qa', name: '问答求助', description: '提问互助与问题排查', isAnonymous: false, isPrivate: false, sortOrder: 3 },
 ] as const;
 
 const SCRYPT_N = 16384;
@@ -99,7 +100,7 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
 
   const env = options.env ?? (typeof process !== 'undefined' ? process.env : undefined);
   const adminPwd = options.adminPassword || env?.SEED_ADMIN_PASSWORD || 'admin123456';
-  const userPwd = options.userPassword || env?.SEED_USER_PASSWORD || 'student123456';
+  const userPwd = options.userPassword || env?.SEED_USER_PASSWORD || 'member123456';
   const hashFn = options.hashPassword ?? defaultScryptHash;
 
   const [adminHash, userHash] = await Promise.all([hashFn(adminPwd), hashFn(userPwd)]);
@@ -143,7 +144,7 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
         {
           id: stu1Id,
           username: 'lin_stu',
-          name: '三食堂干饭王',
+          name: '林青',
           passwordHash: userHash,
           role: 'user',
           level: 3,
@@ -159,7 +160,7 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
         {
           id: stu2Id,
           username: 'zhou_stu',
-          name: '熬夜写不完论文',
+          name: '周明',
           passwordHash: userHash,
           role: 'user',
           level: 2,
@@ -181,7 +182,7 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
       .values(DEV_SEED_BLOCKS.map((b) => ({ ...b, createdAt: at(-280) })))
       .onConflictDoNothing();
 
-    /* 3. Starter root posts (discussion, confession, + 1 pending review item) */
+    /* 3. Starter root posts (discussion, share, qa, + 1 pending review item) */
     await tx
       .insert(posts)
       .values([
@@ -190,9 +191,9 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
           authorId: adminId,
           blockId: 'b_discussion',
           parentId: null,
-          title: '期末周北馆、南馆延时到 23:30，顺便提醒别拿空水瓶占座',
+          title: '欢迎来到社区：发帖与互动指南',
           content:
-            '下周一起北馆和南馆自习区统一延迟到 23:30 闭馆。另：保洁阿姨每天下午两点会清一次无人占座的书本和空矿泉水瓶，离开超过一小时记得把东西收好。',
+            '欢迎大家在这里分享经验、交流想法与讨论问题。发帖时请选择合适的板块，友善交流，尊重他人隐私。',
           mediaIds: [],
           pollJson: null,
           isAnonymous: false,
@@ -207,11 +208,11 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
         {
           id: '391847261053',
           authorId: stu1Id,
-          blockId: 'b_discussion',
+          blockId: 'b_share',
           parentId: null,
-          title: '计组和数据结构期末咋抱佛脚？把近三年大题坑点翻了一遍',
+          title: '整理了一份常用效率工具清单，欢迎补充',
           content:
-            '这两天刷完前几届的回忆卷，发现 Cache 映射、流水线冒险和 B+ 树删除几乎年年换皮出。我先把易错点列出来了，有选同一位老师课的欢迎楼下补刀。',
+            '最近把日常用到的笔记、剪贴板和文件同步工具重新梳理了一遍，优先挑了轻量、跨平台且不折腾的方案，欢迎在评论区补充你顺手的工具。',
           mediaIds: [],
           pollJson: null,
           isAnonymous: false,
@@ -226,14 +227,14 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
         {
           id: '627193845012',
           authorId: stu2Id,
-          blockId: 'b_confession',
+          blockId: 'b_qa',
           parentId: null,
-          title: '捞一下周三晚在北馆三楼借我 Type-C 充电线的男生',
+          title: '求助：长文档写作时如何管理多版本和资料引用？',
           content:
-            '当时电脑只剩 3% 电量，实验报告还没导出差点当场去世……借完线太急了没来得及请喝奶茶，看到的话评论区冒个泡！',
+            '平时写长文和整理资料时经常堆出一堆 v1、v2、final 文件，想听听大家是怎么做版本管理和参考链接归档的。',
           mediaIds: [],
           pollJson: null,
-          isAnonymous: true,
+          isAnonymous: false,
           visibility: 'public',
           isPinned: false,
           status: 'published',
@@ -247,9 +248,9 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
           authorId: stu1Id,
           blockId: 'b_discussion',
           parentId: null,
-          title: '周六南区操场校园跑接力赛，我们队还差一个跑最后一棒的',
+          title: '周末线上读书交流会，想约几位朋友一起聊聊近期书单',
           content:
-            '周六上午 9:00 南区田径场检录，不卷配速重在凑齐拿个二课学分，跑完队里请喝冰美式，有意直接留楼。',
+            '计划周六晚上八点开一场轻松的线上交流，不限题材，每人分享一本最近读完觉得不错的书，有兴趣的可以在评论区留言。',
           mediaIds: [],
           pollJson: null,
           isAnonymous: false,
@@ -274,7 +275,7 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
           authorId: stu1Id,
           parentId: '849201736451',
           title: '',
-          content: '终于延时了，上礼拜十点就被赶出来回宿舍根本学不进去',
+          content: '界面很清爽，期待大家多分享干货和日常。',
           mediaIds: [],
           isAnonymous: false,
           status: 'published',
@@ -286,7 +287,7 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
           authorId: stu2Id,
           parentId: '849201736451',
           title: '',
-          content: '北馆三楼靠窗那排插座有一半是松的，大家带个插排或者避开 14 号桌',
+          content: '收到，已经先把常用板块收藏了。',
           mediaIds: [],
           isAnonymous: false,
           status: 'published',
@@ -298,7 +299,7 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
           authorId: stu2Id,
           parentId: '391847261053',
           title: '',
-          content: '求一份电子版！去年计组大题还考了浮点加减法对阶，别漏了',
+          content: '推荐补充一个纯文本 Markdown 编辑器，离线打开和全文搜索都很顺手。',
           mediaIds: [],
           isAnonymous: false,
           status: 'published',
@@ -310,9 +311,9 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
           authorId: stu1Id,
           parentId: '627193845012',
           title: '',
-          content: '先蹲个后续，顺便提醒大家实验报告记得开自动保存（血泪教训）',
+          content: '可以用 Git 管理纯文本草稿，配合按日期命名的参考资料目录，回溯很方便。',
           mediaIds: [],
-          isAnonymous: true,
+          isAnonymous: false,
           status: 'published',
           createdAt: at(-25),
           updatedAt: at(-25),
@@ -331,17 +332,17 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
           action: 'pin_post',
           targetType: 'post',
           targetId: '849201736451',
-          detail: { message: '置顶帖子《期末周北馆、南馆延时到 23:30，顺便提醒别拿空水瓶占座》' },
+          detail: { message: '置顶帖子《欢迎来到社区：发帖与互动指南》' },
           createdAt: at(-175),
         },
         {
           id: 'log_seed_2',
           actorId: stu1Id,
-          actorName: '三食堂干饭王',
+          actorName: '林青',
           action: 'submit_review_forbidden',
           targetType: 'post',
           targetId: '518293047162',
-          detail: { message: '提交帖子《周六南区操场校园跑接力赛，我们队还差一个跑最后一棒的》，等待审核' },
+          detail: { message: '提交帖子《周末线上读书交流会，想约几位朋友一起聊聊近期书单》，等待审核' },
           createdAt: at(-10),
         },
       ])
@@ -350,7 +351,6 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
     /* 6. Mark site initialized atomically as the final step of the transaction */
     const initConfig = {
       ...DEFAULT_SITE_CONFIG,
-      siteIntro: '',
       loginWall: 'none' as const,
     };
     const initAt = at(-120);

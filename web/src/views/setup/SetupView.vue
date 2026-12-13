@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
-import { USERNAME_PATTERN } from '@shared/constants';
+import { USERNAME_PATTERN, type SiteMode } from '@shared/constants';
 import { api, ApiError } from '@web/api/client';
 import { useSiteStore } from '@web/stores/site';
 
@@ -17,12 +17,22 @@ const allowLocalSetup = ref(false);
 const guidance = ref('');
 
 const setupToken = ref('');
-const siteName = ref('三初校园墙');
+const siteName = ref('Cardien');
+const siteMode = ref<SiteMode>('forum');
+const siteIntro = ref('');
 const adminUsername = ref('admin');
 const adminPassword = ref('');
-const loginWall = ref<'none' | 'soft' | 'hard'>('hard');
+const preset = ref<'forum' | 'legacy'>('forum');
+const loginWall = ref<'none' | 'soft' | 'hard'>('none');
+const loginWallTouched = ref(false);
 const submitting = ref(false);
 const errorMsg = ref('');
+
+function onPresetChange() {
+  if (!loginWallTouched.value) {
+    loginWall.value = preset.value === 'legacy' ? 'hard' : 'none';
+  }
+}
 
 type SetupStatusResponse = Awaited<ReturnType<typeof api.setupStatus>> & {
   setupTokenRequired?: boolean;
@@ -73,13 +83,17 @@ async function submit() {
   }
   submitting.value = true;
   try {
-    await api.setupInitialize({
+    const payload: Parameters<typeof api.setupInitialize>[0] & { preset?: 'forum' | 'legacy' } = {
       setupToken: setupTokenRequired.value ? setupToken.value.trim() || undefined : undefined,
-      siteName: siteName.value.trim() || '三初校园墙',
+      siteName: siteName.value.trim() || 'Cardien',
+      siteMode: siteMode.value,
+      siteIntro: siteIntro.value.trim() || undefined,
       adminUsername: normalizedUsername,
       adminPassword: adminPassword.value,
       loginWall: loginWall.value,
-    });
+      preset: preset.value,
+    };
+    await api.setupInitialize(payload);
     site.notify('站点初始化完成', 'success');
     await site.loadBootstrap();
     router.replace('/');
@@ -140,6 +154,16 @@ async function submit() {
               <label class="text-[0.8125rem] font-semibold" for="setup-site-name">站点名称</label>
               <input id="setup-site-name" v-model="siteName" type="text" maxlength="40" class="ds-input" required />
             </div>
+            <div class="flex flex-col gap-1">
+              <label class="text-[0.8125rem] font-semibold" for="setup-mode">站点模式</label>
+              <select id="setup-mode" v-model="siteMode" class="ds-select">
+                <option value="forum">社区论坛</option><option value="blog">个人博客</option>
+              </select>
+            </div>
+            <div class="flex flex-col gap-1">
+              <label class="text-[0.8125rem] font-semibold" for="setup-intro">站点简介</label>
+              <input id="setup-intro" v-model="siteIntro" type="text" maxlength="160" class="ds-input" />
+            </div>
 
             <div class="flex flex-col gap-1">
               <label class="text-[0.8125rem] font-semibold" for="setup-admin-id">站长用户名</label>
@@ -152,11 +176,19 @@ async function submit() {
             </div>
 
             <div class="flex flex-col gap-1">
+              <label class="text-[0.8125rem] font-semibold" for="setup-preset">初始预设</label>
+              <select id="setup-preset" v-model="preset" class="ds-select" @change="onPresetChange">
+                <option value="forum">通用论坛</option>
+                <option value="legacy">兼容旧版</option>
+              </select>
+            </div>
+
+            <div class="flex flex-col gap-1">
               <label class="text-[0.8125rem] font-semibold" for="setup-wall">登录墙</label>
-              <select id="setup-wall" v-model="loginWall" class="ds-select">
-                <option value="hard">硬登录墙</option>
-                <option value="soft">软登录墙</option>
+              <select id="setup-wall" v-model="loginWall" class="ds-select" @change="loginWallTouched = true">
                 <option value="none">开放浏览</option>
+                <option value="soft">软登录墙</option>
+                <option value="hard">硬登录墙</option>
               </select>
             </div>
 
