@@ -32,11 +32,18 @@ fail() { printf '[install-update][FATAL] %s\n' "$*" >&2; exit 1; }
 command -v systemctl >/dev/null || fail "未检测到 systemd，无法安装触发单元"
 id "$RUN_AS" >/dev/null 2>&1 || fail "运行账号不存在：$RUN_AS"
 
-# 拒绝含换行符的环境变量，防止破坏 systemd unit 文件结构
-for v in "$APP_DIR" "$STATE_DIR" "$RUN_AS" "$SERVICE" "$RUNNER_DEST"; do
-  case "$v" in
-    *$'\n'*|*$'\r'*) fail "配置路径/名称不能包含换行符" ;;
+# 严格校验路径与账号/服务名，防止换行符、空白或 systemd 元字符破坏 unit 文件结构
+for p in "$APP_DIR" "$STATE_DIR" "$RUNNER_DEST"; do
+  case "$p" in
+    *$'\n'*|*$'\r'*|*..* ) fail "路径不能包含换行符或 ..：$p" ;;
   esac
+  [[ "$p" =~ ^/[A-Za-z0-9._/-]+$ ]] || fail "路径仅允许绝对路径与安全字符（禁止空格/元字符）：$p"
+done
+for v in "$RUN_AS" "$SERVICE"; do
+  case "$v" in
+    *$'\n'*|*$'\r'* ) fail "名称不能包含换行符：$v" ;;
+  esac
+  [[ "$v" =~ ^[A-Za-z0-9._@-]+$ ]] || fail "账号或服务名含非法字符：$v"
 done
 
 escape_sed_repl() {

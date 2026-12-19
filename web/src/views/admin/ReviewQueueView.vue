@@ -34,7 +34,9 @@ const acting = ref(false);
 const notes = ref(new Map<string, string>());
 const lightboxSrc = ref<string | null>(null);
 const lightboxIndex = ref(0);
+const lightboxMounted = ref(false);
 let loadSeq = 0;
+let isUnmounted = false;
 
 const canBanUsers = computed(() => auth.canAdmin('manageUsers'));
 const currentItem = computed<ReviewQueueRow | null>(() => items.value[selectedIdx.value] ?? null);
@@ -70,6 +72,7 @@ function itemSummaryTitle(item: ReviewQueueRow): string {
 function openLightbox(url: string) {
   const idx = currentMediaUrls.value.indexOf(url);
   lightboxIndex.value = idx >= 0 ? idx : 0;
+  lightboxMounted.value = true;
   lightboxSrc.value = url;
 }
 const emptyText = computed(() => {
@@ -140,7 +143,7 @@ async function loadQueue(reset = true) {
       cursor: reset ? undefined : nextCursor.value || undefined,
       limit: 50,
     });
-    if (seq !== loadSeq) return;
+    if (isUnmounted || seq !== loadSeq) return;
     const fetched = res.items || [];
     if (reset) {
       items.value = fetched;
@@ -152,12 +155,12 @@ async function loadQueue(reset = true) {
     nextCursor.value = res.nextCursor ?? null;
     hasMore.value = Boolean(res.hasMore && res.nextCursor);
   } catch (err) {
-    if (seq !== loadSeq) return;
+    if (isUnmounted || seq !== loadSeq) return;
     const msg = err instanceof ApiError ? err.message : '加载审核队列失败';
     if (reset || !items.value.length) loadError.value = msg;
     site.notify(msg, 'error');
   } finally {
-    if (seq === loadSeq) {
+    if (!isUnmounted && seq === loadSeq) {
       loading.value = false;
       loadingMore.value = false;
     }
@@ -183,7 +186,7 @@ async function handleAction(action: 'approve' | 'reject' | 'delete', banAuthor =
       confirmText: banAuthor ? '删除并封禁' : '删除',
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || isUnmounted || currentItem.value?.id !== item.id) return;
   }
 
   acting.value = true;
@@ -194,6 +197,7 @@ async function handleAction(action: 'approve' | 'reject' | 'delete', banAuthor =
       reason,
       banAuthor,
     })) as AdminPostStatusResponse;
+    if (isUnmounted) return;
     const label =
       action === 'approve'
         ? '已通过'
@@ -214,9 +218,9 @@ async function handleAction(action: 'approve' | 'reject' | 'delete', banAuthor =
     }
     if (!items.value.length && hasMore.value) await loadQueue(false);
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '审核操作失败', 'error');
+    if (!isUnmounted) site.notify(err instanceof ApiError ? err.message : '审核操作失败', 'error');
   } finally {
-    acting.value = false;
+    if (!isUnmounted) acting.value = false;
   }
 }
 
@@ -279,6 +283,8 @@ onMounted(() => {
   window.addEventListener('keydown', onKeydown);
 });
 onUnmounted(() => {
+  isUnmounted = true;
+  ++loadSeq;
   window.removeEventListener('keydown', onKeydown);
 });
 </script>
@@ -361,7 +367,7 @@ onUnmounted(() => {
                     </h2>
                     <RouterLink
                       v-if="currentItem.parentId"
-                      :to="`/post/${currentItem.parentId}`"
+                      :to="`/post/${encodeURIComponent(currentItem.parentId)}`"
                       target="_blank"
                       rel="noopener noreferrer"
                       class="text-[0.75rem] text-[var(--ds-color-brand-text)] no-underline hover:underline"
@@ -445,7 +451,7 @@ onUnmounted(() => {
               <!-- Reason Input & Fast Action Buttons -->
               <div class="pt-4 border-t border-[var(--ds-color-border)] flex flex-col gap-3">
                 <input v-model="rejectReason" class="ds-input" type="text" :disabled="acting"
-                  aria-label="审核备注" placeholder="审核备注" maxlength="120" />
+                  aria-label="审核备注" maxlength="120" />
                 <div class="grid grid-cols-2 sm:flex items-center gap-2 flex-wrap">
                   <t-button theme="primary" aria-keyshortcuts="A" :loading="acting" @click="handleAction('approve', false)">
                     通过<kbd>A</kbd>
@@ -481,6 +487,7 @@ onUnmounted(() => {
     </Transition>
 
     <ImageLightbox
+      v-if="lightboxMounted"
       :src="lightboxSrc"
       :images="currentMediaUrls"
       :initial-index="lightboxIndex"

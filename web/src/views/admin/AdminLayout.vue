@@ -154,8 +154,8 @@ watch(
           </div>
           <div class="flex items-center gap-3 shrink-0">
             <button type="button" class="admin-action inline-flex" @click="prefs.cycleTheme($event)"
-              :aria-label="prefs.themePref === 'dark' ? '切换浅色' : '切换深色'">
-              <IconSvg :name="prefs.themePref === 'dark' ? 'sun' : 'moon'" :size="19" />
+              :aria-label="prefs.resolvedTheme === 'dark' ? '切换浅色' : '切换深色'">
+              <IconSvg :name="prefs.resolvedTheme === 'dark' ? 'sun' : 'moon'" :size="19" />
             </button>
             <RouterLink class="admin-action inline-flex gap-1 text-sm" to="/">
               <IconSvg name="back" :size="16" /> 前台

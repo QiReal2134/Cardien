@@ -246,6 +246,7 @@ export function createApp(options: CreateAppOptions) {
         path.startsWith('/api/auth/') ||
         path.startsWith('/api/admin/') ||
         path.startsWith('/api/upload/private/') ||
+        path === '/api/messages' ||
         path.startsWith('/api/messages/') ||
         path === '/api/game/match/stream'
       ) {

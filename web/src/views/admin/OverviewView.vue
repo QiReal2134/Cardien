@@ -262,20 +262,23 @@ const ipColumns = [
 const overviewError = ref('');
 const ipError = ref('');
 
+let ipLoadSeq = 0;
+
 async function refreshIpLogs() {
   if (!canViewIpLogs.value || isUnmounted) return;
+  const seq = ++ipLoadSeq;
   ipLoading.value = true;
   ipError.value = '';
   try {
     const res = await api.adminIpLogs({ limit: 50 });
-    if (isUnmounted) return;
+    if (isUnmounted || seq !== ipLoadSeq) return;
     ipLogs.value = (res.items || res.logs || []) as IpLogRow[];
   } catch (err) {
-    if (!isUnmounted) {
+    if (!isUnmounted && seq === ipLoadSeq) {
       ipError.value = err instanceof ApiError ? err.message : '加载 IP 日志失败';
     }
   } finally {
-    if (!isUnmounted) ipLoading.value = false;
+    if (!isUnmounted && seq === ipLoadSeq) ipLoading.value = false;
   }
 }
 
@@ -395,7 +398,7 @@ onUnmounted(() => {
             <span v-if="results[component]?.currentVersion" class="ml-2 tabular-nums">v{{ results[component]?.currentVersion }}</span>
             <div v-if="updateStatusText(component)" class="text-sm text-[var(--ds-color-text-3)]">
               {{ updateStatusText(component) }}
-              <a v-if="sanitizeUrl(results[component]?.releaseUrl || '', false)"
+              <a v-if="/^https?:\/\//i.test(sanitizeUrl(results[component]?.releaseUrl || '', false))"
                 :href="sanitizeUrl(results[component]?.releaseUrl || '', false)" target="_blank" rel="noopener noreferrer"
                 class="ml-1 text-[var(--ds-color-brand-text)]">更新说明</a>
             </div>

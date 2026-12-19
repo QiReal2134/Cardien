@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue';
 import { clampLevel } from '@shared/levels';
 import { resolveAdaptiveNameColor } from '@web/utils/format';
+import { sanitizeUrl } from '@web/utils/text';
 
 const props = withDefaults(
   defineProps<{
@@ -36,8 +37,10 @@ watch(
   }
 );
 
+const safeAvatarUrl = computed(() => sanitizeUrl(props.avatarUrl || '', true));
+
 const showImage = computed(
-  () => !props.ghost && !props.anonymous && Boolean(props.avatarUrl) && !imgError.value
+  () => !props.ghost && !props.anonymous && Boolean(safeAvatarUrl.value) && !imgError.value
 );
 
 const safeLevel = computed(() => clampLevel(props.level));
@@ -75,11 +78,12 @@ const toneColor = computed(() => {
     >
       <img
         v-if="showImage"
-        :src="avatarUrl!"
+        :src="safeAvatarUrl"
         alt=""
         class="av-img"
         loading="lazy"
         decoding="async"
+        referrerpolicy="no-referrer"
         @error="imgError = true"
       />
       <template v-else>{{ initialChar }}</template>

@@ -108,7 +108,7 @@ async function constraintExists(db: DbExecutor, constraintName: string): Promise
   return extractRows(res).length > 0;
 }
 
-async function isKnownMigrationApplied(db: DbExecutor, tag: string): Promise<boolean> {
+export async function isKnownMigrationApplied(db: DbExecutor, tag: string): Promise<boolean> {
   switch (tag) {
     case '0001_initial_pg':
       return tableExists(db, 'users');
@@ -202,6 +202,38 @@ async function isKnownMigrationApplied(db: DbExecutor, tag: string): Promise<boo
              LIMIT 1`
       );
       return extractRows(res).length > 0;
+    }
+    case '0019_game_level_devil':
+      return (
+        (await tableExists(db, 'game_level_devil_stats')) &&
+        (await tableExists(db, 'game_level_devil_matches')) &&
+        (await indexExists(db, 'idx_game_ld_stats_campaign')) &&
+        (await indexExists(db, 'idx_game_ld_stats_versus')) &&
+        (await indexExists(db, 'idx_game_ld_matches_created_at'))
+      );
+    case '0020_christmas':
+      return (
+        (await tableExists(db, 'toy_trees')) &&
+        (await tableExists(db, 'toy_wishes')) &&
+        (await indexExists(db, 'toy_tree_owner_year')) &&
+        (await indexExists(db, 'toy_wish_sender'))
+      );
+    case '0021_tree_guests': {
+      if (
+        !(await columnExists(db, 'toy_trees', 'decor')) ||
+        !(await columnExists(db, 'toy_wishes', 'guest_key')) ||
+        !(await columnExists(db, 'toy_wishes', 'nickname')) ||
+        !(await columnExists(db, 'toy_wishes', 'avatar')) ||
+        !(await indexExists(db, 'toy_wish_guest'))
+      ) {
+        return false;
+      }
+      const res = await db.execute(
+        sql`SELECT is_nullable FROM information_schema.columns
+             WHERE table_schema = 'public' AND table_name = 'toy_wishes' AND column_name = 'sender_id'
+             LIMIT 1`
+      );
+      return extractRows<{ is_nullable?: string }>(res)[0]?.is_nullable === 'YES';
     }
     default:
       return false;

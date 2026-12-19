@@ -20,7 +20,7 @@ import { clampLevel } from '@shared/levels';
 import { IMAGE_MIME_TO_EXT } from '@shared/constants';
 import { detectImageMagicBytes, buildQuarantineKey, type StorageService } from '../server/services/storage-r2.js';
 import { createR2Storage } from '../server/services/storage-r2.js';
-import { parseEnv } from '../server/env.js';
+import { loadLocalEnvFiles, parseEnv } from '../server/env.js';
 import {
   applyInitialSchemaToPg,
   createPgDb,
@@ -106,6 +106,12 @@ export interface MigrateFromV1Stats {
   ipAccessLogs: number;
   auditLogs: number;
   mediaAssets: number;
+}
+
+function toNonNegativeInt(val: unknown, fallback: number): number {
+  if (val === null || val === undefined || val === '') return fallback;
+  const num = Number(val);
+  return Number.isFinite(num) ? Math.max(0, Math.floor(num)) : fallback;
 }
 
 function toBool(val: unknown, fallback = false): boolean {
@@ -1125,7 +1131,7 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
             userId,
             checkinDate,
             streak: Math.max(1, Math.floor(Number(c.streak ?? 1) || 1)),
-            expGained: Math.max(0, Math.floor(Number(c.exp_gained ?? 15) || 15)),
+            expGained: toNonNegativeInt(c.exp_gained, 15),
             luckValue:
               c.luck_value !== null && c.luck_value !== undefined && Number.isFinite(Number(c.luck_value))
                 ? Math.floor(Number(c.luck_value))
@@ -1165,7 +1171,7 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
           .insert(ipAccessLogs)
           .values({
             ip,
-            hitCount: Math.max(0, Math.floor(Number(row.hit_count ?? 1) || 1)),
+            hitCount: toNonNegativeInt(row.hit_count, 1),
             blockedCount: Math.max(0, Math.floor(Number(row.blocked_count ?? 0) || 0)),
             lastMethod: String(row.last_method ?? 'GET').slice(0, 16),
             lastPath: String(row.last_path ?? '/').slice(0, 255),
@@ -1270,6 +1276,7 @@ if (isDirectExecution) {
         await applyInitialSchemaToPg(handle.client);
         await reconcileBaselineMigrations(handle.db);
       }
+      loadLocalEnvFiles();
       const env = parseEnv();
       const storage = env.R2_ENDPOINT && env.R2_BUCKET && env.R2_ACCESS_KEY_ID && env.R2_SECRET_ACCESS_KEY
         ? createR2Storage({

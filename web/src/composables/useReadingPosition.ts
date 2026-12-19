@@ -83,7 +83,7 @@ export function useReadingPosition({ count, busy, hasMore, moreError, loadMore, 
       frame = 0;
       if (!row.isConnected || route.fullPath !== target.path || auth.currentUid !== target.uid) return cancel();
       const delta = row.getBoundingClientRect().top - target.offset;
-      if (Math.abs(delta) > 1) window.scrollBy({ top: delta, behavior: 'instant' });
+      if (Math.abs(delta) > 1) window.scrollBy({ top: delta, behavior: 'auto' });
       if (performance.now() < deadline) frame = requestAnimationFrame(align);
       else cancel();
     };

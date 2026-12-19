@@ -236,10 +236,9 @@ let activeWorktree = null;
 // die() 走 process.exit()，不会执行 finally；这里用 exit 事件兜底清理临时 worktree
 process.on('exit', () => {
   if (!activeWorktree) return;
-  const opts = { cwd: ROOT, shell: IS_WIN };
-  const target = IS_WIN ? `"${activeWorktree.replace(/"/g, '')}"` : activeWorktree;
+  const opts = { cwd: ROOT, shell: false };
   try {
-    spawnSync('git', ['worktree', 'remove', '--force', target], opts);
+    spawnSync('git', ['worktree', 'remove', '--force', activeWorktree], opts);
     spawnSync('git', ['worktree', 'prune'], opts);
   } catch {
     /* 清理失败不阻断退出 */

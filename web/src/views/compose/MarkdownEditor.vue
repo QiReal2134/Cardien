@@ -205,6 +205,7 @@ function keydown(e: KeyboardEvent) {
   manualBreak = key === 'enter' && e.shiftKey;
   if (!(e.metaKey || e.ctrlKey)) {
     if (key !== 'enter' || e.shiftKey) return;
+    manualBreak = false;
     if (inBody) continueLine(e);
     else {
       e.preventDefault();
@@ -224,6 +225,10 @@ function keydown(e: KeyboardEvent) {
   if (!action) return;
   e.preventDefault();
   if (!e.repeat || action === 'undo' || action === 'redo') run(action);
+}
+
+function onKeyup(e: KeyboardEvent) {
+  if (e.key === 'Shift' || e.key === 'Enter') manualBreak = false;
 }
 
 function beforeInput(event: Event) {
@@ -336,7 +341,7 @@ function drop(e: DragEvent) {
 </script>
 
 <template>
-  <div class="editor" @beforeinput="beforeInput" @input="onInput"
+  <div class="editor" @beforeinput="beforeInput" @input="onInput" @keyup="onKeyup"
     @compositionstart="compositionStart" @compositionend="compositionEnd">
     <div class="title-row">
       <input ref="titleEl" v-bind="field('compose-title')" v-model="title" class="compose-title"

@@ -9,7 +9,9 @@
 #   - 互斥锁位于 root 独占的 /run/cardien-update（RuntimeDirectoryMode=0700）；
 #   - 任何对 $STATE_DIR（cardien 可写）内文件的读/写/截断/重命名，一律先降权为
 #     $RUN_AS 并拒绝符号链接（O_NOFOLLOW），root 永不在 $STATE_DIR 内执行
-#     > / >> / chmod / rm -rf，彻底阻断符号链接提权。
+#     > / >> / chmod / rm -rf，彻底阻断符号链接提权；
+#   - 进阶隔离：可将代码属主与部署账号拆分为独立账号（如 RUN_AS=cardien-deploy），
+#     API 运行账号仅保留对代码只读与 $STATE_DIR 可写权限。
 # =============================================================================
 
 set -Eeuo pipefail
@@ -206,7 +208,7 @@ fi
 reset_log_file
 write_status "running" "start" "已接管更新任务"
 
-# ---- 3. 以 cardien 身份执行更新并由 cardien 自身打开日志文件 ----------------
+# ---- 3. 以 RUN_AS 身份执行更新并通过 O_NOFOLLOW 打开日志文件（消除 TOCTOU）----
 set +e
 run_as_cardien env \
   APP_DIR="$APP_DIR" \
@@ -216,18 +218,34 @@ run_as_cardien env \
   UPDATE_STATUS_FILE="$STATUS_FILE" \
   SKIP_RESTART=1 \
   FORCE_UPDATE=1 \
-  bash -c '
-    set -Eeuo pipefail
-    log_path="$1"
-    script_path="$2"
-    [ ! -L "$log_path" ] || { echo "[runner][FATAL] 日志路径不得为符号链接" >&2; exit 1; }
-    [ -f "$script_path" ] || { echo "[runner][FATAL] 缺少更新脚本: $script_path" >&2; exit 1; }
-    [ ! -L "$script_path" ] || { echo "[runner][FATAL] 更新脚本不得为符号链接" >&2; exit 1; }
-    exec >> "$log_path" 2>&1
-    # 显式用 bash 调用：不再依赖仓库内 update.sh 的可执行位，
-    # 避免 git 模式退化为 100644 时后台一键更新直接以退出码 126 失败。
-    exec bash "$script_path"
-  ' _ "$LOG_FILE" "$APP_DIR/deploy/update.sh"
+  node -e '
+    const fs = require("fs");
+    const { spawnSync } = require("child_process");
+    const [logPath, scriptPath] = process.argv.slice(1);
+    let scriptStat;
+    try {
+      scriptStat = fs.lstatSync(scriptPath);
+    } catch {
+      console.error(`[runner][FATAL] 缺少更新脚本: ${scriptPath}`);
+      process.exit(1);
+    }
+    if (!scriptStat.isFile()) {
+      console.error(`[runner][FATAL] 更新脚本不得为符号链接或非常规文件: ${scriptPath}`);
+      process.exit(1);
+    }
+    const flags = fs.constants.O_WRONLY | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW || 0);
+    const fd = fs.openSync(logPath, flags);
+    let status = 1;
+    try {
+      // 显式用 bash 调用：不再依赖仓库内 update.sh 的可执行位，
+      // 避免 git 模式退化为 100644 时后台一键更新直接以退出码 126 失败。
+      const res = spawnSync("bash", [scriptPath], { stdio: ["ignore", fd, fd] });
+      status = typeof res.status === "number" ? res.status : 1;
+    } finally {
+      fs.closeSync(fd);
+    }
+    process.exit(status);
+  ' "$LOG_FILE" "$APP_DIR/deploy/update.sh"
 UPDATE_EXIT=$?
 set -e
 
@@ -261,6 +279,7 @@ RESTART_EXIT=$?
 set -e
 
 if [ "$RESTART_EXIT" -eq 0 ]; then
+  # 若 API 修改了监听端口，请在 systemd 单元 Environment 中同步设置 HEALTH_URL
   for attempt in {1..30}; do
     if curl -fsS --max-time 2 "${HEALTH_URL:-http://127.0.0.1:8788/api/health}" >/dev/null 2>&1; then
       RESTART_EXIT=0

@@ -198,6 +198,7 @@ onUnmounted(() => {
               loading="lazy"
               decoding="async"
               fetchpriority="low"
+              referrerpolicy="no-referrer"
               class="poster-img block w-full h-auto aspect-[16/6] object-cover select-none"
             />
           </a>
@@ -210,6 +211,7 @@ onUnmounted(() => {
             loading="lazy"
             decoding="async"
             fetchpriority="low"
+            referrerpolicy="no-referrer"
             class="poster-img block w-full h-auto aspect-[16/6] object-cover select-none"
           />
         </div>

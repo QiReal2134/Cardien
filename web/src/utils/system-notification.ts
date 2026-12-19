@@ -1,3 +1,5 @@
+import { sanitizeInternalPath } from './text';
+
 export type SystemNotificationPermission = NotificationPermission | 'unsupported';
 
 export interface SystemNotificationPayload {
@@ -72,10 +74,7 @@ export async function registerNotificationServiceWorker(): Promise<ServiceWorker
         const data = event.data as { type?: string; url?: string; notificationId?: string } | null;
         if (data?.type === 'cardien:notification-click') {
           emitClick({
-            url:
-              typeof data.url === 'string' && data.url.startsWith('/') && !data.url.startsWith('//')
-                ? data.url
-                : '/messages',
+            url: sanitizeInternalPath(data.url, '/messages'),
             notificationId: typeof data.notificationId === 'string' ? data.notificationId : '',
           });
         }
@@ -171,10 +170,7 @@ export function setupAutoPermissionRequest(shouldRequest: () => boolean): () => 
 export async function showSystemNotification(payload: SystemNotificationPayload): Promise<boolean> {
   if (getNotificationPermission() !== 'granted') return false;
 
-  const targetUrl =
-    payload.url && payload.url.startsWith('/') && !payload.url.startsWith('//')
-      ? payload.url
-      : '/messages';
+  const targetUrl = sanitizeInternalPath(payload.url, '/messages');
   const options: NotificationOptions & { renotify?: boolean } = {
     body: payload.body || '',
     icon: payload.icon || '/logo.svg',

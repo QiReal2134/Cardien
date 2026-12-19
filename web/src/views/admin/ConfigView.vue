@@ -3,7 +3,7 @@ import AdminSwitch from './AdminSwitch.vue';
 import { hasGxscPlugin } from '@web/installed';
 import { confirmAction } from '@web/composables/useConfirm';
 import { useUnsavedChanges } from '@web/composables/useUnsavedChanges';
-import { computed, onMounted, ref, toRaw } from 'vue';
+import { computed, onMounted, onUnmounted, ref, toRaw } from 'vue';
 import { RouterLink } from 'vue-router';
 import {
   DEFAULT_NIGHT_GUARD_WINDOW,
@@ -27,6 +27,7 @@ import {
   type SiteConfigUpdatePayload,
 } from '@web/api/client';
 import { compressImageForUpload } from '@web/utils/image-compress';
+import { sanitizeUrl } from '@web/utils/text';
 import {
   useSiteStore,
   type PartialSiteConfigInput,
@@ -79,15 +80,25 @@ const MODERATION_OPTIONS: Array<{ value: ModerationMode; label: string }> = [
 ];
 
 function isSafePosterUrl(raw: string): boolean {
-  if (raw.startsWith('/')) {
-    return !raw.startsWith('//');
+  const safe = sanitizeUrl(raw, true);
+  return Boolean(safe && !/[\s\\]/.test(safe));
+}
+
+function isSafePosterLink(raw: string): boolean {
+  const safe = sanitizeUrl(raw, false);
+  if (!safe || /[\s\\]/.test(safe)) return false;
+  if (safe.startsWith('/')) {
+    const lower = safe.toLowerCase();
+    if (lower === '/api' || lower.startsWith('/api/')) return false;
+    try {
+      const decoded = decodeURIComponent(lower);
+      if (decoded === '/api' || decoded.startsWith('/api/')) return false;
+    } catch {
+      return false;
+    }
+    return true;
   }
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
+  return /^https:\/\//i.test(safe);
 }
 
 function hydrateFormConfig(cfg: PartialSiteConfigInput): ConfigFormState {
@@ -176,6 +187,7 @@ function removeCredit(idx: number) {
 
 const creditUploading = ref<Set<number>>(new Set());
 const slideUploading = ref<Map<number, number>>(new Map());
+let isUnmounted = false;
 
 async function uploadPublicImage(
   file: File,
@@ -216,9 +228,7 @@ async function uploadPublicImage(
       throw new Error(done.message || '图片未通过安全审核');
     }
     if (done.status !== 'approved' || !done.url) {
-      throw new Error(
-        done.status === 'review' ? '图片已提交审核，通过后请重新上传' : '未获取到图片地址'
-      );
+      throw new Error(done.status === 'review' ? '图片审核中' : '未获取到图片地址');
     }
     return done.url;
   }
@@ -238,13 +248,16 @@ async function uploadPosterSlide(slide: PosterSlide, file: File) {
       targetMaxBytes: 250 * 1024,
       maxDimension: 1920,
       purpose: 'poster',
-      onProgress: (pct) => slideUploading.value.set(uid, pct),
+      onProgress: (pct) => {
+        if (!isUnmounted) slideUploading.value.set(uid, pct);
+      },
     });
+    if (isUnmounted) return;
     const target = form.value.posterSlides.find((s) => getSlideKey(s) === uid);
     if (target) target.url = url;
     site.notify('海报已上传', 'success');
   } catch (err) {
-    site.notify(err instanceof Error ? err.message : '海报上传失败', 'error');
+    if (!isUnmounted) site.notify(err instanceof Error ? err.message : '海报上传失败', 'error');
   } finally {
     slideUploading.value.delete(uid);
   }
@@ -278,11 +291,12 @@ async function uploadCreditAvatar(credit: CreditEntry, file: File) {
       targetMaxBytes: 120 * 1024,
       maxDimension: 640,
     });
+    if (isUnmounted) return;
     const target = form.value.credits.find((c) => getCreditKey(c) === uid);
     if (target) target.avatarUrl = url;
     site.notify('头像已上传', 'success');
   } catch (err) {
-    site.notify(err instanceof Error ? err.message : '头像上传失败', 'error');
+    if (!isUnmounted) site.notify(err instanceof Error ? err.message : '头像上传失败', 'error');
   } finally {
     creditUploading.value.delete(uid);
   }
@@ -315,16 +329,18 @@ async function loadConfig() {
   loadError.value = '';
   try {
     const cfg = await api.getConfig();
+    if (isUnmounted) return;
     site.applyConfig(cfg, { fromServer: true });
     form.value = hydrateFormConfig(cfg);
     original.value = JSON.stringify(form.value);
     configLoaded.value = true;
   } catch (err) {
+    if (isUnmounted) return;
     const msg = err instanceof ApiError ? err.message : '加载失败';
     loadError.value = msg;
     site.notify(msg, 'error');
   } finally {
-    loading.value = false;
+    if (!isUnmounted) loading.value = false;
   }
 }
 
@@ -346,7 +362,7 @@ async function saveConfig() {
       site.notify('海报图片地址须为 https:// 或站内相对路径', 'warning');
       return;
     }
-    if (slide.link && !isSafePosterUrl(slide.link)) {
+    if (slide.link && !isSafePosterLink(slide.link)) {
       site.notify('海报跳转链接须为 https:// 或站内相对路径', 'warning');
       return;
     }
@@ -412,6 +428,9 @@ async function saveConfig() {
 }
 
 onMounted(loadConfig);
+onUnmounted(() => {
+  isUnmounted = true;
+});
 </script>
 
 <template>
@@ -424,7 +443,7 @@ onMounted(loadConfig);
       </t-alert>
     </Transition>
 
-    <div class="flex flex-col gap-4" :inert="saving || loading">
+    <div class="flex flex-col gap-4" :inert="saving || loading || !configLoaded">
       <t-card :bordered="true" :loading="loading">
         <div class="settings-pair">
           <section>
@@ -538,7 +557,7 @@ onMounted(loadConfig);
                   >
                     <img
                       v-if="slide.url && isSafePosterUrl(slide.url)"
-                      :src="slide.url"
+                      :src="slide.url.trim()"
                       alt=""
                       width="96"
                       height="36"
@@ -639,7 +658,7 @@ onMounted(loadConfig);
               <div class="min-w-0">
                 <label class="block min-w-0">
                   <span class="block text-[0.8125rem] font-semibold mb-1.5">鸣谢标题</span>
-                  <t-input v-model="form.creditsTitle" :maxlength="24" placeholder="鸣谢" />
+                  <t-input v-model="form.creditsTitle" :maxlength="24" />
                 </label>
               </div>
 
@@ -694,7 +713,7 @@ onMounted(loadConfig);
                     <div class="avatar-preview" style="background: var(--ds-color-surface-soft)">
                       <img
                         v-if="credit.avatarUrl && isSafePosterUrl(credit.avatarUrl)"
-                        :src="credit.avatarUrl"
+                        :src="credit.avatarUrl.trim()"
                         alt=""
                         width="80"
                         height="80"

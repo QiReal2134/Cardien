@@ -539,12 +539,14 @@ export function clearApiCache(): void {
   etagCache.clear();
   shortCache.clear();
   inFlightGets.clear();
+  latestGet.clear();
 }
 
 const MUTATION_INVALIDATION_RULES: Array<[prefix: string, targets: string[]]> = [
   ['/api/like', ['/api/post', '/api/recommend', '/api/search', '/api/user/profile']],
-  ['/api/bookmark', ['/api/post', '/api/recommend', '/api/user/profile']],
+  ['/api/bookmark', ['/api/post', '/api/recommend', '/api/search', '/api/user/profile']],
   ['/api/vote/cast', ['/api/post', '/api/recommend']],
+  ['/api/post/pin', ['/api/bootstrap', '/api/post', '/api/recommend', '/api/search']],
   ['/api/post', ['/api/post', '/api/recommend', '/api/search', '/api/user/profile', '/api/admin/overview', '/api/admin/review-queue']],
   ['/api/report', ['/api/post', '/api/recommend', '/api/admin/review-queue']],
   ['/api/notifications', ['/api/notifications', '/api/messages/unread', '/api/bootstrap']],
@@ -552,8 +554,8 @@ const MUTATION_INVALIDATION_RULES: Array<[prefix: string, targets: string[]]> = 
   ['/api/chat', ['/api/chat']],
   ['/api/follow', ['/api/user/profile', '/api/follows']],
   ['/api/checkin', ['/api/checkin', '/api/bootstrap', '/api/auth/get-session']],
-  ['/api/admin/config', ['/api/config', '/api/bootstrap', '/api/block', '/api/admin/']],
-  ['/api/admin/blocks', ['/api/block', '/api/bootstrap', '/api/admin/']],
+  ['/api/admin/config', ['/api/config', '/api/bootstrap', '/api/block', '/api/post', '/api/recommend', '/api/admin/']],
+  ['/api/admin/blocks', ['/api/block', '/api/bootstrap', '/api/post', '/api/recommend', '/api/admin/']],
   ['/api/admin/', ['/api/admin/', '/api/post', '/api/recommend', '/api/user/', '/api/block', '/api/config', '/api/bootstrap']],
   ['/api/toys/', ['/api/toys/']],
 ];
@@ -593,7 +595,8 @@ function invalidateCachesForMutation(url: string): void {
     }
   }
   for (const key of [...inFlightGets.keys()]) {
-    if (prefixes.some((p) => key.startsWith(p))) {
+    const keyPath = key.slice(key.indexOf(':') + 1);
+    if (prefixes.some((p) => keyPath.startsWith(p))) {
       inFlightGets.delete(key);
     }
   }
@@ -833,20 +836,42 @@ export async function apiRequest<T>(path: string, opts: RequestOptions = {}): Pr
     }
   }
 
-  /* 同 URL 并发 GET 请求去重合并（避免路由切换或组件挂载时重复拉取；按调用方克隆防共享变更） */
+  /* 同 URL 并发 GET 请求去重合并（按 silentAuth 隔离，避免静默探测与普通请求互相污染；按调用方克隆防共享变更） */
   if (method !== 'GET') return performApiRequest<T>(method, url, opts);
-  if (opts.fresh) inFlightGets.delete(url);
-  const existing = !opts.signal && inFlightGets.get(url);
-  if (existing) return existing.then((data) => cloneCacheData(data as T));
+  const inFlightKey = `${opts.silentAuth ? '1' : '0'}:${url}`;
+  if (opts.fresh) {
+    inFlightGets.delete(`0:${url}`);
+    inFlightGets.delete(`1:${url}`);
+  }
+  const existing = !opts.signal && inFlightGets.get(inFlightKey);
+  if (existing) {
+    const reqEpoch = cacheEpoch;
+    return existing.then((data) => {
+      if (reqEpoch === cacheEpoch && (opts.cacheTtlMs ?? 0) > 0) {
+        setShortCache(url, cloneCacheData(data), opts.cacheTtlMs!);
+      }
+      return cloneCacheData(data as T);
+    });
+  }
 
   const requestId = Symbol();
   latestGet.set(url, requestId);
   const promise = performApiRequest<T>(method, url, opts, requestId).finally(() => {
     if (latestGet.get(url) === requestId) latestGet.delete(url);
-    if (inFlightGets.get(url) === promise) inFlightGets.delete(url);
+    if (inFlightGets.get(inFlightKey) === promise) inFlightGets.delete(inFlightKey);
   });
-  if (!opts.signal) inFlightGets.set(url, promise);
+  if (!opts.signal) inFlightGets.set(inFlightKey, promise);
   return promise.then((data) => cloneCacheData(data));
+}
+
+function sanitizeDownloadFilename(raw: string, fallback: string): string {
+  const base = raw
+    .replace(/[\x00-\x1F\x7F]/g, '')
+    .split(/[\\/]/)
+    .pop()
+    ?.trim() || '';
+  if (!base || base === '.' || base === '..') return fallback;
+  return base;
 }
 
 function parseFilenameFromDisposition(header: string | null, fallback: string): string {
@@ -855,104 +880,136 @@ function parseFilenameFromDisposition(header: string | null, fallback: string): 
   if (utf8Match?.[1]) {
     try {
       const decoded = decodeURIComponent(utf8Match[1].trim());
-      if (decoded) return decoded;
+      if (decoded) return sanitizeDownloadFilename(decoded, fallback);
     } catch {
       // ignore malformed encoding
     }
   }
   const plainMatch = header.match(/filename="?([^";]+)"?/i);
   if (plainMatch?.[1]?.trim()) {
-    return plainMatch[1].trim();
+    return sanitizeDownloadFilename(plainMatch[1].trim(), fallback);
   }
   return fallback;
 }
 
 interface DownloadOptions {
   signal?: AbortSignal;
+  timeoutMs?: number;
   onProgress?: (receivedBytes: number) => void;
 }
 
 async function downloadFileRequest(
   path: string,
   fallbackFilename: string,
-  { signal, onProgress }: DownloadOptions = {},
+  { signal, timeoutMs = 60_000, onProgress }: DownloadOptions = {},
 ): Promise<{ blob: Blob; filename: string }> {
   const url = buildUrl(path);
-  let response: Response;
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timedOut = false;
+  let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+  const onExternalAbort = () => controller?.abort();
+  if (controller) {
+    if (signal) {
+      signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    if (timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
+    }
+  }
   try {
-    response = await fetch(url, {
-      method: 'GET',
-      signal,
-      credentials: 'include',
-      headers: {
-        Accept: 'application/json',
-      },
-    });
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    throw new ApiError('网络异常，请检查网络连接', { status: 0, code: 'NETWORK_ERROR' });
-  }
-
-  if (!response.ok) {
-    const retryHeader = response.headers.get('Retry-After');
-    const retryAfterSec = retryHeader && /^\d+$/.test(retryHeader.trim())
-      ? Number(retryHeader.trim())
-      : undefined;
-    const contentType = response.headers.get('Content-Type') || '';
-    if (contentType.toLowerCase().includes('application/json')) {
-      try {
-        const json = (await response.json()) as ApiEnvelope<unknown>;
-        const code = json?.error?.code || (response.status === 401 ? 'UNAUTHORIZED' : 'INTERNAL_ERROR');
-        const message = resolveFriendlyMessage(code, json?.error?.message);
-        if (response.status === 401) {
-          sessionExpiredHandler?.({ path: url, code, message });
-        }
-        throw new ApiError(message, {
-          status: response.status,
-          code,
-          retryAfterSec,
-          details: json?.error?.details,
-        });
-      } catch (err) {
-        if (err instanceof ApiError) throw err;
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'GET',
+        signal: controller ? controller.signal : signal,
+        credentials: 'same-origin',
+        headers: {
+          Accept: 'application/json',
+        },
+      });
+    } catch (err) {
+      if (timedOut) {
+        throw new ApiError('下载超时，请稍后重试', { status: 408, code: 'TIMEOUT' });
       }
+      if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) throw err;
+      throw new ApiError('网络异常，请检查网络连接', { status: 0, code: 'NETWORK_ERROR' });
     }
-    if (response.status === 401) {
-      sessionExpiredHandler?.({ path: url, code: 'UNAUTHORIZED' });
-    }
-    throw new ApiError(
-      response.status === 429
-        ? '操作过于频繁，请稍后再试'
-        : `下载失败（HTTP ${response.status}）`,
-      {
-        status: response.status,
-        code: response.status === 429 ? 'RATE_LIMITED' : 'INTERNAL_ERROR',
-        retryAfterSec,
-      },
-    );
-  }
 
-  const filename = parseFilenameFromDisposition(
-    response.headers.get('Content-Disposition'),
-    fallbackFilename,
-  );
-  let download = response;
-  if (onProgress && response.body && typeof TransformStream !== 'undefined') {
-    let received = 0;
-    const progress = new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
-        received += chunk.byteLength;
-        onProgress(received);
-        controller.enqueue(chunk);
-      },
-    });
-    download = new Response(response.body.pipeThrough(progress, { signal }), {
-      headers: response.headers,
-    });
+    if (!response.ok) {
+      const retryHeader = response.headers.get('Retry-After');
+      const retryAfterSec = retryHeader && /^\d+$/.test(retryHeader.trim())
+        ? Number(retryHeader.trim())
+        : undefined;
+      const contentType = response.headers.get('Content-Type') || '';
+      if (contentType.toLowerCase().includes('application/json')) {
+        try {
+          const json = (await response.json()) as ApiEnvelope<unknown>;
+          const code = json?.error?.code || (response.status === 401 ? 'UNAUTHORIZED' : 'INTERNAL_ERROR');
+          const message = resolveFriendlyMessage(code, json?.error?.message);
+          if (response.status === 401 && code !== 'LOGIN_WALL_REQUIRED') {
+            sessionExpiredHandler?.({ path: url, code, message });
+          }
+          throw new ApiError(message, {
+            status: response.status,
+            code,
+            retryAfterSec,
+            details: json?.error?.details,
+          });
+        } catch (err) {
+          if (err instanceof ApiError) throw err;
+        }
+      }
+      if (response.status === 401) {
+        sessionExpiredHandler?.({ path: url, code: 'UNAUTHORIZED' });
+      }
+      throw new ApiError(
+        response.status === 429
+          ? '操作过于频繁，请稍后再试'
+          : `下载失败（HTTP ${response.status}）`,
+        {
+          status: response.status,
+          code: response.status === 429 ? 'RATE_LIMITED' : 'INTERNAL_ERROR',
+          retryAfterSec,
+        },
+      );
+    }
+
+    const filename = parseFilenameFromDisposition(
+      response.headers.get('Content-Disposition'),
+      fallbackFilename,
+    );
+    let download = response;
+    if (onProgress && response.body && typeof TransformStream !== 'undefined') {
+      let received = 0;
+      const progress = new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, streamController) {
+          received += chunk.byteLength;
+          onProgress(received);
+          streamController.enqueue(chunk);
+        },
+      });
+      download = new Response(response.body.pipeThrough(progress, { signal: controller ? controller.signal : signal }), {
+        headers: response.headers,
+      });
+    }
+    const blob = await download.blob();
+    if (timedOut) {
+      throw new ApiError('下载超时，请稍后重试', { status: 408, code: 'TIMEOUT' });
+    }
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    return { blob, filename };
+  } finally {
+    if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+    if (signal && controller) {
+      signal.removeEventListener('abort', onExternalAbort);
+    }
   }
-  const blob = await download.blob();
-  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-  return { blob, filename };
 }
 
 /**
@@ -963,10 +1020,19 @@ export function uploadFileToPresignedUrl(
   blob: Blob,
   contentType: string,
   onProgress?: (percent: number) => void,
-  extraHeaders?: Record<string, string>
+  extraHeaders?: Record<string, string>,
+  signal?: AbortSignal,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
     const xhr = new XMLHttpRequest();
+    const onAbort = () => xhr.abort();
+    const cleanup = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
     xhr.open('PUT', uploadUrl, true);
     xhr.setRequestHeader('Content-Type', contentType);
     if (extraHeaders) {
@@ -982,6 +1048,7 @@ export function uploadFileToPresignedUrl(
       }
     };
     xhr.onload = () => {
+      cleanup();
       if (xhr.status >= 200 && xhr.status < 300) {
         onProgress?.(100);
         resolve();
@@ -989,9 +1056,20 @@ export function uploadFileToPresignedUrl(
         reject(new Error(`图片直传失败（HTTP ${xhr.status}）`));
       }
     };
-    xhr.onerror = () => reject(new Error('图片直传网络中断，请重试'));
-    xhr.ontimeout = () => reject(new Error('图片直传超时，请重试'));
+    xhr.onabort = () => {
+      cleanup();
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    xhr.onerror = () => {
+      cleanup();
+      reject(new Error('图片直传网络中断，请重试'));
+    };
+    xhr.ontimeout = () => {
+      cleanup();
+      reject(new Error('图片直传超时，请重试'));
+    };
     xhr.timeout = 30_000;
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
     xhr.send(blob);
   });
 }
@@ -1349,7 +1427,8 @@ export const api = {
   adminOverview: () => apiRequest<AdminOverviewData>('/api/admin/overview'),
   adminDownloadBackup: (options?: DownloadOptions) =>
     downloadFileRequest('/api/admin/backup', 'cardien-backup.json', options),
-  adminCheckUpdate: (component: UpdateComponent = 'core') => apiRequest<UpdateCheckResult>(`/api/admin/update-check?component=${component}`, { fresh: true }),
+  adminCheckUpdate: (component: UpdateComponent = 'core') =>
+    apiRequest<UpdateCheckResult>('/api/admin/update-check', { query: { component }, fresh: true }),
   adminUpdateStatus: () =>
     apiRequest<UpdateStatusResponse>('/api/admin/update-status', { fresh: true }),
   adminApplyUpdate: (payload: { component?: UpdateComponent; targetTag?: string } = {}) =>

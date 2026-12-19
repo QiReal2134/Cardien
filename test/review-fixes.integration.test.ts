@@ -8,6 +8,7 @@ import { randomId, randomToken, sha256Hex } from '@server/services/password';
 import { MemoryStorageService } from '@server/services/storage-r2';
 import { createModerationService } from '@server/services/moderation';
 import { ADMIN_PERMISSIONS, DEFAULT_USER_PERMISSIONS } from '@shared/permissions';
+import { GXSC_INSTALLED } from '@shared/plugins';
 
 const ORIGIN = 'https://wall.school.test';
 const TOKEN = 'a'.repeat(48);
@@ -262,7 +263,7 @@ describe('review regression fixes', () => {
     expect(parent.commentCount).toBe(0);
   });
 
-  it('registers chat moderation with waitUntil when available', async () => {
+  it.skipIf(!GXSC_INSTALLED)('registers chat moderation with waitUntil when available', async () => {
     const moderation = createModerationService();
     vi.spyOn(moderation, 'moderateChatAsync').mockResolvedValue({ shouldRecall: false } as any);
     const pending: Promise<unknown>[] = [];

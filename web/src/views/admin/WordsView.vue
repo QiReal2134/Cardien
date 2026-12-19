@@ -2,7 +2,7 @@
 import AdminDialog from './AdminDialog.vue';
 import AdminSwitch from './AdminSwitch.vue';
 import ResponsiveTable from './ResponsiveTable.vue';
-import { onMounted, ref } from 'vue';
+import { onMounted, onUnmounted, ref } from 'vue';
 import {
   FORBIDDEN_WORD_ACTIONS,
   FORBIDDEN_WORD_CATEGORIES,
@@ -63,6 +63,17 @@ const columns = [
 const loadError = ref('');
 
 let loadSeq = 0;
+let isUnmounted = false;
+const deletingIds = ref<Set<string>>(new Set());
+const updatingWordIds = ref<Set<string>>(new Set());
+
+function toggleId(target: typeof deletingIds, id: string, active: boolean) {
+  const next = new Set(target.value);
+  if (active) next.add(id);
+  else next.delete(id);
+  target.value = next;
+}
+
 async function loadWords() {
   const seq = ++loadSeq;
   loading.value = true;
@@ -72,18 +83,19 @@ async function loadWords() {
       category: categoryFilter.value || undefined,
       q: keywordFilter.value.trim() || undefined,
     });
-    if (seq === loadSeq) words.value = res.items || res.words || [];
+    if (!isUnmounted && seq === loadSeq) words.value = res.items || res.words || [];
   } catch (err) {
-    if (seq !== loadSeq) return;
+    if (isUnmounted || seq !== loadSeq) return;
     const msg = err instanceof ApiError ? err.message : '加载违禁词库失败';
     loadError.value = msg;
     site.notify(msg, 'error');
   } finally {
-    if (seq === loadSeq) loading.value = false;
+    if (!isUnmounted && seq === loadSeq) loading.value = false;
   }
 }
 
 async function submitBatchAdd() {
+  if (adding.value) return;
   const list = batchInput.value
     .split(/[\n,，]+/)
     .map((s) => s.trim())
@@ -99,55 +111,69 @@ async function submitBatchAdd() {
       category: newCategory.value,
       action: newAction.value,
     });
+    if (isUnmounted) return;
     site.notify(`已写入 ${res.added ?? list.length} 条违禁词规则`, 'success');
     batchInput.value = '';
     addDialogOpen.value = false;
     await loadWords();
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '新增违禁词失败', 'error');
+    if (!isUnmounted) site.notify(err instanceof ApiError ? err.message : '新增违禁词失败', 'error');
   } finally {
-    adding.value = false;
+    if (!isUnmounted) adding.value = false;
   }
 }
 
 async function toggleEnabled(row: ForbiddenWordItem, nextVal: boolean) {
+  if (updatingWordIds.value.has(row.id) || deletingIds.value.has(row.id)) return;
+  toggleId(updatingWordIds, row.id, true);
   const prev = row.isEnabled;
   row.isEnabled = nextVal;
   try {
     await api.adminUpdateForbiddenWord({ id: row.id, isEnabled: nextVal });
-    site.notify(nextVal ? '已启用词条' : '已禁用词条', 'success', 1500);
+    if (!isUnmounted) site.notify(nextVal ? '已启用词条' : '已禁用词条', 'success', 1500);
   } catch (err) {
     row.isEnabled = prev;
-    site.notify(err instanceof ApiError ? err.message : '更新状态失败', 'error');
+    if (!isUnmounted) site.notify(err instanceof ApiError ? err.message : '更新状态失败', 'error');
+  } finally {
+    toggleId(updatingWordIds, row.id, false);
   }
 }
 
 async function updateAction(row: ForbiddenWordItem, action: ForbiddenWordAction) {
+  if (updatingWordIds.value.has(row.id) || deletingIds.value.has(row.id)) return;
+  toggleId(updatingWordIds, row.id, true);
   const prev = row.action;
   row.action = action;
   try {
     await api.adminUpdateForbiddenWord({ id: row.id, action });
-    site.notify('已更新处置策略', 'success', 1800);
+    if (!isUnmounted) site.notify('已更新处置策略', 'success', 1800);
   } catch (err) {
     row.action = prev;
-    site.notify(err instanceof ApiError ? err.message : '更新策略失败', 'error');
+    if (!isUnmounted) site.notify(err instanceof ApiError ? err.message : '更新策略失败', 'error');
+  } finally {
+    toggleId(updatingWordIds, row.id, false);
   }
 }
 
 async function removeWord(row: ForbiddenWordItem) {
+  if (deletingIds.value.has(row.id)) return;
   const ok = await confirmAction({
     title: '删除违禁词',
     message: `确定删除违禁词「${row.word}」吗？`,
     confirmText: '删除',
     danger: true,
   });
-  if (!ok) return;
+  if (!ok || isUnmounted || deletingIds.value.has(row.id)) return;
+  toggleId(deletingIds, row.id, true);
   try {
     await api.adminDeleteForbiddenWord(row.id);
+    if (isUnmounted) return;
     words.value = words.value.filter((w) => w.id !== row.id);
     site.notify('已删除词条', 'info', 2000);
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '删除失败', 'error');
+    if (!isUnmounted) site.notify(err instanceof ApiError ? err.message : '删除失败', 'error');
+  } finally {
+    toggleId(deletingIds, row.id, false);
   }
 }
 
@@ -172,6 +198,10 @@ async function runLiveTest() {
 }
 
 onMounted(loadWords);
+onUnmounted(() => {
+  isUnmounted = true;
+  ++loadSeq;
+});
 </script>
 
 <template>
@@ -260,6 +290,7 @@ onMounted(loadWords);
           <template #action="{ row }">
             <t-select
               :value="row.action"
+              :disabled="updatingWordIds.has(row.id) || deletingIds.has(row.id)"
               :aria-label="`${row.word} 的处置策略`"
               size="small"
               style="width: 112px"
@@ -271,12 +302,13 @@ onMounted(loadWords);
           <template #isEnabled="{ row }">
             <AdminSwitch
               :model-value="row.isEnabled"
+              :disabled="updatingWordIds.has(row.id) || deletingIds.has(row.id)"
               :aria-label="`${row.isEnabled ? '禁用' : '启用'}违禁词 ${row.word}`"
               @update:model-value="(val: unknown) => toggleEnabled(row, Boolean(val))"
             />
           </template>
           <template #ops="{ row }">
-            <t-button size="small" variant="text" theme="danger" @click="removeWord(row)">删除</t-button>
+            <t-button size="small" variant="text" theme="danger" :disabled="deletingIds.has(row.id)" @click="removeWord(row)">删除</t-button>
           </template>
         </ResponsiveTable>
       </div>
@@ -311,7 +343,7 @@ onMounted(loadWords);
           <t-textarea
             v-model="batchInput"
             :autosize="{ minRows: 5, maxRows: 10 }"
-            placeholder="每行一个词条"
+            placeholder="换行或逗号分隔"
           />
         </div>
       </div>

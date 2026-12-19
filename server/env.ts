@@ -270,6 +270,23 @@ export function validateStartupEnv(
     if (env.SMS_DEV_ECHO) {
       warnings.push('生产环境已忽略 SMS_DEV_ECHO=true（严禁在生产响应中回显短信验证码）。');
     }
+    const hostNorm = env.HOST.trim().toLowerCase();
+    if (hostNorm && hostNorm !== '127.0.0.1' && hostNorm !== '::1' && hostNorm !== 'localhost') {
+      warnings.push(
+        `生产环境 HOST=${env.HOST} 为非回环地址，请确认前置防火墙已限制仅受信任反向代理可访问该端口，防止绕过 Nginx 伪造 EO-Connecting-IP。`
+      );
+    }
+    if (env.TRUSTED_ORIGINS) {
+      for (const rawOrigin of env.TRUSTED_ORIGINS.split(',')) {
+        const trimmed = rawOrigin.trim();
+        if (!trimmed) continue;
+        if (!isValidHttpUrl(trimmed)) {
+          warnings.push(`TRUSTED_ORIGINS 含非法 URL，已忽略：${trimmed}`);
+        } else if (!isHttpsUrl(trimmed)) {
+          warnings.push(`生产环境 TRUSTED_ORIGINS 须使用 https:// 协议，已忽略：${trimmed}`);
+        }
+      }
+    }
   }
 
   const result: StartupValidationResult = {

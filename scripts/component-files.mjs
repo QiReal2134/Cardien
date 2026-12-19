@@ -13,10 +13,18 @@ export const fail = (message) => { throw new Error(message); };
 
 // Every destination is constructed from internal relative names; reject ancestor symlinks/junctions.
 export function checked(root, rel) {
-  if (path.isAbsolute(rel) || rel.split(/[\\/]/).some(p => !p || p === '.' || p === '..')) fail('无效路径：' + rel);
-  let p = root;
-  for (const part of rel.split('/')) {
+  if (typeof rel !== 'string' || path.isAbsolute(rel)) fail('无效路径：' + rel);
+  const normalized = rel.replace(/\\/g, '/');
+  const parts = normalized.split('/');
+  if (parts.some(p => !p || p === '.' || p === '..')) fail('无效路径：' + rel);
+  const resolvedRoot = path.resolve(root);
+  let p = resolvedRoot;
+  for (const part of parts) {
     p = path.join(p, part);
+    const relativeToRoot = path.relative(resolvedRoot, p);
+    if (!relativeToRoot || relativeToRoot.startsWith('..') || path.isAbsolute(relativeToRoot)) {
+      fail('路径越界：' + p);
+    }
     if (fs.lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink()) fail('不允许的链接：' + p);
   }
   return p;

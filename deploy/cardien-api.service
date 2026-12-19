@@ -9,6 +9,8 @@
 #
 # 最小权限原则：运行账号 cardien 对代码与 web/dist 仅需读权限；
 # web/dist 由外部部署脚本 deploy/update.sh 更新，API 进程本身不可写代码或前端产物。
+# 如需更严格的 Unix 身份隔离（防止同账号误操作/越权写代码），可另建部署账号 cardien-deploy
+# 持有 /var/www/cardien 写权限，并在 cardien-update.service 中将 RUN_AS 设为 cardien-deploy。
 #   sudo useradd --system --home /var/www/cardien --shell /usr/sbin/nologin cardien
 # =============================================================================
 

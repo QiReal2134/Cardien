@@ -656,7 +656,7 @@ export function createPostRoutes(deps: AppDeps) {
 
         const viewCountPromise = (async (): Promise<{ viewCount: number } | undefined> => {
           if (!shouldCountView) return undefined;
-          const viewHits = await kv.incrWithTtl(`view:${id}:${viewerKey}`, 300).catch(() => 1);
+          const viewHits = await kv.incrWithTtl(`view:${id}:${viewerKey}`, 300).catch(() => 0);
           if (viewHits !== 1) return undefined;
           const updatedRows = await db
             .update(posts)
@@ -980,7 +980,19 @@ export function createPostRoutes(deps: AppDeps) {
       const userPostCount = Number(userPostCountRows[0]?.c ?? 0);
 
       const now = new Date(nowMs);
-      const isModerator = hasPerm(user.permissions, PERM.MODERATE_POST);
+
+      /* 前置校验指定可见白名单，避免无效目标消耗云端审核配额或污染 duplicate 计数与审核日志 */
+      let allowedUserIds: string[] = [];
+      if (body.visibility === 'selected') {
+        const targets = await resolveSelectedVisibilityTargets(
+          c,
+          db,
+          body.allowedUserIds ?? [],
+          user
+        );
+        if (!targets.ok) return targets.response;
+        allowedUserIds = targets.ids;
+      }
 
       const poll = body.pollOptions?.length ? preparePoll(body, user.permissions, rules, nowMs) : null;
       if (poll && !poll.ok) {
@@ -990,6 +1002,7 @@ export function createPostRoutes(deps: AppDeps) {
         }
         return fail(c, poll.code, poll.message, poll.status);
       }
+      const isModerator = hasPerm(user.permissions, PERM.MODERATE_POST);
       const modResult = await moderation.moderateContent({
         targetType: 'post',
         title: rawTitle,
@@ -1084,18 +1097,6 @@ export function createPostRoutes(deps: AppDeps) {
           : null;
 
       const pollJson = poll?.build(finalTitle) ?? null;
-
-      let allowedUserIds: string[] = [];
-      if (body.visibility === 'selected') {
-        const targets = await resolveSelectedVisibilityTargets(
-          c,
-          db,
-          body.allowedUserIds ?? [],
-          user
-        );
-        if (!targets.ok) return targets.response;
-        allowedUserIds = targets.ids;
-      }
 
       let pid = '';
       let postExpAwarded = false;
@@ -1431,7 +1432,10 @@ export function createPostRoutes(deps: AppDeps) {
           : existingMediaIds;
 
       let hasReviewMedia = false;
-      if (parsed.data.mediaIds !== undefined && nextMediaIds.length > 0) {
+      if (
+        (parsed.data.mediaIds !== undefined || (nextVisibility === 'public' && row.visibility !== 'public')) &&
+        nextMediaIds.length > 0
+      ) {
         const mediaRows = await db
           .select({
             id: mediaAssets.id,
@@ -1555,6 +1559,19 @@ export function createPostRoutes(deps: AppDeps) {
               now
             );
           });
+          if (editModResult.shouldAlertAdmin) {
+            const alertPromise = moderation.notifyHighRisk({
+              result: editModResult,
+              targetType: 'post',
+              targetId: id,
+              adminUrl: resolveAdminUrl(env, '/admin/review'),
+            });
+            if (hasExecutionCtx(c) || deps.waitUntil) {
+              scheduleBackground(c, deps, alertPromise);
+            } else {
+              await alertPromise.catch((err) => console.error('[webhook]', err));
+            }
+          }
           return fail(
             c,
             ERROR_CODES.CONTENT_BLOCKED,
@@ -1705,10 +1722,34 @@ export function createPostRoutes(deps: AppDeps) {
       }
 
       const conflictedMedia: Array<{ id: string; r2Key: string; safeMime?: AllowedImageMime }> = [];
+      const requirePrivateMedia = nextVisibility !== 'public' || Boolean(row.blockIsPrivate);
       const updated = await db.transaction(async (tx) => {
-        if (nextVisibility === 'public' && mediaIds.length > 0) {
+        if (mediaIds.length > 0 && (nextVisibility === 'public' || parsed.data.mediaIds !== undefined)) {
           for (const mid of [...new Set(mediaIds)].sort()) {
             await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`media-vis:${mid}`}))`);
+          }
+          const lockedMediaRows = await tx
+            .select({
+              id: mediaAssets.id,
+              uploaderId: mediaAssets.uploaderId,
+              visibility: mediaAssets.visibility,
+              status: mediaAssets.status,
+            })
+            .from(mediaAssets)
+            .where(inArray(mediaAssets.id, mediaIds));
+          if (lockedMediaRows.length !== mediaIds.length) {
+            throw new Error('MEDIA_STATE_CHANGED');
+          }
+          for (const m of lockedMediaRows) {
+            if (m.status === 'blocked' || m.status === 'quarantine') {
+              throw new Error('MEDIA_STATE_CHANGED');
+            }
+            if (parsed.data.mediaIds !== undefined && m.uploaderId !== user.id) {
+              throw new Error('MEDIA_STATE_CHANGED');
+            }
+            if (requirePrivateMedia && m.visibility !== 'private' && !movedMedia.some((mv) => mv.id === m.id)) {
+              throw new Error('MEDIA_VISIBILITY_CHANGED');
+            }
           }
         }
 
@@ -1731,7 +1772,8 @@ export function createPostRoutes(deps: AppDeps) {
               eq(posts.authorId, user.id),
               isNull(posts.parentId),
               eq(posts.isDeleted, false),
-              eq(posts.isArchived, false)
+              eq(posts.isArchived, false),
+              ne(posts.status, 'rejected')
             )
           )
           .returning({ id: posts.id });
@@ -1828,15 +1870,41 @@ export function createPostRoutes(deps: AppDeps) {
         if (err instanceof Error && err.message === 'SELECTED_VISIBILITY_TARGETS_CHANGED') {
           return 'targets_changed' as const;
         }
+        if (err instanceof Error && err.message === 'MEDIA_VISIBILITY_CHANGED') {
+          return 'media_visibility_changed' as const;
+        }
+        if (err instanceof Error && err.message === 'MEDIA_STATE_CHANGED') {
+          return 'media_state_changed' as const;
+        }
         throw err;
       });
 
       if (updated === 'targets_changed') {
         return fail(c, ERROR_CODES.VALIDATION_ERROR, '指定可见范围包含无效或已变更的用户，请重新选择', 400);
       }
+      if (updated === 'media_visibility_changed') {
+        return fail(c, ERROR_CODES.VALIDATION_ERROR, '附件图片可见范围已变更，请重新选择后重试', 400);
+      }
+      if (updated === 'media_state_changed') {
+        return fail(c, ERROR_CODES.MEDIA_NOT_READY, '附件图片状态已变更，请刷新后重试', 400);
+      }
       if (!updated) {
         await rollbackMovedMedia();
         return fail(c, ERROR_CODES.CONFLICT, '帖子状态已变更，请刷新后重试', 409);
+      }
+
+      if (editModResult?.shouldAlertAdmin) {
+        const alertPromise = moderation.notifyHighRisk({
+          result: editModResult,
+          targetType: 'post',
+          targetId: id,
+          adminUrl: resolveAdminUrl(env, '/admin/review'),
+        });
+        if (hasExecutionCtx(c) || deps.waitUntil) {
+          scheduleBackground(c, deps, alertPromise);
+        } else {
+          await alertPromise.catch((err) => console.error('[webhook]', err));
+        }
       }
 
       if (conflictedMedia.length > 0) {
@@ -1937,8 +2005,9 @@ export function createPostRoutes(deps: AppDeps) {
               eq(posts.isDeleted, false)
             )
           )
-          .returning({ id: posts.id });
+          .returning({ id: posts.id, status: posts.status });
         if (res.length === 0) return false;
+        const deletedStatus = res[0]!.status;
 
         await tx
           .update(posts)
@@ -1949,7 +2018,7 @@ export function createPostRoutes(deps: AppDeps) {
           .delete(pinnedItems)
           .where(and(eq(pinnedItems.targetType, 'post'), eq(pinnedItems.targetId, id)));
 
-        if (row.status === 'published' && isPluginEnabled(config, 'levels')) {
+        if (deletedStatus === 'published' && isPluginEnabled(config, 'levels')) {
           // Legacy posts earned EXP by default. New posts explicitly record a skipped
           // award at publication or first approval, even across plugin toggles.
           const uRows = await tx
@@ -2620,41 +2689,40 @@ export function createPostRoutes(deps: AppDeps) {
           .where(eq(posts.id, postId))
           .limit(1);
 
+        if (newlyLiked && target.authorId && target.authorId !== user.id) {
+          const postLink = `/post/${postId}`;
+          const existingNotif = await tx
+            .select({ id: notifications.id })
+            .from(notifications)
+            .where(
+              and(
+                eq(notifications.userId, target.authorId),
+                eq(notifications.actorId, user.id),
+                eq(notifications.type, 'like'),
+                eq(notifications.link, postLink)
+              )
+            )
+            .limit(1);
+          if (existingNotif.length === 0) {
+            await tx
+              .insert(notifications)
+              .values({
+                id: randomId('ntf'),
+                userId: target.authorId,
+                actorId: user.id,
+                type: 'like',
+                title: `${user.name} 赞了你的文章`,
+                body: target.title || '无标题',
+                link: postLink,
+                isRead: false,
+                createdAt: now,
+              })
+              .onConflictDoNothing();
+          }
+        }
+
         return { liked, newlyLiked, likeCount: Number(updated[0]?.likeCount ?? 0) };
       });
-
-      if (result.newlyLiked && target.authorId && target.authorId !== user.id) {
-        const postLink = `/post/${postId}`;
-        const existingNotif = await db
-          .select({ id: notifications.id })
-          .from(notifications)
-          .where(
-            and(
-              eq(notifications.userId, target.authorId),
-              eq(notifications.actorId, user.id),
-              eq(notifications.type, 'like'),
-              eq(notifications.link, postLink)
-            )
-          )
-          .limit(1)
-          .catch(() => []);
-        if (existingNotif.length === 0) {
-          await db
-            .insert(notifications)
-            .values({
-              id: randomId('ntf'),
-              userId: target.authorId,
-              actorId: user.id,
-              type: 'like',
-              title: `${user.name} 赞了你的文章`,
-              body: target.title || '无标题',
-              link: postLink,
-              isRead: false,
-              createdAt: now,
-            })
-            .catch(() => {});
-        }
-      }
 
       return ok(c, { liked: result.liked, likeCount: result.likeCount });
     })
@@ -2830,6 +2898,8 @@ export function createPostRoutes(deps: AppDeps) {
       );
       const nowMs = deps.now ? deps.now() : Date.now();
       const nowDate = new Date(nowMs);
+      const today = getShanghaiDateKey(nowMs);
+      const yesterday = getShanghaiYesterdayKey(nowMs);
       const effectivelyBanned = isEffectivelyBanned(u.isBanned, u.bannedUntil, nowMs);
       const bannedUntilIso =
         effectivelyBanned && u.bannedUntil
@@ -2893,7 +2963,7 @@ export function createPostRoutes(deps: AppDeps) {
           .leftJoin(users, eq(users.id, posts.authorId))
           .leftJoin(blocks, eq(blocks.id, posts.blockId))
           .where(publicProfilePostCond)
-          .orderBy(desc(posts.createdAt))
+          .orderBy(desc(posts.createdAt), asc(posts.id))
           .limit(10),
         user?.id === u.id
           ? db.select({ views: sql<string>`coalesce(sum(${posts.viewCount}), 0)` })
@@ -2917,8 +2987,6 @@ export function createPostRoutes(deps: AppDeps) {
         badge: u.badge,
       });
 
-      const today = getShanghaiDateKey();
-      const yesterday = getShanghaiYesterdayKey();
       const activeStreak =
         u.lastCheckinDate && (u.lastCheckinDate >= today || u.lastCheckinDate === yesterday)
           ? Number(u.checkinStreak || 0)

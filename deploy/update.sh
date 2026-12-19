@@ -35,6 +35,11 @@ RELEASE_TAG="${RELEASE_TAG:-}"
 FORCE_UPDATE="${FORCE_UPDATE:-0}"
 # 默认强制校验 .sha256；仅在回滚极早期无 .sha256 的历史版本时可显式设为 1
 ALLOW_UNSIGNED_ASSET="${ALLOW_UNSIGNED_ASSET:-0}"
+# 可选供应链签名校验（未配置时保持兼容不中断）：
+#   VERIFY_GIT_TAG=1             -> 拉取 tag 后执行 git verify-tag 校验 GPG/SSH 签名
+#   ASSET_SIG_PUBKEY=/path/pub   -> 下载 ${SHA_URL}.sig 并用 openssl dgst -sha256 -verify 校验
+VERIFY_GIT_TAG="${VERIFY_GIT_TAG:-0}"
+ASSET_SIG_PUBKEY="${ASSET_SIG_PUBKEY:-}"
 # 产物文件名模板，%s 会被替换为版本号（去掉前缀 v）
 ASSET_TEMPLATE="cardien-core-web-dist-v%s.tar.gz"
 # 声明式更新步骤清单（随代码一起分发；缺失则跳过整个步骤阶段）
@@ -220,7 +225,7 @@ status_step "fetch" "解析发布版本"
 if [ -z "$RELEASE_TAG" ]; then
   log "查询 $REPO 最新 release …"
   RELEASE_JSON=""
-  if RELEASE_JSON="$(curl -fsSL --connect-timeout 15 --max-time 300 "https://api.github.com/repos/$REPO/releases/latest")"; then
+  if RELEASE_JSON="$(curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 15 --max-time 300 "https://api.github.com/repos/$REPO/releases/latest")"; then
     RELEASE_TAG="$(printf '%s' "$RELEASE_JSON" | node -e '
         const fs = require("fs");
         try {
@@ -243,6 +248,10 @@ git diff --quiet HEAD -- . ':!server/installed.ts' ':!shared/installed.ts' ':!we
 if [ -f scripts/components.mjs ]; then node scripts/components.mjs status; fi
 log "拉取 origin 的发布标签 $RELEASE_TAG …"
 git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
+if [ "$VERIFY_GIT_TAG" = "1" ]; then
+  log "校验 Release Tag 签名：$RELEASE_TAG …"
+  git verify-tag "$RELEASE_TAG" || fail "Release Tag 签名校验失败：$RELEASE_TAG"
+fi
 TARGET_SHA="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
 TARGET_SHORT="$(git rev-parse --short "$TARGET_SHA")"
 TAG_VERSION="$(git show "$TARGET_SHA:package.json" | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).version")"
@@ -308,19 +317,35 @@ mkdir -p "$APP_DIR/web"
 TMP_DIR="$(mktemp -d "$APP_DIR/web/.dist-stage.XXXXXX")"
 
 start_heartbeat "dist" "下载并替换前端产物（进行中）"
-curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 --retry-delay 2 -o "$TMP_DIR/dist.tar.gz" "$ASSET_URL" \
+curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 15 --max-time 300 --retry 3 --retry-delay 2 -o "$TMP_DIR/dist.tar.gz" "$ASSET_URL" \
   || fail "下载失败：$ASSET_URL"
 
 # 完整性校验（.sha256）
-if curl -fsSL --connect-timeout 15 --max-time 60 --retry 2 --retry-delay 2 -o "$TMP_DIR/dist.tar.gz.sha256" "$SHA_URL"; then
+if curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 15 --max-time 60 --retry 2 --retry-delay 2 -o "$TMP_DIR/dist.tar.gz.sha256" "$SHA_URL"; then
+  if [ -n "$ASSET_SIG_PUBKEY" ]; then
+    [ -f "$ASSET_SIG_PUBKEY" ] || fail "签名公钥文件不存在：$ASSET_SIG_PUBKEY"
+    command -v openssl >/dev/null || fail "缺少 openssl，无法校验产物签名"
+    log "校验 .sha256 签名 …"
+    curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 15 --max-time 60 --retry 2 --retry-delay 2 -o "$TMP_DIR/dist.tar.gz.sha256.sig" "${SHA_URL}.sig" \
+      || fail "下载签名文件失败：${SHA_URL}.sig"
+    openssl dgst -sha256 -verify "$ASSET_SIG_PUBKEY" -signature "$TMP_DIR/dist.tar.gz.sha256.sig" "$TMP_DIR/dist.tar.gz.sha256" \
+      || fail "产物 .sha256 签名校验失败"
+  fi
   log "校验产物 SHA-256 …"
-  TAR_PATH="$TMP_DIR/dist.tar.gz" SHA_PATH="$TMP_DIR/dist.tar.gz.sha256" node -e '
+  TAR_PATH="$TMP_DIR/dist.tar.gz" SHA_PATH="$TMP_DIR/dist.tar.gz.sha256" EXPECTED_NAME="$ASSET_NAME" node -e '
     const fs = require("fs");
+    const path = require("path");
     const crypto = require("crypto");
     const expectedLine = fs.readFileSync(process.env.SHA_PATH, "utf8").trim().split(/\r?\n/)[0] || "";
     const match = /^([0-9a-fA-F]{64})(?:\s+\*?(.+))?$/.exec(expectedLine);
     if (!match) {
       console.error("无效的 .sha256 文件格式");
+      process.exit(1);
+    }
+    const expectedName = process.env.EXPECTED_NAME || "";
+    const recordedName = match[2] ? match[2].trim() : "";
+    if (recordedName && path.posix.basename(recordedName.replace(/\\/g, "/")) !== expectedName) {
+      console.error(`.sha256 文件名不匹配: expected=${expectedName} recorded=${recordedName}`);
       process.exit(1);
     }
     const expected = match[1].toLowerCase();
@@ -378,6 +403,10 @@ if [ "$COMPONENT" = gxsc ]; then
   status_step "plugin" "更新 GXSC-plugin"
   git init -q "$TMP_DIR/plugin"
   git -C "$TMP_DIR/plugin" fetch -q --depth=1 --no-tags "https://github.com/$REPO.git" "refs/tags/$RELEASE_TAG"
+  if [ "$VERIFY_GIT_TAG" = "1" ]; then
+    log "校验插件 Release Tag 签名：$RELEASE_TAG …"
+    git -C "$TMP_DIR/plugin" verify-tag "$RELEASE_TAG" || fail "插件 Release Tag 签名校验失败：$RELEASE_TAG"
+  fi
   git -C "$TMP_DIR/plugin" checkout -q --detach FETCH_HEAD
   [ "$(node -p "require(process.argv[1]).version" "$TMP_DIR/plugin/manifest.json")" = "$GXSC_VERSION" ] || fail "插件标签与版本不符"
   cp -a GXSC-plugin "$TMP_DIR/plugin.previous"

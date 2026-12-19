@@ -1,12 +1,30 @@
 import { spawn } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 
-function runStep(cwd, { name, bin, args }) {
+function resolvePackageBin(cwd, pkgName, binName, fallbackRelPath) {
+  const pkgJsonPath = join(cwd, 'node_modules', pkgName, 'package.json');
+  if (existsSync(pkgJsonPath)) {
+    try {
+      const pkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8'));
+      const rawBin = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.[binName];
+      if (typeof rawBin === 'string' && rawBin.trim()) {
+        return join(cwd, 'node_modules', pkgName, rawBin);
+      }
+    } catch {
+      /* 回退到默认路径 */
+    }
+  }
+  return join(cwd, 'node_modules', fallbackRelPath);
+}
+
+function runStep(cwd, { name, pkg, binName, fallbackBin, args }) {
   console.log(`\n==> [check] Running ${name}...`);
   const start = performance.now();
+  const binPath = resolvePackageBin(cwd, pkg, binName, fallbackBin);
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [join(cwd, 'node_modules', bin), ...args], {
+    const child = spawn(process.execPath, [binPath, ...args], {
       cwd,
       stdio: 'inherit',
     });
@@ -27,18 +45,24 @@ export async function runChecks({ cwd, test = true, build = true, serial = false
   const cpuBudget = cores - (parallel ? 2 : 1);
   const memoryBudget = memoryGiB - (parallel ? 3 : 1);
   const workers = Math.max(1, Math.min(12, cpuBudget, memoryBudget));
-  const steps = [{ name: 'typecheck', bin: 'vue-tsc/bin/vue-tsc.js', args: ['--noEmit'] }];
+  const steps = [
+    { name: 'typecheck', pkg: 'vue-tsc', binName: 'vue-tsc', fallbackBin: 'vue-tsc/bin/vue-tsc.js', args: ['--noEmit'] },
+  ];
   if (test) {
     steps.push({
       name: 'test',
-      bin: 'vitest/vitest.mjs',
+      pkg: 'vitest',
+      binName: 'vitest',
+      fallbackBin: 'vitest/vitest.mjs',
       args: ['run', '--minWorkers=1', `--maxWorkers=${workers}`],
     });
   }
   if (build) {
     steps.push({
       name: 'build',
-      bin: 'vite/bin/vite.js',
+      pkg: 'vite',
+      binName: 'vite',
+      fallbackBin: 'vite/bin/vite.js',
       args: ['build', '--config', 'web/vite.config.ts', 'web'],
     });
   }

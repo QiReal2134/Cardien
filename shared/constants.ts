@@ -42,6 +42,7 @@ export const MODERATION_STAGES = [
   'aliyun_image',
   'llm',
   'human',
+  'report_fold',
 ] as const;
 export type ModerationStage = (typeof MODERATION_STAGES)[number];
 

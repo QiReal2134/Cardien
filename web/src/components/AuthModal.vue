@@ -294,6 +294,7 @@ async function submit() {
         <Transition name="ds-expand">
           <div
             v-if="auth.sessionExpired || auth.sessionExpiredNotice"
+            role="status"
             class="mb-4 px-3 py-2.5 rounded-[var(--ds-radius-md)] text-[0.8125rem] leading-relaxed"
             style="background: var(--ds-color-warning-soft); color: var(--ds-color-warning)"
           >

@@ -9,7 +9,8 @@
  */
 
 import { existsSync, rmSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { createPgDb, createPgliteDb, type DbHandle } from '../server/db/client.js';
 import { ensureSeeded } from '../server/db/seed.js';
 import { loadLocalEnvFiles, parseEnv, type RawEnvInput } from '../server/env.js';
@@ -40,6 +41,31 @@ async function runSeedCommand(databaseUrl: string, pgliteDir: string): Promise<v
   }
 }
 
+function assertSafePgliteResetDir(resolvedDir: string, cwd: string): void {
+  const root = parse(resolvedDir).root;
+  if (resolvedDir === root) {
+    throw new Error(`拒绝删除文件系统根目录: ${resolvedDir}`);
+  }
+  const relFromDirToCwd = relative(resolvedDir, cwd);
+  if (relFromDirToCwd === '' || (!relFromDirToCwd.startsWith('..') && !isAbsolute(relFromDirToCwd))) {
+    throw new Error(`拒绝删除当前工作目录或其父目录: ${resolvedDir}`);
+  }
+  const home = homedir();
+  if (home && resolvedDir === resolve(home)) {
+    throw new Error(`拒绝删除用户主目录: ${resolvedDir}`);
+  }
+  if (existsSync(join(resolvedDir, '.git')) || existsSync(join(resolvedDir, 'package.json'))) {
+    throw new Error(`目标目录疑似项目仓库，已拒绝删除: ${resolvedDir}`);
+  }
+  const looksLikePglite =
+    /pglite/i.test(basename(resolvedDir)) || existsSync(join(resolvedDir, 'PG_VERSION'));
+  if (!looksLikePglite) {
+    throw new Error(
+      `目标目录名不含 pglite 且缺少 PG_VERSION 标记，为防误删已拒绝重置: ${resolvedDir}`,
+    );
+  }
+}
+
 async function runResetCommand(databaseUrl: string, pgliteDir: string, withSeed: boolean): Promise<void> {
   if (databaseUrl) {
     console.error('[db:reset] 当前已配置 DATABASE_URL（PostgreSQL），为避免误删外部数据库已拒绝重置。');
@@ -49,9 +75,11 @@ async function runResetCommand(databaseUrl: string, pgliteDir: string, withSeed:
 
   const resolvedDir = resolve(process.cwd(), pgliteDir);
   if (existsSync(resolvedDir)) {
+    assertSafePgliteResetDir(resolvedDir, resolve(process.cwd()));
     rmSync(resolvedDir, { recursive: true, force: true });
     console.info(`[db:reset] 已删除本地 PGlite 数据目录: ${pgliteDir}`);
   } else {
+    assertSafePgliteResetDir(resolvedDir, resolve(process.cwd()));
     console.info(`[db:reset] 本地 PGlite 数据目录不存在，将直接初始化: ${pgliteDir}`);
   }
 

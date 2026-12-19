@@ -19,6 +19,8 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['test/**/*.test.ts', 'GXSC-plugin/test/**/*.test.ts'],
+    // Only files coupled to GXSC-plugin routes/features live under test/with-gxsc/.
+    // Nearly-core suites use narrow GXSC_INSTALLED guards in test/ so pure-core releases still run them.
     exclude: existsSync(path.resolve(__dirname, 'GXSC-plugin/manifest.json')) ? [] : ['test/with-gxsc/**'],
     testTimeout: 30000,
     hookTimeout: 30000,

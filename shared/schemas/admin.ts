@@ -252,7 +252,7 @@ export const adminUpdateUserSchema = z
     isVerified: z.boolean().optional(),
     isBanned: z.boolean().optional(),
     banDurationSeconds: z.coerce.number().int().min(1).max(3650 * 86400).optional(),
-    bannedUntil: z.string().datetime().nullable().optional(),
+    bannedUntil: z.string().datetime({ offset: true }).nullable().optional(),
     isMuted: z.boolean().optional(),
     exp: z.coerce.number().int().min(0).max(10_000_000).optional(),
     level: z.coerce.number().int().min(1).max(6).optional(),

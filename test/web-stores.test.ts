@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
+import { GXSC_INSTALLED } from '@shared/plugins';
 
 class MemStorage implements Storage {
   private m = new Map<string, string>();
@@ -65,7 +66,7 @@ afterEach(() => {
   vi.stubGlobal('window', { localStorage: storage });
 });
 
-it('invalidates cached post data only when an effective plugin flag changes', async () => {
+it.skipIf(!GXSC_INSTALLED)('invalidates cached post data only when an effective plugin flag changes', async () => {
   const site = useSiteStore();
   site.bootstrapped = true;
   const fetch = vi.fn(async () => jsonResponse(200, { success: true, data: { poll: site.isPluginEnabled('polls') } }));

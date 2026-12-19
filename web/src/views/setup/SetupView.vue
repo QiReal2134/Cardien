@@ -144,7 +144,6 @@ async function submit() {
                   v-model="setupToken"
                   type="password"
                   class="ds-input"
-                  placeholder="初始化令牌"
                   required
                 />
               </div>

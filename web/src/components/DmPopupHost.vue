@@ -2,6 +2,7 @@
 import { useRouter } from 'vue-router';
 import { useDmStore, type DmPopupItem } from '@web/stores/dm';
 import { formatRelativeTime } from '@web/utils/format';
+import { sanitizeInternalPath } from '@web/utils/text';
 import IconSvg from './IconSvg.vue';
 
 const dm = useDmStore();
@@ -10,7 +11,7 @@ const router = useRouter();
 function open(item: DmPopupItem) {
   dm.dismiss(item.id);
   void dm.markRead(item.id);
-  void router.push(item.link || '/messages');
+  void router.push(sanitizeInternalPath(item.link, '/messages'));
 }
 </script>
 

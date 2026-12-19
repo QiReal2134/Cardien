@@ -92,12 +92,14 @@ function legalPage(path: string) {
 
 const CORE_APP_ROUTE = /^\/(?:saved|me|compose|messages|credits|setup|admin(?:\/[^/]+)?)$/;
 const CHAT_APP_ROUTE = /^\/chat$/;
-const TOYS_APP_ROUTE = /^\/toys\/(?:transfer|quiz|ama)(?:\/[^/]+)?$/;
+const TOYS_APP_ROUTE = /^\/toys\/(?:transfer|quiz|ama|christmas)(?:\/[^/]+)?$/;
+const SITEMAP_CACHE_TTL_MS = 60_000;
 
 export function createSeoRoutes(deps: AppDeps, template?: string) {
   const { db, kv } = deps;
   const configuredOrigin = parseHttpOrigin(deps.env.SITE_ORIGIN) ?? undefined;
   const discoveryHeaders = { 'Cache-Control': 'public, max-age=3600' };
+  const sitemapCache = new Map<string, { xml: string; expiresAt: number }>();
   const app = new Hono<AppHonoEnv>()
     .get('/robots.txt', c => {
       const origin = siteOrigin(configuredOrigin, c.req.url);
@@ -117,7 +119,14 @@ export function createSeoRoutes(deps: AppDeps, template?: string) {
     .get('/sitemap.xml', async c => {
       const origin = siteOrigin(configuredOrigin, c.req.url);
       const { config, initialized } = await getCachedSiteConfigRow(db, kv);
-      const pages = publicPages(config, initialized ? config.loginWall : 'none');
+      const wall = initialized ? config.loginWall : 'none';
+      const nowMs = deps.now?.() ?? Date.now();
+      const cacheKey = `${origin}|${config.siteMode}|${wall}|${initialized ? 1 : 0}|${JSON.stringify(config.plugins)}`;
+      const cached = sitemapCache.get(cacheKey);
+      if (cached && cached.expiresAt > nowMs) {
+        return c.body(cached.xml, 200, { ...discoveryHeaders, 'Content-Type': 'application/xml; charset=utf-8' });
+      }
+      const pages = publicPages(config, wall);
       const nodes = pages.map(p => `<url><loc>${esc(origin + p.path)}</loc></url>`);
       if (initialized && config.loginWall === 'none') {
         for (const board of config.siteMode === 'blog' ? [] : await publicBoards(deps)) {
@@ -127,7 +136,7 @@ export function createSeoRoutes(deps: AppDeps, template?: string) {
           .from(posts)
           .innerJoin(users, eq(users.id, posts.authorId))
           .leftJoin(blocks, eq(blocks.id, posts.blockId))
-          .where(and(publicPostCondition(new Date(deps.now?.() ?? Date.now())),
+          .where(and(publicPostCondition(new Date(nowMs)),
             config.siteMode === 'blog' ? and(eq(users.role, 'super_admin'), eq(posts.isAnonymous, false)) : undefined))
           .orderBy(desc(posts.createdAt), desc(posts.id))
           .limit(50_000 - nodes.length);
@@ -136,8 +145,10 @@ export function createSeoRoutes(deps: AppDeps, template?: string) {
           nodes.push(`<url><loc>${esc(origin)}/post/${esc(p.id)}</loc><lastmod>${p.updatedAt.toISOString()}</lastmod></url>`);
         }
       }
-      return c.body(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${nodes.join('\n')}\n</urlset>\n`,
-        200, { ...discoveryHeaders, 'Content-Type': 'application/xml; charset=utf-8' });
+      const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${nodes.join('\n')}\n</urlset>\n`;
+      if (sitemapCache.size >= 16) sitemapCache.clear();
+      sitemapCache.set(cacheKey, { xml, expiresAt: nowMs + SITEMAP_CACHE_TTL_MS });
+      return c.body(xml, 200, { ...discoveryHeaders, 'Content-Type': 'application/xml; charset=utf-8' });
     });
 
   if (!template) return app;

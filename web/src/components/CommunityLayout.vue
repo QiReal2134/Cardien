@@ -74,11 +74,11 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
       </nav>
       <nav v-if="!directory" aria-label="板块">
         <RouterLink v-if="route.name === 'articles'" :to="articles()" class="entry board"
-          :aria-current-value="activeBlock ? 'false' : 'page'">
+          :aria-current="activeBlock ? 'false' : 'page'">
           <IconSvg name="article" :size="16" /> 全部帖子
         </RouterLink>
         <RouterLink v-for="board in site.blocks" :key="board.id" :to="articles(board.slug)"
-          :aria-current-value="activeBlock === board.slug ? 'page' : 'false'" class="entry board">
+          :aria-current="activeBlock === board.slug ? 'page' : 'false'" class="entry board">
           <IconSvg v-if="board.isPrivate" name="lock" :size="16" />
           <span v-else aria-hidden="true" class="hash" />
           <span class="truncate">{{ board.name }}</span>

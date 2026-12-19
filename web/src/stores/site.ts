@@ -175,6 +175,7 @@ export const useSiteStore = defineStore('site', () => {
   const loading = ref(false);
   const toasts = ref<ToastItem[]>([]);
   let bootstrapPromise: Promise<void> | null = null;
+  let bootstrapEpoch = 0;
   const blocksLoading = ref(false);
   const blocksError = ref('');
   let unreadSeq = 0;
@@ -263,17 +264,29 @@ export const useSiteStore = defineStore('site', () => {
     }
   }
 
+  function invalidateBootstrap(): void {
+    bootstrapEpoch += 1;
+    bootstrapPromise = null;
+  }
+
   /**
    * Loads `/api/bootstrap` — the single source of truth for clearing `wallBlocked` (fixes P2 #34).
-   * Deduplicates concurrent calls and hydrates unread counts & blocks freshness timestamp.
+   * Deduplicates concurrent calls within the same auth epoch and discards stale responses.
    */
-  async function loadBootstrap(): Promise<void> {
-    if (bootstrapPromise) return bootstrapPromise;
+  async function loadBootstrap(opts?: { force?: boolean }): Promise<void> {
+    if (opts?.force) {
+      invalidateBootstrap();
+    } else if (bootstrapPromise) {
+      return bootstrapPromise;
+    }
+    const epoch = bootstrapEpoch;
     loading.value = true;
     const auth = useAuthStore();
-    bootstrapPromise = (async () => {
+    let promise!: Promise<void>;
+    promise = (async () => {
       try {
         const data = await api.bootstrap();
+        if (epoch !== bootstrapEpoch) return;
         if (data.config) {
           applyConfig(data.config as PartialSiteConfigInput, { fromServer: true });
         }
@@ -310,6 +323,7 @@ export const useSiteStore = defineStore('site', () => {
         }
         bootstrapped.value = true;
       } catch (err) {
+        if (epoch !== bootstrapEpoch) return;
         if (err instanceof ApiError && err.code === 'NOT_INITIALIZED') {
           setupRequired.value = true;
           bootstrapped.value = true;
@@ -325,11 +339,16 @@ export const useSiteStore = defineStore('site', () => {
           bootstrapped.value = true;
         }
       } finally {
-        loading.value = false;
-        bootstrapPromise = null;
+        if (epoch === bootstrapEpoch) {
+          loading.value = false;
+          if (bootstrapPromise === promise) {
+            bootstrapPromise = null;
+          }
+        }
       }
     })();
-    return bootstrapPromise;
+    bootstrapPromise = promise;
+    return promise;
   }
 
   function syncUnreadCounts(messages: number, notifications: number): void {
@@ -361,7 +380,6 @@ export const useSiteStore = defineStore('site', () => {
     if (!force && typeof document !== 'undefined' && document.hidden) return;
     const nowMs = Date.now();
     if (!force && nowMs - lastUnreadFetchAt.value < 20_000) return;
-    lastUnreadFetchAt.value = nowMs;
     try {
       await pullUnread(undefined, force);
     } catch {
@@ -416,6 +434,7 @@ export const useSiteStore = defineStore('site', () => {
     dismissToast,
     isPluginEnabled,
     applyConfig,
+    invalidateBootstrap,
     loadBootstrap,
     syncUnreadCounts,
     pullUnread,

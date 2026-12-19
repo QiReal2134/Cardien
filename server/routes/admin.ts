@@ -523,10 +523,10 @@ export function createAdminRoutes(deps: AppDeps) {
       const conds: SQL[] = [
         eq(posts.isDeleted, false),
         ...scopeConds,
-        /* 允许待审核评论进入快审队列，防止命中复审的评论永久不可见且无审核出口 */
-        ...(statusFilter === 'pending'
+        /* 允许待审核与被举报自动折叠的评论进入快审队列，防止评论失去审核出口 */
+        ...(statusFilter === 'pending' || statusFilter === 'folded'
           ? []
-          : [or(isNull(posts.parentId), eq(posts.status, 'pending'))!]),
+          : [or(isNull(posts.parentId), inArray(posts.status, ['pending', 'folded']))!]),
       ];
       if (statusFilter !== 'all') {
         conds.push(eq(posts.status, statusFilter));
@@ -782,16 +782,27 @@ export function createAdminRoutes(deps: AppDeps) {
       }> = [];
 
       type Outcome = { kind: 'ok' } | { kind: 'conflict' } | { kind: 'not_found' };
+      const modTargetType = postRow.parentId ? ('comment' as const) : ('post' as const);
       const outcome: Outcome = await db.transaction(async (tx) => {
         let expAwarded: boolean | undefined;
+        let currentMediaIds: string[] = Array.isArray(postRow.mediaIds) ? postRow.mediaIds : [];
         if (action === 'approve') {
           if (postRow.status === 'pending') {
+            if (postRow.parentId) {
+              /* 统一先锁父帖再改子评论，避免与 POST /post/comments 或 DELETE /post 死锁 */
+              await tx
+                .select({ id: posts.id })
+                .from(posts)
+                .where(eq(posts.id, postRow.parentId))
+                .for('update')
+                .limit(1);
+            }
             const priorHumanReview = await tx
               .select({ id: moderationLogs.id })
               .from(moderationLogs)
               .where(
                 and(
-                  eq(moderationLogs.targetType, 'post'),
+                  inArray(moderationLogs.targetType, [modTargetType, 'post']),
                   eq(moderationLogs.targetId, id),
                   or(
                     and(
@@ -812,7 +823,7 @@ export function createAdminRoutes(deps: AppDeps) {
                       and(
                         eq(auditLogs.targetType, 'post'),
                         eq(auditLogs.targetId, id),
-                        eq(auditLogs.action, 'create_post')
+                        eq(auditLogs.action, postRow.parentId ? 'create_comment' : 'create_post')
                       )
                     )
                     .limit(1)
@@ -831,19 +842,12 @@ export function createAdminRoutes(deps: AppDeps) {
               .where(
                 and(eq(posts.id, id), eq(posts.isDeleted, false), eq(posts.status, 'pending'))
               )
-              .returning({ id: posts.id });
+              .returning({ id: posts.id, mediaIds: posts.mediaIds });
 
             if (upd.length === 0) return { kind: 'conflict' };
-            /* 首次审核通过：若是评论则同步递增父帖 commentCount、补发评论 EXP 并发送回复通知；主帖补发发帖 EXP */
+            currentMediaIds = Array.isArray(upd[0]?.mediaIds) ? upd[0].mediaIds : [];
+            /* 首次审核通过：若是评论则发送回复通知（commentCount 由下方 recountParentComments 统一重算）；主帖补发发帖 EXP */
             if (isFirstApproval && postRow.parentId) {
-              await tx
-                .update(posts)
-                .set({
-                  commentCount: sql`${posts.commentCount} + 1`,
-                  updatedAt: now,
-                })
-                .where(and(eq(posts.id, postRow.parentId), eq(posts.isDeleted, false)));
-
               let recipientId: string | null = null;
               if (postRow.replyToId) {
                 const [replyTarget] = await tx
@@ -890,6 +894,14 @@ export function createAdminRoutes(deps: AppDeps) {
               ));
             }
           } else {
+            if (postRow.parentId) {
+              await tx
+                .select({ id: posts.id })
+                .from(posts)
+                .where(eq(posts.id, postRow.parentId))
+                .for('update')
+                .limit(1);
+            }
             const upd = await tx
               .update(posts)
               .set({
@@ -899,8 +911,9 @@ export function createAdminRoutes(deps: AppDeps) {
                 updatedAt: now,
               })
               .where(and(eq(posts.id, id), eq(posts.isDeleted, false)))
-              .returning({ id: posts.id });
+              .returning({ id: posts.id, mediaIds: posts.mediaIds });
             if (upd.length === 0) return { kind: 'not_found' };
+            currentMediaIds = Array.isArray(upd[0]?.mediaIds) ? upd[0].mediaIds : [];
           }
 
           /* 审批恢复后清零举报计数，并按实际可见评论重算父帖 commentCount（覆盖 folded/pending 恢复） */
@@ -912,7 +925,7 @@ export function createAdminRoutes(deps: AppDeps) {
             await recountParentComments(tx, postRow.parentId);
           }
 
-          if (Array.isArray(postRow.mediaIds) && postRow.mediaIds.length > 0) {
+          if (currentMediaIds.length > 0) {
             const reviewMedias = await tx
               .select({
                 id: mediaAssets.id,
@@ -921,7 +934,7 @@ export function createAdminRoutes(deps: AppDeps) {
                 mimeType: mediaAssets.mimeType,
               })
               .from(mediaAssets)
-              .where(and(inArray(mediaAssets.id, postRow.mediaIds), eq(mediaAssets.status, 'review')));
+              .where(and(inArray(mediaAssets.id, currentMediaIds), eq(mediaAssets.status, 'review')));
             for (const m of reviewMedias) {
               if (m.r2Key.startsWith('quarantine/')) {
                 reviewMediasToPromote.push(m);
@@ -1021,6 +1034,12 @@ export function createAdminRoutes(deps: AppDeps) {
             .where(and(eq(posts.id, id), eq(posts.isDeleted, false)))
             .returning({ id: posts.id });
           if (upd.length === 0) return { kind: 'not_found' };
+          if (!postRow.parentId) {
+            await tx
+              .update(posts)
+              .set({ isDeleted: true, updatedAt: now })
+              .where(and(eq(posts.parentId, id), eq(posts.isDeleted, false)));
+          }
           await tx
             .delete(pinnedItems)
             .where(and(eq(pinnedItems.targetType, 'post'), eq(pinnedItems.targetId, id)));
@@ -1029,7 +1048,7 @@ export function createAdminRoutes(deps: AppDeps) {
             .set({ status: 'resolved', resolvedBy: user.id, resolvedAt: now })
             .where(
               and(
-                eq(contentReports.targetType, postRow.parentId ? 'comment' : 'post'),
+                eq(contentReports.targetType, modTargetType),
                 eq(contentReports.targetId, id),
                 eq(contentReports.status, 'open')
               )
@@ -1060,7 +1079,7 @@ export function createAdminRoutes(deps: AppDeps) {
         }
         await tx.insert(moderationLogs).values({
           id: randomId('mod'),
-          targetType: 'post',
+          targetType: modTargetType,
           targetId: id,
           stage: 'human',
           decision:
@@ -1808,39 +1827,57 @@ export function createAdminRoutes(deps: AppDeps) {
       if (!parsed.ok) return parsed.response;
       const { id } = parsed.data;
 
-      const existingRows = await db
-        .select({ id: blocks.id, slug: blocks.slug, name: blocks.name })
-        .from(blocks)
-        .where(eq(blocks.id, id))
-        .limit(1);
-      const existing = existingRows[0];
-      if (!existing) return fail(c, ERROR_CODES.NOT_FOUND, '板块不存在', 404);
+      const txOutcome = await db
+        .transaction(async (tx) => {
+          const locked = await tx
+            .select({ id: blocks.id, slug: blocks.slug, name: blocks.name })
+            .from(blocks)
+            .where(eq(blocks.id, id))
+            .for('update')
+            .limit(1);
+          const existing = locked[0];
+          if (!existing) return { kind: 'not_found' as const };
 
-      const postRows = await db
-        .select({ c: sql<number>`COUNT(*)::int` })
-        .from(posts)
-        .where(eq(posts.blockId, id));
-      const postCount = Number(postRows[0]?.c ?? 0);
-      if (postCount > 0) {
-        return fail(
-          c,
-          ERROR_CODES.CONFLICT,
-          `该板块下仍有 ${postCount} 条内容，请先迁移或删除后再删除板块`,
-          409
-        );
+          const postRows = await tx
+            .select({ c: sql<number>`COUNT(*)::int` })
+            .from(posts)
+            .where(eq(posts.blockId, id));
+          const postCount = Number(postRows[0]?.c ?? 0);
+          if (postCount > 0) {
+            return { kind: 'conflict' as const, postCount };
+          }
+
+          await tx.delete(blocks).where(eq(blocks.id, id));
+          await writeAudit(
+            tx,
+            { id: user.id, name: user.name },
+            'delete_block',
+            'block',
+            id,
+            { message: `删除板块「${existing.name}」(${existing.slug})` }
+          );
+          return { kind: 'ok' as const };
+        })
+        .catch((err) => {
+          const code =
+            (err as { code?: unknown; cause?: { code?: unknown } })?.code ??
+            (err as { cause?: { code?: unknown } })?.cause?.code;
+          if (code === '23503') {
+            return { kind: 'conflict' as const, postCount: -1 };
+          }
+          throw err;
+        });
+
+      if (txOutcome.kind === 'not_found') {
+        return fail(c, ERROR_CODES.NOT_FOUND, '板块不存在', 404);
       }
-
-      await db.transaction(async (tx) => {
-        await tx.delete(blocks).where(eq(blocks.id, id));
-        await writeAudit(
-          tx,
-          { id: user.id, name: user.name },
-          'delete_block',
-          'block',
-          id,
-          { message: `删除板块「${existing.name}」(${existing.slug})` }
-        );
-      });
+      if (txOutcome.kind === 'conflict') {
+        const msg =
+          txOutcome.postCount > 0
+            ? `该板块下仍有 ${txOutcome.postCount} 条内容，请先迁移或删除后再删除板块`
+            : '该板块下仍有内容引用，请先迁移或删除后再删除板块';
+        return fail(c, ERROR_CODES.CONFLICT, msg, 409);
+      }
 
       await invalidateBlocksCache(kv);
       return ok(c, { id, deleted: true });
@@ -2283,7 +2320,11 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
         .where(
           and(
             eq(users.role, 'super_admin'),
-            eq(users.isBanned, false),
+            or(
+              eq(users.isBanned, false),
+              and(sql`${users.bannedUntil} IS NOT NULL`, sql`${users.bannedUntil} <= ${now}`)
+            ),
+            sql`(${users.permissions} & ${SUPER_ADMIN_REQUIRED_SELF_PERMS}) = ${SUPER_ADMIN_REQUIRED_SELF_PERMS}`,
             ne(users.id, targetId)
           )
         );

@@ -41,8 +41,9 @@ resolve_steps_paths() {
     [ -d "$(dirname "$STEPS_STATE")" ] || fail "更新步骤状态目录不存在：$(dirname "$STEPS_STATE")"
     return 0
   fi
-  if [ -d /var/lib/cardien/update ] && [ -w /var/lib/cardien/update ]; then
-    STEPS_STATE="/var/lib/cardien/update/steps-applied.json"
+  local default_state_dir="${UPDATE_STATE_DIR:-/var/lib/cardien/update}"
+  if [ -d "$default_state_dir" ] && [ -w "$default_state_dir" ]; then
+    STEPS_STATE="$default_state_dir/steps-applied.json"
   else
     STEPS_STATE="$APP_DIR/.update-steps-applied.json"
   fi

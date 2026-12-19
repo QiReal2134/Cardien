@@ -290,6 +290,10 @@ async function loadComments(seq = loadSeq) {
 async function loadPostAndComments() {
   const seq = ++loadSeq;
   if (!isValidPostId(postId.value)) {
+    post.value = null;
+    detail.value = null;
+    commentsError.value = '';
+    setPostMetadata(null);
     errorMsg.value = '无效的帖子编号';
     loading.value = false;
     return;
@@ -402,8 +406,10 @@ async function submitComment() {
     if (res.status === 'pending') {
       site.notify('评论已提交，审核通过后展示', 'info');
     } else {
-      if (res.comment && !commentsError.value) {
+      if (res.comment && !commentsError.value && !commentsHasMore.value) {
         comments.value.push({ ...res.comment, replies: res.comment.replies ?? [] });
+        post.value.commentCount = Number(post.value.commentCount ?? 0) + 1;
+      } else if (res.comment && !commentsError.value) {
         post.value.commentCount = Number(post.value.commentCount ?? 0) + 1;
       } else {
         await loadComments();
@@ -462,6 +468,7 @@ function appendReplyToTree(comment: CommentItem) {
     return;
   }
   if (!root.replies) root.replies = [];
+  if (root.nextReplyOffset != null) return;
   if (!root.replies.some((x) => x.id === comment.id)) root.replies.push(comment);
 }
 
@@ -690,6 +697,12 @@ watch(
       commentAnon.value = false;
       replyTarget.value = null;
       replyDrafts.value.clear();
+    }
+    if (id !== previousId) {
+      post.value = null;
+      detail.value = null;
+      commentsError.value = '';
+      setPostMetadata(null);
     }
     liking.value = bookmarking.value = pinning.value = false;
     deleting.value = hiding.value = visSaving.value = false;
@@ -1060,7 +1073,7 @@ onUnmounted(() => {
                 v-memo="[
                   c.id,
                   c.content,
-                  c.replies?.length ?? 0,
+                  c.replies,
                   c.nextReplyOffset,
                   loadingReplies.has(c.id),
                   activeReplyRootId === c.id,
@@ -1068,6 +1081,8 @@ onUnmounted(() => {
                   activeReplyRootId === c.id ? replyDraft?.text : '',
                   activeReplyRootId === c.id ? replyDraft?.anonymous : false,
                   activeReplyRootId === c.id ? replySubmitting : false,
+                  site.config.allowAnonymous,
+                  activeReplyRootId === c.id ? replyTarget?.name : '',
                 ]"
                 class="ds-cv-comment py-4 first:pt-1 last:pb-1 flex flex-col gap-3"
               >
@@ -1095,7 +1110,7 @@ onUnmounted(() => {
                     </div>
                     <div class="md-prose !text-base" v-html="renderedCommentHtml[c.id] || ''" />
                     <div class="comment-actions">
-                      <time>{{ formatRelativeTime(c.createdAt) }}</time>
+                      <time :datetime="c.createdAt">{{ formatRelativeTime(c.createdAt) }}</time>
                       <button type="button" class="post-action" @click="openReply(c)">回复</button>
                       <PostOverflow @report="openReport('comment', c.id)" />
                     </div>
@@ -1131,7 +1146,7 @@ onUnmounted(() => {
                       </div>
                       <div class="md-prose !text-[0.9375rem]" v-html="renderedCommentHtml[r.id] || ''" />
                       <div class="comment-actions">
-                        <time>{{ formatRelativeTime(r.createdAt) }}</time>
+                        <time :datetime="r.createdAt">{{ formatRelativeTime(r.createdAt) }}</time>
                         <button type="button" class="post-action" @click="openReply(r)">回复</button>
                         <PostOverflow @report="openReport('comment', r.id)" />
                       </div>

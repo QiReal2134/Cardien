@@ -50,6 +50,14 @@ export const useAuthStore = defineStore('auth', () => {
     return canAdminCap(permMask.value, cap, user.value.role ?? null);
   }
 
+  function invalidateBootstrapSafely(): void {
+    try {
+      useSiteStore().invalidateBootstrap();
+    } catch {
+      // Ignore if Pinia site store is unavailable in isolated unit tests
+    }
+  }
+
   function applySessionUser(nextUser: SessionUser | null, nextPerms?: string): void {
     const prefs = usePrefsStore();
     if (nextUser) {
@@ -79,6 +87,7 @@ export const useAuthStore = defineStore('auth', () => {
    * NEVER clears compose drafts (P1-6). Preserves editor state and prompts re-login.
    */
   function markSessionExpired(notice?: string): void {
+    invalidateBootstrapSafely();
     clearApiCache();
     if (!user.value && !lastKnownUid.value) {
       openAuthModal('login', notice || '请先登录');
@@ -128,6 +137,7 @@ export const useAuthStore = defineStore('auth', () => {
     loading.value = true;
     try {
       const res = await api.login({ account: account.trim(), password, remember });
+      invalidateBootstrapSafely();
       applySessionUser(res.user, res.permissions);
       pendingInviteCode.value = '';
       authModalOpen.value = false;
@@ -188,6 +198,7 @@ export const useAuthStore = defineStore('auth', () => {
         ...(payload.inviteCode?.trim() ? { inviteCode: payload.inviteCode.trim() } : {}),
         ...(payload.remember !== undefined ? { remember: payload.remember } : {}),
       });
+      invalidateBootstrapSafely();
       applySessionUser(res.user, res.permissions);
       pendingInviteCode.value = '';
       authModalOpen.value = false;
@@ -220,6 +231,7 @@ export const useAuthStore = defineStore('auth', () => {
     } catch {
       // Clear local auth state even if network fails
     } finally {
+      invalidateBootstrapSafely();
       prefs.clearComposeDraft(prevUid);
       prefs.purgeOtherDrafts(null);
       clearApiCache();

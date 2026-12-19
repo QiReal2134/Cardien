@@ -17,6 +17,7 @@ import {
   setupAutoPermissionRequest,
 } from '@web/utils/system-notification';
 import { formatRelativeTime } from '@web/utils/format';
+import { sanitizeInternalPath } from '@web/utils/text';
 import IconSvg, { type IconName } from '@web/components/IconSvg.vue';
 import CommunityLayout from '@web/components/CommunityLayout.vue';
 import { getVisiblePlayLinks, preloadGameAssets } from '@web/installed';
@@ -142,7 +143,7 @@ function openNotification(n: { id: string; link: string | null; isRead: boolean 
     });
   }
   notifOpen.value = false;
-  if (n.link) void router.push(n.link);
+  if (n.link) void router.push(sanitizeInternalPath(n.link, '/messages'));
   else notifBtnRef.value?.focus({ preventScroll: true });
 }
 
@@ -426,7 +427,7 @@ onMounted(() => {
       dm.dismiss(notificationId);
       void dm.markRead(notificationId);
     }
-    void router.push(url || '/messages');
+    void router.push(sanitizeInternalPath(url, '/messages'));
   });
   stopAutoPermission = setupAutoPermissionRequest(
     () => auth.isLoggedIn && prefs.systemNotificationEnabled

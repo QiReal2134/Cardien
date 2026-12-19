@@ -83,10 +83,14 @@ async function toggleFollow() {
     auth.openAuthModal('login', '请先登录');
     return;
   }
+  const targetId = profileUser.value.id;
+  const seq = loadSeq;
+  const isCurrent = () => seq === loadSeq && profileUser.value?.id === targetId;
   followLoading.value = true;
   try {
     if (isFollowing.value) {
-      const res = await api.unfollowUser(profileUser.value.id);
+      const res = await api.unfollowUser(targetId);
+      if (!isCurrent()) return;
       isFollowing.value = res.following ?? false;
       if (typeof res.followerCount === 'number') {
         followerCount.value = res.followerCount;
@@ -94,7 +98,8 @@ async function toggleFollow() {
         followerCount.value = Math.max(0, followerCount.value - 1);
       }
     } else {
-      const res = await api.followUser(profileUser.value.id);
+      const res = await api.followUser(targetId);
+      if (!isCurrent()) return;
       isFollowing.value = res.following ?? true;
       if (typeof res.followerCount === 'number') {
         followerCount.value = res.followerCount;
@@ -103,7 +108,9 @@ async function toggleFollow() {
       }
     }
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
+    if (isCurrent()) {
+      site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
+    }
   } finally {
     followLoading.value = false;
   }

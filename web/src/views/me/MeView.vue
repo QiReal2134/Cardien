@@ -69,6 +69,8 @@ const listEl = useReadingPosition({
   controls: { activeTab, sortMode, searchText },
 });
 
+let isUnmounted = false;
+
 // Settings: Profile form
 const profileNickname = ref('');
 const profileUsername = ref('');
@@ -164,14 +166,14 @@ const visibleItems = computed(() => {
 
 let searchTimer: number | undefined;
 watch(searchText, () => {
-  if (!auth.isLoggedIn || activeTab.value === 'settings') return;
+  if (resettingAuth || !auth.isLoggedIn || activeTab.value === 'settings') return;
   ++loadSeq;
   loading.value = true;
   errorMsg.value = '';
   window.clearTimeout(searchTimer);
   searchTimer = window.setTimeout(() => void loadList(), 300);
 });
-watch(sortMode, () => { if (auth.isLoggedIn) void loadList(); });
+watch(sortMode, () => { if (!resettingAuth && auth.isLoggedIn) void loadList(); });
 
 function selectTab(tab: SpaceTab) {
   if (tab === activeTab.value) return;
@@ -310,6 +312,9 @@ async function handleAvatarFileChange(e: Event) {
   input.value = '';
   if (!file || !auth.user || avatarUploading.value) return;
 
+  const owner = auth.currentUid;
+  const isCurrentOwner = () => !isUnmounted && auth.currentUid === owner;
+
   profileError.value = '';
   avatarUploading.value = true;
   try {
@@ -318,6 +323,7 @@ async function handleAvatarFileChange(e: Event) {
       maxDimension: 512,
       createPreviewUrl: false,
     });
+    if (!isCurrentOwner()) return;
     const presign = await api.presignUpload({
       sha256: compressed.sha256,
       sizeBytes: compressed.sizeBytes,
@@ -325,6 +331,7 @@ async function handleAvatarFileChange(e: Event) {
       visibility: 'public',
       filename: `${compressed.sha256.slice(0, 12)}.${compressed.extension}`,
     });
+    if (!isCurrentOwner()) return;
 
     if (!presign.deduplicated) {
       if (!presign.uploadUrl) throw new Error('服务端未返回上传地址');
@@ -335,40 +342,54 @@ async function handleAvatarFileChange(e: Event) {
         undefined,
         presign.requiredHeaders
       );
+      if (!isCurrentOwner()) return;
       const done = await api.completeUpload({ mediaId: presign.mediaId });
+      if (!isCurrentOwner()) return;
       if (done.status === 'blocked') {
         profileError.value = done.message || '图片未通过安全审核';
         return;
       }
       if (done.status !== 'approved') {
-        site.notify(done.message || '图片已提交审核，通过后请重新上传', 'warning');
+        site.notify(done.message || '图片审核中', 'warning');
         return;
       }
     } else if (presign.status !== 'approved') {
-      site.notify('图片尚未通过审核，请稍后重试', 'warning');
+      site.notify('图片审核中', 'warning');
       return;
     }
 
     await auth.updateProfile({ avatarMediaId: presign.mediaId });
+    if (!isCurrentOwner()) return;
     site.notify('头像已更新', 'success');
   } catch (err) {
-    profileError.value = err instanceof Error ? err.message : '头像上传失败';
+    if (isCurrentOwner()) {
+      profileError.value = err instanceof Error ? err.message : '头像上传失败';
+    }
   } finally {
-    avatarUploading.value = false;
+    if (isCurrentOwner()) {
+      avatarUploading.value = false;
+    }
   }
 }
 
 async function handleResetAvatar() {
   if (!auth.user || !auth.user.avatarUrl || avatarUploading.value) return;
+  const owner = auth.currentUid;
+  const isCurrentOwner = () => !isUnmounted && auth.currentUid === owner;
   profileError.value = '';
   avatarUploading.value = true;
   try {
     await auth.updateProfile({ avatarMediaId: null });
+    if (!isCurrentOwner()) return;
     site.notify('已恢复默认头像', 'success');
   } catch (err) {
-    profileError.value = err instanceof ApiError ? err.message : '操作失败';
+    if (isCurrentOwner()) {
+      profileError.value = err instanceof ApiError ? err.message : '操作失败';
+    }
   } finally {
-    avatarUploading.value = false;
+    if (isCurrentOwner()) {
+      avatarUploading.value = false;
+    }
   }
 }
 
@@ -395,11 +416,23 @@ async function handleChangePassword() {
   }
 }
 
+const loggingOut = ref(false);
+let resettingAuth = false;
+
 async function handleLogout() {
-  await auth.explicitLogout();
-  site.notify('已退出登录', 'info');
-  await site.loadBootstrap();
-  router.push('/');
+  if (loggingOut.value) return;
+  loggingOut.value = true;
+  try {
+    await auth.explicitLogout();
+    if (isUnmounted) return;
+    site.notify('已退出登录', 'info');
+    await site.loadBootstrap();
+    if (!isUnmounted) await router.push('/');
+  } catch (err) {
+    if (!isUnmounted) site.notify(err instanceof Error ? err.message : '退出登录失败', 'error');
+  } finally {
+    loggingOut.value = false;
+  }
 }
 
 function onTabKeydown(e: KeyboardEvent) {
@@ -424,7 +457,11 @@ watch(
   () => auth.isLoggedIn ? auth.currentUid : null,
   (loggedIn, previous) => {
     visitorPreview.value = false;
+    avatarUploading.value = false;
+    profileSubmitting.value = false;
+    pwdSubmitting.value = false;
     if (previous) {
+      resettingAuth = true;
       activeTab.value = 'posts';
       searchText.value = '';
       sortMode.value = 'latest';
@@ -433,6 +470,7 @@ watch(
       pwdError.value = '';
       userBio.value = null;
       postCount.value = likeCount.value = followerCount.value = followingCount.value = myTotalViews.value = 0;
+      void nextTick(() => { resettingAuth = false; });
     }
     ++loadSeq;
     ++statsSeq;
@@ -448,6 +486,7 @@ watch(
 );
 
 onUnmounted(() => {
+  isUnmounted = true;
   ++loadSeq;
   ++statsSeq;
   window.clearTimeout(searchTimer);
@@ -706,8 +745,8 @@ onUnmounted(() => {
                     {{ sysNotifLabel }}
                   </button>
                 </div>
-                <button type="button" class="ds-btn ds-btn--danger ds-btn--sm" @click="handleLogout">
-                  <IconSvg name="logout" :size="14" /> 退出登录
+                <button type="button" class="ds-btn ds-btn--danger ds-btn--sm" :disabled="loggingOut" @click="handleLogout">
+                  <IconSvg name="logout" :size="14" /> {{ loggingOut ? '退出中…' : '退出登录' }}
                 </button>
               </div>
             </section>

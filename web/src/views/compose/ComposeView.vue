@@ -46,6 +46,7 @@ const blogReadOnly = computed(() => blog.value && (!auth.isLoggedIn || auth.user
 const editPostId = typeof route.query.edit === 'string' ? route.query.edit.trim() : '';
 const isEditMode = Boolean(editPostId);
 const editReady = ref(!isEditMode);
+const editBlockIsPrivate = ref(false);
 let editSeq = 0;
 let submitSeq = 0;
 const loadingEdit = ref(false);
@@ -120,7 +121,7 @@ const noLocalDraft = computed(() =>
 );
 
 const requiredMediaVisibility = computed<MediaVisibility>(() =>
-  visibility.value === 'public' && !selectedBlock.value?.isPrivate ? 'public' : 'private'
+  visibility.value === 'public' && !editBlockIsPrivate.value && !selectedBlock.value?.isPrivate ? 'public' : 'private'
 );
 
 const readyMediaIds = computed(() =>
@@ -137,11 +138,21 @@ const hasFailedImage = computed(() =>
   images.value.some((i) => i.status === 'error')
 );
 
-const hasVisibilityMismatchImage = computed(() =>
-  images.value.some(
-    (i) => (i.status === 'approved' || i.status === 'review') && i.visibility !== requiredMediaVisibility.value
-  )
+const blocksKnown = computed(() =>
+  !isEditMode || Boolean(selectedBlock.value) || site.blocks.length > 0 || blog.value
 );
+
+const hasVisibilityMismatchImage = computed(() => {
+  if (!blocksKnown.value && visibility.value === 'public') return false;
+  return images.value.some(
+    (i) => (i.status === 'approved' || i.status === 'review') && i.visibility !== requiredMediaVisibility.value
+  );
+});
+
+function isImageVisibilityMismatch(img: UploadedImageEntry): boolean {
+  if (!blocksKnown.value && visibility.value === 'public') return false;
+  return img.visibility !== requiredMediaVisibility.value;
+}
 
 function loadDraftForCurrentUser() {
   const uid = auth.currentUid;
@@ -456,7 +467,7 @@ async function submitPost() {
     return;
   }
   if (hasVisibilityMismatchImage.value) {
-    submitError.value = '部分图片与当前帖子或板块的可见范围不匹配，请移除后重新上传';
+    submitError.value = '可见性不匹配，请移除重传';
     return;
   }
   if (!blog.value && !isEditMode && !postableBlocks.value.some(b => b.id === blockId.value)) {
@@ -648,6 +659,7 @@ async function loadEditPost() {
       return;
     }
     if (p.blockId) blockId.value = p.blockId;
+    editBlockIsPrivate.value = Boolean((p as { blockIsPrivate?: boolean }).blockIsPrivate);
     title.value = p.title || '';
     content.value = p.content || '';
     isAnonymous.value = Boolean(p.isAnonymous);
@@ -659,13 +671,19 @@ async function loadEditPost() {
     // media contains previewable attachments only; mediaIds preserves every
     // attachment, including pending reviews, in the author's original order.
     const previews = new Map((p.media ?? []).map(m => [m.id, m]));
+    const fallbackVisibility: MediaVisibility =
+      (p as { blockIsPrivate?: boolean }).blockIsPrivate === true ||
+      visibility.value !== 'public' ||
+      Boolean(selectedBlock.value?.isPrivate)
+        ? 'private'
+        : 'public';
     images.value = (p.mediaIds ?? [...previews.keys()]).map((id, i): UploadedImageEntry => {
       const m = previews.get(id);
       return {
         localId: `existing-${id}-${i}`,
         mediaId: id,
         previewUrl: m?.url || '',
-        visibility: m?.visibility ?? requiredMediaVisibility.value,
+        visibility: m?.visibility ?? fallbackVisibility,
         status: !m || m.status === 'review' ? 'review' : 'approved',
         progress: 100,
         sizeText: '',
@@ -859,7 +877,7 @@ onUnmounted(() => {
                 <img v-if="img.previewUrl" :src="img.previewUrl" alt="待上传图片" class="w-full h-full object-cover" />
                 <Transition name="ds-fade">
                   <div
-                    v-if="img.status !== 'approved' || img.visibility !== requiredMediaVisibility"
+                    v-if="img.status !== 'approved' || isImageVisibilityMismatch(img)"
                     class="absolute inset-0 bg-black/55 text-white p-1.5 flex flex-col items-center justify-center gap-1 text-[0.6875rem]"
                   >
                     <Transition name="ds-fade" mode="out-in">
@@ -867,7 +885,7 @@ onUnmounted(() => {
                       <span v-else-if="img.status === 'uploading'" key="uploading">上传中 {{ img.progress }}%</span>
                       <span v-else-if="img.status === 'checking'" key="checking">审核中…</span>
                       <span v-else-if="img.status === 'error'" key="error" class="text-red-300 leading-tight">{{ img.errorText }}</span>
-                      <span v-else-if="img.visibility !== requiredMediaVisibility" key="mismatch" class="text-amber-300 font-semibold leading-tight">可见性不匹配，请移除重传</span>
+                      <span v-else-if="isImageVisibilityMismatch(img)" key="mismatch" class="text-amber-300 font-semibold leading-tight">可见性不匹配，请移除重传</span>
                       <span v-else-if="img.status === 'review'" key="review" class="text-amber-300 font-semibold">待人工审核</span>
                     </Transition>
                   </div>

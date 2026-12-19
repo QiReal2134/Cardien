@@ -315,6 +315,32 @@ export function createAuthRoutes(deps: AppDeps) {
         row = found[0];
       }
 
+      /* 同步关联用户实体锁定键（uid:<id>），防止双标识（用户名 + 手机号）账号单 IP 失败阈值翻倍 */
+      const entityLockAccount = row ? `uid:${row.id}` : null;
+      const entityLockState = entityLockAccount
+        ? await getAuthLockoutState(db, kv, 'login', entityLockAccount, clientIp, nowMs)
+        : null;
+      const isEffectivelyLocked = Boolean(lockState.locked || entityLockState?.locked);
+      const effectiveRetryAfterSec = Math.max(
+        lockState.retryAfterSec,
+        entityLockState?.retryAfterSec ?? 0
+      );
+
+      if (isEffectivelyLocked && !lockState.locked && entityLockAccount) {
+        const entityBurst = await checkRouteRateLimit(
+          kv,
+          'auth_login_locked',
+          buildAuthLockKey('login', entityLockAccount, clientIp),
+          1,
+          60_000,
+          nowMs,
+        );
+        if (!entityBurst.allowed) {
+          c.header('Retry-After', String(Math.max(effectiveRetryAfterSec, entityBurst.retryAfterSec)));
+          return fail(c, ERROR_CODES.RATE_LIMITED, '该账号登录失败次数过多，请稍后再试', 429);
+        }
+      }
+
       /* 锁定期内依然校验口令：密码正确则立刻清锁放行（P1-4）；错误则返回 429 且不区分账号是否存在 */
       let pwdOk = false;
       if (row) {
@@ -325,8 +351,21 @@ export function createAuthRoutes(deps: AppDeps) {
 
       if (!row || !pwdOk) {
         const nextLock = await recordAuthFailure(db, kv, 'login', lockAccount, clientIp, nowMs);
-        if (lockState.locked) {
-          c.header('Retry-After', String(Math.max(1, nextLock.retryAfterSec || lockState.retryAfterSec)));
+        const nextEntityLock = entityLockAccount
+          ? await recordAuthFailure(db, kv, 'login', entityLockAccount, clientIp, nowMs)
+          : null;
+        if (isEffectivelyLocked) {
+          c.header(
+            'Retry-After',
+            String(
+              Math.max(
+                1,
+                nextLock.retryAfterSec,
+                nextEntityLock?.retryAfterSec ?? 0,
+                effectiveRetryAfterSec
+              )
+            )
+          );
           return fail(c, ERROR_CODES.RATE_LIMITED, '该账号登录失败次数过多，请稍后再试', 429);
         }
         return fail(c, ERROR_CODES.INVALID_CREDENTIALS, '账号或密码不正确，请核对后重试', 401);
@@ -350,8 +389,11 @@ export function createAuthRoutes(deps: AppDeps) {
         row.bannedUntil = null;
       }
 
-      /* 密码验证通过 -> 立刻清空 (account + IP) 锁定计数 */
+      /* 密码验证通过 -> 立刻清空 (account + IP) 与 (uid + IP) 锁定计数 */
       await clearAuthLockout(db, kv, 'login', lockAccount, clientIp);
+      if (entityLockAccount) {
+        await clearAuthLockout(db, kv, 'login', entityLockAccount, clientIp);
+      }
 
       /* 老账号 pbkdf2$ 或弱参数 scrypt$ 无感升级为标准 scrypt$ */
       const upgradedHash = needsPasswordRehash(row.passwordHash)
@@ -1214,6 +1256,7 @@ export function createAuthRoutes(deps: AppDeps) {
               eq(phoneVerificationCodes.phone, phone),
               eq(phoneVerificationCodes.codeHash, verifiedCodeHash),
               isNull(phoneVerificationCodes.consumedAt),
+              gt(phoneVerificationCodes.expiresAt, now),
             ),
           )
           .returning({ phone: phoneVerificationCodes.phone });

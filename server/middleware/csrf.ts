@@ -87,7 +87,7 @@ export function hasStrictJsonContentType(request: Request): boolean {
     if (request.method === 'POST') {
       try {
         if (new URL(request.url).pathname === '/api/toys/transfer/file') {
-          return ct.startsWith('multipart/form-data');
+          return ct === 'multipart/form-data' || ct.startsWith('multipart/form-data;');
         }
       } catch {
         /* ignore */

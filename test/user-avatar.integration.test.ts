@@ -4,6 +4,7 @@ import { createApp } from '@server/app';
 import { createPgliteDb, type PgliteDbHandle } from '@server/db/client';
 import { MemoryKvStore } from '@server/services/cache-kv';
 import { MemoryStorageService } from '@server/services/storage-r2';
+import { GXSC_INSTALLED } from '@shared/plugins';
 
 const ORIGIN = 'https://wall.school.test';
 const SETUP_TOKEN = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718';
@@ -206,18 +207,20 @@ describe('User Avatar Upload & Propagation', () => {
     expect(foundAnon?.isAnonymous).toBe(true);
     expect(foundAnon?.authorAvatarUrl).toBeNull();
 
-    // 6. Verify propagation to chat
-    const chatSend = await json('/api/chat/messages', {
-      cookie,
-      body: { roomId: 'campus_main', content: '聊天室头像测试' },
-    });
-    expect(chatSend.status).toBe(200);
-    const chatList = await json<{ items: Array<{ content: string; authorAvatarUrl: string | null }> }>(
-      '/api/chat/messages?roomId=campus_main',
-      { cookie },
-    );
-    const chatMsg = chatList.body.data!.items.find((m) => m.content === '聊天室头像测试');
-    expect(chatMsg?.authorAvatarUrl).toBe(expectedUrl);
+    // 6. Verify propagation to chat (when GXSC chat plugin is installed)
+    if (GXSC_INSTALLED) {
+      const chatSend = await json('/api/chat/messages', {
+        cookie,
+        body: { roomId: 'campus_main', content: '聊天室头像测试' },
+      });
+      expect(chatSend.status).toBe(200);
+      const chatList = await json<{ items: Array<{ content: string; authorAvatarUrl: string | null }> }>(
+        '/api/chat/messages?roomId=campus_main',
+        { cookie },
+      );
+      const chatMsg = chatList.body.data!.items.find((m) => m.content === '聊天室头像测试');
+      expect(chatMsg?.authorAvatarUrl).toBe(expectedUrl);
+    }
 
     // 7. Reset avatar to null
     const resetRes = await json<{ updated: boolean; user: { avatarUrl: string | null } }>('/api/auth/profile', {

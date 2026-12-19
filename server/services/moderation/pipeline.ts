@@ -198,6 +198,7 @@ const IMS_CONCURRENCY = 3;
 const HIGH_RISK_CHAT_RECALL_TAGS: ReadonlySet<ModerationRiskTag> = new Set<ModerationRiskTag>([
   'self_harm',
   'doxxing',
+  'privacy',
   'bullying',
   'nsfw',
 ]);
@@ -923,7 +924,8 @@ export async function runModerationPipeline(
                 nextIdx += 1;
 
                 let res: AliyunImageResult;
-                if (deadlineAt - Date.now() < 500) {
+                const remainingMs = deadlineAt - Date.now();
+                if (remainingMs < 500) {
                   res = {
                     skipped: false,
                     failed: true,
@@ -934,7 +936,10 @@ export async function runModerationPipeline(
                     error: 'Aliyun image moderation total deadline budget exceeded',
                   };
                 } else {
-                  res = await moderateImageWithAliyun(aliyunCfg, imageInputs[idx]);
+                  res = await moderateImageWithAliyun(
+                    { ...aliyunCfg, timeoutMs: Math.min(aliyunCfg.timeoutMs ?? 5_000, remainingMs) },
+                    imageInputs[idx],
+                  );
                 }
                 collected.push(res);
                 if (res.skipped) {
@@ -979,6 +984,15 @@ export async function runModerationPipeline(
           },
         });
       }
+    } else if (tmsSettled.status === 'rejected') {
+      const errMsg = tmsSettled.reason instanceof Error ? tmsSettled.reason.message : String(tmsSettled.reason);
+      decision = upgradeDecision(decision, 'review');
+      stages.push({
+        stage: 'tms',
+        decision: 'review',
+        riskTags: ['none'],
+        detail: { failed: true, error: errMsg },
+      });
     }
 
     // 2B. Tencent Cloud IMS
@@ -1021,6 +1035,15 @@ export async function runModerationPipeline(
           });
         }
       }
+    } else if (imsSettled.status === 'rejected') {
+      const errMsg = imsSettled.reason instanceof Error ? imsSettled.reason.message : String(imsSettled.reason);
+      decision = upgradeDecision(decision, 'review');
+      stages.push({
+        stage: 'ims',
+        decision: 'review',
+        riskTags: ['none'],
+        detail: { failed: true, error: errMsg },
+      });
     }
 
     // 2C. Alibaba Cloud Green TextModeration
@@ -1046,6 +1069,16 @@ export async function runModerationPipeline(
           },
         });
       }
+    } else if (aliyunTextSettled.status === 'rejected') {
+      const errMsg =
+        aliyunTextSettled.reason instanceof Error ? aliyunTextSettled.reason.message : String(aliyunTextSettled.reason);
+      decision = upgradeDecision(decision, 'review');
+      stages.push({
+        stage: 'aliyun_text',
+        decision: 'review',
+        riskTags: ['none'],
+        detail: { failed: true, error: errMsg },
+      });
     }
 
     // 2D. Alibaba Cloud Green ImageModeration
@@ -1068,6 +1101,18 @@ export async function runModerationPipeline(
           },
         });
       }
+    } else if (aliyunImageSettled.status === 'rejected') {
+      const errMsg =
+        aliyunImageSettled.reason instanceof Error
+          ? aliyunImageSettled.reason.message
+          : String(aliyunImageSettled.reason);
+      decision = upgradeDecision(decision, 'review');
+      stages.push({
+        stage: 'aliyun_image',
+        decision: 'review',
+        riskTags: ['none'],
+        detail: { failed: true, error: errMsg },
+      });
     }
 
     // 2E. Lightweight LLM semantic judge (uses original unmasked text with overlapping windowing)
@@ -1166,7 +1211,8 @@ export async function runModerationPipeline(
     hasSelfHarm ||
     riskTagSet.has('doxxing') ||
     riskTagSet.has('bullying') ||
-    (decision === 'block' && (riskTagSet.has('nsfw') || riskTagSet.has('forbidden_word')));
+    (decision === 'block' &&
+      (riskTagSet.has('privacy') || riskTagSet.has('nsfw') || riskTagSet.has('forbidden_word')));
 
   const userMessage = buildSanitizedUserMessage(
     decision,
@@ -1378,7 +1424,8 @@ export async function runAsyncChatLayer2Moderation(params: {
   const hasHighRiskRecallTag = riskTags.some((t) => HIGH_RISK_CHAT_RECALL_TAGS.has(t));
   const shouldRecall =
     decision === 'block' || (decision === 'review' && hasHighRiskRecallTag);
-  const shouldAlertAdmin = tagSet.has('self_harm') || tagSet.has('doxxing');
+  const shouldAlertAdmin =
+    tagSet.has('self_harm') || tagSet.has('doxxing') || tagSet.has('privacy');
 
   return {
     shouldRecall,

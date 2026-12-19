@@ -302,6 +302,8 @@ export const usePrefsStore = defineStore('prefs', () => {
   }
 
   let themeTransitionTimer: number | null = null;
+  let activeViewTransition: { skipTransition?: () => void } | null = null;
+  let themeAnimSeq = 0;
 
   function setTheme(pref: ThemePreference, origin?: { x: number; y: number }): void {
     hasExplicitTheme.value = true;
@@ -324,7 +326,11 @@ export const usePrefsStore = defineStore('prefs', () => {
       resolvedPerfTier.value === 'low';
 
     const docWithVT = document as Document & {
-      startViewTransition?: (cb: () => void) => { ready: Promise<void>; finished: Promise<void> };
+      startViewTransition?: (cb: () => void) => {
+        ready: Promise<void>;
+        finished: Promise<void>;
+        skipTransition?: () => void;
+      };
     };
 
     if (!prefersReduce && richMotionEnabled.value && typeof docWithVT.startViewTransition === 'function') {
@@ -333,12 +339,23 @@ export const usePrefsStore = defineStore('prefs', () => {
       const y = origin?.y ?? window.innerHeight / 2;
       const endRadius = Math.hypot(Math.max(x, window.innerWidth - x), Math.max(y, window.innerHeight - y));
 
+      try {
+        activeViewTransition?.skipTransition?.();
+      } catch {
+        // ignore if previous transition already finished
+      }
+      const seq = ++themeAnimSeq;
       const transition = docWithVT.startViewTransition(() => {
         applyDomTheme();
       });
+      activeViewTransition = transition;
+      transition.finished.finally(() => {
+        if (activeViewTransition === transition) activeViewTransition = null;
+      }).catch(() => {});
 
       transition.ready
         .then(() => {
+          if (seq !== themeAnimSeq) return;
           root.animate(
             {
               clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${endRadius}px at ${x}px ${y}px)`],

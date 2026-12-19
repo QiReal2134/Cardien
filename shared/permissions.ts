@@ -136,15 +136,14 @@ export function isSiteOwner(role?: UserRole | string | null): boolean {
 }
 
 /**
- * 板块全量管理（新建/编辑/删除板块、访问全部私密板块）仅限站长（super_admin）
- * 即使权限位被误授予普通管理员也必须拒绝
+ * 板块全量管理（新建/编辑/删除板块、访问全部私密板块）：
+ * 与 ADMIN_CAPS.manageBlocks 语义保持一致，需同时持有 ACCESS_ADMIN 与 MANAGE_BLOCK。
  */
 export function canManageAllBlocks(
   userPerm: PermInput,
   role?: UserRole | string | null,
 ): boolean {
-  if (role !== 'super_admin') return false;
-  return hasPerm(userPerm, PERM.MANAGE_BLOCK);
+  return canAdminCap(userPerm, 'manageBlocks', role);
 }
 
 /* ==========================================================================

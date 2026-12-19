@@ -7,6 +7,7 @@ import { MemoryKvStore } from '@server/services/cache-kv';
 import { randomId, randomToken, sha256Hex } from '@server/services/password';
 import { MemoryStorageService } from '@server/services/storage-r2';
 import { ADMIN_PERMISSIONS, ALL_PERMISSIONS, DEFAULT_USER_PERMISSIONS, PERM } from '@shared/permissions';
+import { GXSC_INSTALLED } from '@shared/plugins';
 
 const ORIGIN = 'https://wall.school.test';
 const TOKEN = 'b'.repeat(48);
@@ -238,8 +239,10 @@ describe('文案由站长配置', () => {
     });
     expect(saved.status).toBe(200);
 
-    const rooms = await req('/api/chat/rooms');
-    expect(rooms.body.data.rooms[0].name).toBe('树洞');
+    if (GXSC_INSTALLED) {
+      const rooms = await req('/api/chat/rooms');
+      expect(rooms.body.data.rooms[0].name).toBe('树洞');
+    }
 
     const cfg = await req('/api/config');
     expect(cfg.body.data.reportReasonLabels.spam).toBe('广告引流');

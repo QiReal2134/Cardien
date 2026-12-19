@@ -172,7 +172,7 @@ router.beforeEach(async (to) => {
     }
   }
 
-  if (to.name === 'compose' && site.config.siteMode === 'blog' && auth.user?.role !== 'super_admin') {
+  if (to.name === 'compose' && site.config.siteMode === 'blog' && (!auth.isLoggedIn || auth.user?.role !== 'super_admin')) {
     return { path: '/', replace: true };
   }
 

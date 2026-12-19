@@ -7,13 +7,29 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(self.clients.claim());
 });
 
+function safeNotificationPath(raw) {
+  if (typeof raw !== 'string') return '/messages';
+  var trimmed = raw.trim();
+  if (!trimmed || !trimmed.startsWith('/') || trimmed.startsWith('//')) return '/messages';
+  if (/[\\\x00-\x20\x7F<>"'`]/.test(trimmed)) return '/messages';
+  try {
+    var parsed = new URL(trimmed, self.location.origin);
+    if (parsed.origin !== self.location.origin) return '/messages';
+    var lower = parsed.pathname.toLowerCase();
+    var decoded = decodeURIComponent(lower);
+    if (lower === '/api' || lower.startsWith('/api/') || decoded === '/api' || decoded.startsWith('/api/')) {
+      return '/messages';
+    }
+    return parsed.pathname + parsed.search + parsed.hash;
+  } catch {
+    return '/messages';
+  }
+}
+
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const data = event.notification.data || {};
-  const targetPath =
-    typeof data.url === 'string' && data.url.startsWith('/') && !data.url.startsWith('//')
-      ? data.url
-      : '/messages';
+  const targetPath = safeNotificationPath(data.url);
   const notificationId = typeof data.notificationId === 'string' ? data.notificationId : '';
 
   event.waitUntil(

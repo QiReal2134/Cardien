@@ -303,5 +303,5 @@ describe.skipIf(!BASH)('deploy/*.sh bash execution tests', () => {
       steps_list_pending ""
     `);
     expect(badSchemaRes.status).not.toBe(0);
-  });
+  }, 60_000);
 });

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useModalA11y } from '@web/composables/useModalA11y';
 import IconSvg from './IconSvg.vue';
 
@@ -55,7 +55,7 @@ useModalA11y(isOpen, dialogRef, {
 });
 
 function onKeydown(e: KeyboardEvent) {
-  if (!isOpen.value || !hasMultiple.value) return;
+  if (!isOpen.value || !hasMultiple.value || e.defaultPrevented) return;
   if (e.key === 'ArrowLeft') {
     e.preventDefault();
     prev();
@@ -65,8 +65,15 @@ function onKeydown(e: KeyboardEvent) {
   }
 }
 
-onMounted(() => window.addEventListener('keydown', onKeydown));
-onUnmounted(() => window.removeEventListener('keydown', onKeydown));
+watch(
+  isOpen,
+  (open, _, onCleanup) => {
+    if (!open || typeof window === 'undefined') return;
+    window.addEventListener('keydown', onKeydown);
+    onCleanup(() => window.removeEventListener('keydown', onKeydown));
+  },
+  { immediate: true }
+);
 </script>
 
 <template>

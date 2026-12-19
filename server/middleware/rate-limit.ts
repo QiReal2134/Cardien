@@ -567,21 +567,25 @@ export interface IpRateLimitMiddlewareDeps {
 
 export function createIpRateLimitMiddleware(deps: IpRateLimitMiddlewareDeps): MiddlewareHandler {
   return async (c, next) => {
-    if (c.req.method === 'OPTIONS' || c.req.path === '/api/game/match/sync') {
+    if (c.req.method === 'OPTIONS') {
       await next();
       return;
     }
 
     const clientIp = (c.get('clientIp' as never) as string | undefined) || 'unknown';
     const nowMs = deps.now ? deps.now() : Date.now();
-    const limit = deps.env.IP_RATE_LIMIT;
-    const windowMs = deps.env.IP_RATE_WINDOW_MS;
+    const isGameSync = c.req.path === '/api/game/match/sync';
+    /* 对高频实时同步接口采用独立高阈值滑动窗口，避免完全豁免导致未认证/恶意洪泛绕过限流与访问日志 */
+    const baseLimit = deps.env.IP_RATE_LIMIT;
+    const limit = isGameSync && baseLimit > 0 ? Math.max(baseLimit, 30) : baseLimit;
+    const windowMs = isGameSync ? 1_000 : deps.env.IP_RATE_WINDOW_MS;
+    const bucketKey = isGameSync ? `ip:game_sync:${clientIp}` : `ip:${clientIp}`;
 
     /* 无法解析真实来源 IP 时跳过共享桶限流：把所有流量折叠进同一个 'unknown' 桶会直接造成全站 429 */
     const result =
       clientIp === 'unknown'
         ? { allowed: true, count: 0, limit, retryAfterSec: 0 }
-        : await checkSlidingWindowLimit(deps.kv, `ip:${clientIp}`, limit, windowMs, nowMs);
+        : await checkSlidingWindowLimit(deps.kv, bucketKey, limit, windowMs, nowMs);
 
     let requestWaitUntil: ((promise: Promise<unknown>) => void) | undefined = deps.waitUntil;
     if (!requestWaitUntil) {

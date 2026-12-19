@@ -3,7 +3,7 @@
    ========================================================================== */
 
 import { Hono } from 'hono';
-import { and, eq, inArray, or } from 'drizzle-orm';
+import { and, asc, eq, inArray, or } from 'drizzle-orm';
 import {
   ERROR_CODES,
   FEEDBACK_LIMITS,
@@ -174,6 +174,7 @@ export function createFeedbackRoutes(deps: AppDeps) {
           ),
         ),
       )
+      .orderBy(asc(users.createdAt), asc(users.id))
       .limit(FEEDBACK_LIMITS.MAX_DEV_RECIPIENTS * 2);
 
     const devRecipients = candidateDevs

@@ -59,6 +59,7 @@ const NO_STORE_CACHE_EXACT: ReadonlySet<string> = new Set([
   '/api/bootstrap',
   '/api/setup/status',
   '/api/post',
+  '/api/messages',
 ]);
 
 function allowsConditionalRevalidation(path: string): boolean {

@@ -244,11 +244,22 @@ export function createMessageRoutes(deps: AppDeps) {
         and(eq(directMessages.senderId, peerId), eq(directMessages.recipientId, user.id))
       );
 
+      /* 优先用 cursorId 回查 DB 原始微秒级 created_at，消除 toISOString() 截断为毫秒导致的重复或漏消息 */
+      let cursorTs: Date | null = date;
+      if (cursorId) {
+        const [anchor] = await deps.db
+          .select({ createdAt: directMessages.createdAt })
+          .from(directMessages)
+          .where(and(eq(directMessages.id, cursorId), pairCond))
+          .limit(1);
+        if (anchor) cursorTs = anchor.createdAt;
+      }
+
       const compare = isDelta ? gt : lt;
       const order = isDelta ? asc : desc;
-      const boundary = date ? or(
-        compare(directMessages.createdAt, date),
-        cursorId ? and(eq(directMessages.createdAt, date), compare(directMessages.id, cursorId)) : undefined
+      const boundary = cursorTs ? or(
+        compare(directMessages.createdAt, cursorTs),
+        cursorId ? and(eq(directMessages.createdAt, cursorTs), compare(directMessages.id, cursorId)) : undefined
       ) : undefined;
       const rows = await deps.db
         .select({
@@ -327,8 +338,51 @@ export function createMessageRoutes(deps: AppDeps) {
         return apiErr(c, ERROR_CODES.VALIDATION_ERROR, '私信内容需在 1–2000 字之间', 400);
       }
 
-      const rules = await loadEnabledForbiddenWords(deps.db, deps.kv);
       const now = new Date(nowMs);
+      /* 前置校验收件人有效性，避免无效/封禁/本人收件人触发付费云端审核与 duplicate 计数 */
+      let recipient: { id: string; name: string } | undefined;
+      if (toUserId) {
+        const [u] = await deps.db
+          .select({ id: users.id, name: users.name })
+          .from(users)
+          .where(and(eq(users.id, toUserId), isNotEffectivelyBannedSql(now)))
+          .limit(1);
+        recipient = u;
+      } else if (toAccount) {
+        const canManageUsers = canAdminCap(user.permissions, 'manageUsers', user.role);
+        const candidates = await findUsersByIdentifier(deps.db, toAccount, {
+          allowPhone: user.role === 'super_admin',
+        });
+        if (candidates.length === 0) {
+          return apiErr(c, ERROR_CODES.NOT_FOUND, '未找到收件人', 404);
+        }
+        if (candidates.length > 1) {
+          /* 昵称重名：把候选列出，仅管理员可看到 username，防止非管理员借重名枚举用户名 */
+          return apiErr(
+            c,
+            ERROR_CODES.VALIDATION_ERROR,
+            `「${toAccount}」对应 ${candidates.length} 位用户，请选择具体收件人`,
+            409,
+            {
+              candidates: candidates.map((item) => ({
+                id: item.id,
+                name: item.name,
+                ...(canManageUsers ? { username: item.username } : {}),
+              })),
+            }
+          );
+        }
+        recipient = { id: candidates[0]!.id, name: candidates[0]!.name };
+      }
+
+      if (!recipient) {
+        return apiErr(c, ERROR_CODES.NOT_FOUND, '未找到收件人', 404);
+      }
+      if (recipient.id === user.id) {
+        return apiErr(c, ERROR_CODES.VALIDATION_ERROR, '不能给自己发私信', 400);
+      }
+
+      const rules = await loadEnabledForbiddenWords(deps.db, deps.kv);
       const mod = await deps.moderation.moderateContent({
         targetType: 'chat',
         content: rawContent,
@@ -391,48 +445,6 @@ export function createMessageRoutes(deps: AppDeps) {
       const finalContent = mod.sanitizedContent.trim();
       if (!finalContent) {
         return apiErr(c, ERROR_CODES.CONTENT_BLOCKED, '私信内容未通过审核', 400);
-      }
-
-      let recipient: { id: string; name: string } | undefined;
-      if (toUserId) {
-        const [u] = await deps.db
-          .select({ id: users.id, name: users.name })
-          .from(users)
-          .where(and(eq(users.id, toUserId), isNotEffectivelyBannedSql(now)))
-          .limit(1);
-        recipient = u;
-      } else if (toAccount) {
-        const canManageUsers = canAdminCap(user.permissions, 'manageUsers', user.role);
-        const candidates = await findUsersByIdentifier(deps.db, toAccount, {
-          allowPhone: user.role === 'super_admin',
-        });
-        if (candidates.length === 0) {
-          return apiErr(c, ERROR_CODES.NOT_FOUND, '未找到收件人', 404);
-        }
-        if (candidates.length > 1) {
-          /* 昵称重名：把候选列出，仅管理员可看到 username，防止非管理员借重名枚举用户名 */
-          return apiErr(
-            c,
-            ERROR_CODES.VALIDATION_ERROR,
-            `「${toAccount}」对应 ${candidates.length} 位用户，请选择具体收件人`,
-            409,
-            {
-              candidates: candidates.map((item) => ({
-                id: item.id,
-                name: item.name,
-                ...(canManageUsers ? { username: item.username } : {}),
-              })),
-            }
-          );
-        }
-        recipient = { id: candidates[0]!.id, name: candidates[0]!.name };
-      }
-
-      if (!recipient) {
-        return apiErr(c, ERROR_CODES.NOT_FOUND, '未找到收件人', 404);
-      }
-      if (recipient.id === user.id) {
-        return apiErr(c, ERROR_CODES.VALIDATION_ERROR, '不能给自己发私信', 400);
       }
 
       const id = randomId('dm');
@@ -499,7 +511,7 @@ export function createMessageRoutes(deps: AppDeps) {
         })
         .from(notifications)
         .where(eq(notifications.userId, user.id))
-        .orderBy(desc(notifications.createdAt))
+        .orderBy(desc(notifications.createdAt), asc(notifications.id))
         .limit(limit + 1)
         .offset(offset);
 

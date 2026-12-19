@@ -2,7 +2,7 @@
 import AdminDialog from './AdminDialog.vue';
 import AdminSwitch from './AdminSwitch.vue';
 import ResponsiveTable from './ResponsiveTable.vue';
-import { onMounted, ref } from 'vue';
+import { onMounted, onUnmounted, ref } from 'vue';
 import { api, ApiError, type BlockItem } from '@web/api/client';
 import { useSiteStore } from '@web/stores/site';
 import { confirmAction } from '@web/composables/useConfirm';
@@ -14,6 +14,7 @@ const loading = ref(false);
 const loadError = ref('');
 const saving = ref(false);
 const deletingIds = ref<Set<string>>(new Set());
+let isUnmounted = false;
 
 // Create form
 const createOpen = ref(false);
@@ -48,13 +49,15 @@ async function loadBlocks() {
   loadError.value = '';
   try {
     const res = await api.listBlocks();
+    if (isUnmounted) return;
     blocks.value = res.blocks || [];
   } catch (err) {
+    if (isUnmounted) return;
     const msg = err instanceof ApiError ? err.message : '加载板块失败';
     loadError.value = msg;
     site.notify(msg, 'error');
   } finally {
-    loading.value = false;
+    if (!isUnmounted) loading.value = false;
   }
 }
 
@@ -164,6 +167,9 @@ async function removeBlock(row: BlockItem) {
 }
 
 onMounted(loadBlocks);
+onUnmounted(() => {
+  isUnmounted = true;
+});
 </script>
 
 <template>

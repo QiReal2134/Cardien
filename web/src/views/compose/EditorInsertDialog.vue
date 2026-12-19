@@ -103,7 +103,12 @@ function addTable() {
         <button type="submit" class="ds-btn ds-btn--primary">{{ link ? '更新' : '插入' }}</button>
       </div>
     </form>
-    <p v-else-if="tableTooLarge" role="alert" class="ds-field-error">{{ error }}</p>
+    <div v-else-if="tableTooLarge" class="flex flex-col gap-4">
+      <p role="alert" class="ds-field-error">{{ error }}</p>
+      <div class="actions">
+        <button type="button" class="ds-btn" @click="emit('close')">关闭</button>
+      </div>
+    </div>
     <div v-else @input="error = ''">
       <div class="flex items-center gap-4 mb-3">
         <label class="dimensions">列数

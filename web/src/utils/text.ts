@@ -44,6 +44,19 @@ export function sanitizeUrl(raw: string, forImage = false): string {
   return '';
 }
 
+export function sanitizeInternalPath(raw: string | null | undefined, fallback = '/messages'): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || UNSAFE_URL_CHARS.test(trimmed)) return fallback;
+  if (!isSafeRelativePath(trimmed, true)) return fallback;
+  try {
+    const parsed = new URL(trimmed, SENTINEL_ORIGIN);
+    if (parsed.origin !== SENTINEL_ORIGIN) return fallback;
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return fallback;
+  }
+}
+
 const MAX_SEARCH_REGEX_CACHE = 32;
 const searchRegexCache = new Map<string, RegExp>();
 

@@ -2,7 +2,7 @@
 import AdminDialog from './AdminDialog.vue';
 import AdminSwitch from './AdminSwitch.vue';
 import ResponsiveTable from './ResponsiveTable.vue';
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
   ADMIN_CAPABILITY_PERMS,
   ADMIN_PERMISSIONS,
@@ -34,6 +34,7 @@ const PAGE_SIZE = 50;
 const users = ref<AdminUserItem[]>([]);
 const loading = ref(false);
 const searchQ = ref('');
+const appliedQuery = ref('');
 const offset = ref(0);
 const total = ref(0);
 const hasMore = ref(false);
@@ -74,9 +75,19 @@ const banTotalSeconds = computed(() => {
 });
 
 const banDurationPreview = computed(() => {
-  if (banPermanent.value) return 'Banned (永久)';
-  return `Banned ${formatBanDuration(banTotalSeconds.value * 1000)}`;
+  if (banPermanent.value) return '永久封禁';
+  return `封禁 ${formatBanDuration(banTotalSeconds.value * 1000)}`;
 });
+
+const updatingUserIds = ref<Set<string>>(new Set());
+let isUnmounted = false;
+
+function setRowUpdating(userId: string, active: boolean) {
+  const next = new Set(updatingUserIds.value);
+  if (active) next.add(userId);
+  else next.delete(userId);
+  updatingUserIds.value = next;
+}
 
 // Custom title library + grant state
 const titleLibrary = ref<CustomTitleItem[]>([]);
@@ -127,11 +138,11 @@ async function loadUsers() {
   loadError.value = '';
   try {
     const res = (await api.adminListUsers({
-      q: searchQ.value.trim() || undefined,
+      q: appliedQuery.value || undefined,
       limit: PAGE_SIZE,
       offset: offset.value,
     } as Parameters<typeof api.adminListUsers>[0] & { offset?: number })) as AdminUsersResponse;
-    if (seq !== loadSeq) return;
+    if (isUnmounted || seq !== loadSeq) return;
     const list = res.items || res.users || [];
     users.value = list;
     total.value = typeof res.total === 'number' ? res.total : list.length;
@@ -144,16 +155,17 @@ async function loadUsers() {
           ? offset.value + PAGE_SIZE
           : null;
   } catch (err) {
-    if (seq !== loadSeq) return;
+    if (isUnmounted || seq !== loadSeq) return;
     const msg = err instanceof ApiError ? err.message : '加载用户列表失败';
     loadError.value = msg;
     site.notify(msg, 'error');
   } finally {
-    if (seq === loadSeq) loading.value = false;
+    if (!isUnmounted && seq === loadSeq) loading.value = false;
   }
 }
 
 function searchUsers() {
+  appliedQuery.value = searchQ.value.trim();
   offset.value = 0;
   void loadUsers();
 }
@@ -171,6 +183,7 @@ function goNextPage() {
 }
 
 async function toggleMute(row: AdminUserItem, nextMuted: boolean) {
+  if (updatingUserIds.value.has(row.id)) return;
   const ok = await confirmAction({
     title: nextMuted ? '禁言用户' : '解除禁言',
     message: nextMuted
@@ -179,12 +192,14 @@ async function toggleMute(row: AdminUserItem, nextMuted: boolean) {
     confirmText: nextMuted ? '禁言' : '解除',
     danger: nextMuted,
   });
-  if (!ok) return;
+  if (!ok || isUnmounted || updatingUserIds.value.has(row.id)) return;
 
+  setRowUpdating(row.id, true);
   const prev = Boolean(row.isMuted);
   row.isMuted = nextMuted;
   try {
     const res = await api.adminUpdateUser({ userId: row.id, isMuted: nextMuted });
+    if (isUnmounted) return;
     if (res.user) {
       row.permissions = res.user.permissions;
       row.isMuted = res.user.isMuted;
@@ -192,11 +207,14 @@ async function toggleMute(row: AdminUserItem, nextMuted: boolean) {
     site.notify(nextMuted ? `已禁言 ${row.name}` : `已解除禁言 ${row.name}`, 'success');
   } catch (err) {
     row.isMuted = prev;
-    site.notify(err instanceof ApiError ? err.message : '更新禁言状态失败', 'error');
+    if (!isUnmounted) site.notify(err instanceof ApiError ? err.message : '更新禁言状态失败', 'error');
+  } finally {
+    setRowUpdating(row.id, false);
   }
 }
 
 async function toggleVerify(row: AdminUserItem, nextVerified: boolean) {
+  if (updatingUserIds.value.has(row.id)) return;
   const ok = await confirmAction({
     title: nextVerified ? '用户认证' : '取消用户认证',
     message: nextVerified
@@ -205,19 +223,23 @@ async function toggleVerify(row: AdminUserItem, nextVerified: boolean) {
     confirmText: nextVerified ? '认证' : '取消认证',
     danger: !nextVerified,
   });
-  if (!ok) return;
+  if (!ok || isUnmounted || updatingUserIds.value.has(row.id)) return;
 
+  setRowUpdating(row.id, true);
   const prev = Boolean(row.isVerified);
   row.isVerified = nextVerified;
   try {
     const res = await api.adminUpdateUser({ userId: row.id, isVerified: nextVerified });
+    if (isUnmounted) return;
     if (res.user) {
       row.isVerified = Boolean(res.user.isVerified);
     }
     site.notify(nextVerified ? `已认证 ${row.name}` : `已取消 ${row.name} 的用户认证`, 'success');
   } catch (err) {
     row.isVerified = prev;
-    site.notify(err instanceof ApiError ? err.message : '更新用户认证状态失败', 'error');
+    if (!isUnmounted) site.notify(err instanceof ApiError ? err.message : '更新用户认证状态失败', 'error');
+  } finally {
+    setRowUpdating(row.id, false);
   }
 }
 
@@ -230,6 +252,7 @@ function setBanPreset(days: number, hours: number, minutes: number, seconds: num
 }
 
 async function toggleBan(row: AdminUserItem, nextBanned: boolean) {
+  if (updatingUserIds.value.has(row.id)) return;
   if (nextBanned) {
     banTarget.value = row;
     banPermanent.value = false;
@@ -247,30 +270,34 @@ async function toggleBan(row: AdminUserItem, nextBanned: boolean) {
     confirmText: '解封',
     danger: false,
   });
-  if (!ok) return;
+  if (!ok || isUnmounted || updatingUserIds.value.has(row.id)) return;
 
+  setRowUpdating(row.id, true);
   const prev = row.isBanned;
   const prevUntil = row.bannedUntil ?? null;
   row.isBanned = false;
   row.bannedUntil = null;
   try {
     await api.adminUpdateUser({ userId: row.id, isBanned: false });
-    site.notify(`已解封 ${row.name}`, 'success');
+    if (!isUnmounted) site.notify(`已解封 ${row.name}`, 'success');
   } catch (err) {
     row.isBanned = prev;
     row.bannedUntil = prevUntil;
-    site.notify(err instanceof ApiError ? err.message : '更新封禁状态失败', 'error');
+    if (!isUnmounted) site.notify(err instanceof ApiError ? err.message : '更新封禁状态失败', 'error');
+  } finally {
+    setRowUpdating(row.id, false);
   }
 }
 
 async function confirmBanWithDuration() {
   const target = banTarget.value;
-  if (!target || banSaving.value) return;
+  if (!target || banSaving.value || updatingUserIds.value.has(target.id)) return;
   if (!banPermanent.value && banTotalSeconds.value <= 0) {
     site.notify('请设置大于 0 的封禁时长', 'warning');
     return;
   }
 
+  setRowUpdating(target.id, true);
   banSaving.value = true;
   try {
     const res = await api.adminUpdateUser({
@@ -280,6 +307,7 @@ async function confirmBanWithDuration() {
         ? { bannedUntil: null }
         : { banDurationSeconds: banTotalSeconds.value }),
     });
+    if (isUnmounted) return;
     if (res.user) {
       target.isBanned = res.user.isBanned;
       target.bannedUntil = res.user.bannedUntil ?? null;
@@ -289,9 +317,10 @@ async function confirmBanWithDuration() {
     site.notify(`已封禁 ${target.name}（${banDurationPreview.value}）`, 'success');
     banOpen.value = false;
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '封禁用户失败', 'error');
+    if (!isUnmounted) site.notify(err instanceof ApiError ? err.message : '封禁用户失败', 'error');
   } finally {
-    banSaving.value = false;
+    setRowUpdating(target.id, false);
+    if (!isUnmounted) banSaving.value = false;
   }
 }
 
@@ -348,7 +377,7 @@ async function loadTitleLibrary() {
 
 async function grantTitle() {
   const target = editingUser.value;
-  if (!canManageTitles.value || !target || !selectedTitleId.value || granting.value) return;
+  if (!canManageTitles.value || !target || !selectedTitleId.value || granting.value || saving.value) return;
   if (target.canGrantTitle === false) {
     site.notify('仅可授予权限等级低于自己的账号', 'warning');
     return;
@@ -356,6 +385,7 @@ async function grantTitle() {
   granting.value = true;
   try {
     const res = await api.adminGrantTitle({ titleId: selectedTitleId.value, userIds: [target.id] });
+    if (isUnmounted) return;
     if (res.granted === 0) {
       site.notify('该用户已持有此称号或已达持有上限', 'warning');
     } else {
@@ -363,58 +393,85 @@ async function grantTitle() {
     }
     await refreshUser(target.id);
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '授予失败', 'error');
+    if (!isUnmounted) site.notify(err instanceof ApiError ? err.message : '授予失败', 'error');
   } finally {
-    granting.value = false;
+    if (!isUnmounted) granting.value = false;
   }
 }
 
 async function revokeTitle(titleId: string) {
   const target = editingUser.value;
-  if (!canManageTitles.value || !target || granting.value) return;
+  if (!canManageTitles.value || !target || granting.value || saving.value) return;
   if (target.canGrantTitle === false) {
     site.notify('仅可收回权限等级低于自己的账号的称号', 'warning');
     return;
   }
+  const titleName = target.customTitles?.find((t) => t.id === titleId)?.name || '该称号';
+  const ok = await confirmAction({
+    title: '收回称号',
+    message: `确定收回「${target.name}」的「${titleName}」吗？`,
+    confirmText: '收回',
+    danger: true,
+  });
+  if (!ok || isUnmounted || granting.value || saving.value) return;
   granting.value = true;
   try {
     await api.adminRevokeTitle({ titleId, userIds: [target.id] });
+    if (isUnmounted) return;
     site.notify('已收回称号', 'success');
     await refreshUser(target.id);
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '收回失败', 'error');
+    if (!isUnmounted) site.notify(err instanceof ApiError ? err.message : '收回失败', 'error');
   } finally {
-    granting.value = false;
+    if (!isUnmounted) granting.value = false;
   }
 }
 
 async function refreshUser(userId: string) {
   await loadUsers();
+  if (isUnmounted) return;
   const fresh = users.value.find((u) => u.id === userId);
-  if (fresh) editingUser.value = fresh;
+  if (fresh) {
+    editingUser.value = fresh;
+  } else if (editingUser.value?.id === userId) {
+    editingUser.value = null;
+    editOpen.value = false;
+  }
 }
 
 async function saveEdit() {
-  if (!editingUser.value) return;
+  if (!editingUser.value || saving.value || granting.value) return;
+  const target = editingUser.value;
+  const levelVal = Number(editLevel.value);
+  const expVal = Number(editExp.value);
+  if (levelsEnabled.value) {
+    if (!Number.isFinite(levelVal) || levelVal < 1 || levelVal > 6) {
+      site.notify('等级须为 1–6', 'warning');
+      return;
+    }
+    if (!Number.isFinite(expVal) || expVal < 0) {
+      site.notify('经验值须为非负整数', 'warning');
+      return;
+    }
+  }
   saving.value = true;
   try {
     let nextMask = 0n;
     for (const k of selectedPerms.value) {
       nextMask |= PERM[k];
     }
-    const target = editingUser.value;
     const nextName = editName.value.trim();
     const roleChanged = editRole.value !== target.role;
-    const levelChanged = levelsEnabled.value && editLevel.value !== (target.level ?? 1);
-    const expChanged = levelsEnabled.value && editExp.value !== (target.exp ?? 0);
+    const levelChanged = levelsEnabled.value && Math.floor(levelVal) !== (target.level ?? 1);
+    const expChanged = levelsEnabled.value && Math.floor(expVal) !== (target.exp ?? 0);
     const verifiedChanged = editVerified.value !== Boolean(target.isVerified);
     const shouldSendPerms =
       canManageIdentity.value && (permsDirty.value || (roleChanged && editRole.value === 'super_admin'));
 
     const res = await api.adminUpdateUser({
       userId: target.id,
-      ...(levelChanged ? { level: editLevel.value } : {}),
-      ...(expChanged ? { exp: editExp.value } : {}),
+      ...(levelChanged ? { level: Math.floor(levelVal) } : {}),
+      ...(expChanged ? { exp: Math.floor(expVal) } : {}),
       ...(verifiedChanged ? { isVerified: editVerified.value } : {}),
       ...(nextName && nextName !== target.name ? { name: nextName } : {}),
       ...(canManageIdentity.value
@@ -425,23 +482,30 @@ async function saveEdit() {
           }
         : {}),
     });
+    if (isUnmounted) return;
     if (res.user && !roleChanged && !shouldSendPerms) {
       const idx = users.value.findIndex((u) => u.id === res.user.id);
       if (idx !== -1) users.value[idx] = { ...users.value[idx], ...res.user };
     } else {
       await loadUsers();
     }
-    site.notify('已更新', 'success');
-    editOpen.value = false;
+    if (!isUnmounted) {
+      site.notify('已更新', 'success');
+      editOpen.value = false;
+    }
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '更新用户信息失败', 'error');
+    if (!isUnmounted) site.notify(err instanceof ApiError ? err.message : '更新用户信息失败', 'error');
   } finally {
-    saving.value = false;
+    if (!isUnmounted) saving.value = false;
   }
 }
 
 onMounted(() => {
   void loadUsers();
+});
+onUnmounted(() => {
+  isUnmounted = true;
+  ++loadSeq;
 });
 watch(canManageTitles, loadTitleLibrary, { immediate: true });
 </script>
@@ -529,7 +593,7 @@ watch(canManageTitles, loadTitleLibrary, { immediate: true });
           <template #isVerified="{ row }">
             <AdminSwitch
               :model-value="Boolean(row.isVerified)"
-              :disabled="row.canEdit === false"
+              :disabled="row.canEdit === false || updatingUserIds.has(row.id)"
               :aria-label="`${row.isVerified ? '取消用户认证' : '用户认证'} ${row.name}`"
               @update:model-value="(val: unknown) => toggleVerify(row, Boolean(val))"
             />
@@ -537,7 +601,7 @@ watch(canManageTitles, loadTitleLibrary, { immediate: true });
           <template #isMuted="{ row }">
             <AdminSwitch
               :model-value="Boolean(row.isMuted)"
-              :disabled="row.canMute === false"
+              :disabled="row.canMute === false || updatingUserIds.has(row.id)"
               :aria-label="`${row.isMuted ? '解除禁言' : '禁言'} ${row.name}`"
               @update:model-value="(val: unknown) => toggleMute(row, Boolean(val))"
             />
@@ -546,7 +610,7 @@ watch(canManageTitles, loadTitleLibrary, { immediate: true });
             <div class="flex flex-wrap items-center gap-1.5">
               <AdminSwitch
                 :model-value="row.isBanned"
-                :disabled="row.canBan === false"
+                :disabled="row.canBan === false || updatingUserIds.has(row.id)"
                 :aria-label="`${row.isBanned ? '解封' : '封禁'} ${row.name}`"
                 @update:model-value="(val: unknown) => toggleBan(row, Boolean(val))"
               />
@@ -601,7 +665,7 @@ watch(canManageTitles, loadTitleLibrary, { immediate: true });
       <div class="flex flex-col gap-4">
         <div>
           <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">昵称</div>
-          <t-input v-model="editName" maxlength="24" placeholder="昵称" />
+          <t-input v-model="editName" maxlength="24" />
         </div>
 
         <div class="flex items-center justify-between py-1">
@@ -687,8 +751,8 @@ watch(canManageTitles, loadTitleLibrary, { immediate: true });
               {{ t.name }}
               <button
                 type="button"
-                class="border-0 bg-transparent p-0 ml-1 cursor-pointer opacity-60 hover:opacity-100 disabled:opacity-30 disabled:cursor-not-allowed"
-                :disabled="granting || editingUser.canGrantTitle === false"
+                class="border-0 bg-transparent inline-flex items-center justify-center min-w-[24px] min-h-[24px] max-md:min-w-[36px] max-md:min-h-[36px] -my-1 -mr-1.5 ml-0.5 cursor-pointer opacity-60 hover:opacity-100 disabled:opacity-30 disabled:cursor-not-allowed"
+                :disabled="granting || saving || editingUser.canGrantTitle === false"
                 aria-label="收回称号"
                 @click="revokeTitle(t.id)"
               >
