@@ -4,13 +4,16 @@ import IconSvg from '@web/components/IconSvg.vue';
 import EditorModal from './EditorModal.vue';
 import type { Format } from './markdown-edit';
 
-export type Command = Format | 'link' | 'table' | 'undo' | 'redo' | 'image';
-export type Mode = 'write' | 'preview' | 'split';
+export type Command = Format | 'link' | 'table' | 'undo' | 'redo' | 'image' | 'math' | 'mermaid';
+export type Mode = 'write' | 'preview' | 'split' | 'wysiwyg';
 const props = defineProps<{ mode: Mode; canSplit: boolean; canUndo: boolean; canRedo: boolean; canUpload: boolean }>();
 const emit = defineEmits<{ command: [action: Command]; switch: [mode: Mode] }>();
 
 const modes = [
-  { key: 'write', label: '编辑' }, { key: 'preview', label: '预览' }, { key: 'split', label: '分栏' },
+  { key: 'write', label: '源码' },
+  { key: 'preview', label: '预览' },
+  { key: 'split', label: '分栏' },
+  { key: 'wysiwyg', label: '可视化' },
 ] as const;
 const tools: Record<Command, { label: string; path: string; key?: string }> = {
   h1: { label: '一级标题', path: 'M3 5v14M14 5v14M3 12h11m3 1 3-2v8' },
@@ -31,6 +34,8 @@ const tools: Record<Command, { label: string; path: string; key?: string }> = {
   undo: { label: '撤销', key: 'Z', path: 'm9 5-5 5 5 5M4 10h10a6 6 0 0 1 6 6v2' },
   redo: { label: '重做', key: 'Shift+Z', path: 'm15 5 5 5-5 5m5-5H10a6 6 0 0 0-6 6v2' },
   image: { label: '添加图片', path: 'M3 4h18v16H3zM3 17l5-5 4 4 3-3 6 6M14 9a1.5 1.5 0 1 0 3 0 1.5 1.5 0 1 0-3 0' },
+  math: { label: '数学公式', path: 'M4 6h14M4 18h14M6 6l6 6-6 6' },
+  mermaid: { label: '流程图', path: 'M4 4h6v5H4zM14 15h6v5h-6zM10 6.5h7V15' },
 };
 const primary: Command[] = ['undo', 'redo', 'h2', 'bold', 'italic', 'strike', 'quote', 'bullet', 'ordered', 'task', 'link', 'code', 'fence', 'table'];
 const more = ref(false);

@@ -9,7 +9,7 @@ import { FORUM_PLUGINS, type PluginFlags } from './plugins';
 export const LOGIN_WALL_MODES = ['none', 'soft', 'hard'] as const;
 export type LoginWallMode = (typeof LOGIN_WALL_MODES)[number];
 
-export const REGISTRATION_MODES = ['account', 'sms'] as const;
+export const REGISTRATION_MODES = ['account', 'sms', 'email'] as const;
 export type RegistrationMode = (typeof REGISTRATION_MODES)[number];
 
 export const SETUP_PRESETS = ['forum', 'legacy'] as const;
@@ -19,6 +19,19 @@ export type SiteMode = (typeof SITE_MODES)[number];
 
 export const SITE_THEMES = ['light', 'dark'] as const;
 export type SiteTheme = (typeof SITE_THEMES)[number];
+
+export const THEME_PRESETS = ['default', 'editorial', 'midnight', 'forest', 'sunset'] as const;
+export type ThemePreset = (typeof THEME_PRESETS)[number];
+
+export interface CustomNavLink {
+  id: string;
+  label: string;
+  url: string;
+  newTab?: boolean;
+}
+
+export const MAX_CUSTOM_NAV_LINKS = 10;
+export const MAX_CUSTOM_CSS_LENGTH = 16_000;
 
 export const ALLOWED_PER_PAGE = [10, 20, 30, 50] as const;
 
@@ -69,8 +82,20 @@ export type ForbiddenWordAction = (typeof FORBIDDEN_WORD_ACTIONS)[number];
 export const POST_VISIBILITIES = ['public', 'private', 'selected'] as const;
 export type PostVisibility = (typeof POST_VISIBILITIES)[number];
 
-export const POST_STATUSES = ['published', 'pending', 'rejected', 'folded'] as const;
+export const POST_STATUSES = ['published', 'pending', 'rejected', 'folded', 'draft', 'scheduled'] as const;
 export type PostStatus = (typeof POST_STATUSES)[number];
+
+export const MAX_TAGS_PER_POST = 8;
+export const MAX_TAG_NAME_LENGTH = 24;
+export const MAX_SERIES_NAME_LENGTH = 60;
+export const POST_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,118}[a-z0-9]$|^[a-z0-9]$/;
+
+export interface PostCustomSeo {
+  metaTitle?: string;
+  metaDescription?: string;
+  keywords?: string;
+  canonicalUrl?: string;
+}
 
 export const ADMIN_POST_ACTIONS = ['approve', 'reject', 'archive', 'delete', 'hide'] as const;
 export type AdminPostAction = (typeof ADMIN_POST_ACTIONS)[number];
@@ -275,6 +300,57 @@ export const IMAGE_MIME_TO_EXT: Readonly<Record<AllowedImageMimeType, string>> =
   'image/gif': 'gif',
 };
 
+/* ---------- 富媒体扩展白名单（音频 / 视频 / 通用文档附件，严禁 SVG/HTML/可执行脚本） ---------- */
+
+export const ALLOWED_AUDIO_MIME_TYPES = [
+  'audio/mpeg',
+  'audio/ogg',
+  'audio/wav',
+  'audio/webm',
+  'audio/mp4',
+] as const;
+
+export const ALLOWED_VIDEO_MIME_TYPES = [
+  'video/mp4',
+  'video/webm',
+] as const;
+
+export const ALLOWED_FILE_MIME_TYPES = [
+  'application/pdf',
+  'application/zip',
+  'text/plain',
+  'text/markdown',
+] as const;
+
+export const ALLOWED_UPLOAD_MIME_TYPES = [
+  ...ALLOWED_IMAGE_MIME_TYPES,
+  ...ALLOWED_AUDIO_MIME_TYPES,
+  ...ALLOWED_VIDEO_MIME_TYPES,
+  ...ALLOWED_FILE_MIME_TYPES,
+] as const;
+export type AllowedUploadMimeType = (typeof ALLOWED_UPLOAD_MIME_TYPES)[number];
+export const ALLOWED_UPLOAD_MIME_SET: ReadonlySet<string> = new Set<string>(ALLOWED_UPLOAD_MIME_TYPES);
+
+export const UPLOAD_MIME_TO_EXT: Readonly<Record<AllowedUploadMimeType, string>> = {
+  'image/webp': 'webp',
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/gif': 'gif',
+  'audio/mpeg': 'mp3',
+  'audio/ogg': 'ogg',
+  'audio/wav': 'wav',
+  'audio/webm': 'weba',
+  'audio/mp4': 'm4a',
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
+  'application/pdf': 'pdf',
+  'application/zip': 'zip',
+  'text/plain': 'txt',
+  'text/markdown': 'md',
+};
+
+export const MAX_ATTACHMENT_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB 音视频/附件上限
+
 export const MEDIA_VISIBILITIES = ['public', 'private'] as const;
 export type MediaVisibility = (typeof MEDIA_VISIBILITIES)[number];
 
@@ -356,8 +432,14 @@ export interface SiteConfig {
   credits: CreditEntry[];
   /** 注册是否必须填写邀请码（关闭后邀请码为选填） */
   requireInviteCode: boolean;
-  /** 注册模式（账号密码 / 手机短信验证码） */
+  /** 注册模式（账号密码 / 手机短信验证码 / 邮箱验证码） */
   registrationMode: RegistrationMode;
+  /** 主题皮肤预设 */
+  themePreset?: ThemePreset;
+  /** 自定义主题 CSS */
+  customCss?: string;
+  /** 自定义顶部/侧边导航链接 */
+  customNavLinks?: CustomNavLink[];
   /** 内置功能模块开关 */
   plugins: PluginFlags;
 }
@@ -403,6 +485,9 @@ export const DEFAULT_SITE_CONFIG: Readonly<SiteConfig> = {
   credits: [],
   requireInviteCode: false,
   registrationMode: 'account',
+  themePreset: 'default',
+  customCss: '',
+  customNavLinks: [],
   plugins: { ...FORUM_PLUGINS },
 };
 

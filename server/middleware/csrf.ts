@@ -93,6 +93,15 @@ export function hasStrictJsonContentType(request: Request): boolean {
         /* ignore */
       }
     }
+    if (request.method === 'PUT') {
+      try {
+        if (new URL(request.url).pathname.startsWith('/api/upload/local-put/')) {
+          return true;
+        }
+      } catch {
+        /* ignore */
+      }
+    }
     return ct === 'application/json' || ct.startsWith('application/json;');
   }
 

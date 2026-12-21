@@ -181,6 +181,8 @@ export const useAuthStore = defineStore('auth', () => {
     username?: string;
     phone?: string;
     smsCode?: string;
+    email?: string;
+    emailCode?: string;
     password: string;
     inviteCode?: string;
     remember?: boolean;
@@ -189,11 +191,15 @@ export const useAuthStore = defineStore('auth', () => {
     try {
       const phone = payload.phone?.trim();
       const smsCode = payload.smsCode?.trim();
+      const email = payload.email?.trim().toLowerCase();
+      const emailCode = payload.emailCode?.trim();
       const res = await api.register({
         name: payload.name.trim(),
         ...(payload.username ? { username: payload.username.trim().toLowerCase() } : {}),
         ...(phone ? { phone } : {}),
         ...(smsCode ? { smsCode } : {}),
+        ...(email ? { email } : {}),
+        ...(emailCode ? { emailCode } : {}),
         password: payload.password,
         ...(payload.inviteCode?.trim() ? { inviteCode: payload.inviteCode.trim() } : {}),
         ...(payload.remember !== undefined ? { remember: payload.remember } : {}),
@@ -208,10 +214,11 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
-  /** 自助修改昵称 / @handle / 头像 */
+  /** 自助修改昵称 / @handle / 头像 / 邮件提醒 */
   async function updateProfile(payload: {
     nickname?: string;
     username?: string;
+    emailNotifyReply?: boolean;
     avatarMediaId?: string | null;
   }): Promise<SessionUser> {
     const res = await api.updateProfile(payload);

@@ -6,12 +6,16 @@ import { createHash } from 'node:crypto';
 import { Hono } from 'hono';
 import { and, eq, gte, inArray, isNull, lt, ne, or, sql } from 'drizzle-orm';
 import {
+  ALLOWED_AUDIO_MIME_TYPES,
+  ALLOWED_IMAGE_MIME_TYPES,
+  ALLOWED_VIDEO_MIME_TYPES,
   ERROR_CODES,
-  IMAGE_MIME_TO_EXT,
+  MAX_ATTACHMENT_SIZE_BYTES,
   MAX_IMAGE_SIZE_BYTES,
   MAX_UPLOADS_PER_DAY,
   PRESIGN_READ_EXPIRES_SEC,
   PRESIGN_UPLOAD_EXPIRES_SEC,
+  UPLOAD_MIME_TO_EXT,
 } from '../../shared/constants';
 import { PERM, canAdminCap, canManageAllBlocks, hasPerm } from '../../shared/permissions';
 import {
@@ -21,14 +25,22 @@ import {
   uploadPresignSchema,
 } from '../../shared/schemas/upload';
 import { canUserSeePost, canUserViewPrivateBlock } from '../db/queries/pinned';
-import { blocks, mediaAssets, moderationLogs, posts, users } from '../db/schema';
+import { blocks, mediaAssets, moderationLogs, posts, users, type MediaKind } from '../db/schema';
 import { checkRouteRateLimit } from '../middleware/rate-limit';
 import { randomId } from '../services/password';
+import { LocalDiskStorageService } from '../services/storage-local';
 import {
   buildQuarantineKey,
-  detectImageMagicBytes,
+  detectUploadMagicBytes,
   isObjectNotFoundError,
 } from '../services/storage-r2';
+
+function detectMediaKind(mime: string): MediaKind {
+  if ((ALLOWED_IMAGE_MIME_TYPES as readonly string[]).includes(mime)) return 'image';
+  if ((ALLOWED_AUDIO_MIME_TYPES as readonly string[]).includes(mime)) return 'audio';
+  if ((ALLOWED_VIDEO_MIME_TYPES as readonly string[]).includes(mime)) return 'video';
+  return 'file';
+}
 import {
   fail,
   loadEnabledForbiddenWords,
@@ -44,6 +56,17 @@ const QUARANTINE_EXPIRE_MS = Math.max(300_000, PRESIGN_UPLOAD_EXPIRES_SEC * 5 * 
 const PROCESSING_STALE_MS = 120_000;
 const IMS_BASE64_THRESHOLD_BYTES = 3 * 1024 * 1024;
 const VERIFIED_BLOCKLIST_PROVIDERS = ['tencent-ims', 'aliyun-green', 'human', 'sha256_blocklist'] as const;
+
+const EXT_TO_UPLOAD_MIME: Record<string, string> = Object.fromEntries(
+  Object.entries(UPLOAD_MIME_TO_EXT).map(([mime, ext]) => [ext.toLowerCase(), mime]),
+);
+EXT_TO_UPLOAD_MIME['jpeg'] = 'image/jpeg';
+
+function inferMimeFromKey(key: string): string | undefined {
+  const dot = key.lastIndexOf('.');
+  if (dot === -1) return undefined;
+  return EXT_TO_UPLOAD_MIME[key.slice(dot + 1).toLowerCase()];
+}
 
 class UploadQuotaError extends Error {
   constructor(message: string) { super(message); this.name = 'UploadQuotaError'; }
@@ -79,7 +102,9 @@ export function createUploadRoutes(deps: AppDeps) {
 
       const parsed = await parseJsonBody(c, uploadPresignSchema);
       if (!parsed.ok) return parsed.response;
-      const { sha256, mimeType, sizeBytes, visibility, purpose } = parsed.data;
+      const { sha256, mimeType, sizeBytes, visibility, purpose, filename } = parsed.data;
+      const mediaKind = detectMediaKind(mimeType);
+      const cleanOrigName = filename ? filename.replace(/[\r\n\x00-\x1f]/g, '').slice(0, 255) : null;
 
       if (purpose === 'poster') {
         if (!canAdminCap(user.permissions, 'manageConfig', user.role)) {
@@ -226,7 +251,7 @@ export function createUploadRoutes(deps: AppDeps) {
          放进事务不会拉长锁持有时间。 */
       const now = new Date(nowMs);
       const mediaId = randomId('med');
-      const ext = IMAGE_MIME_TO_EXT[mimeType] ?? 'webp';
+      const ext = UPLOAD_MIME_TO_EXT[mimeType] ?? 'bin';
       const quarantineKey = buildQuarantineKey(ext, now, mediaId);
 
       let presign: Awaited<ReturnType<typeof storage.createPresignedUploadUrl>>;
@@ -269,6 +294,8 @@ export function createUploadRoutes(deps: AppDeps) {
           r2Key: signed.key,
           sha256,
           mimeType,
+          mediaKind,
+          originalName: cleanOrigName,
           sizeBytes,
           visibility,
           status: 'quarantine',
@@ -322,6 +349,9 @@ export function createUploadRoutes(deps: AppDeps) {
           uploaderId: mediaAssets.uploaderId,
           r2Key: mediaAssets.r2Key,
           sha256: mediaAssets.sha256,
+          mimeType: mediaAssets.mimeType,
+          mediaKind: mediaAssets.mediaKind,
+          originalName: mediaAssets.originalName,
           visibility: mediaAssets.visibility,
           status: mediaAssets.status,
           modDetail: mediaAssets.modDetail,
@@ -390,11 +420,11 @@ export function createUploadRoutes(deps: AppDeps) {
       /* 1. Magic Bytes 校验：严禁 SVG/HTML/JS/伪装扩展名（不把未验真的客户端 sha256 写入全局黑名单，防止 DoS 投毒）
          关键区分：存储层读不到（网络抖动 / 鉴权 / Range 不支持 / 对象尚未可见 / 对象缺失）≠ 文件不是图片。
          只有"成功读到字节且文件头不是真图片"才是内容拦截；读不到一律不删对象、不误报，交由人工审核或提示重传。 */
-      let magic = await storage.inspectObjectMagicBytes(asset.r2Key);
+      let magic = await storage.inspectObjectMagicBytes(asset.r2Key, asset.mimeType);
       if (!magic.valid && magic.failureKind === 'storage') {
-        const headBytes = await storage.getObjectBytes(asset.r2Key, 16).catch(() => null);
+        const headBytes = await storage.getObjectBytes(asset.r2Key, 32).catch(() => null);
         if (headBytes && headBytes.byteLength > 0) {
-          magic = detectImageMagicBytes(headBytes);
+          magic = detectUploadMagicBytes(headBytes, asset.mimeType);
         }
       }
 
@@ -456,18 +486,20 @@ export function createUploadRoutes(deps: AppDeps) {
         );
       }
 
-      /* 2. 读取真实对象字节（硬限制 MAX_IMAGE_SIZE_BYTES + 1）、重算 SHA-256 校验 + IMS 审核 */
+      /* 2. 读取真实对象字节、重算 SHA-256 校验 + 图片 IMS 审核 */
+      const isImageKind = asset.mediaKind === 'image';
+      const maxKindBytes = isImageKind ? MAX_IMAGE_SIZE_BYTES : MAX_ATTACHMENT_SIZE_BYTES;
       const [rules, rawBytes] = await Promise.all([
         loadEnabledForbiddenWords(db, kv),
-        storage.getObjectBytes(asset.r2Key, MAX_IMAGE_SIZE_BYTES + 1),
+        storage.getObjectBytes(asset.r2Key, maxKindBytes + 1),
       ]);
 
-      if (rawBytes && rawBytes.byteLength > MAX_IMAGE_SIZE_BYTES) {
+      if (rawBytes && rawBytes.byteLength > maxKindBytes) {
         await storage.deleteObject(asset.r2Key).catch(() => {});
         await db.delete(mediaAssets).where(eq(mediaAssets.id, asset.id));
-        return fail(c, ERROR_CODES.FILE_TOO_LARGE, '图片大小超出限制，请压缩后重试', 400);
+        return fail(c, ERROR_CODES.FILE_TOO_LARGE, '文件大小超出限制，请压缩后重试', 400);
       }
-      if (rawBytes && rawBytes.byteLength < MIN_IMAGE_SIZE_BYTES) {
+      if (isImageKind && rawBytes && rawBytes.byteLength < MIN_IMAGE_SIZE_BYTES) {
         await storage.deleteObject(asset.r2Key).catch(() => {});
         await db.delete(mediaAssets).where(eq(mediaAssets.id, asset.id));
         return fail(
@@ -533,12 +565,22 @@ export function createUploadRoutes(deps: AppDeps) {
         }
       }
 
-      const imgMod = await moderation.moderateImage({
-        fileBytes: imsFileUrl ? undefined : rawBytes,
-        fileUrl: imsFileUrl,
-        dataId: asset.id,
-        forbiddenWords: rules,
-      });
+      const imgMod = isImageKind
+        ? await moderation.moderateImage({
+            fileBytes: imsFileUrl ? undefined : rawBytes,
+            fileUrl: imsFileUrl,
+            dataId: asset.id,
+            forbiddenWords: rules,
+          })
+        : {
+            decision: 'pass' as const,
+            userMessage: '',
+            riskTags: [],
+            ocrAcHits: [],
+            ocrPatternHits: [],
+            ims: { skipped: true, failed: false, decision: 'pass', label: null, score: 0 },
+            aliyun: null,
+          };
 
       const hasTencentIms = !imgMod.ims.skipped;
       const hasAliyunImg = Boolean(imgMod.aliyun && !imgMod.aliyun.skipped);
@@ -697,6 +739,60 @@ export function createUploadRoutes(deps: AppDeps) {
         status: 'approved' as const,
         url: promoted.publicUrl,
         visibility: asset.visibility,
+        mediaKind: asset.mediaKind,
+        mimeType: magic.detectedMime,
+        originalName: asset.originalName ?? null,
+      });
+    })
+
+    /* 本地磁盘存储直传与访问接口（STORAGE_DRIVER=local 时生效） */
+    .put('/local-put/:token', async (c) => {
+      if (!(storage instanceof LocalDiskStorageService)) {
+        return fail(c, ERROR_CODES.NOT_FOUND, '当前存储后端不支持本地直传', 404);
+      }
+      const token = c.req.param('token');
+      const buf = new Uint8Array(await c.req.arrayBuffer());
+      try {
+        const key = await storage.handleSignedPut(token, buf, c.req.header('content-type'));
+        return ok(c, { key, uploaded: true });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '上传失败';
+        return fail(c, ERROR_CODES.VALIDATION_ERROR, msg, 400);
+      }
+    })
+
+    .get('/local-private/:token', async (c) => {
+      if (!(storage instanceof LocalDiskStorageService)) {
+        return fail(c, ERROR_CODES.NOT_FOUND, '资源不存在', 404);
+      }
+      const payload = storage.verifyToken(c.req.param('token'), 'get');
+      if (!payload) return fail(c, ERROR_CODES.UNAUTHORIZED, '访问凭证无效或已过期', 403);
+      const bytes = await storage.getObjectBytes(payload.key);
+      if (!bytes) return fail(c, ERROR_CODES.NOT_FOUND, '文件不存在', 404);
+      const magic = detectUploadMagicBytes(bytes, inferMimeFromKey(payload.key));
+      return c.body(bytes as Uint8Array<ArrayBuffer>, 200, {
+        'Content-Type': magic.detectedMime || 'application/octet-stream',
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+    })
+
+    .get('/local-public/*', async (c) => {
+      if (!(storage instanceof LocalDiskStorageService)) {
+        return fail(c, ERROR_CODES.NOT_FOUND, '资源不存在', 404);
+      }
+      const prefix = '/api/upload/local-public/';
+      const rawKey = decodeURIComponent(c.req.path.slice(prefix.length));
+      if (!rawKey.startsWith('approved/public/')) {
+        return fail(c, ERROR_CODES.NOT_FOUND, '资源不存在', 404);
+      }
+      const bytes = await storage.getObjectBytes(rawKey);
+      if (!bytes) return fail(c, ERROR_CODES.NOT_FOUND, '文件不存在', 404);
+      const magic = detectUploadMagicBytes(bytes, inferMimeFromKey(rawKey));
+      return c.body(bytes as Uint8Array<ArrayBuffer>, 200, {
+        'Content-Type': magic.detectedMime || 'application/octet-stream',
+        'Cache-Control': 'public, max-age=31536000, immutable',
+        'X-Content-Type-Options': 'nosniff',
       });
     })
 

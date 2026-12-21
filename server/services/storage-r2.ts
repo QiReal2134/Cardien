@@ -23,27 +23,36 @@ import {
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
+import {
+  ALLOWED_IMAGE_MIME_TYPES,
+  ALLOWED_UPLOAD_MIME_TYPES,
+  MAX_ATTACHMENT_SIZE_BYTES,
+  MAX_IMAGE_SIZE_BYTES,
+  UPLOAD_MIME_TO_EXT,
+} from '../../shared/constants';
+
 export type AllowedImageMime = 'image/webp' | 'image/jpeg' | 'image/png' | 'image/gif';
+export type AllowedUploadMime = (typeof ALLOWED_UPLOAD_MIME_TYPES)[number];
 export type MediaVisibility = 'public' | 'private';
 
-export const ALLOWED_IMAGE_MIMES: ReadonlySet<string> = new Set<AllowedImageMime>([
-  'image/webp',
-  'image/jpeg',
-  'image/png',
-  'image/gif',
+export const ALLOWED_IMAGE_MIMES: ReadonlySet<string> = new Set<string>(ALLOWED_IMAGE_MIME_TYPES);
+export const ALLOWED_UPLOAD_MIMES: ReadonlySet<string> = new Set<string>(ALLOWED_UPLOAD_MIME_TYPES);
+
+const MIME_TO_EXT: Record<string, string> = UPLOAD_MIME_TO_EXT;
+
+export function extForMime(mime: string): string {
+  return MIME_TO_EXT[mime.toLowerCase()] ?? 'bin';
+}
+
+const ALLOWED_EXTS = new Set([
+  'webp', 'jpg', 'jpeg', 'png', 'gif',
+  'mp3', 'ogg', 'wav', 'weba', 'm4a',
+  'mp4', 'webm',
+  'pdf', 'zip', 'txt', 'md',
 ]);
 
-const MIME_TO_EXT: Record<AllowedImageMime, string> = {
-  'image/webp': 'webp',
-  'image/jpeg': 'jpg',
-  'image/png': 'png',
-  'image/gif': 'gif',
-};
-
-const ALLOWED_EXTS = new Set(['webp', 'jpg', 'jpeg', 'png', 'gif']);
-
-export const MIN_UPLOAD_BYTES = 12;
-export const DEFAULT_MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MiB hard ceiling
+export const MIN_UPLOAD_BYTES = 1;
+export const DEFAULT_MAX_UPLOAD_BYTES = MAX_ATTACHMENT_SIZE_BYTES; // 50 MiB ceiling for attachments
 export const DEFAULT_UPLOAD_EXPIRES_SEC = 60;
 export const DEFAULT_READ_EXPIRES_SEC = 300;
 
@@ -51,12 +60,14 @@ export interface R2StorageConfig {
   endpoint: string;
   /** 可选：后端内部直连 S3 的内网端点（如 http://127.0.0.1:9000），预签名 URL 仍使用公网 `endpoint`。 */
   internalEndpoint?: string;
+  region?: string;
+  forcePathStyle?: boolean;
   bucket: string;
   accessKeyId: string;
   secretAccessKey: string;
-  /** 可选的公开 CDN 源（如 `https://img.yourdomain.com`） (e.g. `https://img.yourdomain.com`) serving `approved/public/*`. */
+  /** 可选的公开 CDN 源（如 `https://img.yourdomain.com`） serving `approved/public/*`. */
   publicCdnOrigin?: string;
-  /** Maximum permitted single-object size in bytes (default 5 MiB). */
+  /** Maximum permitted single-object size in bytes (default 50 MiB). */
   maxUploadBytes?: number;
   /** Optional custom S3Client instance (useful for advanced mocking). */
   s3Client?: S3Client;
@@ -81,10 +92,10 @@ export interface PresignedUploadResult {
 
 export interface MagicBytesResult {
   valid: boolean;
-  detectedMime: AllowedImageMime | null;
+  detectedMime: string | null;
   /**
    * 失败归因（仅 valid=false 时有意义）：
-   * - `content`  已成功读到字节，但文件头不是真图片（SVG/HTML/JS/伪装扩展名等）——属于内容问题，可硬拦截；
+   * - `content`  已成功读到字节，但文件头不是真图片/允许媒体（SVG/HTML/JS/伪装扩展名等）——属于内容问题，可硬拦截；
    * - `storage`  存储层读取失败（网络抖动 / 鉴权 / Range 不支持 / 对象尚未可见 / 对象缺失）——属于基础设施问题，
    *              绝不能当成"这不是图片"，否则真实图片会被误判并被误删。
    * 未提供时按 `content` 保守处理（fail-closed）。
@@ -103,11 +114,11 @@ export interface PromoteResult {
 
 export interface StorageService {
   createPresignedUploadUrl(params: PresignedUploadParams): Promise<PresignedUploadResult>;
-  inspectObjectMagicBytes(key: string): Promise<MagicBytesResult>;
+  inspectObjectMagicBytes(key: string, expectedMime?: string): Promise<MagicBytesResult>;
   promoteFromQuarantine(
     quarantineKey: string,
     visibility: MediaVisibility,
-    contentType?: AllowedImageMime,
+    contentType?: string,
     options?: { deferDelete?: boolean },
   ): Promise<PromoteResult>;
   deleteObject(key: string): Promise<void>;
@@ -123,7 +134,7 @@ export interface StorageService {
   moveApprovedObject?(
     key: string,
     visibility: MediaVisibility,
-    contentType?: AllowedImageMime,
+    contentType?: string,
   ): Promise<PromoteResult>;
 }
 
@@ -314,6 +325,83 @@ export function detectImageMagicBytes(bytes: Uint8Array): MagicBytesResult {
   };
 }
 
+/**
+ * Validates raw file leading bytes for all allowed upload types (images, audio, video, pdf/zip/text).
+ * Always blocks SVG, HTML, XML, JS, and executable PE/ELF binaries.
+ */
+export function detectUploadMagicBytes(bytes: Uint8Array, expectedMime?: string): MagicBytesResult {
+  const mime = String(expectedMime ?? '').trim().toLowerCase();
+  if (!mime || ALLOWED_IMAGE_MIMES.has(mime)) {
+    return detectImageMagicBytes(bytes);
+  }
+  const slice = bytes.subarray(0, 32);
+  const headerHex = Buffer.from(slice.subarray(0, 16)).toString('hex');
+  if (slice.length === 0) {
+    return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Empty file', headerHex };
+  }
+
+  // Always block executable binaries (MZ / ELF / Mach-O) and dangerous markup
+  if ((slice[0] === 0x4d && slice[1] === 0x5a) || (slice[0] === 0x7f && slice[1] === 0x45 && slice[2] === 0x4c && slice[3] === 0x46)) {
+    return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Executable binaries are prohibited', headerHex };
+  }
+  const imgCheck = detectImageMagicBytes(slice);
+  if (imgCheck.reason && /prohibited/i.test(imgCheck.reason)) {
+    return imgCheck;
+  }
+
+  if (mime === 'application/pdf') {
+    if (slice.length >= 5 && Buffer.from(slice.subarray(0, 5)).toString('ascii') === '%PDF-') {
+      return { valid: true, detectedMime: 'application/pdf', headerHex };
+    }
+    return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Invalid PDF header', headerHex };
+  }
+  if (mime === 'application/zip') {
+    if (slice.length >= 4 && slice[0] === 0x50 && slice[1] === 0x4b && (slice[2] === 0x03 || slice[2] === 0x05 || slice[2] === 0x07)) {
+      return { valid: true, detectedMime: 'application/zip', headerHex };
+    }
+    return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Invalid ZIP signature', headerHex };
+  }
+  if (mime === 'audio/mpeg') {
+    const isId3 = slice.length >= 3 && slice[0] === 0x49 && slice[1] === 0x44 && slice[2] === 0x33;
+    const isFrameSync = slice.length >= 2 && slice[0] === 0xff && (slice[1]! & 0xe0) === 0xe0;
+    if (isId3 || isFrameSync) return { valid: true, detectedMime: 'audio/mpeg', headerHex };
+    return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Invalid MP3 signature', headerHex };
+  }
+  if (mime === 'audio/ogg') {
+    if (slice.length >= 4 && Buffer.from(slice.subarray(0, 4)).toString('ascii') === 'OggS') {
+      return { valid: true, detectedMime: 'audio/ogg', headerHex };
+    }
+    return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Invalid OGG signature', headerHex };
+  }
+  if (mime === 'audio/wav') {
+    if (slice.length >= 12 && Buffer.from(slice.subarray(0, 4)).toString('ascii') === 'RIFF' && Buffer.from(slice.subarray(8, 12)).toString('ascii') === 'WAVE') {
+      return { valid: true, detectedMime: 'audio/wav', headerHex };
+    }
+    return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Invalid WAV signature', headerHex };
+  }
+  if (mime === 'video/mp4' || mime === 'audio/mp4') {
+    if (slice.length >= 8 && Buffer.from(slice.subarray(4, 8)).toString('ascii') === 'ftyp') {
+      return { valid: true, detectedMime: mime, headerHex };
+    }
+    return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Invalid MP4/M4A signature', headerHex };
+  }
+  if (mime === 'video/webm' || mime === 'audio/webm') {
+    if (slice.length >= 4 && slice[0] === 0x1a && slice[1] === 0x45 && slice[2] === 0xdf && slice[3] === 0xa3) {
+      return { valid: true, detectedMime: mime, headerHex };
+    }
+    return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Invalid WebM signature', headerHex };
+  }
+  if (mime === 'text/plain' || mime === 'text/markdown') {
+    for (let i = 0; i < Math.min(slice.length, 32); i++) {
+      if (slice[i] === 0x00) {
+        return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Binary NUL bytes not allowed in text attachment', headerHex };
+      }
+    }
+    return { valid: true, detectedMime: mime, headerHex };
+  }
+  return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Unsupported attachment signature', headerHex };
+}
+
 async function readBoundedAsyncIterable(
   iterable: AsyncIterable<Uint8Array>,
   maxBytes?: number,
@@ -406,25 +494,27 @@ async function bodyToUint8Array(body: unknown, maxBytes?: number): Promise<Uint8
 function validateUploadParams(
   params: PresignedUploadParams,
   maxUploadBytes: number,
-): { key: string; contentType: AllowedImageMime; contentLength: number; expiresInSec: number } {
+): { key: string; contentType: string; contentLength: number; expiresInSec: number } {
   const mime = String(params.contentType || '').trim().toLowerCase();
-  if (!ALLOWED_IMAGE_MIMES.has(mime)) {
-    throw new Error(`Unsupported or forbidden image MIME type: ${params.contentType}`);
+  if (!ALLOWED_UPLOAD_MIMES.has(mime)) {
+    throw new Error(`Unsupported or forbidden MIME type: ${params.contentType}`);
   }
-  const typedMime = mime as AllowedImageMime;
-
+  const minBytes = ALLOWED_IMAGE_MIMES.has(mime) ? 12 : MIN_UPLOAD_BYTES;
+  const maxBytes = ALLOWED_IMAGE_MIMES.has(mime)
+    ? Math.min(maxUploadBytes, MAX_IMAGE_SIZE_BYTES)
+    : maxUploadBytes;
   const contentLength = Math.floor(Number(params.contentLength));
   if (
     !Number.isFinite(contentLength) ||
-    contentLength < MIN_UPLOAD_BYTES ||
-    contentLength > maxUploadBytes
+    contentLength < minBytes ||
+    contentLength > maxBytes
   ) {
     throw new Error(
-      `Invalid contentLength ${params.contentLength}: must be between ${MIN_UPLOAD_BYTES} and ${maxUploadBytes} bytes`,
+      `Invalid contentLength ${params.contentLength}: must be between ${minBytes} and ${maxBytes} bytes`,
     );
   }
 
-  const key = params.key ? params.key.trim() : buildQuarantineKey(MIME_TO_EXT[typedMime]);
+  const key = params.key ? params.key.trim() : buildQuarantineKey(extForMime(mime));
   if (!isSafeStorageKey(key) || !key.startsWith('quarantine/')) {
     throw new Error('Presigned upload key must reside safely under quarantine/');
   }
@@ -432,7 +522,7 @@ function validateUploadParams(
   const lastDot = key.lastIndexOf('.');
   const ext = lastDot > lastSlash ? key.slice(lastDot + 1).toLowerCase() : '';
   if (!ALLOWED_EXTS.has(ext)) {
-    throw new Error(`Unsupported or forbidden image file extension: ${ext || '(none)'}`);
+    throw new Error(`Unsupported or forbidden file extension: ${ext || '(none)'}`);
   }
 
   const expiresInSec = Math.max(
@@ -440,7 +530,7 @@ function validateUploadParams(
     Math.min(600, Math.floor(params.expiresInSec ?? DEFAULT_UPLOAD_EXPIRES_SEC)),
   );
 
-  return { key, contentType: typedMime, contentLength, expiresInSec };
+  return { key, contentType: mime, contentLength, expiresInSec };
 }
 
 function buildApprovedKey(quarantineKey: string, visibility: MediaVisibility): string {
@@ -488,16 +578,18 @@ export class R2StorageService implements StorageService {
       : null;
     this.maxUploadBytes = config.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
     const internalEp = config.internalEndpoint?.trim();
+    const region = config.region?.trim() || 'auto';
+    const forcePathStyle = config.forcePathStyle ?? true;
     this.presignClient =
       config.s3Client ??
       new S3Client({
-        region: 'auto',
+        region,
         endpoint: config.endpoint,
         credentials: {
           accessKeyId: config.accessKeyId,
           secretAccessKey: config.secretAccessKey,
         },
-        forcePathStyle: true,
+        forcePathStyle,
         requestChecksumCalculation: 'WHEN_REQUIRED',
         responseChecksumValidation: 'WHEN_REQUIRED',
       });
@@ -505,13 +597,13 @@ export class R2StorageService implements StorageService {
       config.s3Client ??
       (internalEp && internalEp !== config.endpoint.trim()
         ? new S3Client({
-            region: 'auto',
+            region,
             endpoint: internalEp,
             credentials: {
               accessKeyId: config.accessKeyId,
               secretAccessKey: config.secretAccessKey,
             },
-            forcePathStyle: true,
+            forcePathStyle,
             requestChecksumCalculation: 'WHEN_REQUIRED',
             responseChecksumValidation: 'WHEN_REQUIRED',
           })
@@ -550,7 +642,7 @@ export class R2StorageService implements StorageService {
     };
   }
 
-  async inspectObjectMagicBytes(key: string): Promise<MagicBytesResult> {
+  async inspectObjectMagicBytes(key: string, expectedMime?: string): Promise<MagicBytesResult> {
     if (!isSafeStorageKey(key)) {
       return {
         valid: false,
@@ -569,16 +661,16 @@ export class R2StorageService implements StorageService {
           new GetObjectCommand({
             Bucket: this.bucket,
             Key: key,
-            Range: 'bytes=0-15',
+            Range: 'bytes=0-31',
           }),
         );
-        const bytes = await bodyToUint8Array(res.Body, 16);
-        if (bytes.byteLength >= 4) return detectImageMagicBytes(bytes);
+        const bytes = await bodyToUint8Array(res.Body, 32);
+        if (bytes.byteLength >= 4) return detectUploadMagicBytes(bytes, expectedMime);
         if (bytes.byteLength > 0) {
           /* 非空但不足 4 字节：用兜底整对象限长读取确认真实长度，避免 1-3 字节伪造文件绕过 Magic Bytes 拦截 */
-          const fullHead = await this.getObjectBytes(key, 16);
+          const fullHead = await this.getObjectBytes(key, 32);
           if (fullHead && fullHead.byteLength > 0) {
-            return detectImageMagicBytes(fullHead);
+            return detectUploadMagicBytes(fullHead, expectedMime);
           }
         }
         /* 读到 0 字节或兜底读取失败：属于存储层问题 */
@@ -595,8 +687,8 @@ export class R2StorageService implements StorageService {
     }
 
     /* 兜底：部分 S3 兼容存储不支持 Range 或代理层吞掉 Range，退回限长整对象读取 */
-    const fallback = await this.getObjectBytes(key, 16);
-    if (fallback && fallback.byteLength > 0) return detectImageMagicBytes(fallback);
+    const fallback = await this.getObjectBytes(key, 32);
+    if (fallback && fallback.byteLength > 0) return detectUploadMagicBytes(fallback, expectedMime);
 
     return {
       valid: false,
@@ -610,12 +702,12 @@ export class R2StorageService implements StorageService {
   async promoteFromQuarantine(
     quarantineKey: string,
     visibility: MediaVisibility,
-    contentType?: AllowedImageMime,
+    contentType?: string,
     options?: { deferDelete?: boolean },
   ): Promise<PromoteResult> {
     const destKey = buildApprovedKey(quarantineKey, visibility);
     const verifiedMime =
-      contentType && ALLOWED_IMAGE_MIMES.has(contentType)
+      contentType && ALLOWED_UPLOAD_MIMES.has(contentType)
         ? contentType
         : 'application/octet-stream';
 
@@ -669,7 +761,7 @@ export class R2StorageService implements StorageService {
   async moveApprovedObject(
     key: string,
     visibility: MediaVisibility,
-    contentType?: AllowedImageMime,
+    contentType?: string,
   ): Promise<PromoteResult> {
     const destKey = buildMovedApprovedKey(key, visibility);
     if (destKey === key) {
@@ -681,7 +773,7 @@ export class R2StorageService implements StorageService {
     }
 
     const verifiedMime =
-      contentType && ALLOWED_IMAGE_MIMES.has(contentType)
+      contentType && ALLOWED_UPLOAD_MIMES.has(contentType)
         ? contentType
         : 'application/octet-stream';
 
@@ -827,7 +919,7 @@ export class MemoryStorageService implements StorageService {
     };
   }
 
-  async inspectObjectMagicBytes(key: string): Promise<MagicBytesResult> {
+  async inspectObjectMagicBytes(key: string, expectedMime?: string): Promise<MagicBytesResult> {
     if (!isSafeStorageKey(key)) {
       return {
         valid: false,
@@ -847,13 +939,13 @@ export class MemoryStorageService implements StorageService {
         headerHex: '',
       };
     }
-    return detectImageMagicBytes(obj.bytes.subarray(0, 16));
+    return detectUploadMagicBytes(obj.bytes.subarray(0, 32), expectedMime);
   }
 
   async promoteFromQuarantine(
     quarantineKey: string,
     visibility: MediaVisibility,
-    contentType?: AllowedImageMime,
+    contentType?: string,
     options?: { deferDelete?: boolean },
   ): Promise<PromoteResult> {
     const destKey = buildApprovedKey(quarantineKey, visibility);
@@ -862,7 +954,7 @@ export class MemoryStorageService implements StorageService {
       throw new Error(`Quarantine object not found: ${quarantineKey}`);
     }
     const verifiedMime =
-      contentType && ALLOWED_IMAGE_MIMES.has(contentType)
+      contentType && ALLOWED_UPLOAD_MIMES.has(contentType)
         ? contentType
         : 'application/octet-stream';
     this.objects.set(destKey, {
@@ -888,7 +980,7 @@ export class MemoryStorageService implements StorageService {
   async moveApprovedObject(
     key: string,
     visibility: MediaVisibility,
-    contentType?: AllowedImageMime,
+    contentType?: string,
   ): Promise<PromoteResult> {
     const destKey = buildMovedApprovedKey(key, visibility);
     if (destKey === key) {
@@ -903,7 +995,7 @@ export class MemoryStorageService implements StorageService {
       throw new Error(`Approved object not found: ${key}`);
     }
     const verifiedMime =
-      contentType && ALLOWED_IMAGE_MIMES.has(contentType)
+      contentType && ALLOWED_UPLOAD_MIMES.has(contentType)
         ? contentType
         : 'application/octet-stream';
     this.objects.set(destKey, {
@@ -963,6 +1055,8 @@ export function createR2Storage(config?: Partial<R2StorageConfig> | null): Stora
   return new R2StorageService({
     endpoint: config.endpoint,
     internalEndpoint: config.internalEndpoint,
+    region: config.region,
+    forcePathStyle: config.forcePathStyle,
     bucket: config.bucket,
     accessKeyId: config.accessKeyId,
     secretAccessKey: config.secretAccessKey,

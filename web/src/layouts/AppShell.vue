@@ -4,7 +4,7 @@ import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { siteDescription } from '@shared/seo';
 import { isPluginEnabled } from '@shared/plugins';
 import { prefetchRouteByName } from '@web/router';
-import { api } from '@web/api/client';
+import { api, type CustomPageItem } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
@@ -222,10 +222,24 @@ const ownHeader = computed(() => mobileChat.value || (
   isMobile.value && !shouldBlockByWall.value &&
   (route.name === 'post-detail' || (route.name === 'compose' && auth.isLoggedIn))
 ));
-const communityPage = computed(() => ['feed', 'boards', 'articles', 'post-detail', 'saved', 'credits'].includes(String(route.name)));
+const communityPage = computed(() => ['feed', 'boards', 'articles', 'post-detail', 'saved', 'credits', 'tags', 'tag-detail', 'archives', 'series', 'custom-page'].includes(String(route.name)));
 const wide = useMediaQuery('(min-width: 1280px)');
 const workspace = computed(() => !blog.value && wide.value && communityPage.value && !shouldBlockByWall.value);
 const flatPage = computed(() => communityPage.value || route.path.startsWith('/toys/') || ['compose', 'me', 'messages', 'toys', 'privacy', 'guidelines'].includes(String(route.name)));
+
+const navCustomPages = ref<CustomPageItem[]>([]);
+const customNavLinks = computed(() => {
+  const fromConfig = Array.isArray(site.config.customNavLinks) ? site.config.customNavLinks : [];
+  const fromPages = navCustomPages.value
+    .filter((p) => p.showInNav !== false)
+    .map((p) => ({
+      id: `page-${p.id}`,
+      label: p.title,
+      url: `/page/${p.slug}`,
+      newTab: false,
+    }));
+  return [...fromPages, ...fromConfig];
+});
 
 const moreLinks = computed<NavItem[]>(() => {
   const list: NavItem[] = [];
@@ -235,6 +249,22 @@ const moreLinks = computed<NavItem[]>(() => {
   }
   if (!workspace.value) {
     list.push({ id: 'saved', label: '收藏', to: '/saved', icon: 'bookmark', match: (p) => p === '/saved' });
+  }
+  list.push(
+    { id: 'tags', label: '标签', to: '/tags', icon: 'flag', match: (p) => p.startsWith('/tags') },
+    { id: 'archives', label: '归档', to: '/archives', icon: 'calendar', match: (p) => p === '/archives' },
+    { id: 'series', label: '专题', to: '/series', icon: 'article', match: (p) => p === '/series' },
+  );
+  for (const nav of customNavLinks.value) {
+    if (nav.url.startsWith('/') && !nav.newTab) {
+      list.push({
+        id: nav.id,
+        label: nav.label,
+        to: nav.url,
+        icon: 'article',
+        match: (p) => p === nav.url,
+      });
+    }
   }
   list.push({ id: 'credits', label: '鸣谢', to: '/credits', icon: 'award', match: (p) => p === '/credits' });
   if (auth.canAdmin('overview')) {
@@ -248,6 +278,10 @@ const moreLinks = computed<NavItem[]>(() => {
   }
   return list;
 });
+
+const externalNavLinks = computed(() =>
+  customNavLinks.value.filter((n) => !n.url.startsWith('/') || n.newTab)
+);
 
 const moreOpen = ref(false);
 const moreRef = ref<HTMLElement | null>(null);
@@ -436,6 +470,9 @@ onMounted(() => {
     dm.start();
     void registerNotificationServiceWorker();
   }
+  void api.listPages().then((res) => {
+    navCustomPages.value = res.pages || [];
+  }).catch(() => {});
 });
 onUnmounted(() => {
   ++notifSeq;
@@ -500,6 +537,30 @@ onUnmounted(() => {
           >
             {{ link.label }}
           </RouterLink>
+          <template v-if="blog">
+            <RouterLink to="/tags" class="ds-toptab play-tab" :aria-current="route.path.startsWith('/tags') ? 'page' : undefined">标签</RouterLink>
+            <RouterLink to="/archives" class="ds-toptab play-tab" :aria-current="route.path === '/archives' ? 'page' : undefined">归档</RouterLink>
+            <RouterLink to="/series" class="ds-toptab play-tab" :aria-current="route.path === '/series' ? 'page' : undefined">专题</RouterLink>
+          </template>
+          <template v-for="nav in customNavLinks" :key="nav.id">
+            <a
+              v-if="!nav.url.startsWith('/') || nav.newTab"
+              :href="nav.url"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="ds-toptab play-tab"
+            >
+              {{ nav.label }}
+            </a>
+            <RouterLink
+              v-else-if="blog"
+              :to="nav.url"
+              class="ds-toptab play-tab"
+              :aria-current="route.path === nav.url ? 'page' : undefined"
+            >
+              {{ nav.label }}
+            </RouterLink>
+          </template>
         </nav>
       </div>
 
@@ -675,6 +736,20 @@ onUnmounted(() => {
                 <span>{{ item.label }}</span>
               </RouterLink>
 
+              <a
+                v-for="nav in externalNavLinks"
+                :key="nav.id"
+                :href="nav.url"
+                target="_blank"
+                rel="noopener noreferrer"
+                role="menuitem"
+                class="flex items-center gap-2.5 px-3.5 py-2.5 text-[0.875rem] no-underline text-[var(--ds-color-text)] hover:bg-[var(--ds-color-surface-soft)] transition-colors"
+                @click="closeMore"
+              >
+                <IconSvg name="article" :size="18" class="text-[var(--ds-color-text-3)]" />
+                <span>{{ nav.label }}</span>
+              </a>
+
               <div class="my-1 h-px" style="background: var(--ds-color-border)" aria-hidden="true" />
 
               <button
@@ -820,6 +895,10 @@ onUnmounted(() => {
           <RouterLink to="/privacy">隐私政策</RouterLink>
           <span aria-hidden="true"> · </span>
           <RouterLink to="/guidelines">社区规则</RouterLink>
+          <template v-if="site.config.loginWall === 'none'">
+            <span aria-hidden="true"> · </span>
+            <a href="/rss.xml" target="_blank" rel="noopener">RSS</a>
+          </template>
         </footer>
       </main>
     </div>

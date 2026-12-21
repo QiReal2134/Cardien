@@ -61,6 +61,9 @@ export interface SessionUser {
   name: string;
   username?: string | null;
   phone?: string | null;
+  email?: string | null;
+  emailVerified?: boolean;
+  emailNotifyReply?: boolean;
   role: UserRole;
   permissions: string;
   exp: number;
@@ -128,12 +131,72 @@ export interface PostMediaItem {
   visibility?: MediaVisibility;
   status?: string;
   mimeType?: string;
+  mediaKind?: 'image' | 'audio' | 'video' | 'file';
+  originalName?: string | null;
+  sizeBytes?: number;
   width?: number;
   height?: number;
 }
 
+export interface TagItem {
+  id: string;
+  slug: string;
+  name: string;
+  description?: string;
+  color: string;
+  postCount?: number;
+}
+
+export interface PostRevisionItem {
+  id: string;
+  version: number;
+  title: string;
+  content: string;
+  summary: string;
+  editorId?: string | null;
+  editorName?: string | null;
+  createdAt: string;
+}
+
+export interface CustomPageItem {
+  id: string;
+  slug: string;
+  title: string;
+  content?: string;
+  summary?: string;
+  isPublished?: boolean;
+  showInNav?: boolean;
+  sortOrder?: number;
+  updatedAt?: string;
+}
+
+export interface RuntimeExtensionItem {
+  id: string;
+  name: string;
+  kind: 'webhook' | 'widget';
+  enabled: boolean;
+  configJson: Record<string, unknown>;
+  lastStatus?: string | null;
+  lastError?: string | null;
+  lastTriggeredAt?: string | null;
+}
+
+export interface PostCustomSeoMeta {
+  metaTitle?: string;
+  metaDescription?: string;
+  keywords?: string;
+  canonicalUrl?: string;
+}
+
 export interface PostItem {
   id: string;
+  slug?: string | null;
+  seriesName?: string | null;
+  tags?: TagItem[];
+  tocEnabled?: boolean;
+  customSeo?: PostCustomSeoMeta | null;
+  scheduledAt?: string | null;
+  publishedAt?: string | null;
   publiclyVisible?: boolean;
   title?: string | null;
   content: string;
@@ -292,6 +355,9 @@ export interface UploadCompleteResult {
   status: 'approved' | 'review' | 'blocked' | 'quarantine';
   url?: string | null;
   visibility?: MediaVisibility;
+  mediaKind?: 'image' | 'audio' | 'video' | 'file';
+  mimeType?: string;
+  originalName?: string | null;
   message?: string;
 }
 
@@ -1133,6 +1199,8 @@ export const api = {
     username?: string;
     phone?: string;
     smsCode?: string;
+    email?: string;
+    emailCode?: string;
     password: string;
     inviteCode?: string;
     remember?: boolean;
@@ -1145,17 +1213,54 @@ export const api = {
         name: payload.name,
         ...(payload.phone ? { phone: payload.phone } : {}),
         ...(payload.smsCode ? { smsCode: payload.smsCode } : {}),
+        ...(payload.email ? { email: payload.email } : {}),
+        ...(payload.emailCode ? { emailCode: payload.emailCode } : {}),
         password: payload.password,
         ...(payload.inviteCode ? { inviteCode: payload.inviteCode } : {}),
         remember: payload.remember ?? true,
       },
       silentAuth: true,
     }),
-  updateProfile: (payload: { nickname?: string; username?: string; avatarMediaId?: string | null }) =>
+  updateProfile: (payload: { nickname?: string; username?: string; emailNotifyReply?: boolean; avatarMediaId?: string | null }) =>
     apiRequest<{ updated: boolean; user: SessionUser }>('/api/auth/profile', {
       method: 'POST',
       body: payload,
     }),
+
+  /* ── OAuth2 / OIDC ── */
+  listOAuthProviders: () =>
+    apiRequest<{ providers: Array<{ id: string; label: string }> }>('/api/auth/oauth/providers', { silentAuth: true }),
+  listOAuthAccounts: () =>
+    apiRequest<{ accounts: Array<{ id: string; provider: string; providerUsername?: string | null; providerEmail?: string | null; createdAt: string }> }>('/api/auth/oauth/accounts'),
+  unbindOAuthAccount: (id: string) =>
+    apiRequest<{ unbound: boolean }>(`/api/auth/oauth/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  /* ── SMTP Email & Newsletter ── */
+  sendEmailCode: (email: string, purpose: 'register' | 'reset' | 'bind' = 'register') =>
+    apiRequest<{ sent: boolean; expiresIn: number; resendAfter: number; devCode?: string }>('/api/auth/email/send', {
+      method: 'POST',
+      body: { email, purpose },
+      silentAuth: true,
+    }),
+  bindEmail: (payload: { email: string; code: string }) =>
+    apiRequest<{ email: string; emailVerified: boolean }>('/api/auth/email/bind', {
+      method: 'POST',
+      body: payload,
+    }),
+  resetPasswordByEmail: (payload: { email: string; code: string; newPassword: string }) =>
+    apiRequest<{ reset: boolean }>('/api/auth/email/reset-password', {
+      method: 'POST',
+      body: payload,
+      silentAuth: true,
+    }),
+  subscribeNewsletter: (email: string) =>
+    apiRequest<{ subscribed: boolean; email: string }>('/api/newsletter/subscribe', {
+      method: 'POST',
+      body: { email },
+      silentAuth: true,
+    }),
+  adminNewsletterStats: () =>
+    apiRequest<{ smtpConfigured: boolean; active: number; unsubscribed: number; pending: number }>('/api/admin/newsletter/stats'),
   listInvites: () =>
     apiRequest<{
       quota: number | null;
@@ -1214,18 +1319,46 @@ export const api = {
       '/api/recommend',
       { query: params, cacheTtlMs: 10_000 }
     ),
-  listPosts: (params: { q?: string; sort?: 'latest' | 'likes' | 'views'; block?: string; saved?: number; mine?: number; liked?: number; ownerOnly?: 1; offset?: number; limit?: number } = {}) =>
+  listPosts: (params: {
+    q?: string;
+    sort?: 'latest' | 'likes' | 'views';
+    block?: string;
+    tag?: string;
+    series?: string;
+    year?: number;
+    month?: number;
+    saved?: number;
+    mine?: number;
+    drafts?: number;
+    liked?: number;
+    ownerOnly?: 1;
+    offset?: number;
+    limit?: number;
+  } = {}) =>
     apiRequest<{ items: PostItem[]; posts?: PostItem[]; nextOffset?: number | null; hasMore?: boolean }>(
       '/api/post',
       { query: params, cacheTtlMs: 10_000 }
     ),
-  getPost: (id: string, opts: Pick<RequestOptions, 'fresh'> = {}) =>
-    apiRequest<{ post: PostItem; canPin?: boolean; hasVoted?: boolean; votedIndex?: number | null; votedIndices?: number[] | null; isOwner?: boolean }>('/api/post', { query: { id }, cacheTtlMs: 5_000, fresh: opts.fresh }),
+  getPost: (idOrSlug: string, opts: Pick<RequestOptions, 'fresh'> = {}) => {
+    const clean = idOrSlug.trim();
+    const isNum = /^[1-9][0-9]{0,23}$/.test(clean);
+    return apiRequest<{ post: PostItem; canPin?: boolean; hasVoted?: boolean; votedIndex?: number | null; votedIndices?: number[] | null; isOwner?: boolean }>(
+      '/api/post',
+      { query: isNum ? { id: clean } : { slug: clean }, cacheTtlMs: 5_000, fresh: opts.fresh },
+    );
+  },
   createPost: (payload: {
     blockId?: string;
     block?: string;
     title: string;
     content: string;
+    slug?: string | null;
+    tags?: string[];
+    seriesName?: string | null;
+    status?: 'published' | 'draft' | 'scheduled';
+    scheduledAt?: string | null;
+    tocEnabled?: boolean;
+    customSeo?: PostCustomSeoMeta | null;
     isAnonymous?: boolean;
     visibility?: PostVisibility;
     allowedUserIds?: string[];
@@ -1243,8 +1376,16 @@ export const api = {
     }>('/api/post', { method: 'POST', body: payload }),
   updatePost: (payload: {
     id: string;
-    title: string;
-    content: string;
+    title?: string;
+    content?: string;
+    slug?: string | null;
+    tags?: string[];
+    seriesName?: string | null;
+    status?: 'published' | 'draft' | 'scheduled';
+    scheduledAt?: string | null;
+    tocEnabled?: boolean;
+    customSeo?: PostCustomSeoMeta | null;
+    revisionSummary?: string;
     mediaIds?: string[];
     visibility?: PostVisibility;
     allowedUserIds?: string[];
@@ -1296,8 +1437,57 @@ export const api = {
       method: 'POST',
       body: payload,
     }),
-  search: (params: { q: string; sort?: 'latest' | 'hot'; block?: string; limit?: number; offset?: number }) =>
+  search: (params: { q: string; sort?: 'latest' | 'hot'; block?: string; tag?: string; series?: string; limit?: number; offset?: number }) =>
     apiRequest<{ items: PostItem[]; posts?: PostItem[]; total?: number; hasMore: boolean; nextOffset: number | null }>('/api/search', { query: params }),
+
+  /* ── Blog IA (Tags, Archives, Series, Custom Pages, Revisions, Extensions) ── */
+  listTags: () => apiRequest<{ tags: TagItem[] }>('/api/tags', { cacheTtlMs: 20_000 }),
+  createTag: (payload: { name: string; slug?: string; description?: string; color?: string }) =>
+    apiRequest<{ tag: TagItem }>('/api/tags', { method: 'POST', body: payload }),
+  deleteTag: (id: string) => apiRequest<{ deleted: boolean }>(`/api/tags/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listArchives: () =>
+    apiRequest<{
+      totalPosts: number;
+      archives: Array<{
+        year: number;
+        month: number;
+        key: string;
+        items: Array<{ id: string; slug?: string | null; title: string; seriesName?: string | null; createdAt: string; viewCount?: number; likeCount?: number; commentCount?: number }>;
+      }>;
+    }>('/api/archives', { cacheTtlMs: 20_000 }),
+  listSeries: () =>
+    apiRequest<{
+      series: Array<{
+        name: string;
+        count: number;
+        items: Array<{ id: string; slug?: string | null; title: string; createdAt: string }>;
+      }>;
+    }>('/api/series', { cacheTtlMs: 20_000 }),
+  listPages: () => apiRequest<{ pages: CustomPageItem[] }>('/api/pages', { cacheTtlMs: 30_000 }),
+  getPage: (slug: string) => apiRequest<{ page: CustomPageItem }>(`/api/pages/${encodeURIComponent(slug)}`),
+  adminListPages: () => apiRequest<{ pages: CustomPageItem[] }>('/api/admin/pages'),
+  adminSavePage: (payload: Omit<CustomPageItem, 'id' | 'updatedAt'> & { id?: string }) =>
+    apiRequest<{ page: CustomPageItem }>('/api/admin/pages', { method: 'POST', body: payload }),
+  adminDeletePage: (id: string) =>
+    apiRequest<{ deleted: boolean }>(`/api/admin/pages/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listPostRevisions: (postId: string) =>
+    apiRequest<{ revisions: PostRevisionItem[] }>('/api/post/revisions', { query: { postId }, fresh: true }),
+  rollbackPostRevision: (postId: string, revisionId: string) =>
+    apiRequest<{ rolledBack: boolean; version: number; title: string; content: string }>('/api/post/revisions/rollback', {
+      method: 'POST',
+      body: { postId, revisionId },
+    }),
+  listWidgets: () =>
+    apiRequest<{ widgets: Array<{ id: string; name: string; slot: string; title: string; content: string }> }>('/api/extensions/widgets', {
+      cacheTtlMs: 30_000,
+    }),
+  adminListExtensions: () => apiRequest<{ extensions: RuntimeExtensionItem[] }>('/api/admin/extensions'),
+  adminSaveExtension: (payload: { id?: string; name: string; kind: 'webhook' | 'widget'; enabled: boolean; config: Record<string, unknown> }) =>
+    apiRequest<{ extension: RuntimeExtensionItem }>('/api/admin/extensions', { method: 'POST', body: payload }),
+  adminDeleteExtension: (id: string) =>
+    apiRequest<{ deleted: boolean }>(`/api/admin/extensions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  adminTestExtension: (id: string) =>
+    apiRequest<{ extension: RuntimeExtensionItem }>(`/api/admin/extensions/${encodeURIComponent(id)}/test`, { method: 'POST', body: {} }),
   getUserProfile: (userId: string) =>
     apiRequest<{
       user: SessionUser & { bio?: string | null };
@@ -1336,13 +1526,13 @@ export const api = {
       followerCount: number;
     }>('/api/follows', { query: userId ? { userId } : undefined }),
 
-  // Upload (R2 presign + complete + private read)
+  // Upload (R2/S3/Local presign + complete + private read)
   presignUpload: (payload: {
     sha256: string;
     sizeBytes: number;
     mimeType: string;
     visibility: MediaVisibility;
-    purpose?: 'post' | 'poster';
+    purpose?: 'post' | 'poster' | 'attachment';
     filename?: string;
   }) => apiRequest<UploadPresignResult>('/api/upload/presign', { method: 'POST', body: payload }),
   completeUpload: (payload: { mediaId: string }) =>

@@ -76,6 +76,7 @@ const allTabs: AdminNavItem[] = [
   { to: '/admin/blocks', icon: 'grid', label: '板块', cap: 'manageBlocks' },
   { to: '/admin/users', icon: 'users', label: '用户', cap: 'manageUsers' },
   { to: '/admin/titles', icon: 'award', label: '称号库', cap: 'manageTitles', plugin: 'levels' },
+  { to: '/admin/extensions', icon: 'article', label: '页面与扩展', cap: 'manageConfig' },
   { to: '/admin/plugins', icon: 'grid', label: 'GXSC 扩展', cap: 'manageConfig', extension: true },
   { to: '/admin/config', icon: 'settings', label: '站点配置', cap: 'manageConfig' },
 ];

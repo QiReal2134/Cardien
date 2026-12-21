@@ -148,6 +148,13 @@
       "when": 1742515200000,
       "tag": "0021_tree_guests",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1742601600000,
+      "tag": "0022_blog_platform_features",
+      "breakpoints": true
     }
   ]
 }

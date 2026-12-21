@@ -235,6 +235,30 @@ export async function isKnownMigrationApplied(db: DbExecutor, tag: string): Prom
       );
       return extractRows<{ is_nullable?: string }>(res)[0]?.is_nullable === 'YES';
     }
+    case '0022_blog_platform_features': {
+      if (
+        !(await columnExists(db, 'users', 'email')) ||
+        !(await columnExists(db, 'posts', 'slug')) ||
+        !(await columnExists(db, 'posts', 'series_name')) ||
+        !(await columnExists(db, 'posts', 'scheduled_at')) ||
+        !(await columnExists(db, 'posts', 'custom_seo')) ||
+        !(await columnExists(db, 'media_assets', 'media_kind')) ||
+        !(await tableExists(db, 'tags')) ||
+        !(await tableExists(db, 'post_tags')) ||
+        !(await tableExists(db, 'post_revisions')) ||
+        !(await tableExists(db, 'custom_pages')) ||
+        !(await tableExists(db, 'user_oauth_accounts')) ||
+        !(await tableExists(db, 'email_verification_codes')) ||
+        !(await tableExists(db, 'email_subscriptions')) ||
+        !(await tableExists(db, 'runtime_extensions'))
+      ) {
+        return false;
+      }
+      const res = await db.execute(
+        sql`SELECT 1 AS ok FROM pg_constraint WHERE conname = 'chk_posts_status' AND pg_get_constraintdef(oid) LIKE '%draft%' AND pg_get_constraintdef(oid) LIKE '%scheduled%' LIMIT 1`
+      );
+      return extractRows(res).length > 0;
+    }
     default:
       return false;
   }

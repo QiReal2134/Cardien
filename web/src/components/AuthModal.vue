@@ -3,7 +3,7 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, watch }
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { useModalA11y } from '@web/composables/useModalA11y';
-import { ApiError } from '@web/api/client';
+import { api, ApiError } from '@web/api/client';
 import IconSvg from './IconSvg.vue';
 
 type LegalDocKey = 'privacy' | 'guidelines';
@@ -21,6 +21,12 @@ const phone = ref('');
 const smsCode = ref('');
 const smsSending = ref(false);
 const smsCooldown = ref(0);
+const email = ref('');
+const emailCode = ref('');
+const emailSending = ref(false);
+const emailCooldown = ref(0);
+const resetChannel = ref<'phone' | 'email'>('phone');
+const oauthProviders = ref<Array<{ id: string; label: string }>>([]);
 const remember = ref(true);
 const showPassword = ref(false);
 const agreed = ref(false);
@@ -37,17 +43,30 @@ watch(invitesEnabled, enabled => {
   }
 });
 const registrationMode = computed(() =>
-  site.config.registrationMode === 'account' ? 'account' : 'sms'
+  site.config.registrationMode === 'account'
+    ? 'account'
+    : site.config.registrationMode === 'email'
+      ? 'email'
+      : 'sms'
 );
 const isSmsRegistration = computed(() => registrationMode.value === 'sms');
+const isEmailRegistration = computed(() => registrationMode.value === 'email');
 const showPhoneFields = computed(
-  () => auth.authModalTab === 'reset' || (auth.authModalTab === 'register' && isSmsRegistration.value)
+  () =>
+    (auth.authModalTab === 'reset' && resetChannel.value === 'phone') ||
+    (auth.authModalTab === 'register' && isSmsRegistration.value)
+);
+const showEmailFields = computed(
+  () =>
+    (auth.authModalTab === 'reset' && resetChannel.value === 'email') ||
+    (auth.authModalTab === 'register' && isEmailRegistration.value)
 );
 const dialogRef = ref<HTMLElement | null>(null);
 const accountInputEl = ref<HTMLInputElement | null>(null);
 const phoneInputEl = ref<HTMLInputElement | null>(null);
 const nicknameInputEl = ref<HTMLInputElement | null>(null);
 let smsTimer: ReturnType<typeof setInterval> | null = null;
+let emailTimer: ReturnType<typeof setInterval> | null = null;
 
 useModalA11y(computed(() => auth.authModalOpen), dialogRef, {
   onClose: () => auth.closeAuthModal(),
@@ -77,6 +96,16 @@ watch(
         inviteCode.value = invitesEnabled.value ? pendingInvite : '';
         auth.pendingInviteCode = '';
       }
+      if (tab === 'reset') {
+        resetChannel.value = isEmailRegistration.value ? 'email' : 'phone';
+      }
+      if (typeof api.listOAuthProviders === 'function') {
+        void api.listOAuthProviders().then((res) => {
+          oauthProviders.value = res.providers || [];
+        }).catch(() => {
+          oauthProviders.value = [];
+        });
+      }
       nextTick(() => {
         // Keep arrows inside the tab list. Tab then enters the selected form.
         const tabs = dialogRef.value?.querySelector('[role="tablist"]');
@@ -95,6 +124,8 @@ function clearSensitiveFields(clearAccount: boolean) {
   nickname.value = '';
   phone.value = '';
   smsCode.value = '';
+  email.value = '';
+  emailCode.value = '';
   inviteCode.value = '';
   password.value = '';
   showPassword.value = false;
@@ -125,7 +156,55 @@ watch(phone, () => {
 
 onBeforeUnmount(() => {
   if (smsTimer) clearInterval(smsTimer);
+  if (emailTimer) clearInterval(emailTimer);
 });
+
+function startEmailCooldown(seconds: number) {
+  emailCooldown.value = Math.max(0, seconds);
+  if (emailTimer) clearInterval(emailTimer);
+  const deadline = Date.now() + emailCooldown.value * 1000;
+  emailTimer = setInterval(() => {
+    emailCooldown.value = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    if (emailCooldown.value === 0 && emailTimer) {
+      clearInterval(emailTimer);
+      emailTimer = null;
+    }
+  }, 250);
+}
+
+async function sendEmailCode() {
+  errorMsg.value = '';
+  const clean = email.value.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) {
+    errorMsg.value = '请输入有效邮箱';
+    return;
+  }
+  if (emailSending.value || emailCooldown.value > 0) return;
+  emailSending.value = true;
+  try {
+    const res = await api.sendEmailCode(clean, auth.authModalTab === 'reset' ? 'reset' : 'register');
+    startEmailCooldown(res.resendAfter);
+    if (res.devCode) emailCode.value = res.devCode;
+    site.notify('验证码已发送', 'success');
+  } catch (err) {
+    if (err instanceof ApiError) {
+      if (err.status === 429 && typeof err.retryAfterSec === 'number' && err.retryAfterSec > 0) {
+        startEmailCooldown(err.retryAfterSec);
+      }
+      errorMsg.value = err.message;
+    } else {
+      errorMsg.value = '验证码发送失败，请稍后重试';
+    }
+  } finally {
+    emailSending.value = false;
+  }
+}
+
+function startOAuthLogin(providerId: string) {
+  if (typeof window === 'undefined') return;
+  const next = encodeURIComponent(`${window.location.pathname}${window.location.search}`);
+  window.location.assign(`/api/auth/oauth/${encodeURIComponent(providerId)}/start?redirect=${next}`);
+}
 
 function startSmsCooldown(seconds: number) {
   smsCooldown.value = Math.max(0, seconds);
@@ -189,25 +268,43 @@ async function submit() {
       await auth.login(account.value, password.value, remember.value);
       site.notify('欢迎回来！', 'success');
     } else if (auth.authModalTab === 'reset') {
-      if (!/^1[3-9]\d{9}$/.test(phone.value.trim())) {
-        errorMsg.value = '请输入有效的 11 位手机号';
-        return;
-      }
-      if (!/^\d{6}$/.test(smsCode.value.trim())) {
-        errorMsg.value = '请输入 6 位短信验证码';
-        return;
-      }
       if (password.value.length < 8 || password.value.length > 128) {
         errorMsg.value = '请输入 8–128 位新密码';
         return;
       }
-      await auth.resetPassword({
-        phone: phone.value.trim(),
-        code: smsCode.value.trim(),
-        newPassword: password.value,
-      });
+      if (resetChannel.value === 'email') {
+        const cleanEmail = email.value.trim().toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+          errorMsg.value = '请输入有效邮箱';
+          return;
+        }
+        if (!/^\d{6}$/.test(emailCode.value.trim())) {
+          errorMsg.value = '请输入 6 位邮箱验证码';
+          return;
+        }
+        await api.resetPasswordByEmail({
+          email: cleanEmail,
+          code: emailCode.value.trim(),
+          newPassword: password.value,
+        });
+      } else {
+        if (!/^1[3-9]\d{9}$/.test(phone.value.trim())) {
+          errorMsg.value = '请输入有效的 11 位手机号';
+          return;
+        }
+        if (!/^\d{6}$/.test(smsCode.value.trim())) {
+          errorMsg.value = '请输入 6 位短信验证码';
+          return;
+        }
+        await auth.resetPassword({
+          phone: phone.value.trim(),
+          code: smsCode.value.trim(),
+          newPassword: password.value,
+        });
+      }
       site.notify('密码已重置，请登录', 'success');
       smsCode.value = '';
+      emailCode.value = '';
       password.value = '';
       showPassword.value = false;
       auth.authModalTab = 'login';
@@ -230,6 +327,15 @@ async function submit() {
           errorMsg.value = '请输入 6 位短信验证码';
           return;
         }
+      } else if (isEmailRegistration.value) {
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.value.trim().toLowerCase())) {
+          errorMsg.value = '请输入有效邮箱';
+          return;
+        }
+        if (!/^\d{6}$/.test(emailCode.value.trim())) {
+          errorMsg.value = '请输入 6 位邮箱验证码';
+          return;
+        }
       }
       if (!agreed.value) {
         errorMsg.value = '请先阅读并同意隐私政策与社区规则';
@@ -239,12 +345,14 @@ async function submit() {
         name: nickname.value,
         ...(isSmsRegistration.value
           ? { phone: phone.value.trim(), smsCode: smsCode.value.trim() }
-          : {}),
+          : isEmailRegistration.value
+            ? { email: email.value.trim().toLowerCase(), emailCode: emailCode.value.trim() }
+            : {}),
         password: password.value,
         ...(invitesEnabled.value && inviteCode.value.trim() ? { inviteCode: inviteCode.value.trim() } : {}),
       });
       site.notify(
-        !isSmsRegistration.value && created.username
+        !isSmsRegistration.value && !isEmailRegistration.value && created.username
           ? `注册成功，用户名：${created.username}`
           : '注册成功',
         'success'
@@ -346,6 +454,25 @@ async function submit() {
         </div>
 
         <form class="flex flex-col gap-3.5" @submit.prevent="submit">
+          <div v-if="auth.authModalTab === 'reset'" class="grid grid-cols-2 gap-1 p-1 rounded-[var(--ds-radius-md)]" style="background: var(--ds-color-surface-sink)">
+            <button
+              type="button"
+              class="h-9 rounded-[6px] text-sm font-medium border-0 cursor-pointer"
+              :style="{ background: resetChannel === 'phone' ? 'var(--ds-color-surface)' : 'transparent', color: resetChannel === 'phone' ? 'var(--ds-color-text)' : 'var(--ds-color-text-3)' }"
+              @click="resetChannel = 'phone'; errorMsg = ''"
+            >
+              手机验证
+            </button>
+            <button
+              type="button"
+              class="h-9 rounded-[6px] text-sm font-medium border-0 cursor-pointer"
+              :style="{ background: resetChannel === 'email' ? 'var(--ds-color-surface)' : 'transparent', color: resetChannel === 'email' ? 'var(--ds-color-text)' : 'var(--ds-color-text-3)' }"
+              @click="resetChannel = 'email'; errorMsg = ''"
+            >
+              邮箱验证
+            </button>
+          </div>
+
           <Transition name="ds-expand">
             <div v-if="auth.authModalTab === 'register'" class="flex flex-col gap-1.5">
               <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-nickname">昵称</label>
@@ -421,6 +548,49 @@ async function submit() {
                   @click="sendSmsCode"
                 >
                   {{ smsCooldown > 0 ? `${smsCooldown}s 后重发` : smsSending ? '发送中…' : '获取验证码' }}
+                </button>
+              </div>
+            </div>
+          </Transition>
+
+          <Transition name="ds-expand">
+            <div v-if="showEmailFields" class="flex flex-col gap-1.5">
+              <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-email">邮箱</label>
+              <input
+                id="auth-email"
+                v-model="email"
+                type="email"
+                maxlength="255"
+                autocomplete="email"
+                class="ds-input"
+                placeholder="邮箱地址"
+                required
+              />
+            </div>
+          </Transition>
+
+          <Transition name="ds-expand">
+            <div v-if="showEmailFields" class="flex flex-col gap-1.5">
+              <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-email-code">邮箱验证码</label>
+              <div class="flex items-center gap-2">
+                <input
+                  id="auth-email-code"
+                  v-model="emailCode"
+                  type="text"
+                  inputmode="numeric"
+                  maxlength="6"
+                  autocomplete="one-time-code"
+                  class="ds-input min-w-0 flex-1"
+                  placeholder="6 位验证码"
+                  required
+                />
+                <button
+                  type="button"
+                  class="ds-btn ds-btn--sm shrink-0"
+                  :disabled="emailSending || emailCooldown > 0"
+                  @click="sendEmailCode"
+                >
+                  {{ emailCooldown > 0 ? `${emailCooldown}s 后重发` : emailSending ? '发送中…' : '获取验证码' }}
                 </button>
               </div>
             </div>
@@ -537,6 +707,20 @@ async function submit() {
           >
             返回登录
           </button>
+
+          <div v-if="auth.authModalTab !== 'reset' && oauthProviders.length" class="pt-3 border-t border-[var(--ds-color-border)] flex flex-col gap-2">
+            <div class="flex flex-wrap gap-2">
+              <button
+                v-for="p in oauthProviders"
+                :key="p.id"
+                type="button"
+                class="ds-btn ds-btn--sm flex-1"
+                @click="startOAuthLogin(p.id)"
+              >
+                {{ p.label }}
+              </button>
+            </div>
+          </div>
         </form>
       </div>
       </div>

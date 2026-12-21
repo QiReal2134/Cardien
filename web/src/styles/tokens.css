@@ -529,3 +529,70 @@
   --ds-lv6-fg: var(--td-error-color-8);
   --ds-lv6-bd: var(--td-error-color-5);
 }
+
+/* ---------- Theme Presets (themePreset) ---------- */
+:root[data-theme-preset='editorial'] {
+  --td-font-family: 'Noto Serif SC', 'Source Han Serif SC', Georgia, 'Songti SC', serif;
+  --ds-color-bg: #faf7f2;
+  --ds-color-surface: #fffdf9;
+  --ds-color-surface-soft: #f3ede2;
+  --ds-color-brand: #8c4a27;
+  --ds-color-brand-hover: #70391c;
+  --ds-color-brand-text: #8c4a27;
+  --ds-color-brand-soft: rgba(140, 74, 39, 0.1);
+}
+:root[data-theme='dark'][data-theme-preset='editorial'] {
+  --ds-color-bg: #181411;
+  --ds-color-surface: #221c17;
+  --ds-color-surface-soft: #2c241d;
+  --ds-color-brand: #d98b5f;
+  --ds-color-brand-text: #e6a883;
+}
+
+:root[data-theme-preset='midnight'] {
+  --ds-color-brand: #6d28d9;
+  --ds-color-brand-hover: #5b21b6;
+  --ds-color-brand-text: #6d28d9;
+  --ds-color-brand-soft: rgba(109, 40, 217, 0.1);
+}
+:root[data-theme='dark'][data-theme-preset='midnight'] {
+  --ds-color-bg: #090b10;
+  --ds-color-surface: #111622;
+  --ds-color-surface-soft: #1a2133;
+  --ds-color-brand: #8b5cf6;
+  --ds-color-brand-text: #a78bfa;
+}
+
+:root[data-theme-preset='forest'] {
+  --ds-color-bg: #f3f7f4;
+  --ds-color-surface: #ffffff;
+  --ds-color-surface-soft: #e6efe8;
+  --ds-color-brand: #157347;
+  --ds-color-brand-hover: #105c38;
+  --ds-color-brand-text: #157347;
+  --ds-color-brand-soft: rgba(21, 115, 71, 0.1);
+}
+:root[data-theme='dark'][data-theme-preset='forest'] {
+  --ds-color-bg: #0f1713;
+  --ds-color-surface: #16221c;
+  --ds-color-surface-soft: #1f2e26;
+  --ds-color-brand: #34d399;
+  --ds-color-brand-text: #6ee7b7;
+}
+
+:root[data-theme-preset='sunset'] {
+  --ds-color-bg: #fff8f3;
+  --ds-color-surface: #ffffff;
+  --ds-color-surface-soft: #ffede0;
+  --ds-color-brand: #d9531e;
+  --ds-color-brand-hover: #b84214;
+  --ds-color-brand-text: #c84715;
+  --ds-color-brand-soft: rgba(217, 83, 30, 0.1);
+}
+:root[data-theme='dark'][data-theme-preset='sunset'] {
+  --ds-color-bg: #191210;
+  --ds-color-surface: #241915;
+  --ds-color-surface-soft: #31211b;
+  --ds-color-brand: #fb923c;
+  --ds-color-brand-text: #fdba74;
+}

@@ -14,11 +14,14 @@ import {
   MAX_CREDIT_DESCRIPTION_LENGTH,
   MAX_CREDIT_ENTRIES,
   MAX_CREDIT_NAME_LENGTH,
+  MAX_CUSTOM_CSS_LENGTH,
+  MAX_CUSTOM_NAV_LINKS,
   MODERATION_MODES,
   REGISTRATION_MODES,
   REPORT_REASON_CODES,
   SITE_THEMES,
   SITE_MODES,
+  THEME_PRESETS,
 } from '../constants';
 import { GXSC_INSTALLED, PLUGIN_DEFINITIONS, type PluginId } from '../plugins';
 import { commentIdSchema, postIdSchema } from './post';
@@ -125,6 +128,24 @@ export const siteConfigSchema = z.object({
   credits: z.array(creditEntrySchema).max(MAX_CREDIT_ENTRIES),
   requireInviteCode: z.boolean(),
   registrationMode: z.enum(REGISTRATION_MODES),
+  themePreset: z.enum(THEME_PRESETS).optional(),
+  customCss: z.string().max(MAX_CUSTOM_CSS_LENGTH).optional(),
+  customNavLinks: z
+    .array(
+      z.object({
+        id: z.string().trim().min(1).max(40),
+        label: z.string().trim().min(1).max(24),
+        url: z
+          .string()
+          .trim()
+          .min(1)
+          .max(500)
+          .refine((v) => isSafeHttpOrRelativeUrl(v, false), '导航链接仅支持 http(s):// 或站内相对路径'),
+        newTab: z.boolean().optional(),
+      }),
+    )
+    .max(MAX_CUSTOM_NAV_LINKS)
+    .optional(),
   plugins: pluginFlagsSchema,
 });
 
@@ -133,6 +154,24 @@ export const adminUpdateConfigSchema = z.object({
   siteName: z.string().trim().min(1).max(40).optional(),
   siteIntro: z.string().trim().max(160).optional(),
   siteTheme: z.enum(SITE_THEMES).optional(),
+  themePreset: z.enum(THEME_PRESETS).optional(),
+  customCss: z.string().max(MAX_CUSTOM_CSS_LENGTH).optional(),
+  customNavLinks: z
+    .array(
+      z.object({
+        id: z.string().trim().min(1).max(40),
+        label: z.string().trim().min(1).max(24),
+        url: z
+          .string()
+          .trim()
+          .min(1)
+          .max(500)
+          .refine((v) => isSafeHttpOrRelativeUrl(v, false), '导航链接仅支持 http(s):// 或站内相对路径'),
+        newTab: z.boolean().optional(),
+      }),
+    )
+    .max(MAX_CUSTOM_NAV_LINKS)
+    .optional(),
   loginWall: z.enum(LOGIN_WALL_MODES).optional(),
   allowAnonymous: z.boolean().optional(),
   perPage: z.coerce.number().int().refine((v) => [10, 20, 30, 50].includes(v), '每页条数仅支持 10/20/30/50').optional(),

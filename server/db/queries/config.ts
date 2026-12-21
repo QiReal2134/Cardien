@@ -16,10 +16,14 @@ import {
   MAX_CREDIT_DESCRIPTION_LENGTH,
   MAX_CREDIT_ENTRIES,
   MAX_CREDIT_NAME_LENGTH,
+  MAX_CUSTOM_CSS_LENGTH,
+  MAX_CUSTOM_NAV_LINKS,
   MODERATION_MODES,
   REGISTRATION_MODES,
   REPORT_REASON_CODES,
+  THEME_PRESETS,
   type CreditEntry,
+  type CustomNavLink,
   type FeedbackCategory,
   type LoginWallMode,
   type ModerationMode,
@@ -29,6 +33,7 @@ import {
   type RegistrationMode,
   type ReportReasonCode,
   type SiteConfig,
+  type ThemePreset,
 } from '@shared/constants';
 import {
   PLUGIN_DEFINITIONS,
@@ -245,6 +250,28 @@ export function normalizeConfig(raw: unknown): SiteConfig {
     ? (regCandidate as RegistrationMode)
     : 'sms';
 
+  const themePresetCandidate = String(src.themePreset ?? '');
+  const themePreset: ThemePreset = (THEME_PRESETS as readonly string[]).includes(themePresetCandidate)
+    ? (themePresetCandidate as ThemePreset)
+    : 'default';
+
+  const rawCustomCss = typeof src.customCss === 'string'
+    ? src.customCss.replace(/<\/?style\b[^>]*>/gi, '').slice(0, MAX_CUSTOM_CSS_LENGTH)
+    : '';
+
+  const customNavLinks: CustomNavLink[] = Array.isArray(src.customNavLinks)
+    ? src.customNavLinks
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item, idx) => ({
+          id: sanitizeText(item.id ?? `nav_${idx + 1}`, true).slice(0, 40) || `nav_${idx + 1}`,
+          label: sanitizeText(item.label ?? '', true).slice(0, 24),
+          url: sanitizePosterUrl(item.url, ''),
+          newTab: item.newTab === true,
+        }))
+        .filter((item) => item.label.length > 0 && item.url.length > 0)
+        .slice(0, MAX_CUSTOM_NAV_LINKS)
+    : [];
+
   const siteTheme = src.siteTheme === 'dark' ? 'dark' : 'light';
   const perPageNum = Number(src.perPage);
   const perPage = [10, 20, 30, 50].includes(perPageNum) ? perPageNum : 20;
@@ -282,6 +309,9 @@ export function normalizeConfig(raw: unknown): SiteConfig {
     /* 缺省视为「不强制」：老配置未写入该字段时不阻断注册 */
     requireInviteCode: src.requireInviteCode === true,
     registrationMode,
+    themePreset,
+    customCss: rawCustomCss,
+    customNavLinks,
     plugins: normalizePluginFlags(src.plugins),
   };
 }

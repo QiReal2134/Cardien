@@ -12,13 +12,18 @@ import {
   MAX_CREDIT_DESCRIPTION_LENGTH,
   MAX_CREDIT_ENTRIES,
   MAX_CREDIT_NAME_LENGTH,
+  MAX_CUSTOM_CSS_LENGTH,
+  MAX_CUSTOM_NAV_LINKS,
   REPORT_REASON_CODES,
+  THEME_PRESETS,
   type CreditEntry,
+  type CustomNavLink,
   type FeedbackCategory,
   type LoginWallMode,
   type ModerationMode,
   type PosterSlide,
   type ReportReasonCode,
+  type ThemePreset,
 } from '@shared/constants';
 import {
   api,
@@ -47,6 +52,9 @@ function cloneConfig(cfg: ConfigFormState): ConfigFormState {
   return {
     ...cfg,
     registrationMode: cfg.registrationMode,
+    themePreset: cfg.themePreset ?? 'default',
+    customCss: cfg.customCss ?? '',
+    customNavLinks: (cfg.customNavLinks || []).map((n) => ({ ...n })),
     recommendWeights: { ...cfg.recommendWeights },
     recommendTypeBonus: { ...cfg.recommendTypeBonus },
     posterSlides: (cfg.posterSlides || []).map((s) => ({ ...s })),
@@ -70,6 +78,15 @@ const LOGIN_WALL_OPTIONS: Array<{ value: LoginWallMode; label: string }> = [
 const REGISTRATION_MODE_OPTIONS: Array<{ value: RegistrationMode; label: string }> = [
   { value: 'account', label: '账号密码' },
   { value: 'sms', label: '短信验证码' },
+  { value: 'email', label: '邮箱验证码' },
+];
+
+const THEME_PRESET_OPTIONS: Array<{ value: ThemePreset; label: string }> = [
+  { value: 'default', label: '默认海蓝' },
+  { value: 'editorial', label: '纸墨出版' },
+  { value: 'midnight', label: '午夜靛紫' },
+  { value: 'forest', label: '松林苍翠' },
+  { value: 'sunset', label: '暖橙日落' },
 ];
 
 const MODERATION_OPTIONS: Array<{ value: ModerationMode; label: string }> = [
@@ -105,13 +122,25 @@ function hydrateFormConfig(cfg: PartialSiteConfigInput): ConfigFormState {
   const { plugins: _defaultPlugins, ...baseDefaults } = DEFAULT_SITE_CONFIG as PartialSiteConfigInput;
   const { plugins: _cfgPlugins, ...restCfg } = cfg;
   const registrationMode: RegistrationMode =
-    cfg.registrationMode === 'account' || cfg.registrationMode === 'sms'
+    cfg.registrationMode === 'account' || cfg.registrationMode === 'sms' || cfg.registrationMode === 'email'
       ? cfg.registrationMode
       : 'sms';
+  const themePreset: ThemePreset =
+    THEME_PRESETS.includes(cfg.themePreset as ThemePreset) ? (cfg.themePreset as ThemePreset) : 'default';
   return cloneConfig({
     ...(baseDefaults as ConfigFormState),
     ...(restCfg as Partial<ConfigFormState>),
     registrationMode,
+    themePreset,
+    customCss: typeof cfg.customCss === 'string' ? cfg.customCss : '',
+    customNavLinks: Array.isArray(cfg.customNavLinks)
+      ? cfg.customNavLinks.map((n) => ({
+          id: String(n?.id || `nav_${Math.random().toString(36).slice(2, 8)}`),
+          label: String(n?.label || ''),
+          url: String(n?.url || ''),
+          newTab: Boolean(n?.newTab),
+        }))
+      : [],
     recommendWeights: {
       ...DEFAULT_SITE_CONFIG.recommendWeights,
       ...(cfg.recommendWeights || {}),
@@ -183,6 +212,19 @@ function addCredit() {
 
 function removeCredit(idx: number) {
   form.value.credits.splice(idx, 1);
+}
+
+function addNavLink() {
+  const list = form.value.customNavLinks ?? [];
+  if (list.length >= MAX_CUSTOM_NAV_LINKS) return;
+  form.value.customNavLinks = [
+    ...list,
+    { id: `nav_${Date.now().toString(36)}`, label: '', url: '', newTab: false },
+  ];
+}
+
+function removeNavLink(idx: number) {
+  form.value.customNavLinks?.splice(idx, 1);
 }
 
 const creditUploading = ref<Set<number>>(new Set());
@@ -384,6 +426,23 @@ async function saveConfig() {
     }
   }
 
+  const cleanedNavLinks: CustomNavLink[] = (form.value.customNavLinks || [])
+    .map((n) => ({
+      id: n.id.trim() || `nav_${Math.random().toString(36).slice(2, 8)}`,
+      label: n.label.trim().slice(0, 24),
+      url: n.url.trim(),
+      newTab: Boolean(n.newTab),
+    }))
+    .filter((n) => n.label.length > 0 && n.url.length > 0)
+    .slice(0, MAX_CUSTOM_NAV_LINKS);
+
+  for (const nav of cleanedNavLinks) {
+    if (!isSafePosterLink(nav.url)) {
+      site.notify('自定义导航链接须为 https:// 或站内相对路径', 'warning');
+      return;
+    }
+  }
+
   saving.value = true;
   try {
     const payload: PartialSiteConfigInput = {
@@ -391,6 +450,9 @@ async function saveConfig() {
       siteMode: form.value.siteMode,
       siteIntro: form.value.siteIntro,
       siteTheme: form.value.siteTheme,
+      themePreset: form.value.themePreset,
+      customCss: (form.value.customCss || '').slice(0, MAX_CUSTOM_CSS_LENGTH),
+      customNavLinks: cleanedNavLinks,
       loginWall: form.value.loginWall,
       registrationMode: form.value.registrationMode,
       allowAnonymous: form.value.allowAnonymous,
@@ -475,6 +537,23 @@ onUnmounted(() => {
                   <t-radio-button value="dark">深色</t-radio-button>
                 </t-radio-group>
               </div>
+              <div class="col-span-full">
+                <span class="field-label">主题皮肤预设</span>
+                <t-radio-group v-model="form.themePreset" variant="default-filled" aria-label="主题皮肤预设">
+                  <t-radio-button v-for="opt in THEME_PRESET_OPTIONS" :key="opt.value" :value="opt.value">
+                    {{ opt.label }}
+                  </t-radio-button>
+                </t-radio-group>
+              </div>
+              <label class="col-span-full">
+                <span class="field-label">自定义 CSS 样式</span>
+                <t-textarea
+                  v-model="form.customCss"
+                  :maxlength="MAX_CUSTOM_CSS_LENGTH"
+                  :autosize="{ minRows: 2, maxRows: 6 }"
+                  placeholder=":root { --ds-color-brand: #0052d9; }"
+                />
+              </label>
             </div>
           </section>
 
@@ -742,6 +821,34 @@ onUnmounted(() => {
               </div>
             </div>
           </section>
+        </div>
+      </t-card>
+
+      <t-card title="自定义导航链接" :bordered="true" :loading="loading">
+        <template #actions>
+          <t-button
+            size="small"
+            variant="outline"
+            :disabled="(form.customNavLinks?.length || 0) >= MAX_CUSTOM_NAV_LINKS"
+            @click="addNavLink"
+          >
+            添加导航
+          </t-button>
+        </template>
+        <div v-if="!form.customNavLinks?.length" class="text-sm text-[var(--ds-color-text-3)]">暂无自定义导航</div>
+        <div v-else class="flex flex-col gap-3">
+          <div
+            v-for="(nav, idx) in form.customNavLinks"
+            :key="nav.id"
+            class="grid grid-cols-1 md:grid-cols-[180px_1fr_auto_auto] gap-2 items-center"
+          >
+            <t-input v-model="nav.label" :maxlength="24" placeholder="导航标题" />
+            <t-input v-model="nav.url" :maxlength="500" placeholder="/page/about 或 https://..." />
+            <label class="inline-flex items-center gap-1.5 text-sm">
+              <AdminSwitch v-model="nav.newTab" /> 新标签页
+            </label>
+            <t-button size="small" variant="text" theme="danger" @click="removeNavLink(idx)">删除</t-button>
+          </div>
         </div>
       </t-card>
 

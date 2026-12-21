@@ -13,7 +13,7 @@ import { api, ApiError, clearApiCache, type BlockItem, type PinnedItem } from '@
 import { useAuthStore } from './auth';
 import { usePrefsStore } from './prefs';
 
-export type RegistrationMode = 'account' | 'sms';
+export type RegistrationMode = 'account' | 'sms' | 'email';
 
 export type SiteConfigState = SiteConfig & {
   plugins: PluginFlags;
@@ -59,7 +59,8 @@ function resolvePluginFlags(plugins?: Partial<PluginFlags>): PluginFlags {
 }
 
 function resolveRegistrationMode(mode?: unknown): RegistrationMode {
-  return mode === 'account' ? 'account' : 'sms';
+  if (mode === 'account' || mode === 'email') return mode;
+  return 'sms';
 }
 
 function getDefaultPlugins(): PluginFlags {
@@ -69,7 +70,29 @@ function getDefaultPlugins(): PluginFlags {
 
 function getDefaultRegistrationMode(): RegistrationMode {
   const defaults = DEFAULT_SITE_CONFIG as PartialSiteConfigInput;
-  return defaults.registrationMode === 'sms' ? 'sms' : 'account';
+  if (defaults.registrationMode === 'sms' || defaults.registrationMode === 'email') {
+    return defaults.registrationMode;
+  }
+  return 'account';
+}
+
+function applyRuntimeTheme(preset?: string, customCss?: string): void {
+  if (typeof document === 'undefined' || !document.documentElement) return;
+  const cleanPreset = preset && preset !== 'default' ? preset : 'default';
+  document.documentElement.setAttribute('data-theme-preset', cleanPreset);
+  const styleId = 'cardien-custom-theme';
+  let styleEl = document.getElementById?.(styleId) as HTMLStyleElement | null | undefined;
+  const css = typeof customCss === 'string' ? customCss.replace(/<\/?style\b[^>]*>/gi, '').trim() : '';
+  if (css) {
+    if (!styleEl && typeof document.createElement === 'function' && document.head) {
+      styleEl = document.createElement('style');
+      styleEl.id = styleId;
+      document.head.appendChild(styleEl);
+    }
+    if (styleEl) styleEl.textContent = css;
+  } else if (styleEl) {
+    styleEl.remove();
+  }
 }
 
 function readSiteMetaCache(): PublicSiteMetaCache | null {
@@ -153,7 +176,9 @@ export const useSiteStore = defineStore('site', () => {
       : {}),
     plugins: cachedMeta?.plugins ? resolvePluginFlags(cachedMeta.plugins) : getDefaultPlugins(),
     registrationMode:
-      cachedMeta?.registrationMode === 'account' || cachedMeta?.registrationMode === 'sms'
+      cachedMeta?.registrationMode === 'account' ||
+      cachedMeta?.registrationMode === 'sms' ||
+      cachedMeta?.registrationMode === 'email'
         ? cachedMeta.registrationMode
         : getDefaultRegistrationMode(),
     recommendWeights: { ...DEFAULT_SITE_CONFIG.recommendWeights },
@@ -215,7 +240,7 @@ export const useSiteStore = defineStore('site', () => {
       clearApiCache();
     }
     const nextRegistrationMode =
-      partial.registrationMode === 'account' || partial.registrationMode === 'sms'
+      partial.registrationMode === 'account' || partial.registrationMode === 'sms' || partial.registrationMode === 'email'
         ? partial.registrationMode
         : opts?.fromServer
           ? resolveRegistrationMode(undefined)
@@ -250,6 +275,7 @@ export const useSiteStore = defineStore('site', () => {
         : config.value.credits,
     };
     usePrefsStore().syncSiteDefaultTheme(config.value.siteTheme);
+    applyRuntimeTheme(config.value.themePreset, config.value.customCss);
     if (bootstrapped.value && !setupRequired.value) {
       const auth = useAuthStore();
       if (!auth.isLoggedIn) {

@@ -75,6 +75,8 @@ export const registerSchema = z
     username: usernameSchema.optional(),
     phone: optionalPhoneSchema,
     smsCode: optionalSmsCodeSchema,
+    email: z.string().trim().toLowerCase().email('请输入有效的电子邮箱').max(255).optional(),
+    emailCode: z.string().trim().regex(/^\d{6}$/, '请输入 6 位邮箱验证码').optional(),
     password: z
       .string()
       .min(MIN_PASSWORD_LENGTH, `密码长度需为 ${MIN_PASSWORD_LENGTH}–${MAX_PASSWORD_LENGTH} 位`)
@@ -106,12 +108,13 @@ export const registerSchema = z
     }
   });
 
-/** 用户自助修改昵称（name）与 @handle（username，30 天一次） */
+/** 用户自助修改昵称（name）、@handle（username，30 天一次）及邮件提醒开关 */
 export const updateProfileSchema = z
   .object({
     nickname: z.string().trim().min(1, '昵称不能为空').max(24, '昵称最多 24 个字符').optional(),
     name: z.string().trim().min(1, '昵称不能为空').max(24, '昵称最多 24 个字符').optional(),
     username: usernameSchema.optional(),
+    emailNotifyReply: z.boolean().optional(),
     avatarMediaId: z
       .string()
       .trim()
@@ -121,7 +124,7 @@ export const updateProfileSchema = z
       .optional(),
   })
   .refine(
-    (data) => Boolean(data.nickname || data.name || data.username || data.avatarMediaId !== undefined),
+    (data) => Boolean(data.nickname || data.name || data.username || data.emailNotifyReply !== undefined || data.avatarMediaId !== undefined),
     {
       message: '请至少提交一项需要修改的内容',
       path: ['nickname'],

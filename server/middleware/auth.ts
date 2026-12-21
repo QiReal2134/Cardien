@@ -32,6 +32,9 @@ export interface AuthUser {
   id: string;
   username: string;
   name: string;
+  email?: string | null;
+  emailVerified?: boolean;
+  emailNotifyReply?: boolean;
   role: UserRole;
   level: number;
   exp: number;
@@ -168,6 +171,9 @@ export interface AuthUserSourceRow {
   id: string;
   username: string;
   name: string;
+  email?: string | null;
+  emailVerified?: boolean;
+  emailNotifyReply?: boolean;
   role: UserRole;
   level: number;
   exp: number;
@@ -245,6 +251,9 @@ export function serializeAuthUser(
     id: row.id,
     username: row.username,
     name: row.name,
+    email: row.email ?? null,
+    emailVerified: Boolean(row.emailVerified),
+    emailNotifyReply: row.emailNotifyReply !== false,
     role: row.role,
     level: levelInfo.level,
     exp: levelInfo.exp,
@@ -386,6 +395,9 @@ export async function resolveSession(
       id: users.id,
       username: users.username,
       name: users.name,
+      email: users.email,
+      emailVerified: users.emailVerified,
+      emailNotifyReply: users.emailNotifyReply,
       role: users.role,
       level: users.level,
       exp: users.exp,

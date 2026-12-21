@@ -36,7 +36,9 @@ import {
 import { isPgUniqueViolation, type DbTransaction } from '../db/client';
 import { getCachedSiteConfigRow, getSiteConfigRow } from '../db/queries/config';
 import { loadCustomTitlesForUser } from '../db/queries/custom-titles';
-import { mediaAssets, phoneVerificationCodes, sessions, userCheckins, users } from '../db/schema';
+import { emailVerificationCodes, mediaAssets, phoneVerificationCodes, sessions, userCheckins, users } from '../db/schema';
+import { verifyAndClaimEmailCodeAttempt } from './mail';
+import { dispatchRuntimeWebhooks } from '../services/extensions';
 import {
   buildSessionCookie,
   clearSessionCookie,
@@ -84,7 +86,10 @@ const DUMMY_PASSWORD_HASH =
   'scrypt$16384$8$1$000102030405060708090a0b0c0d0e0f$000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f';
 
 function resolveRegistrationMode(config: { registrationMode?: RegistrationMode }): RegistrationMode {
-  return config.registrationMode === 'account' ? 'account' : 'sms';
+  if (config.registrationMode === 'account' || config.registrationMode === 'email') {
+    return config.registrationMode;
+  }
+  return 'sms';
 }
 
 /** 为基串找一个未被占用的 @handle（冲突时追加 _序号） */
@@ -661,13 +666,23 @@ export function createAuthRoutes(deps: AppDeps) {
       const body = parsed.data;
 
       const hasPhone = Boolean(body.phone);
+      const hasEmail = Boolean(body.email);
       const requiresPhoneVerification = registrationMode === 'sms' || hasPhone;
+      const requiresEmailVerification = registrationMode === 'email' || hasEmail;
       if (requiresPhoneVerification) {
         if (!body.phone) {
           return fail(c, ERROR_CODES.VALIDATION_ERROR, '请输入有效的 11 位手机号', 400);
         }
         if (!body.smsCode) {
           return fail(c, ERROR_CODES.VALIDATION_ERROR, '请输入 6 位短信验证码', 400);
+        }
+      }
+      if (requiresEmailVerification) {
+        if (!body.email) {
+          return fail(c, ERROR_CODES.VALIDATION_ERROR, '请输入有效的电子邮箱', 400);
+        }
+        if (!body.emailCode) {
+          return fail(c, ERROR_CODES.VALIDATION_ERROR, '请输入 6 位邮箱验证码', 400);
         }
       }
 
@@ -763,6 +778,26 @@ export function createAuthRoutes(deps: AppDeps) {
         }
       }
 
+      let verifiedEmail: string | null = null;
+      let verifiedEmailCodeHash: string | null = null;
+      if (requiresEmailVerification) {
+        const email = body.email!.trim().toLowerCase();
+        const emailDup = await db
+          .select({ id: users.id })
+          .from(users)
+          .where(eq(users.email, email))
+          .limit(1);
+        if (emailDup.length > 0) {
+          return fail(c, ERROR_CODES.ACCOUNT_EXISTS, '该邮箱已注册，请直接登录', 409);
+        }
+        try {
+          verifiedEmailCodeHash = await verifyAndClaimEmailCodeAttempt(db, email, body.emailCode!, nowMs);
+          verifiedEmail = email;
+        } catch {
+          return fail(c, ERROR_CODES.INVALID_PHONE_CODE, '邮箱验证码无效或已过期', 400);
+        }
+      }
+
       const uid = randomId('u');
       const pwdHash = await hashPassword(body.password);
       const now = new Date(nowMs);
@@ -789,10 +824,24 @@ export function createAuthRoutes(deps: AppDeps) {
             await consumePhoneVerificationCode(tx, verifiedPhone, verifiedPhoneCodeHash, nowMs);
           }
 
+          if (verifiedEmail && verifiedEmailCodeHash) {
+            await tx
+              .update(emailVerificationCodes)
+              .set({ consumedAt: now, updatedAt: now })
+              .where(
+                and(
+                  eq(emailVerificationCodes.email, verifiedEmail),
+                  eq(emailVerificationCodes.codeHash, verifiedEmailCodeHash),
+                ),
+              );
+          }
+
           await tx.insert(users).values({
             id: uid,
             username,
             phone: verifiedPhone,
+            email: verifiedEmail,
+            emailVerified: Boolean(verifiedEmail),
             name,
             passwordHash: pwdHash,
             role: 'user',
@@ -857,6 +906,9 @@ export function createAuthRoutes(deps: AppDeps) {
         id: uid,
         username,
         name,
+        email: verifiedEmail,
+        emailVerified: Boolean(verifiedEmail),
+        emailNotifyReply: true,
         role: 'user',
         level: 1,
         exp: 0,
@@ -870,6 +922,13 @@ export function createAuthRoutes(deps: AppDeps) {
         totalCheckins: 0,
         createdAt: now,
       });
+
+      void dispatchRuntimeWebhooks(
+        db,
+        'user.registered',
+        { userId: uid, username, name },
+        { fetchFn: deps.fetchFn },
+      ).catch(() => {});
 
       c.header('Set-Cookie', buildSessionCookie(sessToken, maxAge, isSecure, body.remember));
       return ok(c, {
@@ -1005,6 +1064,11 @@ export function createAuthRoutes(deps: AppDeps) {
           if (nextAvatarUrl !== undefined && nextAvatarUrl !== (fresh.avatarUrl ?? null)) {
             patch.avatarUrl = nextAvatarUrl;
             changes.push(nextAvatarUrl ? '更新头像' : '恢复默认头像');
+          }
+
+          if (body.emailNotifyReply !== undefined && body.emailNotifyReply !== fresh.emailNotifyReply) {
+            patch.emailNotifyReply = body.emailNotifyReply;
+            changes.push(body.emailNotifyReply ? '开启回复邮件提醒' : '关闭回复邮件提醒');
           }
 
           if (changes.length === 0) return { kind: 'noop' };

@@ -15,6 +15,7 @@ import type { ForbiddenWordRule, ModerationService } from '../services/moderatio
 import { randomId } from '../services/password';
 import type { StorageService } from '../services/storage-r2';
 import type { SmsSender } from '../services/sms';
+import type { MailSender } from '../services/mailer';
 import type { AuthSession, AuthUser } from '../middleware/auth';
 
 export type RealtimeBroadcastFn = (
@@ -28,6 +29,7 @@ export interface AppDeps {
   kv: KvStore;
   storage: StorageService;
   smsSender: SmsSender;
+  mailSender?: MailSender;
   env: AppEnv;
   moderation: ModerationService;
   now?: () => number;
@@ -501,6 +503,9 @@ export interface HydratedMediaItem {
   visibility: 'public' | 'private';
   status: string;
   mimeType: string;
+  mediaKind?: 'image' | 'audio' | 'video' | 'file';
+  originalName?: string | null;
+  sizeBytes?: number;
 }
 
 export async function hydrateApprovedMediaMap(
@@ -519,6 +524,9 @@ export async function hydrateApprovedMediaMap(
       visibility: mediaAssets.visibility,
       status: mediaAssets.status,
       mimeType: mediaAssets.mimeType,
+      mediaKind: mediaAssets.mediaKind,
+      originalName: mediaAssets.originalName,
+      sizeBytes: mediaAssets.sizeBytes,
     })
     .from(mediaAssets)
     .where(and(inArray(mediaAssets.id, unique), eq(mediaAssets.status, 'approved')));
@@ -531,6 +539,9 @@ export async function hydrateApprovedMediaMap(
       visibility: r.visibility,
       status: r.status,
       mimeType: r.mimeType,
+      mediaKind: r.mediaKind,
+      originalName: r.originalName ?? null,
+      sizeBytes: Number(r.sizeBytes ?? 0),
     });
   }
   return map;

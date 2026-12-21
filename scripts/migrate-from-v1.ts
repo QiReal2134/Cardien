@@ -687,7 +687,8 @@ export async function migrateSqliteToPg(options: MigrateFromV1Options): Promise<
         const magic = detectImageMagicBytes(bytes);
         if (!magic.valid || !magic.detectedMime) throw new Error(`旧媒体不是受支持的图片: ${url}`);
         if (bytes.length > LEGACY_MEDIA_MAX_BYTES) throw new Error(`旧媒体超过 5 MiB 限制: ${url}`);
-        const key = buildQuarantineKey(IMAGE_MIME_TO_EXT[magic.detectedMime], new Date(0), record.id);
+        const ext = (IMAGE_MIME_TO_EXT as Record<string, string>)[magic.detectedMime] ?? 'webp';
+        const key = buildQuarantineKey(ext, new Date(0), record.id);
         await options.storage!.putObjectBytes!(key, bytes, magic.detectedMime);
         uploadedKeys.push(key);
         const row = mediaRowsById.get(record.id)!;

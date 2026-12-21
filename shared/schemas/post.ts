@@ -10,8 +10,12 @@ import {
   MAX_POLL_OPTION_LENGTH,
   MAX_POST_CONTENT_LENGTH,
   MAX_POST_TITLE_LENGTH,
+  MAX_SERIES_NAME_LENGTH,
+  MAX_TAG_NAME_LENGTH,
+  MAX_TAGS_PER_POST,
   MIN_POLL_OPTIONS,
   PIN_TARGET_TYPES,
+  POST_SLUG_PATTERN,
   POST_VISIBILITIES,
 } from '../constants';
 
@@ -33,15 +37,40 @@ export const commentIdSchema = z
   .trim()
   .regex(/^c_[0-9a-f]{20}$/, '无效的评论 ID');
 
+export const postSlugSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .min(1, '文章 Slug 不能为空')
+  .max(120, '文章 Slug 最多 120 个字符')
+  .regex(POST_SLUG_PATTERN, 'Slug 仅支持小写字母、数字和连字符')
+  .refine((s) => !/^\d+$/.test(s), 'Slug 不能为纯数字');
+
+export const postCustomSeoSchema = z
+  .object({
+    metaTitle: z.string().trim().max(120).optional(),
+    metaDescription: z.string().trim().max(300).optional(),
+    keywords: z.string().trim().max(200).optional(),
+    canonicalUrl: z.string().trim().url('Canonical URL 须为合法链接').max(500).optional().or(z.literal('')),
+  })
+  .optional()
+  .nullable();
+
 export const getPostQuerySchema = z.object({
   q: z.string().trim().max(100).optional(),
   sort: z.enum(['latest', 'likes', 'views']).optional(),
   id: postIdSchema.optional(),
+  slug: postSlugSchema.optional(),
   saved: z.enum(['0', '1']).optional(),
   mine: z.enum(['0', '1']).optional(),
+  drafts: z.enum(['0', '1']).optional(),
   liked: z.enum(['0', '1']).optional(),
   ownerOnly: z.enum(['0', '1']).optional(),
   block: z.string().trim().max(64).optional(),
+  tag: z.string().trim().max(64).optional(),
+  series: z.string().trim().max(MAX_SERIES_NAME_LENGTH).optional(),
+  year: optionalIntParam(1970, 2100),
+  month: optionalIntParam(1, 12),
   limit: optionalIntParam(1, 50),
   offset: optionalIntParam(0, 2000),
 });
@@ -63,7 +92,14 @@ export const createPostSchema = z
     isAnonymous: z.boolean().optional(),
     visibility: z.enum(POST_VISIBILITIES).default('public'),
     allowedUserIds: z.array(resourceIdSchema).max(100, '可见白名单最多 100 人').optional(),
-    mediaIds: z.array(resourceIdSchema).max(MAX_IMAGES_PER_POST, `最多附加 ${MAX_IMAGES_PER_POST} 张图片`).optional(),
+    mediaIds: z.array(resourceIdSchema).max(MAX_IMAGES_PER_POST, `最多附加 ${MAX_IMAGES_PER_POST} 个附件`).optional(),
+    slug: postSlugSchema.optional().nullable(),
+    tags: z.array(z.string().trim().min(1).max(MAX_TAG_NAME_LENGTH)).max(MAX_TAGS_PER_POST, `最多 ${MAX_TAGS_PER_POST} 个标签`).optional(),
+    seriesName: z.string().trim().max(MAX_SERIES_NAME_LENGTH).optional().nullable(),
+    status: z.enum(['published', 'draft', 'scheduled']).optional().default('published'),
+    scheduledAt: z.string().datetime({ offset: true, message: '定时发布时间需为合法 ISO 时间' }).optional().nullable(),
+    tocEnabled: z.boolean().optional().default(true),
+    customSeo: postCustomSeoSchema,
     pollOptions: z
       .array(z.string().trim().min(1, '投票选项不能为空').max(MAX_POLL_OPTION_LENGTH, `投票选项最多 ${MAX_POLL_OPTION_LENGTH} 字`))
       .max(MAX_POLL_OPTIONS, `投票最多支持 ${MAX_POLL_OPTIONS} 个选项`)
@@ -165,17 +201,32 @@ export const updatePostSchema = z
       .optional(),
     mediaIds: z
       .array(resourceIdSchema)
-      .max(MAX_IMAGES_PER_POST, `最多附加 ${MAX_IMAGES_PER_POST} 张图片`)
+      .max(MAX_IMAGES_PER_POST, `最多附加 ${MAX_IMAGES_PER_POST} 个附件`)
       .optional(),
     visibility: z.enum(POST_VISIBILITIES).optional(),
     allowedUserIds: z.array(resourceIdSchema).max(100, '可见白名单最多 100 人').optional(),
+    slug: postSlugSchema.optional().nullable(),
+    tags: z.array(z.string().trim().min(1).max(MAX_TAG_NAME_LENGTH)).max(MAX_TAGS_PER_POST, `最多 ${MAX_TAGS_PER_POST} 个标签`).optional(),
+    seriesName: z.string().trim().max(MAX_SERIES_NAME_LENGTH).optional().nullable(),
+    status: z.enum(['published', 'draft', 'scheduled']).optional(),
+    scheduledAt: z.string().datetime({ offset: true, message: '定时发布时间需为合法 ISO 时间' }).optional().nullable(),
+    tocEnabled: z.boolean().optional(),
+    customSeo: postCustomSeoSchema,
+    revisionSummary: z.string().trim().max(240).optional(),
   })
   .refine(
     (data) =>
       data.title !== undefined ||
       data.content !== undefined ||
       data.mediaIds !== undefined ||
-      data.visibility !== undefined,
+      data.visibility !== undefined ||
+      data.slug !== undefined ||
+      data.tags !== undefined ||
+      data.seriesName !== undefined ||
+      data.status !== undefined ||
+      data.scheduledAt !== undefined ||
+      data.tocEnabled !== undefined ||
+      data.customSeo !== undefined,
     {
       message: '请至少提交一项需要修改的内容',
       path: ['title'],
@@ -258,6 +309,8 @@ export const searchPostsQuerySchema = z.object({
   sort: z.enum(['latest', 'hot']).optional(),
   q: z.string().trim().max(100, '搜索关键词最多 100 字').default(''),
   block: z.string().trim().max(64).optional(),
+  tag: z.string().trim().max(64).optional(),
+  series: z.string().trim().max(MAX_SERIES_NAME_LENGTH).optional(),
   limit: optionalIntParam(1, 30),
   offset: optionalIntParam(0, 300),
 });

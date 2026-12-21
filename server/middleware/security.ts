@@ -3,7 +3,7 @@
    ========================================================================== */
 
 import type { Context, MiddlewareHandler } from 'hono';
-import { ERROR_CODES, MAX_JSON_BODY_BYTES } from '../../shared/constants';
+import { ERROR_CODES, MAX_ATTACHMENT_SIZE_BYTES, MAX_JSON_BODY_BYTES } from '../../shared/constants';
 import type { AppEnv } from '../env';
 
 export { MAX_JSON_BODY_BYTES };
@@ -287,7 +287,9 @@ async function enforceRequestBodyLimit(c: Context, maxBodyBytes: number): Promis
   const effectiveMaxBodyBytes =
     c.req.method === 'POST' && c.req.path === '/api/toys/transfer/file'
       ? 10 * 1024 * 1024 + 64 * 1024
-      : maxBodyBytes;
+      : c.req.method === 'PUT' && c.req.path.startsWith('/api/upload/local-put/')
+        ? MAX_ATTACHMENT_SIZE_BYTES + 64 * 1024
+        : maxBodyBytes;
   const rawLen = c.req.header('content-length');
   if (rawLen !== undefined && rawLen.trim() !== '') {
     const trimmed = rawLen.trim();

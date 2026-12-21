@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { RouterLink, useRoute } from 'vue-router';
 import { isPluginEnabled } from '@shared/plugins';
+import { api } from '@web/api/client';
 import { usePostNavigation } from '@web/composables/usePostNavigation';
 import { useMediaQuery } from '@web/composables/useMediaQuery';
 import { useSiteStore } from '@web/stores/site';
 import { CheckinHeroWidget, extensionRoutes, getVisiblePlayLinks } from '@web/installed';
+import MarkdownBody from './MarkdownBody.vue';
 import PosterCarousel from './PosterCarousel.vue';
 import IconSvg, { type IconName } from './IconSvg.vue';
 
@@ -43,12 +45,21 @@ const visibleTools = computed<Array<{ to: string; icon: IconName; label: string 
   return list;
 });
 
+const sidebarWidgets = ref<Array<{ id: string; title: string; content: string }>>([]);
+onMounted(() => {
+  if (typeof api.listWidgets === 'function') {
+    void api.listWidgets().then((res) => {
+      sidebarWidgets.value = (res.widgets || []).filter((w) => w.slot === 'sidebar' && w.content?.trim());
+    }).catch(() => {});
+  }
+});
+
 const showTools = computed(() => wide.value && directory.value && visibleTools.value.length > 0);
 const toolsLabel = computed(() =>
   gameEnabled.value && toysEnabled.value ? '游戏与小工具' : gameEnabled.value ? '游戏' : '小工具'
 );
 const showAside = computed(() =>
-  (desktop.value || home.value) && (checkinEnabled.value || showTools.value || posters.value.length > 0)
+  (desktop.value || home.value) && (checkinEnabled.value || showTools.value || posters.value.length > 0 || sidebarWidgets.value.length > 0)
 );
 
 const { articles, activeBlock } = usePostNavigation();
@@ -112,6 +123,10 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
         </RouterLink>
       </nav>
       <PosterCarousel v-if="posters.length" :slides="posters" />
+      <section v-for="w in sidebarWidgets" :key="w.id" class="ds-card p-4 flex flex-col gap-2">
+        <h3 class="text-sm font-semibold">{{ w.title }}</h3>
+        <MarkdownBody :source="w.content" />
+      </section>
     </aside>
   </div>
 </template>

@@ -471,6 +471,8 @@ export function createKvStore(
   return db ? new AtomicCounterKvStore(store, db, memoryOptions?.now) : store;
 }
 
+export { RedisKvStore } from './redis-kv.js';
+
 export async function kvGetJson<T>(kv: KvStore, key: string): Promise<T | null> {
   const raw = await kv.get(key);
   if (!raw) return null;

@@ -30,7 +30,15 @@ import {
 
 export type UserRole = 'user' | 'admin' | 'super_admin';
 export type PostVisibility = 'public' | 'private' | 'selected';
-export type PostStatus = 'published' | 'pending' | 'rejected' | 'folded';
+export type PostStatus = 'published' | 'pending' | 'rejected' | 'folded' | 'draft' | 'scheduled';
+export type MediaKind = 'image' | 'audio' | 'video' | 'file';
+
+export interface PostCustomSeo {
+  metaTitle?: string;
+  metaDescription?: string;
+  keywords?: string;
+  canonicalUrl?: string;
+}
 export type ChatModerationStatus = 'approved' | 'pending' | 'recalled' | 'blocked';
 export type ForbiddenWordAction = 'block' | 'review' | 'replace';
 export type MediaVisibility = 'public' | 'private';
@@ -100,11 +108,15 @@ export const users = pgTable(
     invitedBy: varchar('invited_by', { length: 64 }),
     /** @handle（username）最近一次改名时间：用于 30 天冷却 */
     usernameChangedAt: timestamp('username_changed_at', { withTimezone: true }),
+    email: varchar('email', { length: 255 }),
+    emailVerified: boolean('email_verified').notNull().default(false),
+    emailNotifyReply: boolean('email_notify_reply').notNull().default(true),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
     uniqueIndex('uq_users_phone').on(t.phone).where(sql`${t.phone} IS NOT NULL`),
+    uniqueIndex('uq_users_email').on(t.email).where(sql`${t.email} IS NOT NULL`),
     index('idx_users_created_at').on(t.createdAt),
     index('idx_users_name_created').on(t.name, t.createdAt, t.id),
     index('idx_users_invited_by').on(t.invitedBy),
@@ -235,6 +247,8 @@ export const posts = pgTable(
     /* 评论回复所属顶层根评论 ID（仅楼中楼回复有值），避免中间回复删除后子树失联 */
     rootCommentId: varchar('root_comment_id', { length: 64 }),
     title: varchar('title', { length: 255 }).notNull().default(''),
+    slug: varchar('slug', { length: 120 }),
+    seriesName: varchar('series_name', { length: 80 }),
     content: text('content').notNull(),
     mediaIds: jsonb('media_ids').$type<string[]>().notNull().default([]),
     pollJson: jsonb('poll_json').$type<PostPollJson | null>(),
@@ -243,6 +257,10 @@ export const posts = pgTable(
     isPinned: boolean('is_pinned').notNull().default(false),
     status: varchar('status', { length: 32 }).$type<PostStatus>().notNull().default('published'),
     reviewReason: text('review_reason'),
+    tocEnabled: boolean('toc_enabled').notNull().default(true),
+    customSeo: jsonb('custom_seo').$type<PostCustomSeo | null>(),
+    scheduledAt: timestamp('scheduled_at', { withTimezone: true }),
+    publishedAt: timestamp('published_at', { withTimezone: true }),
     likeCount: integer('like_count').notNull().default(0),
     commentCount: integer('comment_count').notNull().default(0),
     viewCount: integer('view_count').notNull().default(0),
@@ -278,6 +296,18 @@ export const posts = pgTable(
     index('idx_posts_author').on(t.authorId, t.createdAt),
     index('idx_posts_status_created').on(t.status, t.parentId, t.isDeleted, t.createdAt),
     index('idx_posts_media_ids_gin').using('gin', t.mediaIds),
+    uniqueIndex('uq_posts_slug')
+      .on(t.slug)
+      .where(sql`${t.slug} IS NOT NULL AND ${t.isDeleted} = FALSE`),
+    index('idx_posts_scheduled_due')
+      .on(t.scheduledAt)
+      .where(sql`${t.parentId} IS NULL AND ${t.isDeleted} = FALSE AND ${t.status} = 'scheduled'`),
+    index('idx_posts_published_at')
+      .on(t.publishedAt, t.createdAt)
+      .where(sql`${t.parentId} IS NULL AND ${t.isDeleted} = FALSE AND ${t.isArchived} = FALSE AND ${t.status} = 'published'`),
+    index('idx_posts_series')
+      .on(t.seriesName, t.createdAt)
+      .where(sql`${t.parentId} IS NULL AND ${t.isDeleted} = FALSE AND ${t.seriesName} IS NOT NULL`),
     index('idx_posts_live_root_created')
       .on(t.createdAt)
       .where(sql`${t.parentId} IS NULL AND ${t.isDeleted} = FALSE AND ${t.isArchived} = FALSE AND ${t.status} = 'published'`),
@@ -288,7 +318,7 @@ export const posts = pgTable(
       .on(t.parentId, t.createdAt)
       .where(sql`${t.parentId} IS NOT NULL AND ${t.isDeleted} = FALSE AND ${t.status} = 'published'`),
     check('chk_posts_visibility', sql`${t.visibility} IN ('public', 'private', 'selected')`),
-    check('chk_posts_status', sql`${t.status} IN ('published', 'pending', 'rejected', 'folded')`),
+    check('chk_posts_status', sql`${t.status} IN ('published', 'pending', 'rejected', 'folded', 'draft', 'scheduled')`),
     check('chk_posts_counts_nonneg', sql`${t.likeCount} >= 0 AND ${t.commentCount} >= 0 AND ${t.reportCount} >= 0`),
     check('chk_posts_view_count_nonneg', sql`${t.viewCount} >= 0`),
   ],
@@ -591,6 +621,8 @@ export const mediaAssets = pgTable(
     r2Key: varchar('r2_key', { length: 512 }).notNull().unique(),
     sha256: char('sha256', { length: 64 }).notNull(),
     mimeType: varchar('mime_type', { length: 64 }).notNull(),
+    mediaKind: varchar('media_kind', { length: 16 }).$type<MediaKind>().notNull().default('image'),
+    originalName: varchar('original_name', { length: 255 }),
     sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
     visibility: varchar('visibility', { length: 16 }).$type<MediaVisibility>().notNull().default('public'),
     status: varchar('status', { length: 16 }).$type<MediaAssetStatus>().notNull().default('quarantine'),
@@ -603,6 +635,7 @@ export const mediaAssets = pgTable(
     index('idx_media_assets_sha256_status').on(t.sha256, t.status),
     index('idx_media_assets_uploader').on(t.uploaderId, t.createdAt),
     index('idx_media_assets_status_created').on(t.status, t.createdAt),
+    check('chk_media_assets_kind', sql`${t.mediaKind} IN ('image', 'audio', 'video', 'file')`),
     check('chk_media_assets_visibility', sql`${t.visibility} IN ('public', 'private')`),
     check('chk_media_assets_status', sql`${t.status} IN ('quarantine', 'approved', 'review', 'blocked')`),
     check('chk_media_assets_size_nonneg', sql`${t.sizeBytes} >= 0`),
@@ -1019,6 +1052,163 @@ export type GameLevelDevilStatsRow = InferSelectModel<typeof gameLevelDevilStats
 export type GameLevelDevilMatchRow = InferSelectModel<typeof gameLevelDevilMatches>;
 
 /* --------------------------------------------------------------------------
+   36-42. Blog IA, Revisions, Custom Pages, OAuth2, SMTP Mail & Runtime Extensions
+   -------------------------------------------------------------------------- */
+
+export const tags = pgTable(
+  'tags',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    slug: varchar('slug', { length: 64 }).notNull().unique(),
+    name: varchar('name', { length: 64 }).notNull(),
+    description: varchar('description', { length: 240 }).notNull().default(''),
+    color: varchar('color', { length: 16 }).notNull().default('#376bb3'),
+    postCount: integer('post_count').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_tags_post_count').on(t.postCount, t.createdAt),
+    check('chk_tags_post_count_nonneg', sql`${t.postCount} >= 0`),
+  ],
+);
+
+export const postTags = pgTable(
+  'post_tags',
+  {
+    postId: varchar('post_id', { length: 64 })
+      .notNull()
+      .references(() => posts.id, { onDelete: 'cascade' }),
+    tagId: varchar('tag_id', { length: 64 })
+      .notNull()
+      .references(() => tags.id, { onDelete: 'cascade' }),
+  },
+  (t) => [
+    primaryKey({ columns: [t.postId, t.tagId] }),
+    index('idx_post_tags_tag_id').on(t.tagId),
+  ],
+);
+
+export const postRevisions = pgTable(
+  'post_revisions',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    postId: varchar('post_id', { length: 64 })
+      .notNull()
+      .references(() => posts.id, { onDelete: 'cascade' }),
+    editorId: varchar('editor_id', { length: 64 }).references(() => users.id, { onDelete: 'set null' }),
+    version: integer('version').notNull(),
+    title: varchar('title', { length: 255 }).notNull().default(''),
+    content: text('content').notNull(),
+    summary: varchar('summary', { length: 240 }).notNull().default(''),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex('uq_post_revisions_post_version').on(t.postId, t.version),
+    index('idx_post_revisions_post_created').on(t.postId, t.version, t.createdAt),
+    check('chk_post_revisions_version_pos', sql`${t.version} >= 1`),
+  ],
+);
+
+export const customPages = pgTable(
+  'custom_pages',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    slug: varchar('slug', { length: 64 }).notNull().unique(),
+    title: varchar('title', { length: 120 }).notNull(),
+    content: text('content').notNull(),
+    summary: varchar('summary', { length: 240 }).notNull().default(''),
+    isPublished: boolean('is_published').notNull().default(true),
+    showInNav: boolean('show_in_nav').notNull().default(true),
+    sortOrder: integer('sort_order').notNull().default(100),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index('idx_custom_pages_nav').on(t.isPublished, t.showInNav, t.sortOrder, t.createdAt)],
+);
+
+export const userOauthAccounts = pgTable(
+  'user_oauth_accounts',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    userId: varchar('user_id', { length: 64 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    provider: varchar('provider', { length: 32 }).notNull(),
+    providerUserId: varchar('provider_user_id', { length: 128 }).notNull(),
+    providerUsername: varchar('provider_username', { length: 128 }),
+    providerEmail: varchar('provider_email', { length: 255 }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex('uq_oauth_provider_uid').on(t.provider, t.providerUserId),
+    index('idx_oauth_accounts_user_id').on(t.userId),
+  ],
+);
+
+export const emailVerificationCodes = pgTable(
+  'email_verification_codes',
+  {
+    email: varchar('email', { length: 255 }).primaryKey(),
+    purpose: varchar('purpose', { length: 32 }).notNull().default('register'),
+    codeHash: char('code_hash', { length: 64 }).notNull(),
+    attempts: integer('attempts').notNull().default(0),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    consumedAt: timestamp('consumed_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_email_verification_expires_at').on(t.expiresAt),
+    check('chk_email_verification_attempts_nonneg', sql`${t.attempts} >= 0`),
+  ],
+);
+
+export const emailSubscriptions = pgTable(
+  'email_subscriptions',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    email: varchar('email', { length: 255 }).notNull().unique(),
+    userId: varchar('user_id', { length: 64 }).references(() => users.id, { onDelete: 'set null' }),
+    status: varchar('status', { length: 24 }).notNull().default('active'),
+    unsubscribeToken: char('unsubscribe_token', { length: 64 }).notNull().unique(),
+    confirmToken: char('confirm_token', { length: 64 }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_email_subscriptions_status').on(t.status, t.createdAt),
+    check('chk_email_subscriptions_status', sql`${t.status} IN ('pending', 'active', 'unsubscribed')`),
+  ],
+);
+
+export const runtimeExtensions = pgTable(
+  'runtime_extensions',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    name: varchar('name', { length: 80 }).notNull(),
+    kind: varchar('kind', { length: 32 }).$type<'webhook' | 'widget'>().notNull(),
+    enabled: boolean('enabled').notNull().default(true),
+    configJson: jsonb('config_json').$type<Record<string, unknown>>().notNull().default({}),
+    lastStatus: varchar('last_status', { length: 32 }),
+    lastError: text('last_error'),
+    lastTriggeredAt: timestamp('last_triggered_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_runtime_extensions_kind_enabled').on(t.kind, t.enabled, t.createdAt),
+    check('chk_runtime_extensions_kind', sql`${t.kind} IN ('webhook', 'widget')`),
+  ],
+);
+
+export type TagRow = InferSelectModel<typeof tags>;
+export type PostRevisionRow = InferSelectModel<typeof postRevisions>;
+export type CustomPageRow = InferSelectModel<typeof customPages>;
+export type UserOauthAccountRow = InferSelectModel<typeof userOauthAccounts>;
+export type EmailSubscriptionRow = InferSelectModel<typeof emailSubscriptions>;
+export type RuntimeExtensionRow = InferSelectModel<typeof runtimeExtensions>;
+
+/* --------------------------------------------------------------------------
    Schema Registry & Inferred Row Types
    -------------------------------------------------------------------------- */
 
@@ -1060,6 +1250,14 @@ export const schema = {
   toyChallengeQuestions,
   gameLevelDevilStats,
   gameLevelDevilMatches,
+  tags,
+  postTags,
+  postRevisions,
+  customPages,
+  userOauthAccounts,
+  emailVerificationCodes,
+  emailSubscriptions,
+  runtimeExtensions,
 };
 
 export type Schema = typeof schema;

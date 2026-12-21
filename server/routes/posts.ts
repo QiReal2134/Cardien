@@ -75,6 +75,8 @@ import {
   postLikes,
   postVisibilityAllow,
   posts,
+  postTags,
+  tags,
   users,
 } from '../db/schema';
 import type { AuthUser } from '../middleware/auth';
@@ -84,6 +86,14 @@ import { sanitizeTextInput } from '../middleware/security';
 import { preparePoll } from '../installed';
 import { randomId, randomNumericId } from '../services/password';
 import type { AllowedImageMime, StorageService } from '../services/storage-r2';
+import {
+  loadPostTagsMap,
+  publishDueScheduledPosts,
+  savePostRevision,
+  syncPostTags,
+} from '../services/blog-helpers';
+import { dispatchRuntimeWebhooks, notifyNewsletterSubscribers } from '../services/extensions';
+import { extractPlainExcerpt } from '../../shared/excerpt';
 import {
   fail,
   hasExecutionCtx,
@@ -192,6 +202,12 @@ const POST_SELECT_FIELDS = {
   blockId: posts.blockId,
   parentId: posts.parentId,
   title: posts.title,
+  slug: posts.slug,
+  seriesName: posts.seriesName,
+  scheduledAt: posts.scheduledAt,
+  publishedAt: posts.publishedAt,
+  tocEnabled: posts.tocEnabled,
+  customSeo: posts.customSeo,
   content: posts.content,
   mediaIds: posts.mediaIds,
   pollJson: posts.pollJson,
@@ -328,11 +344,12 @@ async function serializeVisiblePosts(
 ) {
   const authCtx = toAuthCtx(user);
   const allMediaIds = rowsList.flatMap((r) => (Array.isArray(r.mediaIds) ? r.mediaIds : []));
-  const [{ likedSet, bmSet, pollVoteMap }, visCtx, mediaMap, customTitleMap] = await Promise.all([
+  const [{ likedSet, bmSet, pollVoteMap }, visCtx, mediaMap, customTitleMap, postTagsMap] = await Promise.all([
     preloadUserPostFlags(db, rowsList, user, pollsEnabled),
     preloadVisibilityContext(db, rowsList, authCtx),
     hydrateApprovedMediaMap(db, storage, allMediaIds),
     loadCustomTitlesForUsers(db, rowsList.map((r) => r.authorId)),
+    loadPostTagsMap(db, rowsList.map((r) => r.id)),
   ]);
 
   const includeReviewReason = Boolean(user && hasPerm(user.permissions, PERM.MODERATE_POST));
@@ -346,6 +363,7 @@ async function serializeVisiblePosts(
           liked: likedSet.has(r.id),
           bookmarked: bmSet.has(r.id),
           votedIndex: pollVoteMap.get(r.id) ?? null,
+          tags: postTagsMap.get(r.id) ?? [],
         },
         { excerptLimit: 600, includeReviewReason, customTitleMap, revealAnonymousAuthor, pollsEnabled }
       );
@@ -574,11 +592,22 @@ export function createPostRoutes(deps: AppDeps) {
     .get('/post', async (c) => {
       const user = c.get('user');
       const rawId = c.req.query('id');
+      const rawSlug = c.req.query('slug');
 
-      /* 1. 单帖详情 */
-      if (rawId !== undefined) {
-        const id = rawId.trim();
-        if (!isValidPostId(id)) {
+      /* 触发到期的定时发布文章 */
+      await publishDueScheduledPosts(db, {
+        kv,
+        mailSender: deps.mailSender,
+        siteOrigin: env.SITE_ORIGIN || new URL(c.req.url).origin,
+        fetchFn: deps.fetchFn,
+        now: new Date(deps.now ? deps.now() : Date.now()),
+      }).catch(() => 0);
+
+      /* 1. 单帖详情（支持数字 ID 或语义化 slug） */
+      if (rawId !== undefined || rawSlug !== undefined) {
+        const cleanSlug = rawSlug?.trim().toLowerCase();
+        const idInput = rawId?.trim() || '';
+        if (rawId !== undefined && !isValidPostId(idInput)) {
           return fail(c, ERROR_CODES.INVALID_ID, '无效的帖子 ID', 400);
         }
 
@@ -588,10 +617,16 @@ export function createPostRoutes(deps: AppDeps) {
           .from(posts)
           .leftJoin(users, eq(users.id, posts.authorId))
           .leftJoin(blocks, eq(blocks.id, posts.blockId))
-          .where(and(eq(posts.id, id), isNull(posts.parentId)))
+          .where(
+            and(
+              cleanSlug ? eq(posts.slug, cleanSlug) : eq(posts.id, idInput),
+              isNull(posts.parentId),
+            ),
+          )
           .limit(1);
 
         const row = rows[0];
+        const id = row?.id ?? idInput;
         const canBypassBan = Boolean(
           user && (user.id === row?.authorId || hasPerm(user.permissions, PERM.MODERATE_POST))
         );
@@ -675,12 +710,13 @@ export function createPostRoutes(deps: AppDeps) {
                 .where(eq(postVisibilityAllow.postId, id))
             : Promise.resolve(null);
 
-        const [userFlags, viewUpdated, mediaMap, customTitleMap, allowRows] = await Promise.all([
+        const [userFlags, viewUpdated, mediaMap, customTitleMap, allowRows, postTagsMap] = await Promise.all([
           userFlagsPromise,
           viewCountPromise,
           hydrateApprovedMediaMap(db, storage, mediaIds),
           loadCustomTitlesForUsers(db, [row.authorId]),
           allowRowsPromise,
+          loadPostTagsMap(db, [row.id]),
         ]);
 
         if (userFlags) {
@@ -728,7 +764,7 @@ export function createPostRoutes(deps: AppDeps) {
         const includeReviewReason = Boolean(user && hasPerm(user.permissions, PERM.MODERATE_POST));
         const serialized = serializePostItem(
           row,
-          { liked, bookmarked, votedIndex },
+          { liked, bookmarked, votedIndex, tags: postTagsMap.get(row.id) ?? [] },
           {
             pollsEnabled: showPoll,
             includeReviewReason,
@@ -757,14 +793,17 @@ export function createPostRoutes(deps: AppDeps) {
       if (!parsed.ok) return parsed.response;
       const savedOnly = parsed.data.saved === '1';
       const mineOnly = parsed.data.mine === '1';
+      const draftsOnly = parsed.data.drafts === '1';
       const likedOnly = parsed.data.liked === '1';
-      if ((savedOnly || mineOnly || likedOnly) && !user) {
+      if ((savedOnly || mineOnly || draftsOnly || likedOnly) && !user) {
         return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
       }
 
       const limit = parsed.data.limit ?? 50;
       const offset = parsed.data.offset ?? 0;
       const blockSlug = parsed.data.block?.trim();
+      const tagSlug = parsed.data.tag?.trim().toLowerCase();
+      const seriesFilter = parsed.data.series?.trim();
 
       const conds: SQL[] = [
         isNull(posts.parentId),
@@ -772,7 +811,10 @@ export function createPostRoutes(deps: AppDeps) {
         eq(posts.isArchived, false),
       ];
 
-      if (mineOnly && user) {
+      if (draftsOnly && user) {
+        conds.push(eq(posts.authorId, user.id));
+        conds.push(inArray(posts.status, ['draft', 'scheduled']));
+      } else if (mineOnly && user) {
         conds.push(eq(posts.authorId, user.id));
       } else {
         const listNow = new Date(deps.now ? deps.now() : Date.now());
@@ -786,6 +828,28 @@ export function createPostRoutes(deps: AppDeps) {
 
       if (blockSlug && blockSlug !== 'all') {
         conds.push(eq(blocks.slug, blockSlug));
+      }
+      if (seriesFilter) {
+        conds.push(eq(posts.seriesName, seriesFilter));
+      }
+      if (tagSlug) {
+        conds.push(
+          sql`EXISTS (
+            SELECT 1 FROM ${postTags} pt
+            JOIN ${tags} tg ON tg.id = pt.tag_id
+            WHERE pt.post_id = ${posts.id} AND tg.slug = ${tagSlug}
+          )`,
+        );
+      }
+      if (parsed.data.year !== undefined) {
+        const yr = parsed.data.year;
+        const mo = parsed.data.month;
+        const startDate = new Date(Date.UTC(yr, mo ? mo - 1 : 0, 1, 0, 0, 0));
+        const endDate = mo
+          ? new Date(Date.UTC(yr, mo, 1, 0, 0, 0))
+          : new Date(Date.UTC(yr + 1, 0, 1, 0, 0, 0));
+        conds.push(sql`COALESCE(${posts.publishedAt}, ${posts.createdAt}) >= ${startDate}`);
+        conds.push(sql`COALESCE(${posts.publishedAt}, ${posts.createdAt}) < ${endDate}`);
       }
 
       // Filter and rank the entire personal collection before paginating.
@@ -1080,10 +1144,36 @@ export function createPostRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.CONTENT_BLOCKED, '内容不符合社区规范，暂无法发布', 400);
       }
 
+      const desiredStatus = body.status ?? 'published';
+      if (desiredStatus === 'scheduled') {
+        const schedDate = body.scheduledAt ? new Date(body.scheduledAt) : null;
+        if (!schedDate || Number.isNaN(schedDate.getTime()) || schedDate.getTime() <= nowMs) {
+          return fail(c, ERROR_CODES.VALIDATION_ERROR, '定时发布时间必须晚于当前时间', 400);
+        }
+      }
+      const scheduledAtDate = desiredStatus === 'scheduled' && body.scheduledAt ? new Date(body.scheduledAt) : null;
+      const cleanSlug = body.slug ? body.slug.trim().toLowerCase() : null;
+      if (cleanSlug) {
+        const dupSlug = await db
+          .select({ id: posts.id })
+          .from(posts)
+          .where(and(eq(posts.slug, cleanSlug), eq(posts.isDeleted, false)))
+          .limit(1);
+        if (dupSlug.length > 0) {
+          return fail(c, ERROR_CODES.CONFLICT, `Slug「${cleanSlug}」已被占用`, 409);
+        }
+      }
+      const cleanSeriesName = body.seriesName ? sanitizeTextInput(body.seriesName, { singleLine: true }).slice(0, 60) || null : null;
+      const cleanTags = Array.isArray(body.tags) ? body.tags : [];
+
       const postStatus: Exclude<PostStatus, 'folded'> =
-        hasReviewMedia || poll?.hitReview || modResult.postStatus === 'pending'
-          ? 'pending'
-          : 'published';
+        desiredStatus === 'draft'
+          ? 'draft'
+          : desiredStatus === 'scheduled'
+            ? 'scheduled'
+            : hasReviewMedia || poll?.hitReview || modResult.postStatus === 'pending'
+              ? 'pending'
+              : 'published';
 
       const internalReasonParts: string[] = [];
       if (modResult.internalDetail.reasonSummary) {
@@ -1103,7 +1193,7 @@ export function createPostRoutes(deps: AppDeps) {
       for (let attempt = 0; attempt < 3; attempt += 1) {
         const candidate = randomNumericId(12);
         try {
-          /* 单事务原子落库：发帖 + 可见白名单 + bumpUserExp + 审核日志 + 审计日志（根治 P1-2 & P1-9） */
+          /* 单事务原子落库：发帖 + 标签 + 修订版本 + 可见白名单 + bumpUserExp + 审核日志 + 审计日志（根治 P1-2 & P1-9） */
           await db.transaction(async (tx) => {
             if (mediaIds.length > 0) {
               for (const mid of [...mediaIds].sort()) {
@@ -1139,6 +1229,12 @@ export function createPostRoutes(deps: AppDeps) {
               blockId: block?.id ?? null,
               parentId: null,
               title: finalTitle,
+              slug: cleanSlug,
+              seriesName: cleanSeriesName,
+              scheduledAt: scheduledAtDate,
+              publishedAt: postStatus === 'published' ? now : null,
+              tocEnabled: body.tocEnabled !== false,
+              customSeo: body.customSeo ?? null,
               content: finalContent,
               mediaIds,
               pollJson,
@@ -1154,6 +1250,18 @@ export function createPostRoutes(deps: AppDeps) {
               isArchived: false,
               createdAt: now,
               updatedAt: now,
+            });
+
+            if (cleanTags.length > 0) {
+              await syncPostTags(tx, candidate, cleanTags);
+            }
+            await savePostRevision(tx, {
+              postId: candidate,
+              editorId: user.id,
+              title: finalTitle,
+              content: finalContent,
+              summary: postStatus === 'draft' ? '保存草稿' : postStatus === 'scheduled' ? '定时发布' : '首次发布',
+              now,
             });
 
             if (allowedUserIds.length > 0) {
@@ -1238,6 +1346,29 @@ export function createPostRoutes(deps: AppDeps) {
 
       if (postStatus === 'published') {
         await invalidateBlocksCache(kv);
+        if (body.visibility === 'public') {
+          const siteOrigin = env.SITE_ORIGIN || new URL(c.req.url).origin;
+          const postPath = `/post/${cleanSlug || pid}`;
+          const postUrl = `${siteOrigin.replace(/\/+$/, '')}${postPath}`;
+          const hookPromise = dispatchRuntimeWebhooks(
+            db,
+            'post.published',
+            { postId: pid, slug: cleanSlug, title: finalTitle, url: postUrl },
+            { fetchFn: deps.fetchFn },
+          );
+          const mailPromise = notifyNewsletterSubscribers(db, deps.mailSender, {
+            siteName: config.siteName,
+            siteOrigin,
+            postTitle: finalTitle,
+            postUrl,
+            excerpt: extractPlainExcerpt(finalContent, 180),
+          });
+          if (hasExecutionCtx(c) || deps.waitUntil) {
+            scheduleBackground(c, deps, Promise.allSettled([hookPromise, mailPromise]));
+          } else {
+            void Promise.allSettled([hookPromise, mailPromise]);
+          }
+        }
       }
 
       if (modResult.shouldAlertAdmin) {
@@ -1254,7 +1385,7 @@ export function createPostRoutes(deps: AppDeps) {
         }
       }
 
-      const [createdRows, mediaMap] = await Promise.all([
+      const [createdRows, mediaMap, createdTagsMap] = await Promise.all([
         db
           .select(POST_SELECT_FIELDS)
           .from(posts)
@@ -1263,13 +1394,14 @@ export function createPostRoutes(deps: AppDeps) {
           .where(eq(posts.id, pid))
           .limit(1),
         hydrateApprovedMediaMap(db, storage, mediaIds),
+        loadPostTagsMap(db, [pid]),
       ]);
 
       const created = createdRows[0];
       if (!created) return fail(c, ERROR_CODES.INTERNAL_ERROR, '帖子创建后读取失败', 500);
 
       const customTitleMap = new Map([[created.authorId, user.customTitles ?? []]]);
-      const serialized = serializePostItem(created, {}, {
+      const serialized = serializePostItem(created, { tags: createdTagsMap.get(pid) ?? [] }, {
         includeReviewReason: false,
         customTitleMap,
         revealAnonymousAuthor: isSiteOwner(user.role),
@@ -1377,6 +1509,12 @@ export function createPostRoutes(deps: AppDeps) {
           authorId: posts.authorId,
           blockId: posts.blockId,
           title: posts.title,
+          slug: posts.slug,
+          seriesName: posts.seriesName,
+          scheduledAt: posts.scheduledAt,
+          publishedAt: posts.publishedAt,
+          tocEnabled: posts.tocEnabled,
+          customSeo: posts.customSeo,
           content: posts.content,
           visibility: posts.visibility,
           status: posts.status,
@@ -1419,7 +1557,41 @@ export function createPostRoutes(deps: AppDeps) {
       const isContentEdit =
         parsed.data.title !== undefined ||
         parsed.data.content !== undefined ||
-        parsed.data.mediaIds !== undefined;
+        parsed.data.mediaIds !== undefined ||
+        parsed.data.status !== undefined;
+
+      const nextSlug =
+        parsed.data.slug !== undefined
+          ? parsed.data.slug
+            ? parsed.data.slug.trim().toLowerCase()
+            : null
+          : row.slug;
+      if (nextSlug && nextSlug !== row.slug) {
+        const dupSlug = await db
+          .select({ id: posts.id })
+          .from(posts)
+          .where(and(eq(posts.slug, nextSlug), ne(posts.id, id), eq(posts.isDeleted, false)))
+          .limit(1);
+        if (dupSlug.length > 0) {
+          return fail(c, ERROR_CODES.CONFLICT, `Slug「${nextSlug}」已被占用`, 409);
+        }
+      }
+      const nextSeriesName =
+        parsed.data.seriesName !== undefined
+          ? parsed.data.seriesName
+            ? sanitizeTextInput(parsed.data.seriesName, { singleLine: true }).slice(0, 60) || null
+            : null
+          : row.seriesName;
+      const nextTocEnabled = parsed.data.tocEnabled !== undefined ? parsed.data.tocEnabled : row.tocEnabled;
+      const nextCustomSeo = parsed.data.customSeo !== undefined ? parsed.data.customSeo : row.customSeo;
+      let nextScheduledAt = row.scheduledAt;
+      if (parsed.data.status === 'scheduled' || parsed.data.scheduledAt !== undefined) {
+        const cand = parsed.data.scheduledAt ? new Date(parsed.data.scheduledAt) : row.scheduledAt;
+        if (parsed.data.status === 'scheduled' && (!cand || Number.isNaN(cand.getTime()) || cand.getTime() <= nowMs)) {
+          return fail(c, ERROR_CODES.VALIDATION_ERROR, '定时发布时间必须晚于当前时间', 400);
+        }
+        nextScheduledAt = cand ?? null;
+      }
 
       if (isContentEdit && !hasPerm(user.permissions, PERM.CREATE_POST)) {
         return fail(c, ERROR_CODES.FORBIDDEN, '当前账号已被禁言，无法编辑帖子内容', 403);
@@ -1587,7 +1759,13 @@ export function createPostRoutes(deps: AppDeps) {
           return fail(c, ERROR_CODES.CONTENT_BLOCKED, '内容不符合社区规范，暂无法保存', 400);
         }
 
-        if (row.status === 'folded' || row.status === 'pending') {
+        if (parsed.data.status === 'draft') {
+          nextStatus = 'draft';
+          nextReviewReason = null;
+        } else if (parsed.data.status === 'scheduled') {
+          nextStatus = 'scheduled';
+          nextReviewReason = null;
+        } else if (row.status === 'folded' || (row.status === 'pending' && parsed.data.status !== 'published')) {
           nextStatus = row.status;
         } else {
           nextStatus =
@@ -1754,11 +1932,19 @@ export function createPostRoutes(deps: AppDeps) {
         }
 
         const shouldUnpin = nextVisibility !== 'public' || nextStatus !== 'published';
+        const publishedAtPatch =
+          nextStatus === 'published' && !row.publishedAt ? { publishedAt: now } : {};
         const res = await tx
           .update(posts)
           .set({
             title: finalTitle,
             content: finalContent,
+            slug: nextSlug,
+            seriesName: nextSeriesName,
+            scheduledAt: nextStatus === 'scheduled' ? nextScheduledAt : null,
+            tocEnabled: nextTocEnabled,
+            customSeo: nextCustomSeo,
+            ...publishedAtPatch,
             mediaIds: nextMediaIds,
             visibility: nextVisibility,
             status: nextStatus,
@@ -1779,6 +1965,20 @@ export function createPostRoutes(deps: AppDeps) {
           .returning({ id: posts.id });
 
         if (res.length === 0) return false;
+
+        if (parsed.data.tags !== undefined) {
+          await syncPostTags(tx, id, parsed.data.tags);
+        }
+        if (finalTitle !== row.title || finalContent !== row.content || parsed.data.revisionSummary) {
+          await savePostRevision(tx, {
+            postId: id,
+            editorId: user.id,
+            title: finalTitle,
+            content: finalContent,
+            summary: parsed.data.revisionSummary || '编辑更新',
+            now,
+          });
+        }
 
         if (shouldUnpin) {
           await tx
@@ -2511,6 +2711,38 @@ export function createPostRoutes(deps: AppDeps) {
       }
       const expResult = txResult.expResult;
 
+      if (commentStatus === 'published') {
+        const siteOrigin = env.SITE_ORIGIN || new URL(c.req.url).origin;
+        const postUrl = `${siteOrigin.replace(/\/+$/, '')}/post/${postId}`;
+        const hookPromise = dispatchRuntimeWebhooks(
+          db,
+          'post.commented',
+          { postId, commentId: cid, authorName: isAnon ? '匿名用户' : user.name },
+          { fetchFn: deps.fetchFn },
+        );
+        const notifyUserId = replyTarget?.authorId ?? parent.authorId;
+        const mailNotifyPromise = (async () => {
+          if (!deps.mailSender?.enabled || !notifyUserId || notifyUserId === user.id) return;
+          const [recipient] = await db
+            .select({ email: users.email, emailVerified: users.emailVerified, emailNotifyReply: users.emailNotifyReply })
+            .from(users)
+            .where(eq(users.id, notifyUserId))
+            .limit(1);
+          if (recipient?.email && recipient.emailVerified && recipient.emailNotifyReply) {
+            await deps.mailSender.send({
+              to: recipient.email,
+              subject: `[${config.siteName}] ${isAnon ? '匿名用户' : user.name} 回复了你`,
+              text: `${finalContent.slice(0, 200)}\n\n查看详情：${postUrl}`,
+            });
+          }
+        })();
+        if (hasExecutionCtx(c) || deps.waitUntil) {
+          scheduleBackground(c, deps, Promise.allSettled([hookPromise, mailNotifyPromise]));
+        } else {
+          void Promise.allSettled([hookPromise, mailNotifyPromise]);
+        }
+      }
+
       /* 回复提醒：仅在评论已发布时通知被回复者，防止待审核评论未经审核直接送达收件箱 */
       if (commentStatus === 'published' && replyTarget && replyTarget.authorId !== user.id) {
         await db
@@ -2781,9 +3013,21 @@ export function createPostRoutes(deps: AppDeps) {
       if (!q) return ok(c, { items: [], posts: [], total: 0, hasMore: false, nextOffset: null });
 
       const blockSlug = parsed.data.block?.trim();
+      const tagSlug = parsed.data.tag?.trim().toLowerCase();
+      const seriesFilter = parsed.data.series?.trim();
       const limit = parsed.data.limit ?? 20;
       const offset = parsed.data.offset ?? 0;
-      const terms = [...new Set(q.split(/\s+/).filter(Boolean))].slice(0, 5);
+
+      // 多词 + 中文连续二元分词扩展（提升中文长句检索精度，兼顾 PostgreSQL 与 PGlite）
+      const rawTerms = [...new Set(q.split(/\s+/).filter(Boolean))].slice(0, 5);
+      const searchBigrams: string[] = [];
+      for (const t of rawTerms) {
+        if (/^[\u4e00-\u9fa5]{3,}$/.test(t)) {
+          for (let i = 0; i < t.length - 1 && searchBigrams.length < 6; i += 2) {
+            searchBigrams.push(t.slice(i, i + 2));
+          }
+        }
+      }
 
       const conds: SQL[] = [
         isNull(posts.parentId),
@@ -2797,24 +3041,51 @@ export function createPostRoutes(deps: AppDeps) {
       if (blockSlug && blockSlug !== 'all') {
         conds.push(eq(blocks.slug, blockSlug));
       }
+      if (seriesFilter) {
+        conds.push(eq(posts.seriesName, seriesFilter));
+      }
+      if (tagSlug) {
+        conds.push(
+          sql`EXISTS (
+            SELECT 1 FROM ${postTags}
+            JOIN ${tags} ON ${tags.id} = ${postTags.tagId}
+            WHERE ${postTags.postId} = ${posts.id} AND ${tags.slug} = ${tagSlug}
+          )`,
+        );
+      }
 
-      for (const term of terms) {
+      for (const term of rawTerms) {
         conds.push(
           or(
             ilikeEscaped(posts.title, term),
             ilikeEscaped(posts.content, term),
+            ilikeEscaped(posts.seriesName, term),
+            sql`EXISTS (
+              SELECT 1 FROM ${postTags}
+              JOIN ${tags} ON ${tags.id} = ${postTags.tagId}
+              WHERE ${postTags.postId} = ${posts.id} AND ${ilikeEscaped(tags.name, term)}
+            )`,
             and(eq(posts.isAnonymous, false), ilikeEscaped(users.name, term)),
             ilikeEscaped(blocks.name, term)
           )!
         );
       }
 
-      const firstTerm = terms[0]!;
+      const firstTerm = rawTerms[0]!;
+      const bigramBoost =
+        searchBigrams.length > 0
+          ? sql` + ${sql.join(
+              searchBigrams.map((bg) => sql`(CASE WHEN ${ilikeEscaped(posts.title, bg)} THEN 15 WHEN ${ilikeEscaped(posts.content, bg)} THEN 8 ELSE 0 END)`),
+              sql` + `,
+            )}`
+          : sql``;
       const scoreExpr = sql<number>`(
-        (CASE WHEN ${ilikeEscaped(posts.title, q)} THEN 100 ELSE 0 END) +
+        (CASE WHEN ${ilikeEscaped(posts.title, q)} THEN 120 ELSE 0 END) +
+        (CASE WHEN ${ilikeEscaped(posts.seriesName, q)} THEN 70 ELSE 0 END) +
         (CASE WHEN ${ilikeEscaped(posts.content, q)} THEN 40 ELSE 0 END) +
         (CASE WHEN ${ilikeEscaped(posts.title, firstTerm)} THEN 25 ELSE 0 END) +
         (CASE WHEN ${posts.isPinned} = TRUE THEN 10 ELSE 0 END)
+        ${bigramBoost}
       )`;
 
       const whereExpr = and(...conds);

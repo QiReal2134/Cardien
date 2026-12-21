@@ -37,6 +37,7 @@ const levelsEnabled = computed(() => site.isPluginEnabled('levels'));
 const checkinEnabled = computed(() => isPluginEnabled(site.config, 'checkin'));
 
 const activeTab = ref<SpaceTab>('posts');
+const postsFilter = ref<'all' | 'drafts'>('all');
 const sortMode = ref<SortMode>('latest');
 const searchText = ref('');
 const visitorPreview = ref(false);
@@ -84,6 +85,16 @@ const currentPassword = ref('');
 const newPassword = ref('');
 const pwdError = ref('');
 const pwdSubmitting = ref(false);
+
+// Settings: Email & OAuth
+const bindEmailAddress = ref('');
+const bindEmailCode = ref('');
+const bindEmailSending = ref(false);
+const bindEmailSaving = ref(false);
+const bindEmailError = ref('');
+const emailNotifySaving = ref(false);
+const oauthProviders = ref<Array<{ id: string; label: string }>>([]);
+const oauthAccounts = ref<Array<{ id: string; provider: string; providerUsername?: string | null; providerEmail?: string | null }>>([]);
 
 const visibleTabs = [
   { key: 'posts', label: '帖子' },
@@ -173,7 +184,7 @@ watch(searchText, () => {
   window.clearTimeout(searchTimer);
   searchTimer = window.setTimeout(() => void loadList(), 300);
 });
-watch(sortMode, () => { if (!resettingAuth && auth.isLoggedIn) void loadList(); });
+watch([sortMode, postsFilter], () => { if (!resettingAuth && auth.isLoggedIn) void loadList(); });
 
 function selectTab(tab: SpaceTab) {
   if (tab === activeTab.value) return;
@@ -184,6 +195,7 @@ function selectTab(tab: SpaceTab) {
     ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }));
   if (tab === 'settings') {
     syncProfileInputs();
+    void loadOauthSettings();
   } else {
     void loadList(true);
   }
@@ -251,7 +263,9 @@ async function loadList(reset = true) {
         ? { saved: 1, limit: 30, offset }
         : activeTab.value === 'liked'
           ? { liked: 1, limit: 30, offset }
-          : { mine: 1, limit: 30, offset };
+          : postsFilter.value === 'drafts'
+            ? { drafts: 1, limit: 30, offset }
+            : { mine: 1, limit: 30, offset };
     const res = await api.listPosts({
       ...query, q: searchText.value.trim() || undefined, sort: sortMode.value,
     });
@@ -413,6 +427,84 @@ async function handleChangePassword() {
     pwdError.value = err instanceof ApiError ? err.message : '修改失败';
   } finally {
     pwdSubmitting.value = false;
+  }
+}
+
+async function loadOauthSettings() {
+  if (typeof api.listOAuthProviders !== 'function') return;
+  try {
+    const [pRes, aRes] = await Promise.all([api.listOAuthProviders(), api.listOAuthAccounts()]);
+    oauthProviders.value = pRes.providers || [];
+    oauthAccounts.value = aRes.accounts || [];
+  } catch {
+    /* ignore */
+  }
+}
+
+async function handleSendBindEmailCode() {
+  bindEmailError.value = '';
+  const email = bindEmailAddress.value.trim().toLowerCase();
+  if (!email) {
+    bindEmailError.value = '请输入邮箱';
+    return;
+  }
+  bindEmailSending.value = true;
+  try {
+    const res = await api.sendEmailCode(email, 'bind');
+    if (res.devCode) bindEmailCode.value = res.devCode;
+    site.notify('验证码已发送', 'success');
+  } catch (err) {
+    bindEmailError.value = err instanceof ApiError ? err.message : '发送失败';
+  } finally {
+    bindEmailSending.value = false;
+  }
+}
+
+async function handleBindEmail() {
+  if (bindEmailSaving.value) return;
+  bindEmailError.value = '';
+  const email = bindEmailAddress.value.trim().toLowerCase();
+  const code = bindEmailCode.value.trim();
+  if (!email || !/^\d{6}$/.test(code)) {
+    bindEmailError.value = '请填写邮箱与 6 位验证码';
+    return;
+  }
+  bindEmailSaving.value = true;
+  try {
+    const res = await api.bindEmail({ email, code });
+    if (auth.user) {
+      auth.applySessionUser({ ...auth.user, email: res.email, emailVerified: res.emailVerified });
+    }
+    bindEmailAddress.value = '';
+    bindEmailCode.value = '';
+    site.notify('邮箱已绑定', 'success');
+  } catch (err) {
+    bindEmailError.value = err instanceof ApiError ? err.message : '绑定失败';
+  } finally {
+    bindEmailSaving.value = false;
+  }
+}
+
+async function toggleEmailNotifyReply() {
+  if (!auth.user || emailNotifySaving.value) return;
+  emailNotifySaving.value = true;
+  try {
+    await auth.updateProfile({ emailNotifyReply: !auth.user.emailNotifyReply });
+    site.notify('已更新邮件提醒设置', 'success');
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '更新失败', 'error');
+  } finally {
+    emailNotifySaving.value = false;
+  }
+}
+
+async function handleUnbindOauth(id: string) {
+  try {
+    await api.unbindOAuthAccount(id);
+    oauthAccounts.value = oauthAccounts.value.filter((a) => a.id !== id);
+    site.notify('已解绑', 'success');
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '解绑失败', 'error');
   }
 }
 
@@ -752,6 +844,72 @@ onUnmounted(() => {
             </section>
 
             <InviteCodesPanel v-if="site.bootstrapped && site.isPluginEnabled('invites')" :key="String(levelsEnabled)" class="ds-mobile-flat" />
+
+            <section class="ds-card ds-mobile-flat p-4 sm:p-6 flex flex-col gap-4">
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)]">邮箱与提醒</h2>
+                <span v-if="auth.user.email" class="text-xs text-[var(--ds-color-text-3)]">
+                  {{ auth.user.email }}{{ auth.user.emailVerified ? ' · 已验证' : '' }}
+                </span>
+              </div>
+              <form class="grid grid-cols-1 sm:grid-cols-2 gap-3" @submit.prevent="handleBindEmail">
+                <input
+                  v-model="bindEmailAddress"
+                  type="email"
+                  maxlength="255"
+                  class="ds-input"
+                  placeholder="绑定邮箱"
+                  aria-label="绑定邮箱"
+                />
+                <div class="flex items-center gap-2">
+                  <input
+                    v-model="bindEmailCode"
+                    type="text"
+                    maxlength="6"
+                    class="ds-input min-w-0 flex-1"
+                    placeholder="6 位验证码"
+                    aria-label="邮箱验证码"
+                  />
+                  <button type="button" class="ds-btn ds-btn--sm shrink-0" :disabled="bindEmailSending" @click="handleSendBindEmailCode">
+                    {{ bindEmailSending ? '发送中…' : '发验证码' }}
+                  </button>
+                  <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm shrink-0" :disabled="bindEmailSaving">
+                    绑定
+                  </button>
+                </div>
+                <p v-if="bindEmailError" class="sm:col-span-2 text-xs text-[var(--ds-color-danger)]">{{ bindEmailError }}</p>
+              </form>
+              <label class="inline-flex items-center gap-2 text-sm cursor-pointer">
+                <input
+                  type="checkbox"
+                  :checked="Boolean(auth.user.emailNotifyReply)"
+                  :disabled="!auth.user.email || emailNotifySaving"
+                  class="size-4 accent-[var(--ds-color-brand)]"
+                  @change="toggleEmailNotifyReply"
+                />
+                <span>离线收到回复时邮件提醒</span>
+              </label>
+            </section>
+
+            <section v-if="oauthProviders.length || oauthAccounts.length" class="ds-card ds-mobile-flat p-4 sm:p-6 flex flex-col gap-3">
+              <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)]">第三方账号</h2>
+              <div v-if="oauthAccounts.length" class="flex flex-col gap-2">
+                <div v-for="acc in oauthAccounts" :key="acc.id" class="flex items-center justify-between gap-3 text-sm">
+                  <span>{{ acc.provider }} · {{ acc.providerUsername || acc.providerEmail || '已绑定' }}</span>
+                  <button type="button" class="ds-btn ds-btn--sm ds-btn--danger" @click="handleUnbindOauth(acc.id)">解绑</button>
+                </div>
+              </div>
+              <div class="flex flex-wrap gap-2">
+                <a
+                  v-for="p in oauthProviders"
+                  :key="p.id"
+                  :href="`/api/auth/oauth/${encodeURIComponent(p.id)}/start?mode=bind&redirect=%2Fme`"
+                  class="ds-btn ds-btn--sm no-underline"
+                >
+                  绑定 {{ p.label }}
+                </a>
+              </div>
+            </section>
           </template>
 
           <template v-else>
@@ -768,6 +926,10 @@ onUnmounted(() => {
                     class="w-full min-w-0 h-11 md:h-9 md:text-sm text-[var(--ds-color-text)] placeholder:text-[var(--ds-color-muted)]"
                   />
                 </label>
+                <select v-if="activeTab === 'posts'" v-model="postsFilter" aria-label="状态筛选" class="text-sm text-[var(--ds-color-text-2)] bg-[var(--ds-color-surface)] h-11 md:h-9 cursor-pointer">
+                  <option value="all">全部帖子</option>
+                  <option value="drafts">草稿与定时</option>
+                </select>
                 <select v-model="sortMode" aria-label="排序方式" class="text-sm text-[var(--ds-color-text-2)] bg-[var(--ds-color-surface)] h-11 md:h-9 cursor-pointer">
                   <option value="latest">最新发布</option>
                   <option value="likes">最多点赞</option>
@@ -829,16 +991,18 @@ onUnmounted(() => {
                     loading="lazy"
                   />
                   <div class="min-w-0 flex-1 flex flex-col gap-1.5">
-                    <div v-if="post.isPinned || post.blockName || post.status === 'pending'" class="flex items-center gap-2 text-[0.8125rem] text-[var(--ds-color-text-3)]">
+                    <div v-if="post.isPinned || post.blockName || post.status === 'pending' || post.status === 'draft' || post.status === 'scheduled'" class="flex items-center gap-2 text-[0.8125rem] text-[var(--ds-color-text-3)]">
                       <span v-if="post.isPinned" class="text-[var(--ds-color-accent-text)]">置顶</span>
                       <span v-if="post.blockName" class="truncate">{{ post.blockName }}</span>
                       <span v-if="post.status === 'pending'" class="ds-badge ds-badge--accent shrink-0">
                         审核中
                       </span>
+                      <span v-else-if="post.status === 'draft'" class="ds-badge shrink-0">草稿</span>
+                      <span v-else-if="post.status === 'scheduled'" class="ds-badge ds-badge--accent shrink-0">定时发布</span>
                     </div>
                     <h3 class="text-[1.0625rem] font-semibold line-clamp-2 break-words group-hover:text-[var(--ds-color-brand-text)] transition-colors">
                       <RouterLink
-                        :to="`/post/${post.id}`"
+                        :to="post.status === 'draft' || post.status === 'scheduled' ? `/compose?edit=${post.id}` : `/post/${post.slug || post.id}`"
                         class="text-inherit no-underline after:absolute after:inset-0 focus:outline-none"
                       >
                         {{ post.title || '无标题' }}

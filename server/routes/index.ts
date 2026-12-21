@@ -15,3 +15,6 @@ export * from './feedback';
 export * from './admin';
 export * from './messages';
 export * from './follows';
+export * from './blog';
+export * from './oauth';
+export * from './mail';

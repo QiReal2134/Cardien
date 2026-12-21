@@ -42,12 +42,19 @@ export function installPageMetadata(router: Router) {
       (path === '/game' && !isPluginEnabled(config, 'game')) ||
       ((path === '/toys' || path.startsWith('/toys/')) && !isPluginEnabled(config, 'toys')) ||
       (path === '/chat' && !isPluginEnabled(config, 'chat'));
+    const tagSlug = typeof route.params.slug === 'string' && path.startsWith('/tags/') ? route.params.slug : '';
+    const pageSlug = typeof route.params.slug === 'string' && path.startsWith('/page/') ? route.params.slug : '';
     const meta = pageMetadata(
       config,
       url,
       visible ? post : undefined,
       disabledPluginRoute ? '' : route.meta.title,
       board ? { ...board, isPrivate: false } : undefined,
+      tagSlug
+        ? { tag: { slug: tagSlug, name: tagSlug } }
+        : pageSlug
+          ? { customPage: { slug: pageSlug, title: route.meta.title || pageSlug } }
+          : undefined,
     );
     document.title = meta.title;
     document.head.querySelectorAll('[data-seo]').forEach(tag => tag.remove());

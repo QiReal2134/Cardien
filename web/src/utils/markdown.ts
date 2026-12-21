@@ -13,7 +13,7 @@ const ALLOWED_TAGS = [
 ];
 
 const ALLOWED_ATTR = [
-  'href', 'title', 'target', 'rel',
+  'id', 'href', 'title', 'target', 'rel',
   'src', 'alt', 'loading', 'decoding', 'referrerpolicy',
   'class', 'type', 'checked', 'disabled',
 ];
@@ -30,6 +30,14 @@ function afterSanitizeHook(node: Element): void {
       if (attr.name.toLowerCase().startsWith('on')) {
         node.removeAttribute(attr.name);
       }
+    }
+  }
+
+  // Strip id unless it is an md-h-* heading anchor
+  if (node.hasAttribute && node.hasAttribute('id')) {
+    const idVal = node.getAttribute('id') || '';
+    if (!/^H[1-6]$/.test(node.tagName) || !/^md-h-\d+$/.test(idVal)) {
+      node.removeAttribute('id');
     }
   }
 
@@ -123,8 +131,15 @@ export function renderSafeMarkdown(markdown: string): string {
     ALLOW_UNKNOWN_PROTOCOLS: false,
   };
   let sanitized: string;
+  let headingIdx = 0;
+  const assignHeadingIds = (node: Element) => {
+    if (/^H[1-6]$/.test(node.tagName)) {
+      node.setAttribute('id', `md-h-${headingIdx++}`);
+    }
+    afterSanitizeHook(node);
+  };
   if (typeof window !== 'undefined') {
-    DOMPurify.addHook('afterSanitizeAttributes', afterSanitizeHook);
+    DOMPurify.addHook('afterSanitizeAttributes', assignHeadingIds);
     try {
       sanitized = DOMPurify.sanitize(rawHtml, sanitizeOpts);
     } finally {
@@ -143,4 +158,35 @@ export function renderSafeMarkdown(markdown: string): string {
   }
 
   return sanitized;
+}
+
+export interface TocHeadingItem {
+  id: string;
+  level: number;
+  text: string;
+}
+
+export function extractMarkdownToc(markdown: string): TocHeadingItem[] {
+  const lines = String(markdown || '').replace(/\r\n?/g, '\n').split('\n');
+  const items: TocHeadingItem[] = [];
+  let fence = '';
+  let idx = 0;
+  for (const line of lines) {
+    const fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]![0]!;
+      if (!fence) fence = marker;
+      else if (fence === marker) fence = '';
+      continue;
+    }
+    if (fence) continue;
+    const hMatch = /^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
+    if (hMatch) {
+      const text = hMatch[2]!.replace(/[*_`~[\]()]/g, '').trim();
+      if (text) {
+        items.push({ id: `md-h-${idx++}`, level: hMatch[1]!.length, text });
+      }
+    }
+  }
+  return items;
 }

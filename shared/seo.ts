@@ -1,4 +1,4 @@
-import type { LoginWallMode, SiteConfig } from './constants';
+import type { LoginWallMode, PostCustomSeo, SiteConfig } from './constants';
 import { escapeHtml, extractPlainExcerpt } from './excerpt';
 import { isPluginEnabled, type PluginFlags } from './plugins';
 
@@ -9,10 +9,15 @@ const DEFAULT_SITE_INTRO = '分享与讨论的社区';
 
 export interface PublicPost {
   id: string;
+  slug?: string | null;
+  seriesName?: string | null;
+  tags?: Array<{ slug: string; name: string }>;
+  customSeo?: PostCustomSeo | null;
   title?: string | null;
   content: string;
   authorName?: string | null;
   isAnonymous?: boolean;
+  publishedAt?: string | null;
   createdAt: string;
   updatedAt?: string;
 }
@@ -37,10 +42,17 @@ export function siteDescription(site: Brand): string {
 export function publicPages(site: SeoSite, wall: LoginWallMode) {
   const pages = [{ path: '/', title: site.siteName, description: siteDescription(site) }];
   if (wall === 'hard') return pages;
-  if (wall === 'none' && site.siteMode !== 'blog') {
+  if (wall === 'none') {
+    if (site.siteMode !== 'blog') {
+      pages.push(
+        { path: '/articles', title: '全部帖子', description: `${site.siteName}的最新帖子、热门讨论与板块动态。` },
+        { path: '/boards', title: '板块', description: `${site.siteName}的公开板块、板块简介与帖子数量。` },
+      );
+    }
     pages.push(
-      { path: '/articles', title: '全部帖子', description: `${site.siteName}的最新帖子、热门讨论与板块动态。` },
-      { path: '/boards', title: '板块', description: `${site.siteName}的公开板块、板块简介与帖子数量。` },
+      { path: '/tags', title: '标签', description: `${site.siteName}的话题标签索引。` },
+      { path: '/archives', title: '归档', description: `${site.siteName}的时间归档目录。` },
+      { path: '/series', title: '专题', description: `${site.siteName}的系列专题合集。` },
     );
   }
   if (isPluginEnabled(site, 'toys')) {
@@ -66,34 +78,54 @@ export function pageMetadata(
   post?: PublicPost,
   fallbackTitle = '',
   board?: PublicBoard,
+  extra?: { customPage?: { slug: string; title: string; summary?: string }; tag?: { slug: string; name: string; description?: string } },
 ) {
   const path = url.pathname.replace(/\/+$/, '') || '/';
   const pages = publicPages(site, site.loginWall);
   const entry = pages.find(p => p.path === path);
-  const detail = site.loginWall === 'none' && post && path === `/post/${post.id}` ? post : undefined;
+  const postMatchesPath = Boolean(post && (path === `/post/${post.id}` || (post.slug && path === `/post/${post.slug}`)));
+  const detail = site.loginWall === 'none' && postMatchesPath ? post : undefined;
+  const customPage = site.loginWall === 'none' && extra?.customPage && path === `/page/${extra.customPage.slug}` ? extra.customPage : undefined;
+  const tagPage = site.loginWall === 'none' && extra?.tag && path === `/tags/${extra.tag.slug}` ? extra.tag : undefined;
   const topic = site.siteMode !== 'blog' && site.loginWall === 'none' && path === '/articles' && board?.isPrivate === false &&
     board.slug !== 'all' && url.searchParams.getAll('block').length === 1 &&
     url.searchParams.get('block') === board.slug ? board : undefined;
   const filtered = (path === '/' || path === '/articles') &&
     (url.searchParams.has('q') || (url.searchParams.has('block') && !topic));
-  const indexable = !filtered && Boolean(entry || detail);
-  const heading = detail ? postHeading(detail) : topic?.name || entry?.title || fallbackTitle || site.siteName;
+  const indexable = !filtered && Boolean(entry || detail || customPage || tagPage);
+  const heading = detail
+    ? (detail.customSeo?.metaTitle?.trim() || postHeading(detail))
+    : customPage?.title || (tagPage ? `#${tagPage.name}` : '') || topic?.name || entry?.title || fallbackTitle || site.siteName;
   const title = heading === site.siteName ? heading : `${heading} · ${site.siteName}`;
-  const description = detail ? extractPlainExcerpt(detail.content, 150) || heading
+  const description = detail
+    ? (detail.customSeo?.metaDescription?.trim() || extractPlainExcerpt(detail.content, 150) || heading)
+    : customPage ? (customPage.summary || customPage.title)
+    : tagPage ? (tagPage.description || `${site.siteName}标签「${tagPage.name}」下的公开内容。`)
     : topic ? topic.description || `${site.siteName}「${topic.name}」板块的最新帖子。`
     : entry?.description || siteDescription(site);
   const origin = url.origin;
-  const canonical = origin + (topic ? boardPath(topic.slug) : path);
+  const canonical =
+    detail?.customSeo?.canonicalUrl?.trim()
+      ? detail.customSeo.canonicalUrl.trim()
+      : origin + (topic ? boardPath(topic.slug) : detail ? `/post/${detail.slug || detail.id}` : path);
   const image = origin + '/icon-512.png';
   const tags: string[] = [];
   function meta(key: string, value: string) {
     const attr = key.startsWith('og:') || key.startsWith('article:') ? 'property' : 'name';
     tags.push(`<meta data-seo ${attr}="${key}" content="${escapeHtml(value)}">`);
   }
+  if (site.loginWall === 'none') {
+    tags.push(`<link data-seo rel="alternate" type="application/rss+xml" title="${escapeHtml(site.siteName)} RSS" href="${escapeHtml(origin)}/rss.xml">`);
+  }
   meta('robots', indexable ? 'index, follow, max-image-preview:large' : 'noindex, nofollow');
   if (indexable) {
     tags.push(`<link data-seo rel="canonical" href="${escapeHtml(canonical)}">`);
     meta('description', description);
+    if (detail?.customSeo?.keywords) {
+      meta('keywords', detail.customSeo.keywords);
+    } else if (detail?.tags?.length) {
+      meta('keywords', detail.tags.map(t => t.name).join(', '));
+    }
     meta('og:type', detail ? 'article' : 'website');
     meta('og:locale', 'zh_CN');
     meta('og:site_name', site.siteName);

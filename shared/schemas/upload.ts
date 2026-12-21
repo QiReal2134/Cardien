@@ -5,6 +5,8 @@
 import { z } from 'zod';
 import {
   ALLOWED_IMAGE_MIME_TYPES,
+  ALLOWED_UPLOAD_MIME_TYPES,
+  MAX_ATTACHMENT_SIZE_BYTES,
   MAX_IMAGE_SIZE_BYTES,
   MEDIA_VISIBILITIES,
 } from '../constants';
@@ -19,22 +21,53 @@ export const allowedImageMimeSchema = z.enum(ALLOWED_IMAGE_MIME_TYPES, {
   errorMap: () => ({ message: '仅支持 WebP、JPEG、PNG、GIF 图片格式（禁止 SVG）' }),
 });
 
+export const allowedUploadMimeSchema = z.enum(ALLOWED_UPLOAD_MIME_TYPES, {
+  errorMap: () => ({ message: '不支持的媒体或附件格式（禁止 SVG/脚本/可执行文件）' }),
+});
+
 export const MIN_IMAGE_SIZE_BYTES = 12;
-export const UPLOAD_PURPOSES = ['post', 'poster'] as const;
+export const MIN_UPLOAD_SIZE_BYTES = 1;
+export const UPLOAD_PURPOSES = ['post', 'poster', 'attachment'] as const;
 export type UploadPurpose = (typeof UPLOAD_PURPOSES)[number];
 
-export const uploadPresignSchema = z.object({
-  sha256: sha256HexSchema,
-  mimeType: allowedImageMimeSchema,
-  sizeBytes: z
-    .number()
-    .int('文件大小必须为整数字节')
-    .min(MIN_IMAGE_SIZE_BYTES, `图片文件过小（至少 ${MIN_IMAGE_SIZE_BYTES} 字节）`)
-    .max(MAX_IMAGE_SIZE_BYTES, `单张图片不能超过 ${Math.floor(MAX_IMAGE_SIZE_BYTES / (1024 * 1024))} MB`),
-  visibility: z.enum(MEDIA_VISIBILITIES).default('public'),
-  purpose: z.enum(UPLOAD_PURPOSES).default('post'),
-  filename: z.string().trim().max(160).optional(),
-});
+export const uploadPresignSchema = z
+  .object({
+    sha256: sha256HexSchema,
+    mimeType: allowedUploadMimeSchema,
+    sizeBytes: z
+      .number()
+      .int('文件大小必须为整数字节')
+      .min(MIN_UPLOAD_SIZE_BYTES, '文件不能为空')
+      .max(MAX_ATTACHMENT_SIZE_BYTES, `单文件不能超过 ${Math.floor(MAX_ATTACHMENT_SIZE_BYTES / (1024 * 1024))} MB`),
+    visibility: z.enum(MEDIA_VISIBILITIES).default('public'),
+    purpose: z.enum(UPLOAD_PURPOSES).default('post'),
+    filename: z.string().trim().max(160).optional(),
+  })
+  .superRefine((data, ctx) => {
+    const isImage = (ALLOWED_IMAGE_MIME_TYPES as readonly string[]).includes(data.mimeType);
+    if (isImage) {
+      if (data.sizeBytes < MIN_IMAGE_SIZE_BYTES) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `图片文件过小（至少 ${MIN_IMAGE_SIZE_BYTES} 字节）`,
+          path: ['sizeBytes'],
+        });
+      }
+      if (data.sizeBytes > MAX_IMAGE_SIZE_BYTES) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `单张图片不能超过 ${Math.floor(MAX_IMAGE_SIZE_BYTES / (1024 * 1024))} MB`,
+          path: ['sizeBytes'],
+        });
+      }
+    } else if (data.purpose === 'poster') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: '站点海报仅支持图片格式',
+        path: ['mimeType'],
+      });
+    }
+  });
 
 export const uploadCompleteSchema = z.object({
   mediaId: z.string().trim().min(1, '缺少 mediaId').max(64, '无效的 mediaId'),

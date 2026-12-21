@@ -23,22 +23,28 @@ import {
 } from './middleware';
 import {
   createKvStore,
+  RedisKvStore,
   type ExternalKvBinding,
   type KvStore,
 } from './services/cache-kv';
+import { createMailSender, type MailSender } from './services/mailer';
 import {
   createModerationService,
   type ModerationService,
 } from './services/moderation';
+import { LocalDiskStorageService } from './services/storage-local';
 import { createR2Storage, MemoryStorageService, type StorageService } from './services/storage-r2';
 import { createSmsSender, type SmsSender } from './services/sms';
 import {
   createAdminRoutes,
   createAuthRoutes,
   createBlockRoutes,
+  createBlogRoutes,
   createFeedbackRoutes,
   createFollowRoutes,
+  createMailRoutes,
   createMessageRoutes,
+  createOAuthRoutes,
   createPostRoutes,
   createUnpinRoutes,
   createReportRoutes,
@@ -57,6 +63,7 @@ export interface CreateAppOptions {
   kv?: KvStore | ExternalKvBinding | null;
   storage?: StorageService | null;
   smsSender?: SmsSender;
+  mailSender?: MailSender;
   env?: AppEnv | RawEnvInput;
   moderation?: ModerationService | null;
   now?: () => number;
@@ -115,23 +122,37 @@ function buildDefaultModeration(env: AppEnv, kv: KvStore, fetchFn?: typeof fetch
 }
 
 function buildDefaultStorage(env: AppEnv): StorageService {
-  const hasR2Config = Boolean(
-    env.R2_ENDPOINT || env.R2_BUCKET || env.R2_ACCESS_KEY_ID || env.R2_SECRET_ACCESS_KEY
-  );
-  if (env.NODE_ENV === 'production' && !hasR2Config) {
-    throw new Error('生产环境必须配置完整的 R2_ENDPOINT、R2_BUCKET、R2_ACCESS_KEY_ID、R2_SECRET_ACCESS_KEY');
+  if (env.STORAGE_DRIVER === 'local') {
+    return new LocalDiskStorageService({
+      rootDir: env.LOCAL_STORAGE_DIR || 'data/uploads',
+      secret: env.LOCAL_STORAGE_SECRET || env.SETUP_TOKEN || undefined,
+    });
   }
-  if (hasR2Config && !(env.R2_ENDPOINT && env.R2_BUCKET && env.R2_ACCESS_KEY_ID && env.R2_SECRET_ACCESS_KEY)) {
-    throw new Error('R2 配置不完整：四项配置必须同时提供');
+
+  const endpoint = env.S3_ENDPOINT || env.R2_ENDPOINT;
+  const internalEndpoint = env.S3_INTERNAL_ENDPOINT || env.R2_INTERNAL_ENDPOINT;
+  const bucket = env.S3_BUCKET || env.R2_BUCKET;
+  const accessKeyId = env.S3_ACCESS_KEY_ID || env.R2_ACCESS_KEY_ID;
+  const secretAccessKey = env.S3_SECRET_ACCESS_KEY || env.R2_SECRET_ACCESS_KEY;
+  const publicCdnOrigin = env.S3_PUBLIC_ORIGIN || env.IMG_CDN_ORIGIN;
+
+  const hasR2Config = Boolean(endpoint || bucket || accessKeyId || secretAccessKey);
+  if (env.NODE_ENV === 'production' && !hasR2Config) {
+    throw new Error('生产环境必须配置完整的 R2_ENDPOINT、R2_BUCKET、R2_ACCESS_KEY_ID、R2_SECRET_ACCESS_KEY（或设置 STORAGE_DRIVER=local）');
+  }
+  if (hasR2Config && !(endpoint && bucket && accessKeyId && secretAccessKey)) {
+    throw new Error('对象存储配置不完整：endpoint、bucket、accessKeyId、secretAccessKey 必须同时提供');
   }
   if (!hasR2Config) return new MemoryStorageService();
   return createR2Storage({
-    endpoint: env.R2_ENDPOINT || undefined,
-    internalEndpoint: env.R2_INTERNAL_ENDPOINT || undefined,
-    bucket: env.R2_BUCKET || undefined,
-    accessKeyId: env.R2_ACCESS_KEY_ID || undefined,
-    secretAccessKey: env.R2_SECRET_ACCESS_KEY || undefined,
-    publicCdnOrigin: env.IMG_CDN_ORIGIN || undefined,
+    endpoint: endpoint || undefined,
+    internalEndpoint: internalEndpoint || undefined,
+    region: env.STORAGE_DRIVER === 's3' ? (env.S3_REGION || 'us-east-1') : 'auto',
+    forcePathStyle: env.STORAGE_DRIVER === 's3' ? env.S3_FORCE_PATH_STYLE : true,
+    bucket: bucket || undefined,
+    accessKeyId: accessKeyId || undefined,
+    secretAccessKey: secretAccessKey || undefined,
+    publicCdnOrigin: publicCdnOrigin || undefined,
   });
 }
 
@@ -165,9 +186,11 @@ export function createApp(options: CreateAppOptions) {
   const env: AppEnv = parseEnv(
     (options.env ?? (process.env as RawEnvInput)) as RawEnvInput
   );
-  const kv: KvStore = createKvStore(options.kv ?? null, { now: options.now }, options.db);
+  const defaultKvInput = options.kv ?? (env.REDIS_URL ? new RedisKvStore(env.REDIS_URL) : null);
+  const kv: KvStore = createKvStore(defaultKvInput, { now: options.now }, options.db);
   const storage: StorageService = options.storage ?? buildDefaultStorage(env);
   const smsSender: SmsSender = options.smsSender ?? createSmsSender(env, options.fetchFn);
+  const mailSender: MailSender = options.mailSender ?? createMailSender(env);
   const moderation: ModerationService =
     options.moderation ?? buildDefaultModeration(env, kv, options.fetchFn);
 
@@ -176,6 +199,7 @@ export function createApp(options: CreateAppOptions) {
     kv,
     storage,
     smsSender,
+    mailSender,
     env,
     moderation,
     now: options.now,
@@ -258,11 +282,14 @@ export function createApp(options: CreateAppOptions) {
     .use('/api/*', createEtagMiddleware())
     /* 挂载全部 13 组业务路由模块（链式调用以完整导出 Hono RPC AppType） */
     .route('/api', createSystemRoutes(deps))
+    .route('/api/auth/oauth', createOAuthRoutes(deps))
     .route('/api/auth', createAuthRoutes(deps))
+    .route('/api', createMailRoutes(deps))
     .route('/api', createBlockRoutes(deps))
     .route('/api', createFollowRoutes(deps))
     .route('/api/recommend', createUnpinRoutes(deps))
     .route('/api', createPostRoutes(deps))
+    .route('/api', createBlogRoutes(deps))
     .route('/api/upload', createUploadRoutes(deps))
     .route('/api', createReportRoutes(deps))
     .route('/api', createFeedbackRoutes(deps))

@@ -3,8 +3,13 @@ import { PollEditor } from '@web/installed';
 import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import {
+  ALLOWED_AUDIO_MIME_TYPES,
+  ALLOWED_FILE_MIME_TYPES,
+  ALLOWED_VIDEO_MIME_TYPES,
   MAX_IMAGES_PER_POST,
   MAX_POLL_OPTIONS,
+  MAX_SERIES_NAME_LENGTH,
+  MAX_TAGS_PER_POST,
   MIN_POLL_OPTIONS,
   RECOMMENDED_COMPRESSED_IMAGE_BYTES,
   type MediaVisibility,
@@ -33,6 +38,19 @@ interface UploadedImageEntry {
   errorText?: string;
 }
 
+interface UploadedAttachmentEntry {
+  localId: string;
+  mediaId?: string;
+  name: string;
+  mimeType: string;
+  mediaKind: 'audio' | 'video' | 'file';
+  visibility: MediaVisibility;
+  status: 'uploading' | 'checking' | 'approved' | 'review' | 'error';
+  progress: number;
+  sizeText: string;
+  errorText?: string;
+}
+
 const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
@@ -54,6 +72,14 @@ const loadingEdit = ref(false);
 const blockId = ref('');
 const title = ref('');
 const content = ref('');
+const slug = ref('');
+const seriesName = ref('');
+const tagsText = ref('');
+const scheduledAtLocal = ref('');
+const tocEnabled = ref(true);
+const seoMetaTitle = ref('');
+const seoMetaDescription = ref('');
+const seoKeywords = ref('');
 const isAnonymous = ref(false);
 const visibility = ref<PostVisibility>('public');
 const allowedUserIdsText = ref('');
@@ -65,8 +91,19 @@ const pollExpireHours = ref('');
 const pollOptions = ref<string[]>(['', '']);
 const editorSession = ref(0);
 const fileInputEl = ref<HTMLInputElement | null>(null);
+const attachInputEl = ref<HTMLInputElement | null>(null);
+const attachmentAccept = [
+  ...ALLOWED_AUDIO_MIME_TYPES,
+  ...ALLOWED_VIDEO_MIME_TYPES,
+  ...ALLOWED_FILE_MIME_TYPES,
+  '.md',
+  '.txt',
+  '.pdf',
+  '.zip',
+].join(',');
 
 const images = ref<UploadedImageEntry[]>([]);
+const attachments = ref<UploadedAttachmentEntry[]>([]);
 const draftSavedAt = ref<number | null>(null);
 const submitting = ref(false);
 const { error: submitError, invalidId, field, fail, clearError } = useFieldError('compose-error');
@@ -124,18 +161,23 @@ const requiredMediaVisibility = computed<MediaVisibility>(() =>
   visibility.value === 'public' && !editBlockIsPrivate.value && !selectedBlock.value?.isPrivate ? 'public' : 'private'
 );
 
-const readyMediaIds = computed(() =>
-  images.value
+const readyMediaIds = computed(() => [
+  ...images.value
     .filter((i) => (i.status === 'approved' || i.status === 'review') && i.mediaId)
-    .map((i) => i.mediaId!)
-);
+    .map((i) => i.mediaId!),
+  ...attachments.value
+    .filter((a) => (a.status === 'approved' || a.status === 'review') && a.mediaId)
+    .map((a) => a.mediaId!),
+]);
 
 const hasUploadingImage = computed(() =>
-  images.value.some((i) => i.status === 'compressing' || i.status === 'uploading' || i.status === 'checking')
+  images.value.some((i) => i.status === 'compressing' || i.status === 'uploading' || i.status === 'checking') ||
+  attachments.value.some((a) => a.status === 'uploading' || a.status === 'checking')
 );
 
 const hasFailedImage = computed(() =>
-  images.value.some((i) => i.status === 'error')
+  images.value.some((i) => i.status === 'error') ||
+  attachments.value.some((a) => a.status === 'error')
 );
 
 const blocksKnown = computed(() =>
@@ -242,11 +284,20 @@ function resetComposeFields() {
     }
   }
   images.value = [];
+  attachments.value = [];
   editorSession.value++;
   clearError();
   blockId.value = defaultBlockId();
   title.value = '';
   content.value = '';
+  slug.value = '';
+  seriesName.value = '';
+  tagsText.value = '';
+  scheduledAtLocal.value = '';
+  tocEnabled.value = true;
+  seoMetaTitle.value = '';
+  seoMetaDescription.value = '';
+  seoKeywords.value = '';
   isAnonymous.value = false;
   visibility.value = 'public';
   allowedUserIdsText.value = '';
@@ -437,7 +488,109 @@ function removeImage(localId: string) {
   }
 }
 
-async function submitPost() {
+async function computeFileSha256(file: File): Promise<string> {
+  const buf = await file.arrayBuffer();
+  const digest = await crypto.subtle.digest('SHA-256', buf);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function handleAttachSelected(evt: Event) {
+  const input = evt.target as HTMLInputElement;
+  const files = Array.from(input.files || []);
+  input.value = '';
+  void addAttachments(files);
+}
+
+async function addAttachments(files: File[]) {
+  if (!files.length || submitting.value) return;
+  if (!auth.isLoggedIn) {
+    auth.openAuthModal('login', '请先登录');
+    return;
+  }
+  const session = editorSession.value;
+  for (const file of files.slice(0, Math.max(0, 6 - attachments.value.length))) {
+    if (isUnmounted || session !== editorSession.value) return;
+    const mime = (file.type || 'application/octet-stream').toLowerCase();
+    const kind: 'audio' | 'video' | 'file' = mime.startsWith('audio/')
+      ? 'audio'
+      : mime.startsWith('video/')
+        ? 'video'
+        : 'file';
+    const mediaVisibility = requiredMediaVisibility.value;
+    const entry = reactive<UploadedAttachmentEntry>({
+      localId: `att-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      name: file.name,
+      mimeType: mime,
+      mediaKind: kind,
+      visibility: mediaVisibility,
+      status: 'uploading',
+      progress: 10,
+      sizeText: formatBytes(file.size),
+    });
+    attachments.value.push(entry);
+    try {
+      const sha256 = await computeFileSha256(file);
+      const presign = await api.presignUpload({
+        sha256,
+        sizeBytes: file.size,
+        mimeType: mime,
+        visibility: mediaVisibility,
+        purpose: 'attachment',
+        filename: file.name,
+      });
+      if (isUnmounted || !attachments.value.some((a) => a.localId === entry.localId)) continue;
+      entry.mediaId = presign.mediaId;
+      if (presign.deduplicated) {
+        entry.status = presign.status === 'review' ? 'review' : 'approved';
+        entry.progress = 100;
+        continue;
+      }
+      if (!presign.uploadUrl) throw new Error('未返回上传地址');
+      await uploadFileToPresignedUrl(
+        presign.uploadUrl,
+        file,
+        mime,
+        (pct) => { entry.progress = 20 + Math.round(pct * 0.7); },
+        presign.requiredHeaders,
+      );
+      entry.status = 'checking';
+      const done = await api.completeUpload({ mediaId: presign.mediaId });
+      if (done.status === 'blocked') {
+        entry.status = 'error';
+        entry.errorText = done.message || '附件未通过审核';
+      } else {
+        entry.status = done.status === 'review' ? 'review' : 'approved';
+        entry.progress = 100;
+      }
+    } catch (err) {
+      entry.status = 'error';
+      entry.errorText = err instanceof Error ? err.message : '附件上传失败';
+    }
+  }
+}
+
+function removeAttachment(localId: string) {
+  const idx = attachments.value.findIndex((a) => a.localId === localId);
+  if (idx !== -1) attachments.value.splice(idx, 1);
+}
+
+function parseTagList(): string[] {
+  return [...new Set(tagsText.value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean))].slice(0, MAX_TAGS_PER_POST);
+}
+
+function buildCustomSeoPayload() {
+  const metaTitle = seoMetaTitle.value.trim();
+  const metaDescription = seoMetaDescription.value.trim();
+  const keywords = seoKeywords.value.trim();
+  if (!metaTitle && !metaDescription && !keywords) return undefined;
+  return {
+    ...(metaTitle ? { metaTitle } : {}),
+    ...(metaDescription ? { metaDescription } : {}),
+    ...(keywords ? { keywords } : {}),
+  };
+}
+
+async function submitPost(submitAsDraft = false) {
   if (blogReadOnly.value || submitting.value || !editReady.value || loadingEdit.value) return;
   clearError();
   careNotice.value = '';
@@ -459,11 +612,11 @@ async function submitPost() {
     return;
   }
   if (hasUploadingImage.value) {
-    submitError.value = '请等待图片处理完成';
+    submitError.value = '请等待上传完成';
     return;
   }
   if (hasFailedImage.value) {
-    submitError.value = '有图片上传失败';
+    submitError.value = '存在上传失败的文件';
     return;
   }
   if (hasVisibilityMismatchImage.value) {
@@ -473,6 +626,22 @@ async function submitPost() {
   if (!blog.value && !isEditMode && !postableBlocks.value.some(b => b.id === blockId.value)) {
     fail('compose-block', postableBlocks.value.length ? '请选择板块' : '暂无可用板块');
     return;
+  }
+
+  const cleanSlug = slug.value.trim().toLowerCase() || undefined;
+  const cleanSeries = seriesName.value.trim() || undefined;
+  const parsedTags = parseTagList();
+  const customSeo = buildCustomSeoPayload();
+  let targetStatus: 'published' | 'draft' | 'scheduled' = submitAsDraft ? 'draft' : 'published';
+  let scheduledIso: string | undefined;
+  if (!submitAsDraft && scheduledAtLocal.value) {
+    const dt = new Date(scheduledAtLocal.value);
+    if (Number.isNaN(dt.getTime()) || dt.getTime() <= Date.now()) {
+      submitError.value = '定时发布时间须晚于当前时间';
+      return;
+    }
+    targetStatus = 'scheduled';
+    scheduledIso = dt.toISOString();
   }
 
   let validPollOptions: string[] | undefined;
@@ -520,16 +689,23 @@ async function submitPost() {
         id: editPostId,
         title: trimmedTitle,
         content: trimmedContent,
+        ...(cleanSlug ? { slug: cleanSlug } : {}),
+        ...(cleanSeries ? { seriesName: cleanSeries } : {}),
+        ...(parsedTags.length ? { tags: parsedTags } : {}),
+        tocEnabled: tocEnabled.value,
+        ...(customSeo ? { customSeo } : {}),
+        ...(submitAsDraft || targetStatus === 'scheduled' ? { status: targetStatus } : { status: 'published' }),
+        ...(scheduledIso ? { scheduledAt: scheduledIso } : {}),
         mediaIds: readyMediaIds.value,
         visibility: visibility.value,
         allowedUserIds,
       });
       if (!isCurrent()) return;
       submitted.value = true;
-      site.notify(res.status === 'pending' ? '修改已提交，等待审核' : '已保存修改', 'success');
-      const target = '/post/' + encodeURIComponent(editPostId);
+      site.notify(res.status === 'pending' ? '修改已提交，等待审核' : submitAsDraft ? '已保存草稿' : '已保存修改', 'success');
+      const target = submitAsDraft ? '/me' : '/post/' + encodeURIComponent(res.post?.slug || editPostId);
       if (!blog.value) void site.refreshBlocks(true);
-      if (window.history.state?.back?.split(/[?#]/)[0] === target) router.back();
+      if (!submitAsDraft && window.history.state?.back?.split(/[?#]/)[0] === target) router.back();
       else void router.replace(target);
       return;
     }
@@ -540,6 +716,13 @@ async function submitPost() {
       block: blog.value ? undefined : blk?.slug || undefined,
       title: trimmedTitle,
       content: trimmedContent,
+      ...(cleanSlug ? { slug: cleanSlug } : {}),
+      ...(cleanSeries ? { seriesName: cleanSeries } : {}),
+      ...(parsedTags.length ? { tags: parsedTags } : {}),
+      status: targetStatus,
+      ...(scheduledIso ? { scheduledAt: scheduledIso } : {}),
+      tocEnabled: tocEnabled.value,
+      ...(customSeo ? { customSeo } : {}),
       isAnonymous: !blog.value && isAnonymous.value,
       visibility: visibility.value,
       allowedUserIds,
@@ -560,7 +743,10 @@ async function submitPost() {
     }
 
     if (res.status === 'published' && !blog.value && visibility.value === 'public') void site.refreshBlocks(true);
-    if (res.status === 'pending') {
+    if (res.status === 'draft' || res.status === 'scheduled') {
+      site.notify(res.status === 'draft' ? '已存为草稿' : '已设定时发布', 'success');
+      void router.replace('/me');
+    } else if (res.status === 'pending') {
       site.notify(res.message || '帖子已提交，等待审核', 'info', 4500);
       if (res.careNotice) {
         resetComposeFields();
@@ -662,6 +848,19 @@ async function loadEditPost() {
     editBlockIsPrivate.value = Boolean((p as { blockIsPrivate?: boolean }).blockIsPrivate);
     title.value = p.title || '';
     content.value = p.content || '';
+    slug.value = p.slug || '';
+    seriesName.value = p.seriesName || '';
+    tagsText.value = Array.isArray(p.tags) ? p.tags.map((t) => t.name).join(', ') : '';
+    tocEnabled.value = p.tocEnabled !== false;
+    seoMetaTitle.value = p.customSeo?.metaTitle || '';
+    seoMetaDescription.value = p.customSeo?.metaDescription || '';
+    seoKeywords.value = p.customSeo?.keywords || '';
+    if (p.scheduledAt) {
+      const d = new Date(p.scheduledAt);
+      if (!Number.isNaN(d.getTime())) {
+        scheduledAtLocal.value = new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+      }
+    }
     isAnonymous.value = Boolean(p.isAnonymous);
     visibility.value = (p.visibility || 'public') as PostVisibility;
     allowedUserIdsText.value =
@@ -677,17 +876,34 @@ async function loadEditPost() {
       Boolean(selectedBlock.value?.isPrivate)
         ? 'private'
         : 'public';
-    images.value = (p.mediaIds ?? [...previews.keys()]).map((id, i): UploadedImageEntry => {
+    const allMediaIds = p.mediaIds ?? [...previews.keys()];
+    images.value = [];
+    attachments.value = [];
+    allMediaIds.forEach((id, i) => {
       const m = previews.get(id);
-      return {
-        localId: `existing-${id}-${i}`,
-        mediaId: id,
-        previewUrl: m?.url || '',
-        visibility: m?.visibility ?? fallbackVisibility,
-        status: !m || m.status === 'review' ? 'review' : 'approved',
-        progress: 100,
-        sizeText: '',
-      };
+      if (m && m.mediaKind && m.mediaKind !== 'image') {
+        attachments.value.push({
+          localId: `existing-att-${id}-${i}`,
+          mediaId: id,
+          name: m.originalName || id,
+          mimeType: m.mimeType || 'application/octet-stream',
+          mediaKind: m.mediaKind,
+          visibility: m.visibility ?? fallbackVisibility,
+          status: m.status === 'review' ? 'review' : 'approved',
+          progress: 100,
+          sizeText: m.sizeBytes ? formatBytes(m.sizeBytes) : '',
+        });
+      } else {
+        images.value.push({
+          localId: `existing-${id}-${i}`,
+          mediaId: id,
+          previewUrl: m?.url || '',
+          visibility: m?.visibility ?? fallbackVisibility,
+          status: !m || m.status === 'review' ? 'review' : 'approved',
+          progress: 100,
+          sizeText: '',
+        });
+      }
     });
     initialEdit = editSnapshot();
     editReady.value = true;
@@ -738,13 +954,22 @@ onUnmounted(() => {
           取消
         </button>
         <h1 class="text-lg font-semibold">{{ blog ? (isEditMode ? '编辑文章' : '写文章') : (isEditMode ? '编辑帖子' : '发帖') }}</h1>
-        <button
-          type="button" class="ds-btn ds-btn--primary justify-self-end min-h-11 md:min-h-10"
-          :disabled="submitting || hasUploadingImage || loadingEdit || !editReady"
-          @click="submitPost"
-        >
-          {{ submitting ? (isEditMode ? '保存中…' : '发布中…') : isEditMode ? '保存' : '发布' }}
-        </button>
+        <div class="justify-self-end flex items-center gap-2">
+          <button
+            type="button" class="ds-btn min-h-11 md:min-h-10"
+            :disabled="submitting || hasUploadingImage || loadingEdit || !editReady"
+            @click="submitPost(true)"
+          >
+            存草稿
+          </button>
+          <button
+            type="button" class="ds-btn ds-btn--primary min-h-11 md:min-h-10"
+            :disabled="submitting || hasUploadingImage || loadingEdit || !editReady"
+            @click="submitPost(false)"
+          >
+            {{ submitting ? (isEditMode ? '保存中…' : '发布中…') : isEditMode ? '保存' : scheduledAtLocal ? '定时发布' : '发布' }}
+          </button>
+        </div>
       </header>
 
       <Transition name="ds-expand">
@@ -856,16 +1081,88 @@ onUnmounted(() => {
               class="hidden"
               @change="handleFilesSelected"
             />
+            <input
+              ref="attachInputEl"
+              type="file"
+              :accept="attachmentAccept"
+              multiple
+              class="hidden"
+              @change="handleAttachSelected"
+            />
 
             <div class="flex flex-wrap gap-x-5 items-center border-t border-[var(--ds-color-border)] mt-2 py-1">
               <button type="button" class="compose-tool" :disabled="images.length >= MAX_IMAGES_PER_POST" @click="fileInputEl?.click()">
                 <IconSvg name="image" :size="18" /> 添加图片
                 <span v-if="images.length" class="tabular-nums text-[0.8125rem]">{{ images.length }}/{{ MAX_IMAGES_PER_POST }}</span>
               </button>
+              <button type="button" class="compose-tool" :disabled="attachments.length >= 6" @click="attachInputEl?.click()">
+                <IconSvg name="upload" :size="17" /> 附件/音视频
+              </button>
               <label v-if="!isEditMode && pollsAvailable" class="compose-choice">
                 <input v-model="pollEnabled" type="checkbox" />
                 <IconSvg name="poll" :size="17" /> 添加投票
               </label>
+            </div>
+
+            <div v-if="attachments.length" class="flex flex-col gap-1.5 pb-2">
+              <div
+                v-for="att in attachments"
+                :key="att.localId"
+                class="flex items-center justify-between gap-2 px-3 py-2 rounded-[var(--ds-radius-sm)] border border-[var(--ds-color-border)] text-xs"
+              >
+                <span class="truncate">{{ att.name }} <span class="text-[var(--ds-color-text-3)]">{{ att.sizeText }}</span></span>
+                <span v-if="att.status === 'uploading' || att.status === 'checking'" class="text-[var(--ds-color-text-3)] shrink-0">{{ att.progress }}%</span>
+                <span v-else-if="att.status === 'error'" class="text-[var(--ds-color-danger)] shrink-0">{{ att.errorText }}</span>
+                <button type="button" class="text-[var(--ds-color-danger)] shrink-0 cursor-pointer" @click="removeAttachment(att.localId)">移除</button>
+              </div>
+            </div>
+
+            <div class="flex flex-col gap-2.5 pt-3 mt-2 border-t border-[var(--ds-color-border)]">
+              <input
+                v-model="tagsText"
+                type="text"
+                class="ds-input"
+                placeholder="标签，空格或逗号分隔"
+                aria-label="文章标签"
+              />
+              <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2">
+                <input
+                  v-model="seriesName"
+                  type="text"
+                  :maxlength="MAX_SERIES_NAME_LENGTH"
+                  class="ds-input"
+                  placeholder="专题合集"
+                  aria-label="专题合集"
+                />
+                <input
+                  v-model="slug"
+                  type="text"
+                  maxlength="120"
+                  class="ds-input"
+                  placeholder="自定义链接 slug"
+                  aria-label="自定义链接 slug"
+                />
+              </div>
+              <div class="flex items-center justify-between gap-2">
+                <select v-model="tocEnabled" aria-label="目录大纲" class="ds-input !w-auto text-xs">
+                  <option :value="true">目录：自动</option>
+                  <option :value="false">目录：关闭</option>
+                </select>
+                <input
+                  v-model="scheduledAtLocal"
+                  type="datetime-local"
+                  class="ds-input !w-auto text-xs"
+                  aria-label="定时发布时间"
+                />
+              </div>
+              <details class="text-xs text-[var(--ds-color-text-3)]">
+                <summary class="cursor-pointer select-none py-1">SEO 设置</summary>
+                <div class="flex flex-col gap-2 pt-2">
+                  <input v-model="seoMetaTitle" type="text" maxlength="120" class="ds-input" placeholder="SEO 标题" />
+                  <input v-model="seoKeywords" type="text" maxlength="160" class="ds-input" placeholder="关键词" />
+                  <textarea v-model="seoMetaDescription" rows="2" maxlength="300" class="ds-textarea" placeholder="SEO 摘要" />
+                </div>
+              </details>
             </div>
             <TransitionGroup v-if="images.length" name="ds-list" tag="div" class="flex flex-wrap gap-3 relative pb-3">
               <div

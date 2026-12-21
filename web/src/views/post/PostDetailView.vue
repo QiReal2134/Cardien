@@ -2,13 +2,13 @@
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { PollPanel } from '@web/installed';
-import { api, ApiError, type CommentItem, type PostItem } from '@web/api/client';
-import type { PostVisibility } from '@shared/constants';
+import { api, ApiError, type CommentItem, type PostItem, type PostRevisionItem } from '@web/api/client';
+import { POST_SLUG_PATTERN, type PostVisibility } from '@shared/constants';
 import { PERM } from '@shared/permissions';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { confirmAction } from '@web/composables/useConfirm';
-import { renderSafeMarkdown } from '@web/utils/markdown';
+import { extractMarkdownToc, renderSafeMarkdown } from '@web/utils/markdown';
 import MarkdownBody from '@web/components/MarkdownBody.vue';
 import { setPostMetadata } from '@web/utils/seo';
 import { postHeading } from '@shared/seo';
@@ -83,6 +83,10 @@ const serverCanPin = ref(false);
 const liking = ref(false);
 const bookmarking = ref(false);
 const pinning = ref(false);
+const revisionsOpen = ref(false);
+const revisionsLoading = ref(false);
+const revisions = ref<PostRevisionItem[]>([]);
+const rollbackBusyId = ref<string | null>(null);
 let loadSeq = 0;
 let actionVersion = 0;
 
@@ -236,11 +240,31 @@ const lightboxImages = computed<string[]>(() => {
   if (!post.value?.media?.length) return [];
   const urls: string[] = [];
   for (const m of post.value.media) {
+    if (m.mediaKind && m.mediaKind !== 'image') continue;
     const u = resolvedMediaUrls.value[m.id] || m.url;
     if (u) urls.push(u);
   }
   return urls;
 });
+
+const imageMediaList = computed(() =>
+  (post.value?.media ?? []).filter((m) => !m.mediaKind || m.mediaKind === 'image')
+);
+
+const attachmentMediaList = computed(() =>
+  (post.value?.media ?? []).filter((m) => m.mediaKind && m.mediaKind !== 'image')
+);
+
+const tocItems = computed(() =>
+  post.value?.tocEnabled !== false && post.value?.content
+    ? extractMarkdownToc(post.value.content)
+    : []
+);
+
+function scrollToHeading(id: string) {
+  const el = document.getElementById(id);
+  el?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+}
 
 const canPin = computed(() => serverCanPin.value || auth.can(PERM.PIN_POST));
 
@@ -268,13 +292,13 @@ async function resolvePrivateMedia(p: PostItem, seq: number) {
   );
 }
 
-async function loadComments(seq = loadSeq) {
+async function loadComments(seq = loadSeq, targetId = post.value?.id || postId.value) {
   commentsLoading.value = true;
   commentsError.value = '';
   commentsHasMore.value = false;
   commentsNextOffset.value = null;
   try {
-    const data = await api.getComments(postId.value, { limit: 50 });
+    const data = await api.getComments(targetId, { limit: 50 });
     if (seq !== loadSeq) return;
     comments.value = data.items || data.comments || [];
     commentsNextOffset.value = data.nextOffset ?? null;
@@ -287,9 +311,40 @@ async function loadComments(seq = loadSeq) {
   }
 }
 
+async function openRevisionsModal() {
+  if (!post.value) return;
+  revisionsOpen.value = true;
+  revisionsLoading.value = true;
+  try {
+    const res = await api.listPostRevisions(post.value.id);
+    revisions.value = res.revisions || [];
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '加载修订历史失败', 'error');
+  } finally {
+    revisionsLoading.value = false;
+  }
+}
+
+async function rollbackToRevision(revId: string) {
+  if (!post.value || rollbackBusyId.value) return;
+  rollbackBusyId.value = revId;
+  try {
+    await api.rollbackPostRevision(post.value.id, revId);
+    revisionsOpen.value = false;
+    site.notify('已恢复到历史版本', 'success');
+    await loadPostAndComments();
+  } catch (err) {
+    site.notify(err instanceof ApiError ? err.message : '恢复失败', 'error');
+  } finally {
+    rollbackBusyId.value = null;
+  }
+}
+
 async function loadPostAndComments() {
   const seq = ++loadSeq;
-  if (!isValidPostId(postId.value)) {
+  const numericId = isValidPostId(postId.value);
+  const validSlug = POST_SLUG_PATTERN.test(postId.value.toLowerCase());
+  if (!numericId && !validSlug) {
     post.value = null;
     detail.value = null;
     commentsError.value = '';
@@ -301,11 +356,12 @@ async function loadPostAndComments() {
   loading.value = true;
   errorMsg.value = '';
   try {
-    void loadComments(seq);
+    if (numericId) void loadComments(seq, postId.value);
     const postRes = await api.getPost(postId.value) as PostDetailResponse;
     if (seq !== loadSeq) return;
     detail.value = postRes;
     post.value = postRes.post;
+    if (!numericId && post.value?.id) void loadComments(seq, post.value.id);
     setPostMetadata(post.value);
     isOwner.value = Boolean(postRes.isOwner);
     serverCanPin.value = Boolean(postRes.canPin ?? postRes.post?.canPin);
@@ -768,6 +824,9 @@ onUnmounted(() => {
           <RouterLink v-if="isOwner && (site.config.siteMode !== 'blog' || auth.user?.role === 'super_admin')" :to="`/compose?edit=${encodeURIComponent(post.id)}`">
             <IconSvg name="pen" :size="17" /> 编辑
           </RouterLink>
+          <button v-if="isOwner || canModerate" type="button" @click="openRevisionsModal">
+            <IconSvg name="article" :size="17" /> 编辑历史
+          </button>
           <RouterLink
             v-if="auth.isLoggedIn && !post.isAnonymous && post.authorId && post.authorId !== auth.user?.id"
             :to="`/messages?peer=${encodeURIComponent(post.authorId)}`"
@@ -943,17 +1002,42 @@ onUnmounted(() => {
             {{ postHeading(post) }}
           </h1>
 
+          <div v-if="post.seriesName || (post.tags && post.tags.length)" class="flex flex-wrap items-center gap-2 text-xs">
+            <RouterLink v-if="post.seriesName" to="/series" class="ds-badge ds-badge--accent no-underline">
+              专题：{{ post.seriesName }}
+            </RouterLink>
+            <RouterLink
+              v-for="tag in post.tags || []"
+              :key="tag.id"
+              :to="`/tags/${encodeURIComponent(tag.slug)}`"
+              class="ds-badge no-underline"
+            >
+              #{{ tag.name }}
+            </RouterLink>
+          </div>
+
+          <nav v-if="tocItems.length >= 2" aria-label="文章目录" class="p-3 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] bg-[var(--ds-color-surface-soft)]">
+            <div class="text-xs font-semibold text-[var(--ds-color-text-3)] mb-1.5">目录</div>
+            <ul class="flex flex-col gap-1 text-sm">
+              <li v-for="item in tocItems" :key="item.id" :style="{ paddingLeft: `${(item.level - 1) * 12}px` }">
+                <button type="button" class="text-left text-[var(--ds-color-text-2)] hover:text-[var(--ds-color-brand-text)] cursor-pointer" @click="scrollToHeading(item.id)">
+                  {{ item.text }}
+                </button>
+              </li>
+            </ul>
+          </nav>
+
           <!-- Sanitized Markdown Body (Editorial Reading Experience) -->
           <MarkdownBody :source="post.content || ''" />
 
           <!-- Post Images -->
           <div
-            v-if="post.media && post.media.length"
+            v-if="imageMediaList.length"
             class="grid grid-cols-1 gap-2"
-            :class="{ 'sm:grid-cols-2': post.media.length > 1 }"
+            :class="{ 'sm:grid-cols-2': imageMediaList.length > 1 }"
           >
             <div
-              v-for="img in post.media"
+              v-for="img in imageMediaList"
               :key="img.id"
               class="rounded-[var(--ds-radius-md)] overflow-hidden border border-[var(--ds-color-border)] bg-[var(--ds-color-surface-soft)]"
             >
@@ -971,12 +1055,38 @@ onUnmounted(() => {
                   decoding="async"
                   referrerpolicy="no-referrer"
                   class="w-full block"
-                  :class="post.media.length === 1 ? 'max-h-[66vh] object-contain' : 'aspect-[16/10] max-h-[420px] object-cover'"
+                  :class="imageMediaList.length === 1 ? 'max-h-[66vh] object-contain' : 'aspect-[16/10] max-h-[420px] object-cover'"
                 />
               </button>
               <div v-else class="min-h-[160px] flex items-center justify-center p-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
                 {{ img.status === 'review' ? '审核中' : '无查看权限' }}
               </div>
+            </div>
+          </div>
+
+          <!-- Audio / Video / File Attachments -->
+          <div v-if="attachmentMediaList.length" class="flex flex-col gap-2.5">
+            <div
+              v-for="att in attachmentMediaList"
+              :key="att.id"
+              class="p-3 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] bg-[var(--ds-color-surface-soft)]"
+            >
+              <template v-if="resolvedMediaUrls[att.id] || att.url">
+                <audio v-if="att.mediaKind === 'audio'" controls preload="metadata" :src="resolvedMediaUrls[att.id] || att.url || ''" class="w-full" />
+                <video v-else-if="att.mediaKind === 'video'" controls preload="metadata" :src="resolvedMediaUrls[att.id] || att.url || ''" class="w-full max-h-[420px] rounded" />
+                <a
+                  v-else
+                  :href="resolvedMediaUrls[att.id] || att.url || '#'"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  :download="att.originalName || true"
+                  class="flex items-center justify-between gap-2 text-sm text-[var(--ds-color-brand-text)] no-underline hover:underline"
+                >
+                  <span class="truncate">{{ att.originalName || '下载附件' }}</span>
+                  <span class="text-xs text-[var(--ds-color-text-3)] shrink-0">下载</span>
+                </a>
+              </template>
+              <div v-else class="text-xs text-[var(--ds-color-text-3)]">{{ att.originalName || '附件' }} · 无查看权限</div>
             </div>
           </div>
 
@@ -1236,6 +1346,42 @@ onUnmounted(() => {
       :user-id="profileUserId"
       @close="profileUserId = null"
     />
+    <Teleport to="body">
+      <div
+        v-if="revisionsOpen"
+        class="ds-modal-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-label="编辑历史"
+        @click.self="revisionsOpen = false"
+      >
+        <div class="ds-modal max-w-[560px]">
+          <div class="flex items-center justify-between mb-3">
+            <h2 class="text-base font-semibold">编辑历史</h2>
+            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="revisionsOpen = false">关闭</button>
+          </div>
+          <p v-if="revisionsLoading" class="py-6 text-center text-sm text-[var(--ds-color-text-3)]">加载中…</p>
+          <p v-else-if="!revisions.length" class="py-6 text-center text-sm text-[var(--ds-color-text-3)]">暂无修订记录</p>
+          <div v-else class="max-h-[60vh] overflow-y-auto divide-y divide-[var(--ds-color-border)]">
+            <div v-for="rev in revisions" :key="rev.id" class="py-3 flex items-center justify-between gap-3">
+              <div class="min-w-0">
+                <div class="text-sm font-medium truncate">v{{ rev.version }} · {{ rev.title }}</div>
+                <div class="text-xs text-[var(--ds-color-text-3)]">{{ formatShanghaiFull(rev.createdAt) }} {{ rev.summary ? `· ${rev.summary}` : '' }}</div>
+              </div>
+              <button
+                v-if="isOwner"
+                type="button"
+                class="ds-btn ds-btn--sm shrink-0"
+                :disabled="rollbackBusyId === rev.id"
+                @click="rollbackToRevision(rev.id)"
+              >
+                恢复此版本
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>
 

@@ -111,14 +111,54 @@ export const envSchema = z.object({
   SUPABASE_URL: optionalTrimmedString(''),
   SUPABASE_SERVICE_ROLE_KEY: optionalTrimmedString(''),
 
-  /* Cloudflare R2 私有对象存储 */
+  /* 对象存储适配（支持 Cloudflare R2 / 通用 S3·OSS·COS·MinIO / 本地磁盘 local） */
+  STORAGE_DRIVER: z
+    .preprocess(
+      (val) => (typeof val === 'string' && val.trim() ? val.trim().toLowerCase() : 'r2'),
+      z.enum(['r2', 's3', 'local'])
+    )
+    .default('r2'),
+  LOCAL_STORAGE_DIR: optionalTrimmedString('data/uploads'),
+  LOCAL_STORAGE_SECRET: optionalTrimmedString(''),
   R2_ENDPOINT: optionalTrimmedString(''),
   /** 可选：后端直连对象存储的内网端点（如 http://127.0.0.1:9000），绕过 CDN 代理避免 S3 签名头被改写；预签名 URL 仍使用 R2_ENDPOINT */
   R2_INTERNAL_ENDPOINT: optionalTrimmedString(''),
   R2_BUCKET: optionalTrimmedString(''),
   R2_ACCESS_KEY_ID: optionalTrimmedString(''),
   R2_SECRET_ACCESS_KEY: optionalTrimmedString(''),
+  S3_ENDPOINT: optionalTrimmedString(''),
+  S3_INTERNAL_ENDPOINT: optionalTrimmedString(''),
+  S3_REGION: optionalTrimmedString('auto'),
+  S3_BUCKET: optionalTrimmedString(''),
+  S3_ACCESS_KEY_ID: optionalTrimmedString(''),
+  S3_SECRET_ACCESS_KEY: optionalTrimmedString(''),
+  S3_PUBLIC_ORIGIN: optionalTrimmedString(''),
+  S3_FORCE_PATH_STYLE: boolFlagSchema(true),
   MEDIA_MAX_TOTAL_BYTES: numberWithDefault(8_589_934_592, 0, Number.MAX_SAFE_INTEGER),
+
+  /* 分布式 KV（可选 Redis；配置后多实例共享限流/缓存/状态） */
+  REDIS_URL: optionalTrimmedString(''),
+
+  /* OAuth2 / OIDC 第三方登录（可选） */
+  OAUTH_GITHUB_CLIENT_ID: optionalTrimmedString(''),
+  OAUTH_GITHUB_CLIENT_SECRET: optionalTrimmedString(''),
+  OAUTH_GOOGLE_CLIENT_ID: optionalTrimmedString(''),
+  OAUTH_GOOGLE_CLIENT_SECRET: optionalTrimmedString(''),
+  OAUTH_OIDC_NAME: optionalTrimmedString('SSO 统一认证'),
+  OAUTH_OIDC_CLIENT_ID: optionalTrimmedString(''),
+  OAUTH_OIDC_CLIENT_SECRET: optionalTrimmedString(''),
+  OAUTH_OIDC_AUTH_URL: optionalTrimmedString(''),
+  OAUTH_OIDC_TOKEN_URL: optionalTrimmedString(''),
+  OAUTH_OIDC_USERINFO_URL: optionalTrimmedString(''),
+
+  /* SMTP 邮件系统（邮箱验证、找回密码、Newsletter 订阅、回复提醒） */
+  SMTP_HOST: optionalTrimmedString(''),
+  SMTP_PORT: numberWithDefault(465, 1, 65535),
+  SMTP_SECURE: boolFlagSchema(true),
+  SMTP_USER: optionalTrimmedString(''),
+  SMTP_PASS: optionalTrimmedString(''),
+  SMTP_FROM: optionalTrimmedString(''),
+  SMTP_FROM_NAME: optionalTrimmedString('Cardien'),
 
   /* 内容安全审查与管理员告警 */
   TENCENT_SECRET_ID: optionalTrimmedString(''),
@@ -231,11 +271,16 @@ export function validateStartupEnv(
     { name: 'SITE_ORIGIN', value: env.SITE_ORIGIN, label: '完整 http/https Origin' },
     { name: 'IMG_CDN_ORIGIN', value: env.IMG_CDN_ORIGIN, label: '完整 http/https Origin' },
     { name: 'R2_ENDPOINT', value: env.R2_ENDPOINT, label: '完整 http/https Endpoint URL' },
+    { name: 'S3_ENDPOINT', value: env.S3_ENDPOINT, label: '完整 http/https Endpoint URL' },
+    { name: 'S3_PUBLIC_ORIGIN', value: env.S3_PUBLIC_ORIGIN, label: '完整 http/https Origin' },
     { name: 'GREEN_ENDPOINT', value: env.GREEN_ENDPOINT, label: '完整 http/https Endpoint URL' },
     { name: 'SUPABASE_URL', value: env.SUPABASE_URL, label: '完整 http/https URL' },
     { name: 'SMS_WEBHOOK_URL', value: env.SMS_WEBHOOK_URL, label: '完整 http/https URL' },
     { name: 'LLM_MOD_API_URL', value: env.LLM_MOD_API_URL, label: '完整 http/https URL' },
     { name: 'ADMIN_WEBHOOK_URL', value: env.ADMIN_WEBHOOK_URL, label: '完整 http/https URL' },
+    { name: 'OAUTH_OIDC_AUTH_URL', value: env.OAUTH_OIDC_AUTH_URL, label: '完整 http/https URL' },
+    { name: 'OAUTH_OIDC_TOKEN_URL', value: env.OAUTH_OIDC_TOKEN_URL, label: '完整 http/https URL' },
+    { name: 'OAUTH_OIDC_USERINFO_URL', value: env.OAUTH_OIDC_USERINFO_URL, label: '完整 http/https URL' },
   ];
 
   for (const check of urlChecks) {

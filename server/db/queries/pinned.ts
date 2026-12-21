@@ -18,6 +18,7 @@ import {
   posts,
   users,
   votes,
+  type PostCustomSeo,
   type PostPollJson,
   type PostStatus,
   type PostVisibility,
@@ -46,6 +47,12 @@ export interface PostVisibilityRow {
 export interface FeedPostQueryRow extends PostVisibilityRow {
   parentId: string | null;
   title: string;
+  slug?: string | null;
+  seriesName?: string | null;
+  scheduledAt?: Date | null;
+  publishedAt?: Date | null;
+  tocEnabled?: boolean | null;
+  customSeo?: PostCustomSeo | null;
   content: string;
   mediaIds: string[] | null;
   pollJson: PostPollJson | null;
@@ -89,11 +96,25 @@ export interface SerializedAuthor {
   realName?: string | null;
 }
 
+export interface SerializedPostTag {
+  id: string;
+  slug: string;
+  name: string;
+  color: string;
+}
+
 export interface SerializedPostItem {
   type: 'post';
   targetType: 'post';
   targetId: string;
   id: string;
+  slug: string | null;
+  seriesName: string | null;
+  tags: SerializedPostTag[];
+  tocEnabled: boolean;
+  customSeo: PostCustomSeo | null;
+  scheduledAt: string | null;
+  publishedAt: string | null;
   title: string;
   content: string;
   contentTruncated?: boolean;
@@ -144,6 +165,7 @@ export interface SerializePostUserState {
   liked?: boolean;
   bookmarked?: boolean;
   media?: unknown[];
+  tags?: SerializedPostTag[];
   /** 用户在该帖投票中选中的选项下标；未投票为 null / undefined */
   votedIndex?: number | null;
 }
@@ -385,6 +407,13 @@ export function serializePostItem(
     targetType: 'post',
     targetId: row.id,
     id: row.id,
+    slug: row.slug ?? null,
+    seriesName: row.seriesName ?? null,
+    tags: Array.isArray(userState.tags) ? userState.tags : [],
+    tocEnabled: row.tocEnabled !== false,
+    customSeo: row.customSeo ?? null,
+    scheduledAt: row.scheduledAt ? toIsoString(row.scheduledAt) : null,
+    publishedAt: row.publishedAt ? toIsoString(row.publishedAt) : null,
     title: row.title || '',
     content,
     ...(contentTruncated ? { contentTruncated: true } : {}),

@@ -10,7 +10,8 @@ import MarkdownBody from '@web/components/MarkdownBody.vue';
 import EditorToolbar, { type Command, type Mode } from './EditorToolbar.vue';
 import EditorInsertDialog from './EditorInsertDialog.vue';
 import EditorModal from './EditorModal.vue';
-import { continueMarkdown, formatMarkdown, insertLink, linkAt, markdownHeadings, type Edit } from './markdown-edit';
+import WysiwygEditor from './WysiwygEditor.vue';
+import { continueMarkdown, formatMarkdown, insertBlock, insertLink, linkAt, markdownHeadings, type Edit } from './markdown-edit';
 import { downloadMarkdown, markdownExtension, readMarkdownFile } from './markdown-file';
 import { useEditorHistory, type Snapshot } from './useEditorHistory';
 
@@ -29,6 +30,7 @@ const site = useSiteStore();
 const titleEl = ref<HTMLInputElement>();
 const body = ref<HTMLTextAreaElement>();
 const preview = ref<HTMLElement>();
+const wysiwygRef = ref<InstanceType<typeof WysiwygEditor> | null>(null);
 const picker = ref<HTMLInputElement>();
 const dialog = ref<{ kind: 'link' | 'table'; selection: Snapshot }>();
 const selectionLength = ref(0);
@@ -171,11 +173,25 @@ function apply(edit: Edit, before = snapshot(), nextTitle = before.title) {
 
 function run(command: Command) {
   if (props.disabled || composing) return;
+  if (mode.value === 'wysiwyg' && wysiwygRef.value) {
+    if (command === 'bold') { wysiwygRef.value.exec('bold'); return; }
+    if (command === 'italic') { wysiwygRef.value.exec('italic'); return; }
+    if (command === 'strike') { wysiwygRef.value.exec('strikeThrough'); return; }
+    if (command === 'bullet') { wysiwygRef.value.exec('insertUnorderedList'); return; }
+    if (command === 'ordered') { wysiwygRef.value.exec('insertOrderedList'); return; }
+    if (command === 'h1' || command === 'h2' || command === 'h3') { wysiwygRef.value.exec('formatBlock', command); return; }
+  }
   if (command === 'undo' || command === 'redo') {
     const state = history.step(command === 'redo');
     if (state) restore(state);
   } else if (command === 'image') {
     emit('upload');
+  } else if (command === 'math') {
+    const before = snapshot();
+    apply(insertBlock(before, '$$\nE = mc^2\n$$'), before);
+  } else if (command === 'mermaid') {
+    const before = snapshot();
+    apply(insertBlock(before, '```mermaid\nflowchart LR\n  A[开始] --> B[处理] --> C[完成]\n```'), before);
   } else if (command === 'link' || command === 'table') {
     dialog.value = { kind: command, selection: snapshot() };
   } else {
@@ -356,11 +372,12 @@ function drop(e: DragEvent) {
       :can-redo="history.canRedo.value" :can-upload="canUpload" @switch="switchMode" @command="run" />
 
     <div class="editor-pages" :class="{ 'is-split': mode === 'split' }" @dragover="dragOver" @drop="drop">
-      <textarea v-show="mode !== 'preview'" ref="body" v-bind="field('compose-body')" v-model="text"
+      <textarea v-show="mode === 'write' || mode === 'split'" ref="body" v-bind="field('compose-body')" v-model="text"
         :maxlength="MAX_POST_CONTENT_LENGTH" class="compose-body" :aria-label="article ? '文章正文' : '帖子正文'"
         placeholder="正文…" @keydown="keydown" @paste="paste" @scroll="syncScroll" @select="selectionChanged"
         @keyup="selectionChanged" @pointerup="selectionChanged" />
-      <div v-if="mode !== 'write'" ref="preview" class="compose-preview" tabindex="0" role="region" aria-label="正文预览">
+      <WysiwygEditor v-if="mode === 'wysiwyg'" ref="wysiwygRef" v-model="text" :disabled="disabled" />
+      <div v-if="mode === 'preview' || mode === 'split'" ref="preview" class="compose-preview" tabindex="0" role="region" aria-label="正文预览">
         <MarkdownBody v-if="previewSource.trim()" :source="previewSource.trim()" />
         <span v-else class="text-sm text-[var(--ds-color-text-3)]">暂无预览</span>
       </div>

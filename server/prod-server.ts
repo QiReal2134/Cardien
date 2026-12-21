@@ -14,6 +14,8 @@ import { getSiteConfigRow } from './db/queries/config';
 import { users } from './db/schema';
 import { createApp } from './app';
 import { flushIpAccessLogs } from './middleware/rate-limit';
+import { createMailSender } from './services/mailer';
+import { publishDueScheduledPosts } from './services/blog-helpers';
 
 async function startProdServer(): Promise<void> {
   /* 生产入口强制锁定 NODE_ENV=production：未显式设置时默认 production，显式设为非 production 时 Fail-Fast */
@@ -71,10 +73,12 @@ async function startProdServer(): Promise<void> {
   }
 
   const socketIpMap = new WeakMap<Request, string>();
+  const mailSender = createMailSender(env);
   const app = createApp({
     pageTemplate: readFileSync(new URL('../web/dist/index.html', import.meta.url), 'utf8'),
     db: dbHandle.db,
     env,
+    mailSender,
     resolveSocketIp: (req) => socketIpMap.get(req),
     waitUntil: (p) => {
       void p.catch((err) => {
@@ -82,6 +86,16 @@ async function startProdServer(): Promise<void> {
       });
     },
   });
+
+  const scheduleTimer = setInterval(() => {
+    void publishDueScheduledPosts(dbHandle.db, {
+      mailSender,
+      siteOrigin: env.SITE_ORIGIN,
+    }).catch((err) => {
+      console.error('[prod][scheduler]', err);
+    });
+  }, 30_000);
+  scheduleTimer.unref();
 
   const server = serve(
     {
@@ -120,6 +134,7 @@ async function startProdServer(): Promise<void> {
     }, 10_000);
     forceTimer.unref();
     server.close();
+    clearInterval(scheduleTimer);
     (server as { closeIdleConnections?: () => void }).closeIdleConnections?.();
     await flushIpAccessLogs(dbHandle.db).catch(() => {});
     await dbHandle.close().catch(() => {});
