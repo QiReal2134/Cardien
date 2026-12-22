@@ -1,6 +1,6 @@
 /* ==========================================================================
    Cardien v2.0 · PostgreSQL Schema (Drizzle ORM)
-   All 26 tables: campus domain, media governance, and authentication helpers.
+   Campus domain, publishing, media governance and authentication helpers.
    Native PostgreSQL types: BIGINT (38-bit permissions), TIMESTAMPTZ, BOOLEAN, JSONB.
    ========================================================================== */
 
@@ -1201,6 +1201,18 @@ export const runtimeExtensions = pgTable(
   ],
 );
 
+export const publicationOutbox = pgTable('publication_outbox', {
+  id: varchar('id', { length: 64 }).primaryKey().references(() => posts.id, { onDelete: 'cascade' }),
+  expAwarded: boolean('exp_awarded').notNull().default(false),
+  attempts: integer('attempts').notNull().default(0),
+  availableAt: timestamp('available_at', { withTimezone: true }).notNull().defaultNow(),
+  completedAt: timestamp('completed_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  progress: jsonb('progress').$type<Record<string, unknown>>().notNull().default({}),
+}, t => [
+  index('idx_publication_outbox_due').on(t.availableAt).where(sql`${t.completedAt} IS NULL`),
+]);
+
 export type TagRow = InferSelectModel<typeof tags>;
 export type PostRevisionRow = InferSelectModel<typeof postRevisions>;
 export type CustomPageRow = InferSelectModel<typeof customPages>;
@@ -1213,6 +1225,7 @@ export type RuntimeExtensionRow = InferSelectModel<typeof runtimeExtensions>;
    -------------------------------------------------------------------------- */
 
 export const schema = {
+  publicationOutbox,
   siteConfig,
   users,
   sessions,

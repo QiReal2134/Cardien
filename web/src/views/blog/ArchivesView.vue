@@ -13,31 +13,43 @@ const archives = ref<Array<{
 const loading = ref(true);
 const error = ref('');
 
-onMounted(async () => {
+const cursor = ref<string | null>(null);
+async function load() {
+  loading.value = true;
+  error.value = '';
   try {
-    const res = await api.listArchives();
+    const res = await api.listArchives(cursor.value ?? undefined);
     totalPosts.value = res.totalPosts || 0;
-    archives.value = res.archives || [];
+    const groups = new Map(archives.value.map(group => [group.key, group]));
+    for (const group of res.archives) {
+      const existing = groups.get(group.key);
+      if (!existing) groups.set(group.key, group);
+      else {
+        const seen = new Set(existing.items.map(item => item.id));
+        existing.items.push(...group.items.filter(item => !seen.has(item.id)));
+      }
+    }
+    archives.value = [...groups.values()];
+    cursor.value = res.nextCursor ?? null;
   } catch (err) {
     error.value = err instanceof ApiError ? err.message : '加载失败';
   } finally {
     loading.value = false;
   }
-});
+}
+onMounted(load);
 </script>
 
 <template>
   <div class="blog-page ds-mobile-flat">
     <header class="page-head">
       <h1>归档</h1>
-      <span v-if="!loading" class="text-sm text-[var(--ds-color-text-3)]">共 {{ totalPosts }} 篇</span>
+      <span v-if="archives.length || (!loading && !error)" class="text-sm text-[var(--ds-color-text-3)]">共 {{ totalPosts }} 篇</span>
     </header>
-    <p v-if="loading" class="state-msg">加载中…</p>
-    <p v-else-if="error" class="state-msg text-[var(--ds-color-danger)]">{{ error }}</p>
-    <p v-else-if="!archives.length" class="state-msg">暂无归档内容</p>
+    <p v-if="!loading && !error && !archives.length" class="state-msg">暂无归档内容</p>
     <div v-else class="archive-groups">
       <section v-for="group in archives" :key="group.key" class="archive-group">
-        <h2>{{ group.year }} 年 {{ String(group.month).padStart(2, '0') }} 月 <span class="text-xs font-normal text-[var(--ds-color-text-3)]">({{ group.items.length }})</span></h2>
+        <h2>{{ group.year }} 年 {{ String(group.month).padStart(2, '0') }} 月</h2>
         <ul>
           <li v-for="item in group.items" :key="item.id">
             <time>{{ item.createdAt.slice(5, 10) }}</time>
@@ -46,6 +58,13 @@ onMounted(async () => {
           </li>
         </ul>
       </section>
+    </div>
+    <div v-if="loading || error || cursor" class="flex justify-center items-center gap-2 py-4">
+      <span v-if="loading" role="status">加载中…</span>
+      <template v-else>
+        <span v-if="error" role="alert" class="text-[var(--ds-color-danger)]">{{ error }}</span>
+        <button type="button" class="ds-btn" @click="load">{{ error ? '重试' : '加载更多' }}</button>
+      </template>
     </div>
   </div>
 </template>

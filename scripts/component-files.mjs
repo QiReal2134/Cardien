@@ -76,6 +76,36 @@ export function validatePlugin(root) {
   return json;
 }
 
+// The CLI, Vite and Vitest must agree on which routes actually exist.
+export function componentState(root) {
+  const extension = checked(root, 'GXSC-plugin');
+  const receipt = checked(root, '.gxsc-install.json');
+  const normalize = s => s.replace(/\r\n/g, '\n');
+  const states = Object.entries(entries).map(([id, [rel]]) => {
+    const file = checked(root, rel);
+    if (!fs.existsSync(file)) return [rel, 'missing'];
+    const text = normalize(fs.readFileSync(file, 'utf8'));
+    return [rel, text === normalize(stub(root, id)) ? 'core' : text === link(id) ? 'extension' : 'modified'];
+  });
+  const present = fs.existsSync(extension);
+  const managed = fs.existsSync(receipt);
+  if (!present && !managed && states.every(([, value]) => value === 'core')) return 'core';
+  let checksum = managed ? '缺少插件' : '无回执';
+  if (present && managed) {
+    const hash = digest(extension);
+    try {
+      checksum = JSON.parse(fs.readFileSync(receipt, 'utf8')).digest === hash ? '一致' : '不一致';
+    } catch { checksum = '回执不可读'; }
+  }
+  const detail = states.map(pair => pair.join('=')).join(', ') + '，摘要=' + checksum;
+  if (present && states.every(([, value]) => value === 'extension')) {
+    validatePlugin(extension);
+    if (!managed) return 'source';
+    if (checksum === '一致') return 'installed';
+  }
+  fail('扩展安装状态异常，已保留现有文件。请先备份，再在干净目录重新安装。' + detail);
+}
+
 export function copyPlugin(root, out) {
   validatePlugin(root);
   fs.mkdirSync(out);
@@ -95,7 +125,7 @@ export function copyCore(root, out) {
     'package.json','package-lock.json','tsconfig.json','vitest.config.ts','drizzle.config.ts',
     'README.md','RELEASE.md','.env.example','.gitignore','.gitattributes',
     'web/index.html','web/vite.config.ts',
-    ...['components.mjs','component-files.mjs','check.mjs','db-dev.ts','dev.mjs','migrate-from-v1.ts','migrate-runtime.ts','release.mjs','run-checks.mjs'].map(n=>'scripts/'+n),
+    ...['components.mjs','component-files.mjs','component-files.d.mts','check.mjs','db-dev.ts','dev.mjs','migrate-from-v1.ts','migrate-runtime.ts','release.mjs','run-checks.mjs'].map(n=>'scripts/'+n),
     ...Object.keys(entries).map(n=>'scripts/cardien-stubs/'+n+'.txt'),
     ...['nginx.conf','nginx-security-headers.conf','cardien-api.service','cardien-update.path','cardien-update.service','install-update-units.sh','update-runner.sh','update-steps.json','update-steps.sh','update.sh'].map(n=>'deploy/'+n),
     ...['architecture-v2.md','community-guidelines.md','plugins.md','privacy-policy.md','ui-guidelines.md'].map(n=>'docs/'+n),

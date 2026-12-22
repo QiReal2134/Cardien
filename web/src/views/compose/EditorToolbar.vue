@@ -43,6 +43,7 @@ const tabStop = ref<Command | 'more'>('h2');
 const modifier = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+';
 
 function disabled(action: Command) {
+  if (props.mode === 'wysiwyg' && !['h1','h2','h3','bold','italic','strike','bullet','ordered','image'].includes(action)) return true;
   return (action === 'undo' && !props.canUndo) || (action === 'redo' && !props.canRedo) ||
     (action === 'image' && !props.canUpload);
 }
@@ -107,6 +108,7 @@ function navigate(event: KeyboardEvent) {
 .editor-bar {
   min-height: 46px;
   justify-content: space-between;
+  flex-wrap: wrap;
   padding: 4px 6px;
   background: var(--ds-color-surface-soft);
   border-radius: var(--ds-radius-md);
@@ -121,6 +123,7 @@ button {
   height: 36px;
 }
 button:disabled { opacity: .45; cursor: not-allowed; }
+.editor-tools { flex-wrap: wrap; }
 .editor-tools button { width: 36px; position: relative; }
 .editor-tools svg, .tool-grid svg {
   width: 19px;
@@ -168,9 +171,16 @@ button:enabled:active { background: var(--ds-color-surface-sink); }
 @media (max-width: 767px) {
   .editor-bar { padding: 2px 0; }
   .editor-tools button, .mode-switch button { width: 44px; min-width: 44px; height: 44px; }
-  .mode-switch { gap: 0; }
+  .mode-switch { gap: 0; margin-left: auto; }
+  .mode-switch button { width: auto; }
+  .editor-tools { justify-content: space-between; }
   .tool-grid button { flex-direction: column; justify-content: center; gap: 4px; height: 62px; font-size: .8125rem; }
   .tool-grid kbd { display: none; }
+}
+@container (max-width: 456px) {
+  .editor-tools { flex-basis: 100%; }
+  .mode-switch { flex-basis: 100%; }
+  .mode-switch button { flex: 1; }
 }
 @container (max-width: 351px) {
   .editor-tools [data-tool="italic"] { display: none; }

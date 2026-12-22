@@ -1,11 +1,16 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { confirmAction } from '@web/composables/useConfirm';
+import { onMounted, reactive, ref } from 'vue';
 import { api, ApiError, type CustomPageItem, type RuntimeExtensionItem } from '@web/api/client';
 import { useSiteStore } from '@web/stores/site';
 import AdminSwitch from './AdminSwitch.vue';
 
 const site = useSiteStore();
-const loading = ref(true);
+type Section = 'pages' | 'extensions' | 'mail';
+const loading = reactive({ pages: true, extensions: true, mail: true });
+const errors = reactive({ pages: '', extensions: '', mail: '' });
+const generation = { pages: 0, extensions: 0, mail: 0 };
+const deleting = ref('');
 const pages = ref<CustomPageItem[]>([]);
 const extensions = ref<RuntimeExtensionItem[]>([]);
 const mailStats = ref<{ smtpConfigured: boolean; active: number; unsubscribed: number } | null>(null);
@@ -27,21 +32,25 @@ const editingExt = ref<{
 } | null>(null);
 const savingExt = ref(false);
 
-async function loadAll() {
-  loading.value = true;
+async function load(section: Section) {
+  const seq = ++generation[section];
+  loading[section] = true;
+  errors[section] = '';
   try {
-    const [pRes, eRes, nRes] = await Promise.all([
-      api.adminListPages(),
-      api.adminListExtensions(),
-      api.adminNewsletterStats(),
-    ]);
-    pages.value = pRes.pages || [];
-    extensions.value = eRes.extensions || [];
-    mailStats.value = nRes;
+    if (section === 'pages') {
+      const res = await api.adminListPages();
+      if (seq === generation.pages) pages.value = res.pages ?? [];
+    } else if (section === 'extensions') {
+      const res = await api.adminListExtensions();
+      if (seq === generation.extensions) extensions.value = res.extensions ?? [];
+    } else {
+      const res = await api.adminNewsletterStats();
+      if (seq === generation.mail) mailStats.value = res;
+    }
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '加载失败', 'error');
+    if (seq === generation[section]) errors[section] = err instanceof ApiError ? err.message : '加载失败';
   } finally {
-    loading.value = false;
+    if (seq === generation[section]) loading[section] = false;
   }
 }
 
@@ -69,7 +78,7 @@ async function savePage() {
     });
     site.notify('页面已保存', 'success');
     editingPage.value = null;
-    await loadAll();
+    await load('pages');
   } catch (err) {
     site.notify(err instanceof ApiError ? err.message : '保存失败', 'error');
   } finally {
@@ -77,13 +86,27 @@ async function savePage() {
   }
 }
 
-async function removePage(id: string) {
+async function removeItem(section: 'pages' | 'extensions', id: string, name: string) {
+  if (deleting.value || savingPage.value || savingExt.value) return;
+  deleting.value = id;
   try {
-    await api.adminDeletePage(id);
+    if (!await confirmAction({
+      title: section === 'pages' ? '永久删除页面？' : '永久删除扩展？',
+      message: name, danger: true, confirmText: '删除',
+    })) return;
+    if (section === 'pages') {
+      await api.adminDeletePage(id);
+      if (editingPage.value?.id === id) editingPage.value = null;
+    } else {
+      await api.adminDeleteExtension(id);
+      if (editingExt.value?.id === id) editingExt.value = null;
+    }
     site.notify('已删除', 'success');
-    await loadAll();
+    await load(section);
   } catch (err) {
     site.notify(err instanceof ApiError ? err.message : '删除失败', 'error');
+  } finally {
+    deleting.value = '';
   }
 }
 
@@ -143,7 +166,7 @@ async function saveExt() {
     });
     site.notify('扩展已保存', 'success');
     editingExt.value = null;
-    await loadAll();
+    await load('extensions');
   } catch (err) {
     site.notify(err instanceof ApiError ? err.message : '保存失败', 'error');
   } finally {
@@ -155,28 +178,22 @@ async function testWebhook(id: string) {
   try {
     await api.adminTestExtension(id);
     site.notify('已触发测试投递', 'success');
-    await loadAll();
+    await load('extensions');
   } catch (err) {
     site.notify(err instanceof ApiError ? err.message : '测试失败', 'error');
   }
 }
 
-async function removeExt(id: string) {
-  try {
-    await api.adminDeleteExtension(id);
-    site.notify('已删除', 'success');
-    await loadAll();
-  } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '删除失败', 'error');
-  }
-}
-
-onMounted(loadAll);
+onMounted(() => {
+  void load('pages');
+  void load('extensions');
+  void load('mail');
+});
 </script>
 
 <template>
   <div class="flex flex-col gap-4">
-    <t-card title="独立页面（/page/:slug）" :bordered="true" :loading="loading">
+    <t-card title="独立页面（/page/:slug）" :bordered="true" :loading="loading.pages">
       <template #actions>
         <t-button size="small" theme="primary" @click="openNewPage">新建页面</t-button>
       </template>
@@ -194,12 +211,16 @@ onMounted(loadAll);
           <label class="flex items-center gap-2 text-sm"><span>显示在导航</span><AdminSwitch v-model="editingPage.showInNav" /></label>
           <div class="ml-auto flex gap-2">
             <t-button size="small" variant="outline" @click="editingPage = null">取消</t-button>
-            <t-button size="small" theme="primary" :loading="savingPage" @click="savePage">保存</t-button>
+            <t-button size="small" theme="primary" :disabled="!!deleting" :loading="savingPage" @click="savePage">保存</t-button>
           </div>
         </div>
       </div>
 
-      <div v-if="!pages.length" class="text-sm text-[var(--ds-color-text-3)]">暂无独立页面</div>
+      <div v-if="errors.pages" role="alert" class="flex gap-2 items-center text-sm text-[var(--ds-color-danger)]">
+        {{ errors.pages }}
+        <button type="button" class="ds-btn ds-btn--sm" @click="load('pages')">重试</button>
+      </div>
+      <div v-else-if="!pages.length" class="text-sm text-[var(--ds-color-text-3)]">暂无独立页面</div>
       <div v-else class="flex flex-col divide-y divide-[var(--ds-color-border)]">
         <div v-for="p in pages" :key="p.id" class="py-3 flex items-center justify-between gap-3">
           <div class="min-w-0">
@@ -208,13 +229,13 @@ onMounted(loadAll);
           </div>
           <div class="flex gap-2 shrink-0">
             <t-button size="small" variant="outline" @click="editPage(p)">编辑</t-button>
-            <t-button size="small" variant="text" theme="danger" @click="removePage(p.id)">删除</t-button>
+            <t-button size="small" variant="text" theme="danger" :disabled="!!deleting || savingPage || savingExt" @click="removeItem('pages', p.id, p.title)">删除</t-button>
           </div>
         </div>
       </div>
     </t-card>
 
-    <t-card title="动态扩展（Webhooks & 挂件）" :bordered="true" :loading="loading">
+    <t-card title="动态扩展（Webhooks & 挂件）" :bordered="true" :loading="loading.extensions">
       <template #actions>
         <div class="flex gap-2">
           <t-button size="small" variant="outline" @click="openNewExt('widget')">新增挂件</t-button>
@@ -240,11 +261,15 @@ onMounted(loadAll);
         </template>
         <div class="flex justify-end gap-2">
           <t-button size="small" variant="outline" @click="editingExt = null">取消</t-button>
-          <t-button size="small" theme="primary" :loading="savingExt" @click="saveExt">保存</t-button>
+          <t-button size="small" theme="primary" :disabled="!!deleting" :loading="savingExt" @click="saveExt">保存</t-button>
         </div>
       </div>
 
-      <div v-if="!extensions.length" class="text-sm text-[var(--ds-color-text-3)]">暂无运行时扩展</div>
+      <div v-if="errors.extensions" role="alert" class="flex gap-2 items-center text-sm text-[var(--ds-color-danger)]">
+        {{ errors.extensions }}
+        <button type="button" class="ds-btn ds-btn--sm" @click="load('extensions')">重试</button>
+      </div>
+      <div v-else-if="!extensions.length" class="text-sm text-[var(--ds-color-text-3)]">暂无运行时扩展</div>
       <div v-else class="flex flex-col divide-y divide-[var(--ds-color-border)]">
         <div v-for="ext in extensions" :key="ext.id" class="py-3 flex items-center justify-between gap-3">
           <div class="min-w-0">
@@ -257,14 +282,18 @@ onMounted(loadAll);
           <div class="flex gap-2 shrink-0">
             <t-button v-if="ext.kind === 'webhook'" size="small" variant="outline" @click="testWebhook(ext.id)">测试</t-button>
             <t-button size="small" variant="outline" @click="editExt(ext)">编辑</t-button>
-            <t-button size="small" variant="text" theme="danger" @click="removeExt(ext.id)">删除</t-button>
+            <t-button size="small" variant="text" theme="danger" :disabled="!!deleting || savingPage || savingExt" @click="removeItem('extensions', ext.id, ext.name)">删除</t-button>
           </div>
         </div>
       </div>
     </t-card>
 
-    <t-card v-if="mailStats" title="邮件订阅（SMTP Newsletter）" :bordered="true">
-      <div class="flex items-center gap-6 text-sm flex-wrap">
+    <t-card :loading="loading.mail" title="邮件订阅（SMTP Newsletter）" :bordered="true">
+      <div v-if="errors.mail" role="alert" class="flex gap-2 items-center text-sm text-[var(--ds-color-danger)]">
+        {{ errors.mail }}
+        <button type="button" class="ds-btn ds-btn--sm" @click="load('mail')">重试</button>
+      </div>
+      <div v-else-if="mailStats" class="flex items-center gap-6 text-sm flex-wrap">
         <span>SMTP 状态：<strong>{{ mailStats.smtpConfigured ? '已配置' : '未配置（需设置 SMTP_HOST / SMTP_FROM）' }}</strong></span>
         <span>活跃订阅：<strong>{{ mailStats.active }}</strong></span>
         <span>已退订：<strong>{{ mailStats.unsubscribed }}</strong></span>

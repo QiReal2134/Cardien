@@ -58,6 +58,7 @@ import {
 } from './routes';
 
 export interface CreateAppOptions {
+  schedulerEnabled?: boolean;
   db: DbClient;
   pageTemplate?: string;
   kv?: KvStore | ExternalKvBinding | null;
@@ -196,6 +197,7 @@ export function createApp(options: CreateAppOptions) {
 
   const deps: AppDeps = {
     db: options.db,
+    schedulerEnabled: options.schedulerEnabled,
     kv,
     storage,
     smsSender,

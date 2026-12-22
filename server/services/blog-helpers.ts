@@ -2,23 +2,19 @@
    Blog Helpers · Tags Sync, Post Revisions & Scheduled Post Publisher
    ========================================================================== */
 
-import { and, desc, eq, inArray, isNull, lte, sql } from 'drizzle-orm';
-import { MAX_TAGS_PER_POST, type SiteConfig } from '../../shared/constants';
-import { extractPlainExcerpt } from '../../shared/excerpt';
-import { isPluginEnabled } from '../../shared/plugins';
-import { POST_EXP_REWARD } from '../../shared/levels';
+import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from 'drizzle-orm';
+import { MAX_TAGS_PER_POST } from '../../shared/constants';
 import type { DbClient, DbExecutor } from '../db/client';
-import { bumpUserExp } from '../db/queries/exp';
-import { getCachedSiteConfigRow } from '../db/queries/config';
+import { invalidateBlocksCache } from '../routes/context';
+import { deliverPublication, recordFirstPublication, type PublicationOptions } from './publication';
 import {
+  blocks,
+  mediaAssets,
   postRevisions,
   posts,
   postTags,
   tags,
 } from '../db/schema';
-import type { KvStore } from './cache-kv';
-import { dispatchRuntimeWebhooks, notifyNewsletterSubscribers } from './extensions';
-import type { MailSender } from './mailer';
 import { randomId } from './password';
 
 export function slugifyTag(raw: string): string {
@@ -107,8 +103,17 @@ export async function syncPostTags(
     }
   }
 
-  if (affectedTagIds.size > 0) {
-    const ids = [...affectedTagIds];
+  await refreshPostTagCounts(tx, postId, [...affectedTagIds]);
+  return resolvedTags;
+}
+
+export async function refreshPostTagCounts(tx: DbExecutor, postId: string, affectedIds?: string[]) {
+  const ids = affectedIds ?? (await tx.select({ id: postTags.tagId }).from(postTags)
+    .where(eq(postTags.postId, postId))).map(t => t.id);
+  if (ids.length) {
+    // FK inserts already hold KEY SHARE. Serialize recounts without upgrading
+    // those locks to exclusive key locks across simultaneous post creations.
+    await tx.select({ id: tags.id }).from(tags).where(inArray(tags.id, ids)).orderBy(asc(tags.id)).for('no key update');
     const counts = await tx
       .select({
         tagId: postTags.tagId,
@@ -116,6 +121,7 @@ export async function syncPostTags(
       })
       .from(postTags)
       .innerJoin(posts, eq(posts.id, postTags.postId))
+      .leftJoin(blocks, eq(blocks.id, posts.blockId))
       .where(
         and(
           inArray(postTags.tagId, ids),
@@ -124,6 +130,7 @@ export async function syncPostTags(
           eq(posts.isArchived, false),
           eq(posts.status, 'published'),
           eq(posts.visibility, 'public'),
+          or(isNull(posts.blockId), eq(blocks.isPrivate, false)),
         ),
       )
       .groupBy(postTags.tagId);
@@ -132,8 +139,6 @@ export async function syncPostTags(
       await tx.update(tags).set({ postCount: countMap.get(tid) ?? 0 }).where(eq(tags.id, tid));
     }
   }
-
-  return resolvedTags;
 }
 
 export async function loadPostTagsMap(
@@ -196,85 +201,53 @@ export async function savePostRevision(
   return nextVersion;
 }
 
-export async function publishDueScheduledPosts(
-  db: DbClient,
-  opts: {
-    kv?: KvStore | null;
-    mailSender?: MailSender;
-    siteOrigin?: string;
-    fetchFn?: typeof fetch;
-    now?: Date;
-  } = {},
-): Promise<number> {
+export async function publishDueScheduledPosts(db: DbClient, opts: PublicationOptions & { deferDelivery?: boolean } = {}): Promise<number> {
   const now = opts.now ?? new Date();
-  const dueRows = await db
-    .select({
-      id: posts.id,
-      slug: posts.slug,
-      authorId: posts.authorId,
-      title: posts.title,
-      content: posts.content,
-      visibility: posts.visibility,
-      isAnonymous: posts.isAnonymous,
-    })
-    .from(posts)
-    .where(
-      and(
-        isNull(posts.parentId),
-        eq(posts.isDeleted, false),
-        eq(posts.status, 'scheduled'),
-        lte(posts.scheduledAt, now),
-      ),
-    )
-    .limit(20);
-
-  if (dueRows.length === 0) return 0;
-
-  let publishedCount = 0;
-  const { config }: { config: SiteConfig } = await getCachedSiteConfigRow(db, opts.kv);
-
-  for (const row of dueRows) {
-    const updated = await db.transaction(async (tx) => {
-      const res = await tx
-        .update(posts)
-        .set({
-          status: 'published',
-          publishedAt: now,
-          updatedAt: now,
-        })
-        .where(and(eq(posts.id, row.id), eq(posts.status, 'scheduled')))
-        .returning({ id: posts.id });
-
-      if (res.length === 0) return false;
-
-      await bumpUserExp(tx, row.authorId, POST_EXP_REWARD, {
-        now,
-        levelsEnabled: isPluginEnabled(config, 'levels'),
-      });
+  const due = and(
+    isNull(posts.parentId), eq(posts.isDeleted, false), eq(posts.isArchived, false),
+    eq(posts.status, 'scheduled'), lte(posts.scheduledAt, now),
+  );
+  const batch = await db.select({ id: posts.id }).from(posts).where(due)
+    .orderBy(asc(posts.scheduledAt), asc(posts.id)).limit(20);
+  let count = 0;
+  for (const { id } of batch) {
+    const published = await db.transaction(async tx => {
+      const [live] = await tx.select({ mediaIds: posts.mediaIds }).from(posts)
+        .where(and(eq(posts.id, id), due)).for('update', { skipLocked: true });
+      if (!live) return false;
+      if (live.mediaIds.length) {
+        const approved = await tx.select({ id: mediaAssets.id }).from(mediaAssets)
+          .where(and(inArray(mediaAssets.id, live.mediaIds), eq(mediaAssets.status, 'approved'))).for('share');
+        if (approved.length !== live.mediaIds.length) {
+          await tx.update(posts).set({ status: 'pending', reviewReason: '附件待审核', updatedAt: now })
+            .where(eq(posts.id, id));
+          return false;
+        }
+      }
+      const [row] = await tx.update(posts)
+        .set({ status: 'published', scheduledAt: null, updatedAt: now })
+        .where(and(eq(posts.id, id), due)).returning({ id: posts.id });
+      if (!row) return false;
+      await refreshPostTagCounts(tx, row.id);
+      await recordFirstPublication(tx, row.id, now);
       return true;
     });
-
-    if (updated) {
-      publishedCount += 1;
-      const postPath = `/post/${row.slug || row.id}`;
-      const postUrl = opts.siteOrigin ? `${opts.siteOrigin.replace(/\/+$/, '')}${postPath}` : postPath;
-      if (row.visibility === 'public') {
-        void dispatchRuntimeWebhooks(
-          db,
-          'post.published',
-          { postId: row.id, slug: row.slug, title: row.title, url: postUrl },
-          { fetchFn: opts.fetchFn },
-        ).catch(() => {});
-        void notifyNewsletterSubscribers(db, opts.mailSender, {
-          siteName: config.siteName,
-          siteOrigin: opts.siteOrigin || '',
-          postTitle: row.title,
-          postUrl,
-          excerpt: extractPlainExcerpt(row.content, 180),
-        }).catch(() => {});
-      }
+    if (published) {
+      count++;
+      if (!opts.deferDelivery) await deliverPublication(db, id, opts);
     }
   }
+  if (count) await invalidateBlocksCache(opts.kv);
+  return count;
+}
 
-  return publishedCount;
+export async function getPublicationBacklog(db: DbClient, now = new Date()) {
+  const [pending] = await db.select({
+    count: sql<number>`count(*)::int`,
+    oldest: sql<number>`coalesce(extract(epoch from min(${posts.scheduledAt})), 0)::float8`,
+  }).from(posts).where(and(
+    eq(posts.status, 'scheduled'), isNull(posts.parentId), eq(posts.isDeleted, false),
+    eq(posts.isArchived, false), lte(posts.scheduledAt, now),
+  ));
+  return { count: pending?.count ?? 0, oldestDelayMs: pending?.oldest ? now.getTime() - pending.oldest * 1000 : 0 };
 }

@@ -55,6 +55,28 @@ function extractMetaTag(html: string, attrName: string, attrValue: string): stri
   return m ? decodeBasicEntities((m[1] || m[2] || '').trim()) : '';
 }
 
+// Use the database timestamp including microseconds, then the id as a tie-breaker.
+const publicationTime = sql`COALESCE(${posts.publishedAt}, ${posts.createdAt})`;
+const publicationCursor = sql<string>`(${publicationTime})::text`;
+
+function parsePage(query: Record<string, string>) {
+  const limit = Number(query.limit ?? 100);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 500) return null;
+  if (!query.cursor) return { limit, cursor: null };
+  if (query.cursor.length > 256) return null;
+  try {
+    const parsed = z.tuple([z.string().max(50).refine(s => Number.isFinite(Date.parse(s))), z.string().min(1).max(64)])
+      .safeParse(JSON.parse(Buffer.from(query.cursor, 'base64url').toString('utf8')));
+    return parsed.success ? { limit, cursor: parsed.data } : null;
+  } catch { return null; }
+}
+
+function nextPage(rows: Array<{ id: string; pubTime: string }>, limit: number) {
+  const last = rows[limit - 1];
+  return rows.length > limit && last
+    ? Buffer.from(JSON.stringify([last.pubTime, last.id])).toString('base64url') : null;
+}
+
 export function createBlogRoutes(deps: AppDeps) {
   const { db, kv } = deps;
 
@@ -123,10 +145,27 @@ export function createBlogRoutes(deps: AppDeps) {
     .get('/archives', async (c) => {
       const { config } = await getCachedSiteConfigRow(db, kv);
       const now = new Date(deps.now ? deps.now() : Date.now());
+      const page = parsePage(c.req.query());
+      if (!page) return fail(c, ERROR_CODES.VALIDATION_ERROR, '分页参数无效', 400);
+      const base = and(
+        isNull(posts.parentId),
+        eq(posts.isDeleted, false),
+        eq(posts.isArchived, false),
+        eq(posts.status, 'published'),
+        eq(posts.visibility, 'public'),
+        sql`(${blocks.isPrivate} IS NULL OR ${blocks.isPrivate} = FALSE)`,
+        isNotEffectivelyBannedOrNullSql(now),
+        config.siteMode === 'blog' ? and(eq(users.role, 'super_admin'), eq(posts.isAnonymous, false)) : undefined,
+      );
+
+      const [total] = await db.select({ count: sql<number>`COUNT(*)::int` })
+        .from(posts).leftJoin(users, eq(users.id, posts.authorId)).leftJoin(blocks, eq(blocks.id, posts.blockId))
+        .where(base);
       const rows = await db
         .select({
           id: posts.id,
           slug: posts.slug,
+          pubTime: publicationCursor,
           title: posts.title,
           seriesName: posts.seriesName,
           publishedAt: posts.publishedAt,
@@ -138,23 +177,14 @@ export function createBlogRoutes(deps: AppDeps) {
         .from(posts)
         .leftJoin(users, eq(users.id, posts.authorId))
         .leftJoin(blocks, eq(blocks.id, posts.blockId))
-        .where(
-          and(
-            isNull(posts.parentId),
-            eq(posts.isDeleted, false),
-            eq(posts.isArchived, false),
-            eq(posts.status, 'published'),
-            eq(posts.visibility, 'public'),
-            sql`(${blocks.isPrivate} IS NULL OR ${blocks.isPrivate} = FALSE)`,
-            isNotEffectivelyBannedOrNullSql(now),
-            config.siteMode === 'blog' ? and(eq(users.role, 'super_admin'), eq(posts.isAnonymous, false)) : undefined,
-          ),
-        )
-        .orderBy(desc(sql`COALESCE(${posts.publishedAt}, ${posts.createdAt})`), desc(posts.id))
-        .limit(500);
+        .where(and(base, page.cursor
+          ? sql`(${publicationTime}, ${posts.id}) < (${page.cursor[0]}::timestamptz, ${page.cursor[1]})`
+          : undefined))
+        .orderBy(desc(publicationTime), desc(posts.id))
+        .limit(page.limit + 1);
 
       const groups = new Map<string, { year: number; month: number; key: string; items: Array<Record<string, unknown>> }>();
-      for (const r of rows) {
+      for (const r of rows.slice(0, page.limit)) {
         const dt = r.publishedAt ?? r.createdAt;
         const d = dt instanceof Date ? dt : new Date(String(dt));
         const year = d.getUTCFullYear();
@@ -175,7 +205,8 @@ export function createBlogRoutes(deps: AppDeps) {
       }
 
       return ok(c, {
-        totalPosts: rows.length,
+        totalPosts: total?.count ?? 0,
+        nextCursor: nextPage(rows, page.limit),
         archives: [...groups.values()],
       });
     })
@@ -184,10 +215,29 @@ export function createBlogRoutes(deps: AppDeps) {
     .get('/series', async (c) => {
       const { config } = await getCachedSiteConfigRow(db, kv);
       const now = new Date(deps.now ? deps.now() : Date.now());
+      const page = parsePage(c.req.query());
+      if (!page) return fail(c, ERROR_CODES.VALIDATION_ERROR, '分页参数无效', 400);
+      const base = and(
+        isNull(posts.parentId),
+        isNotNull(posts.seriesName),
+        eq(posts.isDeleted, false),
+        eq(posts.isArchived, false),
+        eq(posts.status, 'published'),
+        eq(posts.visibility, 'public'),
+        sql`(${blocks.isPrivate} IS NULL OR ${blocks.isPrivate} = FALSE)`,
+        isNotEffectivelyBannedOrNullSql(now),
+        config.siteMode === 'blog' ? and(eq(users.role, 'super_admin'), eq(posts.isAnonymous, false)) : undefined,
+      );
+
+      const counts = await db.select({ name: posts.seriesName, count: sql<number>`COUNT(*)::int` })
+        .from(posts).leftJoin(users, eq(users.id, posts.authorId)).leftJoin(blocks, eq(blocks.id, posts.blockId))
+        .where(base).groupBy(posts.seriesName);
+      const totals = new Map(counts.map(item => [item.name, item.count]));
       const rows = await db
         .select({
           id: posts.id,
           slug: posts.slug,
+          pubTime: publicationCursor,
           title: posts.title,
           seriesName: posts.seriesName,
           publishedAt: posts.publishedAt,
@@ -196,28 +246,18 @@ export function createBlogRoutes(deps: AppDeps) {
         .from(posts)
         .leftJoin(users, eq(users.id, posts.authorId))
         .leftJoin(blocks, eq(blocks.id, posts.blockId))
-        .where(
-          and(
-            isNull(posts.parentId),
-            eq(posts.isDeleted, false),
-            eq(posts.isArchived, false),
-            eq(posts.status, 'published'),
-            eq(posts.visibility, 'public'),
-            isNotNull(posts.seriesName),
-            sql`(${blocks.isPrivate} IS NULL OR ${blocks.isPrivate} = FALSE)`,
-            isNotEffectivelyBannedOrNullSql(now),
-            config.siteMode === 'blog' ? and(eq(users.role, 'super_admin'), eq(posts.isAnonymous, false)) : undefined,
-          ),
-        )
-        .orderBy(asc(sql`COALESCE(${posts.publishedAt}, ${posts.createdAt})`), asc(posts.id))
-        .limit(500);
+        .where(and(base, page.cursor
+          ? sql`(${publicationTime}, ${posts.id}) > (${page.cursor[0]}::timestamptz, ${page.cursor[1]})`
+          : undefined))
+        .orderBy(asc(publicationTime), asc(posts.id))
+        .limit(page.limit + 1);
 
       const map = new Map<string, { name: string; count: number; items: Array<Record<string, unknown>> }>();
-      for (const r of rows) {
+      for (const r of rows.slice(0, page.limit)) {
         const name = (r.seriesName || '').trim();
         if (!name) continue;
         const entry = map.get(name) ?? { name, count: 0, items: [] };
-        entry.count += 1;
+        entry.count = totals.get(name) ?? 0;
         entry.items.push({
           id: r.id,
           slug: r.slug,
@@ -227,7 +267,7 @@ export function createBlogRoutes(deps: AppDeps) {
         map.set(name, entry);
       }
 
-      return ok(c, { series: [...map.values()] });
+      return ok(c, { series: [...map.values()], nextCursor: nextPage(rows, page.limit) });
     })
 
     /* ---------- 独立自定义页面 ---------- */

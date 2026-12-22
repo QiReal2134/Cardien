@@ -1445,8 +1445,9 @@ export const api = {
   createTag: (payload: { name: string; slug?: string; description?: string; color?: string }) =>
     apiRequest<{ tag: TagItem }>('/api/tags', { method: 'POST', body: payload }),
   deleteTag: (id: string) => apiRequest<{ deleted: boolean }>(`/api/tags/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  listArchives: () =>
+  listArchives: (cursor?: string) =>
     apiRequest<{
+      nextCursor?: string | null;
       totalPosts: number;
       archives: Array<{
         year: number;
@@ -1454,15 +1455,16 @@ export const api = {
         key: string;
         items: Array<{ id: string; slug?: string | null; title: string; seriesName?: string | null; createdAt: string; viewCount?: number; likeCount?: number; commentCount?: number }>;
       }>;
-    }>('/api/archives', { cacheTtlMs: 20_000 }),
-  listSeries: () =>
+    }>('/api/archives', { query: { cursor, limit: 100 }, cacheTtlMs: 20_000 }),
+  listSeries: (cursor?: string) =>
     apiRequest<{
+      nextCursor?: string | null;
       series: Array<{
         name: string;
         count: number;
         items: Array<{ id: string; slug?: string | null; title: string; createdAt: string }>;
       }>;
-    }>('/api/series', { cacheTtlMs: 20_000 }),
+    }>('/api/series', { query: { cursor, limit: 100 }, cacheTtlMs: 20_000 }),
   listPages: () => apiRequest<{ pages: CustomPageItem[] }>('/api/pages', { cacheTtlMs: 30_000 }),
   getPage: (slug: string) => apiRequest<{ page: CustomPageItem }>(`/api/pages/${encodeURIComponent(slug)}`),
   adminListPages: () => apiRequest<{ pages: CustomPageItem[] }>('/api/admin/pages'),

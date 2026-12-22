@@ -11,16 +11,31 @@ const series = ref<Array<{
 const loading = ref(true);
 const error = ref('');
 
-onMounted(async () => {
+const cursor = ref<string | null>(null);
+async function load() {
+  loading.value = true;
+  error.value = '';
   try {
-    const res = await api.listSeries();
-    series.value = res.series || [];
+    const res = await api.listSeries(cursor.value ?? undefined);
+    const groups = new Map(series.value.map(group => [group.name, group]));
+    for (const group of res.series) {
+      const existing = groups.get(group.name);
+      if (!existing) groups.set(group.name, group);
+      else {
+        const seen = new Set(existing.items.map(item => item.id));
+        existing.items.push(...group.items.filter(item => !seen.has(item.id)));
+        existing.count = group.count;
+      }
+    }
+    series.value = [...groups.values()];
+    cursor.value = res.nextCursor ?? null;
   } catch (err) {
     error.value = err instanceof ApiError ? err.message : '加载失败';
   } finally {
     loading.value = false;
   }
-});
+}
+onMounted(load);
 </script>
 
 <template>
@@ -28,9 +43,7 @@ onMounted(async () => {
     <header class="page-head">
       <h1>专题合集</h1>
     </header>
-    <p v-if="loading" class="state-msg">加载中…</p>
-    <p v-else-if="error" class="state-msg text-[var(--ds-color-danger)]">{{ error }}</p>
-    <p v-else-if="!series.length" class="state-msg">暂无专题</p>
+    <p v-if="!loading && !error && !series.length" class="state-msg">暂无专题</p>
     <div v-else class="series-grid">
       <section v-for="s in series" :key="s.name" class="series-card">
         <div class="flex items-center justify-between gap-2 mb-3">
@@ -44,6 +57,13 @@ onMounted(async () => {
           </li>
         </ol>
       </section>
+    </div>
+    <div v-if="loading || error || cursor" class="flex justify-center items-center gap-2 py-4">
+      <span v-if="loading" role="status">加载中…</span>
+      <template v-else>
+        <span v-if="error" role="alert" class="text-[var(--ds-color-danger)]">{{ error }}</span>
+        <button type="button" class="ds-btn" @click="load">{{ error ? '重试' : '加载更多' }}</button>
+      </template>
     </div>
   </div>
 </template>

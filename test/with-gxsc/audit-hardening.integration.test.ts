@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import journal from '../../drizzle/meta/_journal.json';
 import { and, eq, sql } from 'drizzle-orm';
 import { createApp } from '@server/app';
 import { createPgliteDb, extractRows, type PgliteDbHandle } from '@server/db/client';
@@ -627,7 +628,8 @@ describe('Wave 2 Audit Hardening Regression Suite (AUD-007 ~ AUD-048)', () => {
     const migDb = await createPgliteDb({ applySchema: true });
     try {
       const first = await reconcileBaselineMigrations(migDb.db);
-      expect(first.baselined).toBe(22);
+      expect(first.baselined).toBe(journal.entries.length);
+      expect(first.tags).toEqual(journal.entries.map(entry => entry.tag));
       expect(first.tags).toContain('0001_initial_pg');
       expect(first.tags).toContain('0011_audit_hardening');
       expect(first.tags).toContain('0017_audit_remediation');

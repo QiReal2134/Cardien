@@ -546,6 +546,8 @@
   --ds-color-surface: #221c17;
   --ds-color-surface-soft: #2c241d;
   --ds-color-brand: #d98b5f;
+  --ds-color-on-brand: #111318;
+  --ds-color-brand-hover: #e6a883;
   --ds-color-brand-text: #e6a883;
 }
 
@@ -559,7 +561,9 @@
   --ds-color-bg: #090b10;
   --ds-color-surface: #111622;
   --ds-color-surface-soft: #1a2133;
-  --ds-color-brand: #8b5cf6;
+  --ds-color-brand: #a78bfa;
+  --ds-color-on-brand: #111318;
+  --ds-color-brand-hover: #c4b5fd;
   --ds-color-brand-text: #a78bfa;
 }
 
@@ -577,6 +581,8 @@
   --ds-color-surface: #16221c;
   --ds-color-surface-soft: #1f2e26;
   --ds-color-brand: #34d399;
+  --ds-color-on-brand: #111318;
+  --ds-color-brand-hover: #6ee7b7;
   --ds-color-brand-text: #6ee7b7;
 }
 
@@ -584,7 +590,7 @@
   --ds-color-bg: #fff8f3;
   --ds-color-surface: #ffffff;
   --ds-color-surface-soft: #ffede0;
-  --ds-color-brand: #d9531e;
+  --ds-color-brand: #c84715;
   --ds-color-brand-hover: #b84214;
   --ds-color-brand-text: #c84715;
   --ds-color-brand-soft: rgba(217, 83, 30, 0.1);
@@ -594,5 +600,7 @@
   --ds-color-surface: #241915;
   --ds-color-surface-soft: #31211b;
   --ds-color-brand: #fb923c;
+  --ds-color-on-brand: #111318;
+  --ds-color-brand-hover: #fdba74;
   --ds-color-brand-text: #fdba74;
 }

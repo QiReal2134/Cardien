@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { componentState } from './scripts/component-files.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vue from '@vitejs/plugin-vue';
@@ -21,7 +21,7 @@ export default defineConfig({
     include: ['test/**/*.test.ts', 'GXSC-plugin/test/**/*.test.ts'],
     // Only files coupled to GXSC-plugin routes/features live under test/with-gxsc/.
     // Nearly-core suites use narrow GXSC_INSTALLED guards in test/ so pure-core releases still run them.
-    exclude: existsSync(path.resolve(__dirname, 'GXSC-plugin/manifest.json')) ? [] : ['test/with-gxsc/**'],
+    exclude: componentState(__dirname) === 'core' ? ['test/with-gxsc/**'] : [],
     testTimeout: 30000,
     hookTimeout: 30000,
   },

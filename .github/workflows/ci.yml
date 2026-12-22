@@ -1,6 +1,11 @@
 name: CI
 
 on:
+  workflow_dispatch:
+    inputs:
+      plugin_ref:
+        description: GXSC-plugin commit or release tag
+        type: string
   push:
     branches: [main]
   pull_request:
@@ -15,27 +20,53 @@ concurrency:
 
 jobs:
   verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [core, gxsc]
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          path: core
+
+      - name: Checkout paired plugin
+        if: matrix.mode == 'gxsc'
+        uses: actions/checkout@v4
+        with:
+          repository: QiReal2134/GXSC-plugin
+          ref: ${{ inputs.plugin_ref || vars.GXSC_PLUGIN_REF || 'main' }}
+          path: plugin
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: npm
+          cache-dependency-path: core/package-lock.json
+
+      - name: Assemble plugin and record exact revisions
+        if: matrix.mode == 'gxsc'
+        run: |
+          git -C core rev-parse HEAD
+          git -C plugin rev-parse HEAD
+          node core/scripts/components.mjs install plugin
+
+      - name: Check component state
+        run: node core/scripts/components.mjs status
 
       - name: Install dependencies
-        run: npm ci --no-audit --no-fund
+        run: npm --prefix core ci --no-audit --no-fund
 
       - name: Typecheck
-        run: npm run typecheck
+        run: npm --prefix core run typecheck
 
       - name: Test
-        run: npm test
+        run: npm --prefix core test -- --maxWorkers=3 --minWorkers=1
 
       - name: Build web
-        run: npm run build
+        run: npm --prefix core run build

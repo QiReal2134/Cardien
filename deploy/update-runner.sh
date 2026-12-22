@@ -208,8 +208,19 @@ fi
 reset_log_file
 write_status "running" "start" "已接管更新任务"
 
-# ---- 3. 以 RUN_AS 身份执行更新并通过 O_NOFOLLOW 打开日志文件（消除 TOCTOU）----
-set +e
+# ---- 3. 以 RUN_AS 身份执行更新，保留更新事务直到 API 健康检查结束 ----
+restart_healthy() {
+  systemctl restart "$SERVICE" || return 1
+  for attempt in {1..30}; do
+    if curl -fsS --max-time 2 "${HEALTH_URL:-http://127.0.0.1:8788/api/health}" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+start_update() {
 run_as_cardien env \
   APP_DIR="$APP_DIR" \
   SERVICE="$SERVICE" \
@@ -217,6 +228,7 @@ run_as_cardien env \
   RELEASE_TAG="$TARGET_TAG" \
   UPDATE_STATUS_FILE="$STATUS_FILE" \
   SKIP_RESTART=1 \
+  RESTART_PROTOCOL=1 \
   FORCE_UPDATE=1 \
   node -e '
     const fs = require("fs");
@@ -239,21 +251,51 @@ run_as_cardien env \
     try {
       // 显式用 bash 调用：不再依赖仓库内 update.sh 的可执行位，
       // 避免 git 模式退化为 100644 时后台一键更新直接以退出码 126 失败。
-      const res = spawnSync("bash", [scriptPath], { stdio: ["ignore", fd, fd] });
+      if (!fs.readFileSync(scriptPath,"utf8").includes("RESTART_PROTOCOL")) {
+        console.error("请同步安装新版 update.sh 和 update-runner.sh");
+        process.exit(1);
+      }
+      const res = spawnSync("bash", [scriptPath], { stdio: ["ignore", fd, fd, 1, 0] });
       status = typeof res.status === "number" ? res.status : 1;
     } finally {
       fs.closeSync(fd);
     }
     process.exit(status);
   ' "$LOG_FILE" "$APP_DIR/deploy/update.sh"
-UPDATE_EXIT=$?
-set -e
+}
+
+# The worker cannot choose a command or service. Its only request is a literal ready.
+# Keep control messages out of the application-writable status and log files.
+coproc WORKER { start_update; }
+worker_pid=$WORKER_PID
+reader=${WORKER[0]}
+writer=${WORKER[1]}
+decision=abort
+restored=""
+if IFS= read -r signal <&"$reader" && [ "$signal" = ready ]; then
+  write_status "running" "restart" "重启 API 服务"
+  if restart_healthy; then decision=commit; fi
+  printf '%s\n' "$decision" >&"$writer" || decision=abort
+  if [ "$decision" = abort ]; then
+    IFS= read -r restored <&"$reader" || restored=""
+  fi
+fi
+UPDATE_EXIT=0
+wait "$worker_pid" || UPDATE_EXIT=$?
+if [ "$decision" != commit ] && [ "$UPDATE_EXIT" = 0 ]; then UPDATE_EXIT=1; fi
 
 TO_VERSION="$(read_version)"
 FINISHED_AT="$(node -e 'process.stdout.write(new Date().toISOString())')"
 
 if [ "$UPDATE_EXIT" -ne 0 ]; then
-  write_status "failed" "update" "更新失败（退出码 $UPDATE_EXIT）"
+  message="更新失败（退出码 $UPDATE_EXIT），请查看更新日志"
+  if [ "$restored" = restored ]; then
+    message="健康检查失败，程序已回滚，请核对数据库和服务"
+    if [ "$COMPONENT" = gxsc ] || [ "${RESTART_PREVIOUS_CORE:-0}" = 1 ]; then
+      if restart_healthy; then message="健康检查失败，已恢复旧版本服务"; fi
+    fi
+  fi
+  write_status "failed" "update" "$message"
   exit "$UPDATE_EXIT"
 fi
 
@@ -269,30 +311,6 @@ MANUAL_MSG="$(run_as_cardien env S_FILE="$STATUS_FILE" node -e '
     }
   } catch {}
 ' 2>/dev/null || true)"
-
-# ---- 4. 重启 API（需要 root）------------------------------------------------
-write_status "running" "restart" "重启 API 服务"
-
-set +e
-systemctl restart "$SERVICE"
-RESTART_EXIT=$?
-set -e
-
-if [ "$RESTART_EXIT" -eq 0 ]; then
-  # 若 API 修改了监听端口，请在 systemd 单元 Environment 中同步设置 HEALTH_URL
-  for attempt in {1..30}; do
-    if curl -fsS --max-time 2 "${HEALTH_URL:-http://127.0.0.1:8788/api/health}" >/dev/null 2>&1; then
-      RESTART_EXIT=0
-      break
-    fi
-    RESTART_EXIT=1
-    sleep 1
-  done
-fi
-if [ "$RESTART_EXIT" -ne 0 ]; then
-  write_status "failed" "restart" "API 重启失败（退出码 $RESTART_EXIT）"
-  exit "$RESTART_EXIT"
-fi
 
 if [ -n "$MANUAL_MSG" ]; then
   write_status "success" "manual" "${MANUAL_MSG}（API 已重启）"

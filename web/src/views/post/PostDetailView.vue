@@ -149,11 +149,11 @@ async function loadMoreComments() {
 const loadingReplies = ref(new Set<string>());
 
 async function loadMoreReplies(root: CommentItem) {
-  if (root.nextReplyOffset == null || loadingReplies.value.has(root.id)) return;
+  if (!post.value || root.nextReplyOffset == null || loadingReplies.value.has(root.id)) return;
   const seq = loadSeq;
   loadingReplies.value.add(root.id);
   try {
-    const res = await api.getComments(postId.value, { rootId: root.id, replyOffset: root.nextReplyOffset });
+    const res = await api.getComments(post.value.id, { rootId: root.id, replyOffset: root.nextReplyOffset });
     if (seq !== loadSeq) return;
     const page = res.items.find(item => item.id === root.id);
     const replies = new Map((root.replies ?? []).map(reply => [reply.id, reply]));

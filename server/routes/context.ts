@@ -25,6 +25,7 @@ export type RealtimeBroadcastFn = (
 ) => Promise<void>;
 
 export interface AppDeps {
+  schedulerEnabled?: boolean;
   db: DbClient;
   kv: KvStore;
   storage: StorageService;

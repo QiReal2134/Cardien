@@ -36,6 +36,14 @@ export interface ComposeDraftData {
   pollQuestion?: string;
   pollOptions: string[];
   pollExpiresHours?: number;
+  tocEnabled?: boolean;
+  slug?: string;
+  seriesName?: string;
+  tagsText?: string;
+  scheduledAtLocal?: string;
+  seoMetaTitle?: string;
+  seoMetaDescription?: string;
+  seoKeywords?: string;
   updatedAt: number;
   expiresAt: number;
 }
@@ -129,6 +137,14 @@ export function readIsolatedComposeDraft(
         ? parsed.pollOptions.filter((v): v is string => typeof v === 'string')
         : ['', ''],
       pollExpiresHours: [24, 72, 168, 720].includes(Number(parsed.pollExpiresHours)) ? Number(parsed.pollExpiresHours) : 0,
+      slug: typeof parsed.slug === 'string' ? parsed.slug : '',
+      seriesName: typeof parsed.seriesName === 'string' ? parsed.seriesName : '',
+      tagsText: typeof parsed.tagsText === 'string' ? parsed.tagsText : '',
+      scheduledAtLocal: typeof parsed.scheduledAtLocal === 'string' ? parsed.scheduledAtLocal : '',
+      seoMetaTitle: typeof parsed.seoMetaTitle === 'string' ? parsed.seoMetaTitle : '',
+      seoMetaDescription: typeof parsed.seoMetaDescription === 'string' ? parsed.seoMetaDescription : '',
+      seoKeywords: typeof parsed.seoKeywords === 'string' ? parsed.seoKeywords : '',
+      tocEnabled: parsed.tocEnabled !== false,
       updatedAt: Number.isFinite(Number(parsed.updatedAt)) ? Number(parsed.updatedAt) : nowMs,
       expiresAt: parsed.expiresAt,
     };

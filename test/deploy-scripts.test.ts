@@ -79,6 +79,59 @@ describe('deploy/* static security & reliability invariants', () => {
 });
 
 describe.skipIf(!BASH)('deploy/*.sh bash execution tests', () => {
+  it.each(['healthy', 'restart-failed', 'probe-failed'])('retains rollback state until restart handshake: %s', async mode => {
+    const worker = readFileSync(resolve(DEPLOY_DIR, 'update.sh'), 'utf8').replace(/\r/g, '');
+    const runner = readFileSync(resolve(DEPLOY_DIR, 'update-runner.sh'), 'utf8').replace(/\r/g, '');
+    const dir = await makeTempDir('cardien-restart-');
+    const fixture = join(dir, 'deploy.sh');
+    const script = `
+      set -Eeuo pipefail
+      cd "$SANDBOX"
+      export APP_DIR="$PWD" SKIP_RESTART=1 RESTART_PROTOCOL=1 UPDATE_STATUS_FILE=""
+      ${worker.slice(0,worker.indexOf('STEPS_LIB='))}
+      ${worker.slice(worker.indexOf('on_exit() {'),worker.indexOf('validate_semver_tag()'))}
+      steps_discard_snapshot() { :; }
+      mkdir -p web/dist web/old web/stage
+      touch web/dist/new web/old/previous .update-incomplete
+      OLD_DIR="$PWD/web/old"
+      TMP_DIR="$PWD/web/stage"
+      INCOMPLETE_MARKER="$PWD/.update-incomplete"
+      DIST_SWAPPED=1
+      PREV_SHORT=old TARGET_SHORT=new
+      ${worker.slice(worker.indexOf('# ---- 5. 重启 API'))}
+    `;
+    await writeFile(fixture, script);
+    // Git Bash cannot pass Unix descriptors through Windows node.exe. Use bash
+    // directly there. Linux CI also exercises the actual privilege-drop wrapper.
+    const start = process.platform === 'win32'
+      ? 'start_update() { bash deploy.sh 3>&1 4<&0 >trace 2>&1; }'
+      : runner.slice(runner.indexOf('start_update() {'), runner.indexOf('# The worker cannot'));
+    const result = runBash(`
+      set -Eeuo pipefail
+      cd "$SANDBOX"
+      mkdir deploy
+      cp deploy.sh deploy/update.sh
+      touch trace
+      APP_DIR="$PWD" LOG_FILE="$PWD/trace" STATUS_FILE="" SERVICE=mock COMPONENT=core TARGET_TAG=v1.2.3
+      run_as_cardien() { "$@"; }
+      sleep() { :; }
+      systemctl() { test -f web/old/previous && test -f web/dist/new && test "$MODE" != restart-failed; }
+      curl() { echo probe >> probes; test "$MODE" = healthy; }
+      write_status() { :; }
+      ${runner.slice(runner.indexOf('restart_healthy() {'), runner.indexOf('start_update() {'))}
+      ${start}
+      ${runner.slice(runner.indexOf('coproc WORKER'), runner.indexOf('TO_VERSION="$(read_version)"'))}
+      echo "$decision-$restored-$UPDATE_EXIT"
+    `, { SANDBOX: toBashPath(dir), MODE: mode });
+    expect(result.status, result.stderr).toBe(0);
+    const ok = mode === 'healthy';
+    expect(result.stdout.trim()).toBe(ok ? 'commit--0' : 'abort-restored-1');
+    expect(existsSync(join(dir,'web/dist/new'))).toBe(ok);
+    expect(existsSync(join(dir,'web/dist/previous'))).toBe(!ok);
+    expect(existsSync(join(dir,'.update-incomplete'))).toBe(!ok);
+    if (mode === 'probe-failed') expect(readFileSync(join(dir,'probes'),'utf8').trim().split('\n')).toHaveLength(30);
+  });
+
   it('pins the release commit and restores the old lockfile after a later download failure', async () => {
     const src = readFileSync(resolve(DEPLOY_DIR, 'update.sh'), 'utf8').replace(/\r/g, '');
     const dir = await makeTempDir('cardien-release-');

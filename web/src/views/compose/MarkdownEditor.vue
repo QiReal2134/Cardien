@@ -68,6 +68,8 @@ function switchMode(next: Mode) {
   void nextTick(() => {
     if (next === 'preview') {
       preview.value?.focus({ preventScroll: true });
+    } else if (next === 'wysiwyg') {
+      wysiwygRef.value?.focus();
     } else if (body.value) {
       body.value.focus({ preventScroll: true });
       body.value.scrollTop = (body.value.scrollHeight - body.value.clientHeight) * writeProgress;

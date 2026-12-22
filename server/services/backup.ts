@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Backup Service · 全站数据一键导出（JSON 格式，脱敏处理）
+   Backup Service · 业务数据导出（JSON，不含登录凭据、短期状态及媒体文件）
    ========================================================================== */
 
 import { and, getTableColumns, getTableName, ne, sql, type SQL } from 'drizzle-orm';
@@ -13,6 +13,16 @@ import {
   chatMessages,
   contentReports,
   customTitles,
+  customPages,
+  emailSubscriptions,
+  gameLevelDevilMatches,
+  gameLevelDevilStats,
+  postRevisions,
+  postTags,
+  runtimeExtensions,
+  tags,
+  toyTrees,
+  toyWishes,
   directMessages,
   follows,
   forbiddenWords,
@@ -80,6 +90,9 @@ const userColumns = {
   id: users.id,
   username: users.username,
   phone: users.phone,
+  email: users.email,
+  emailVerified: users.emailVerified,
+  emailNotifyReply: users.emailNotifyReply,
   name: users.name,
   role: users.role,
   level: users.level,
@@ -114,6 +127,34 @@ function backupTable<T extends PgTable>(table: T, ...keys: [ColumnKey<T>, ...Col
   };
 }
 
+// 导出只包含业务数据。认证、验证码、临时文件、访问日志与待发事件不可用于 JSON 恢复。
+export const excludedBackupTables = [
+  'sessions', 'authLockout', 'phoneVerificationCodes', 'emailVerificationCodes',
+  'userOauthAccounts', 'toyTransfers', 'ipAccessLogs', 'publicationOutbox',
+] as const;
+
+function backupFields(table: PgTable) {
+  if (table === users) return userColumns;
+  if (table === emailSubscriptions) {
+    const { id, email, userId, status, createdAt, updatedAt } = emailSubscriptions;
+    return { id, email, userId, status, createdAt, updatedAt };
+  }
+  if (table === toyWishes) {
+    const { id, code, senderId, nickname, avatar, icon, body, createdAt } = toyWishes;
+    return { id, code, senderId, nickname, avatar, icon, body, createdAt };
+  }
+  if (table === runtimeExtensions) {
+    const { id, name, kind, enabled, configJson, createdAt, updatedAt } = runtimeExtensions;
+    // Webhook 地址可能自带令牌。只保留事件列表，恢复后需重新配置。
+    return { id, name, kind, enabled, createdAt, updatedAt,
+      configJson: sql`CASE WHEN ${kind} = 'widget' THEN jsonb_build_object(
+        'slot', ${configJson}->'slot', 'title', ${configJson}->'title', 'content', ${configJson}->'content')
+        ELSE jsonb_build_object('events', ${configJson}->'events') END`,
+    };
+  }
+  return getTableColumns(table);
+}
+
 // 按完整主键升序翻页，复合主键的比较顺序与 ORDER BY 一致。
 const backupTables = [
   backupTable(siteConfig, 'key'),
@@ -144,6 +185,16 @@ const backupTables = [
   backupTable(toyQuizAttempts, 'id'),
   backupTable(toyChallenges, 'id'),
   backupTable(toyChallengeQuestions, 'id'),
+  backupTable(toyTrees, 'code'),
+  backupTable(toyWishes, 'id'),
+  backupTable(gameLevelDevilStats, 'userId'),
+  backupTable(gameLevelDevilMatches, 'id'),
+  backupTable(tags, 'id'),
+  backupTable(postTags, 'postId', 'tagId'),
+  backupTable(postRevisions, 'id'),
+  backupTable(customPages, 'id'),
+  backupTable(emailSubscriptions, 'id'),
+  backupTable(runtimeExtensions, 'id'),
 ];
 
 function stringify(value: unknown): string {
@@ -179,7 +230,7 @@ async function visitBackupPages(
   await db.transaction(
     async (tx) => {
       for (const { table, name, keys, order } of backupTables) {
-        const fields = table === users ? userColumns : getTableColumns(table);
+        const fields = backupFields(table);
         const filter = table === auditLogs && opts.excludeAuditId
           ? ne(auditLogs.id, opts.excludeAuditId)
           : undefined;

@@ -23,7 +23,8 @@ const router = useRouter();
 const title = computed(() => highlightSearchHtml(props.post.title || '无标题', props.query));
 const excerpt = computed(() => highlightSearchHtml(extractPlainExcerpt(props.post.content, 160), props.query));
 const authorId = computed(() => props.post.isAnonymous ? null : props.post.authorId);
-const thumbnail = computed(() => props.post.media?.[0]?.url);
+const thumbnail = computed(() => props.post.media?.find(item => item.url &&
+  (item.mediaKind === 'image' || (!item.mediaKind && (!item.mimeType || item.mimeType.startsWith('image/')))))?.url);
 
 function openPost(event: MouseEvent) {
   if ((event.target as Element)?.closest('a, button') || window.getSelection()?.toString().trim()) return;

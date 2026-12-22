@@ -14,8 +14,11 @@ import { getSiteConfigRow } from './db/queries/config';
 import { users } from './db/schema';
 import { createApp } from './app';
 import { flushIpAccessLogs } from './middleware/rate-limit';
+import { createKvStore, RedisKvStore } from './services/cache-kv';
 import { createMailSender } from './services/mailer';
-import { publishDueScheduledPosts } from './services/blog-helpers';
+import { getPublicationBacklog, publishDueScheduledPosts } from './services/blog-helpers';
+import { retryPublications } from './services/publication';
+import { cleanupExpiredTransfers } from './installed';
 
 async function startProdServer(): Promise<void> {
   /* 生产入口强制锁定 NODE_ENV=production：未显式设置时默认 production，显式设为非 production 时 Fail-Fast */
@@ -74,11 +77,14 @@ async function startProdServer(): Promise<void> {
 
   const socketIpMap = new WeakMap<Request, string>();
   const mailSender = createMailSender(env);
+  const kv = createKvStore(env.REDIS_URL ? new RedisKvStore(env.REDIS_URL) : null);
   const app = createApp({
     pageTemplate: readFileSync(new URL('../web/dist/index.html', import.meta.url), 'utf8'),
     db: dbHandle.db,
     env,
+    kv,
     mailSender,
+    schedulerEnabled: true,
     resolveSocketIp: (req) => socketIpMap.get(req),
     waitUntil: (p) => {
       void p.catch((err) => {
@@ -87,14 +93,33 @@ async function startProdServer(): Promise<void> {
     },
   });
 
-  const scheduleTimer = setInterval(() => {
-    void publishDueScheduledPosts(dbHandle.db, {
-      mailSender,
-      siteOrigin: env.SITE_ORIGIN,
-    }).catch((err) => {
-      console.error('[prod][scheduler]', err);
-    });
-  }, 30_000);
+  let publishing = false;
+  let delivering = false;
+  let cleanupAfter = 0;
+  const runScheduled = () => {
+    const opts = { kv, mailSender, siteOrigin: env.SITE_ORIGIN };
+    if (!publishing) {
+      publishing = true;
+      void (async () => {
+        const backlog = await getPublicationBacklog(dbHandle.db);
+        if (backlog.count) {
+          console.info('[prod][scheduler]', backlog);
+          await publishDueScheduledPosts(dbHandle.db, { ...opts, deferDelivery: true });
+        }
+      })().catch(err => console.error('[prod][scheduler]', err)).finally(() => { publishing = false; });
+    }
+    if (!delivering) {
+      delivering = true;
+      void retryPublications(dbHandle.db, opts)
+        .catch(err => console.error('[prod][delivery]', err)).finally(() => { delivering = false; });
+    }
+    if (Date.now() >= cleanupAfter) {
+      cleanupAfter = Date.now() + 5 * 60_000;
+      void cleanupExpiredTransfers(dbHandle.db).catch(err => console.error('[prod][transfers]', err));
+    }
+  };
+  runScheduled();
+  const scheduleTimer = setInterval(runScheduled, 30_000);
   scheduleTimer.unref();
 
   const server = serve(

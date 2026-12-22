@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checked, copyCore, copyPlugin, digest, entries, fail, link, stub, validatePlugin } from './component-files.mjs';
+import { checked, componentState, copyCore, copyPlugin, digest, entries, fail, link, stub, validatePlugin } from './component-files.mjs';
 
 // Resolve relative input against the operator's cwd, but always modify the core containing this script.
 const root = fs.realpathSync(fileURLToPath(new URL('..', import.meta.url)));
@@ -13,20 +13,8 @@ const exists = fs.existsSync;
 const json = target => JSON.parse(fs.readFileSync(target, 'utf8'));
 const removeStage = p => fs.rmSync(p, { recursive: true, force: true });
 
-function state() {
-  const states = Object.entries(entries).map(([id, [rel]]) => {
-    const text = norm(fs.readFileSync(checked(root, rel), 'utf8'));
-    return text === norm(stub(root, id)) ? 'core' : text === link(id) ? 'extension' : 'modified';
-  });
-  if (states.every(s => s === 'core') && !exists(extension) && !exists(receipt)) return 'core';
-  if (states.every(s => s === 'extension') && exists(extension)) {
-    validatePlugin(extension);
-    if (!exists(receipt)) return 'source';
-    if (json(receipt).digest !== digest(extension)) fail('已安装的扩展有本地改动，已保留；请先备份并整理');
-    return 'installed';
-  }
-  fail('入口已修改或安装不完整；未覆盖任何现有文件');
-}
+const state = () => componentState(root);
+class IncompleteRollback extends Error {}
 
 // Rename a completed stage into place. On ordinary I/O failure undo all completed renames.
 function transaction(operations) {
@@ -47,15 +35,22 @@ function transaction(operations) {
       }
     }
     if (rollbackErrors.length > 0) {
-      throw new Error(`${error.message}（部分回滚失败：${rollbackErrors.join('; ')}）`);
+      throw new IncompleteRollback(`${error.message}（部分回滚失败：${rollbackErrors.join('; ')}）`);
     }
     throw error;
   }
 }
 function stageAt(parent, task) {
   const tmp = fs.mkdtempSync(path.join(parent, '.cardien-stage-'));
+  let keep = false;
   try { return task(tmp); }
-  finally { removeStage(tmp); }
+  catch (err) {
+    if (err instanceof IncompleteRollback) {
+      keep = true;
+      err.message += '。恢复文件已保留在 ' + tmp;
+    }
+    throw err;
+  } finally { if (!keep) removeStage(tmp); }
 }
 function replaceEntries(tmp, enabling) {
   const moves = [];

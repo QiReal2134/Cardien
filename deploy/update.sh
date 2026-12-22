@@ -12,7 +12,7 @@
 #
 # 失败回滚保证：
 #   - 脚本执行失败时尝试恢复代码、依赖、旧前端与步骤状态。已提交的数据库迁移
-#     不自动降级，跨版本迁移必须兼容上一版。外部 runner 的重启不属于此脚本事务。
+#     不自动降级，跨版本迁移必须兼容上一版。收到 runner 的健康确认后才提交。
 # =============================================================================
 
 set -Eeuo pipefail
@@ -65,6 +65,13 @@ STEPS_PATH=""
 STEPS_STATE=""
 STEPS_APPLIED_COUNT=0
 STEPS_MANUAL_COUNT=0
+RESTART_PENDING=0
+ROLLBACK_OK=1
+
+rollback_warning() {
+  ROLLBACK_OK=0
+  log "[WARN] $*"
+}
 
 status_step() {
   [ -n "$STATUS_FILE" ] || return 0
@@ -137,34 +144,43 @@ on_exit() {
   local code=$?
   stop_heartbeat
   if [ "$code" -ne 0 ]; then
-    if [ "$DIST_SWAPPED" -eq 1 ] && [ -n "$OLD_DIR" ] && [ -d "$OLD_DIR" ]; then
+    if [ "$DIST_SWAPPED" -eq 1 ] && [ -n "$OLD_DIR" ]; then
       log "检测到失败，回滚 web/dist …"
-      rm -rf "$APP_DIR/web/dist" 2>/dev/null || true
-      mv "$OLD_DIR" "$APP_DIR/web/dist" 2>/dev/null || true
+      mv "$APP_DIR/web/dist" "$TMP_DIR/failed-dist" || rollback_warning "无法移走新前端"
+      if [ -d "$OLD_DIR" ] && [ ! -e "$APP_DIR/web/dist" ]; then
+        mv "$OLD_DIR" "$APP_DIR/web/dist" || rollback_warning "旧前端已保留在 $OLD_DIR"
+      fi
     fi
     if [ "${STEPS_STATE_SNAPSHOT_ACTIVE:-0}" -eq 1 ]; then
       log "检测到失败，回滚更新步骤状态 $STEPS_STATE …"
-      steps_restore_state || log "[WARN] 更新步骤状态回滚失败：$STEPS_STATE"
+      steps_restore_state || rollback_warning "更新步骤状态回滚失败：$STEPS_STATE"
     fi
     if [ "$PLUGIN_UPDATED" -eq 1 ]; then
       node scripts/components.mjs replace "$TMP_DIR/plugin.previous" || {
-        log "[WARN] 扩展恢复失败，保留备份：$TMP_DIR/plugin.previous"
+        rollback_warning "扩展恢复失败，保留备份：$TMP_DIR/plugin.previous"
         TMP_DIR=""
       }
     fi
     if [ "$GIT_UPDATED" -eq 1 ] && [ -n "$PREV_SHA" ]; then
       log "检测到失败，回滚代码至 $PREV_SHA …"
-      git -C "$APP_DIR" reset --hard "$PREV_SHA" >/dev/null 2>&1 || log "[WARN] 核心回滚失败"
+      git -C "$APP_DIR" reset --hard "$PREV_SHA" >/dev/null 2>&1 || rollback_warning "核心回滚失败"
       if [ -n "$GXSC_VERSION" ]; then
-        node scripts/components.mjs relink || log "[WARN] 扩展入口恢复失败"
+        node scripts/components.mjs relink || rollback_warning "扩展入口恢复失败"
       fi
     fi
     if [ "$DEPS_ATTEMPTED" -eq 1 ]; then
       log "按回滚后的锁文件恢复运行时依赖（npm ci --omit=dev）…"
       npm --prefix "$APP_DIR" ci --omit=dev --no-audit --no-fund >/dev/null 2>&1 \
-        || log "[WARN] 运行时依赖恢复失败，请人工执行：cd $APP_DIR && npm ci --omit=dev"
+        || rollback_warning "运行时依赖恢复失败，请人工执行：cd $APP_DIR && npm ci --omit=dev"
     fi
     status_step "failed" "更新失败（退出码 $code，已尝试回滚）" "failed"
+    if [ "$RESTART_PENDING" = 1 ] && [ "$ROLLBACK_OK" = 1 ]; then
+      if [ "${SKIP_RESTART:-0}" = 1 ]; then
+        printf 'restored\n' >&3 || true
+      else
+        systemctl restart "$SERVICE" || log "[WARN] 请检查回滚后的 API"
+      fi
+    fi
   fi
   steps_discard_snapshot
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
@@ -200,6 +216,9 @@ cd "$APP_DIR" || fail "应用目录不存在：$APP_DIR"
 INCOMPLETE_MARKER="$APP_DIR/.update-incomplete"
 
 # ---- 0. 前置检查 ------------------------------------------------------------
+if [ "${SKIP_RESTART:-0}" = 1 ] && [ "${RESTART_PROTOCOL:-}" != 1 ]; then
+  fail "请先安装支持健康确认的 update-runner.sh"
+fi
 command -v git >/dev/null || fail "缺少 git"
 command -v npm >/dev/null || fail "缺少 npm"
 command -v tar >/dev/null || fail "缺少 tar"
@@ -444,13 +463,20 @@ fi
 
 # ---- 5. 重启 API ------------------------------------------------------------
 if [ "${SKIP_RESTART:-0}" = "1" ]; then
-  log "SKIP_RESTART=1：重启由 update-runner.sh 接管"
+  # fd 3/4 are private pipes to the runner. EOF and timeout both abort the transaction.
+  RESTART_PENDING=1
+  printf 'ready\n' >&3
+  IFS= read -r -t 240 decision <&4 || fail "等待重启确认超时或 runner 退出"
+  [ "$decision" = commit ] || fail "API 重启或健康检查失败"
 else
   status_step "restart" "重启 API"
   log "重启 $SERVICE …"
   if command -v systemctl >/dev/null; then
+    RESTART_PENDING=1
     systemctl restart "$SERVICE"
     systemctl is-active --quiet "$SERVICE" || fail "$SERVICE 启动失败，请查看 journalctl -u $SERVICE"
+    curl -fsS --max-time 2 --retry 15 --retry-delay 1 --retry-connrefused \
+      "${HEALTH_URL:-http://127.0.0.1:8788/api/health}" >/dev/null || fail "API 健康检查失败"
   else
     log "未检测到 systemd，请手动重启 Node 进程"
   fi

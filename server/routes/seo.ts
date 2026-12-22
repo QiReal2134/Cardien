@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { and, asc, desc, eq, isNotNull, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, isNotNull, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { marked } from 'marked';
 import { isValidPostId, type SiteConfig } from '../../shared/constants';
@@ -15,6 +15,7 @@ import {
   type PublicPost,
 } from '../../shared/seo';
 import { getCachedSiteConfigRow } from '../db/queries/config';
+import { publicPostCondition } from '../db/queries/public-post';
 import { blocks, customPages, posts, postTags, tags, users } from '../db/schema';
 import { loadPostTagsMap } from '../services/blog-helpers';
 import { isNotEffectivelyBannedSql } from './ban-filter';
@@ -86,16 +87,7 @@ export function renderServerSafeMarkdown(markdown: string): string {
   return html;
 }
 
-// The same guest-only predicate applies to HTML, discovery and the detail DTO.
-// It must never inherit a logged-in visitor's privileges.
-export function publicPostCondition(now: Date) {
-  return and(
-    isNull(posts.parentId), eq(posts.isDeleted, false), eq(posts.isArchived, false),
-    eq(posts.status, 'published'), eq(posts.visibility, 'public'),
-    or(isNull(posts.blockId), eq(blocks.isPrivate, false)),
-    isNotEffectivelyBannedSql(now),
-  )!;
-}
+export { publicPostCondition };
 
 async function readPublicPost(deps: AppDeps, idOrSlug: string): Promise<PublicPost | undefined> {
   const clean = idOrSlug.trim();

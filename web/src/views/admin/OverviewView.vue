@@ -90,10 +90,10 @@ async function downloadBackup() {
       setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
     }
     lastBackup.value = { at: new Date().toISOString(), filename, size: blob.size };
-    site.notify('备份已下载', 'success');
+    site.notify('数据已导出', 'success');
   } catch (err) {
     if (!controller.signal.aborted) {
-      backupError.value = err instanceof ApiError ? err.message : '备份下载失败';
+      backupError.value = err instanceof ApiError ? err.message : '数据导出失败';
     }
   } finally {
     backupController.value = null;
@@ -441,20 +441,19 @@ onUnmounted(() => {
       </t-card>
 
       <!-- 数据备份（站长专属） -->
-      <t-card title="数据备份" :bordered="true">
+      <t-card title="部分数据导出" :bordered="true">
         <template #actions>
           <t-button v-if="backupController" size="small" variant="outline" @click="backupController.abort()">
             取消
           </t-button>
           <t-button v-else size="small" variant="outline" @click="downloadBackup">
-            下载备份
+            下载 JSON
           </t-button>
         </template>
 
         <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-[0.8125rem]">
           <span class="text-[var(--ds-color-text-3)]">
-            格式
-            <span class="text-[var(--ds-color-text)] font-semibold">JSON</span>
+            不含媒体文件及敏感凭据
           </span>
           <span v-if="backupController" class="text-[var(--ds-color-brand-text)] tabular-nums">
             {{ backupBytes ? `已接收 ${formatBytes(backupBytes)}` : '正在生成…' }}

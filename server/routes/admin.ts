@@ -29,7 +29,6 @@ import {
 import {
   COMMENT_EXP_REWARD,
   LEVEL_THRESHOLDS,
-  POST_EXP_REWARD,
   clampLevel,
   computeLevelFromExp,
   computeLevelInfo,
@@ -102,6 +101,8 @@ import {
   normalizeWord,
 } from '../services/moderation';
 import { randomId } from '../services/password';
+import { refreshPostTagCounts } from '../services/blog-helpers';
+import { deliverPublication, recordFirstPublication } from '../services/publication';
 import { validateNicknameWithRules } from '../services/profile';
 import { checkForUpdate } from '../services/update-check';
 import { formatBackupFilename, streamDatabaseBackup } from '../services/backup';
@@ -123,6 +124,7 @@ import {
   parseQuery,
   readSafeJsonBody,
   recountParentComments,
+  scheduleBackground,
   writeAudit,
   type AppContext,
   type AppDeps,
@@ -739,6 +741,8 @@ export function createAdminRoutes(deps: AppDeps) {
           blockId: posts.blockId,
           visibility: posts.visibility,
           status: posts.status,
+          scheduledAt: posts.scheduledAt,
+          updatedAt: posts.updatedAt,
           title: posts.title,
           content: posts.content,
           mediaIds: posts.mediaIds,
@@ -772,6 +776,9 @@ export function createAdminRoutes(deps: AppDeps) {
       const now = new Date(nowMs);
       let nextStatus: PostStatus = postRow.status;
       let bannedAuthor = false;
+      let awaitingMedia = false;
+      const scheduleAfterApproval = !postRow.parentId && postRow.scheduledAt && postRow.scheduledAt > now
+        ? postRow.scheduledAt : null;
 
       /* 先在数据库事务内原子抢占状态更新，提交成功后再执行对象存储转正（避免并发冲突导致隔离源对象被提前删光） */
       const reviewMediasToPromote: Array<{
@@ -787,6 +794,20 @@ export function createAdminRoutes(deps: AppDeps) {
         let expAwarded: boolean | undefined;
         let currentMediaIds: string[] = Array.isArray(postRow.mediaIds) ? postRow.mediaIds : [];
         if (action === 'approve') {
+          if (!postRow.parentId) {
+            if (postRow.status === 'draft' || postRow.status === 'scheduled') return { kind: 'conflict' };
+            const [live] = await tx.select({ id: posts.id }).from(posts).where(and(
+              eq(posts.id, id), eq(posts.status, postRow.status), eq(posts.isDeleted, false),
+              sql`date_trunc('milliseconds', ${posts.updatedAt}) = ${postRow.updatedAt.toISOString()}::timestamptz`,
+            )).for('update');
+            if (!live) return { kind: 'conflict' };
+            if (currentMediaIds.length) {
+              const approved = await tx.select({ id: mediaAssets.id }).from(mediaAssets)
+                .where(and(inArray(mediaAssets.id, currentMediaIds), eq(mediaAssets.status, 'approved')));
+              awaitingMedia = approved.length !== currentMediaIds.length;
+            }
+          }
+          nextStatus = awaitingMedia ? 'pending' : scheduleAfterApproval ? 'scheduled' : 'published';
           if (postRow.status === 'pending') {
             if (postRow.parentId) {
               /* 统一先锁父帖再改子评论，避免与 POST /post/comments 或 DELETE /post 死锁 */
@@ -834,9 +855,10 @@ export function createAdminRoutes(deps: AppDeps) {
             const upd = await tx
               .update(posts)
               .set({
-                status: 'published',
+                status: nextStatus,
+                scheduledAt: awaitingMedia ? postRow.scheduledAt : scheduleAfterApproval,
                 isArchived: false,
-                reviewReason: null,
+                reviewReason: awaitingMedia ? '附件待审核' : null,
                 updatedAt: now,
               })
               .where(
@@ -885,11 +907,11 @@ export function createAdminRoutes(deps: AppDeps) {
                   .catch(() => {});
               }
             }
-            if (isFirstApproval && postRow.authorId) {
+            if (isFirstApproval && postRow.parentId && postRow.authorId) {
               expAwarded = Boolean(await bumpUserExp(
                 tx,
                 postRow.authorId,
-                postRow.parentId ? COMMENT_EXP_REWARD : POST_EXP_REWARD,
+                COMMENT_EXP_REWARD,
                 { now }
               ));
             }
@@ -905,9 +927,10 @@ export function createAdminRoutes(deps: AppDeps) {
             const upd = await tx
               .update(posts)
               .set({
-                status: 'published',
+                status: nextStatus,
+                scheduledAt: awaitingMedia ? postRow.scheduledAt : scheduleAfterApproval,
                 isArchived: false,
-                reviewReason: null,
+                reviewReason: awaitingMedia ? '附件待审核' : null,
                 updatedAt: now,
               })
               .where(and(eq(posts.id, id), eq(posts.isDeleted, false)))
@@ -952,7 +975,6 @@ export function createAdminRoutes(deps: AppDeps) {
                 eq(contentReports.status, 'open')
               )
             );
-          nextStatus = 'published';
         } else if (action === 'reject') {
           const upd = await tx
             .update(posts)
@@ -1077,6 +1099,12 @@ export function createAdminRoutes(deps: AppDeps) {
         if (postRow.parentId && (action === 'delete' || action === 'archive' || action === 'hide')) {
           await recountParentComments(tx, postRow.parentId);
         }
+        if (!postRow.parentId) {
+          await refreshPostTagCounts(tx, id);
+          if (action === 'approve' && nextStatus === 'published') {
+            expAwarded = (await recordFirstPublication(tx, id, now))?.expAwarded;
+          }
+        }
         await tx.insert(moderationLogs).values({
           id: randomId('mod'),
           targetType: modTargetType,
@@ -1200,6 +1228,36 @@ export function createAdminRoutes(deps: AppDeps) {
         }
       }
 
+      // Keep the article on hold while the storage provider verifies the files.
+      // The author or another moderator may change it during that round trip.
+      if (awaitingMedia) {
+        const result = await db.transaction(async tx => {
+          const [live] = await tx.select({ mediaIds: posts.mediaIds }).from(posts).where(and(
+            eq(posts.id, id), eq(posts.status, 'pending'), eq(posts.updatedAt, now),
+            eq(posts.isArchived, false), eq(posts.isDeleted, false),
+          )).for('update');
+          if (!live) return null;
+          const approved = await tx.select({ id: mediaAssets.id }).from(mediaAssets)
+            .where(and(inArray(mediaAssets.id, live.mediaIds), eq(mediaAssets.status, 'approved'))).for('share');
+          pendingMediaCount = live.mediaIds.length - approved.length;
+          if (pendingMediaCount) return 'pending';
+          const readyAt = new Date(deps.now?.() ?? Date.now());
+          const scheduledAt = scheduleAfterApproval && scheduleAfterApproval > readyAt ? scheduleAfterApproval : null;
+          const status = scheduledAt ? 'scheduled' : 'published';
+          await tx.update(posts).set({ status, scheduledAt, reviewReason: null, updatedAt: readyAt }).where(eq(posts.id, id));
+          await refreshPostTagCounts(tx, id);
+          if (!scheduledAt) await recordFirstPublication(tx, id, readyAt);
+          return status;
+        });
+        if (!result) return fail(c, ERROR_CODES.CONFLICT, '帖子状态已变更，请刷新后重试', 409);
+        nextStatus = result;
+      }
+      if (action === 'approve' && !postRow.parentId && nextStatus === 'published') {
+        scheduleBackground(c, deps, deliverPublication(db, id, {
+          kv, now: new Date(deps.now?.() ?? Date.now()), mailSender: deps.mailSender,
+          siteOrigin: env.SITE_ORIGIN || new URL(c.req.url).origin, fetchFn: deps.fetchFn,
+        }));
+      }
       await invalidateBlocksCache(kv);
       return ok(c, { id, action, updated: true, status: nextStatus, bannedAuthor, pendingMediaCount });
     })

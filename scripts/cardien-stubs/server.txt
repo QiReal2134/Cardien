@@ -5,6 +5,8 @@ import { InviteConsumeError, type ConsumeInvite, type PreflightInvite, type Bump
 import type { AppDeps, AppHonoEnv } from './routes/context';
 
 // Pure core distribution: optional extension routes are not registered.
+export async function cleanupExpiredTransfers(_db: AppDeps['db']): Promise<void> {}
+
 export function createExtensionRoutes(_deps: AppDeps) {
   return new Hono<AppHonoEnv>();
 }

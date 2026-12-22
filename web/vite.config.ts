@@ -8,6 +8,7 @@ import vue from '@vitejs/plugin-vue';
 import tailwindcss from '@tailwindcss/vite';
 import Components from 'unplugin-vue-components/vite';
 import { TDesignResolver } from 'unplugin-vue-components/resolvers';
+import { componentState } from '../scripts/component-files.mjs';
 
 const webDir = fileURLToPath(new URL('.', import.meta.url));
 const rootDir = path.resolve(webDir, '..');
@@ -23,11 +24,9 @@ function legacyPosterMime(server: { middlewares: Connect.Server }) {
 // Assets belong to the installed extension, not to the core public directory.
 // Emit only regular files under game/, with the same URLs in dev and production.
 function installedExtensionAssets(): Plugin | false {
-  const entry = path.join(webDir, 'src/installed.ts');
+  if (componentState(rootDir) === 'core') return false;
   const extensionDir = path.join(rootDir, 'GXSC-plugin');
   const gameDir = path.join(extensionDir, 'public/game');
-  if (!fs.existsSync(entry) || !fs.existsSync(gameDir) ||
-      !fs.readFileSync(entry, 'utf8').includes("from '../../GXSC-plugin/web/index'")) return false;
 
   const files = new Map<string, string>();
   function walk(dir: string) {

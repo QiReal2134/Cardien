@@ -75,6 +75,7 @@ import {
   postLikes,
   postVisibilityAllow,
   posts,
+  publicationOutbox,
   postTags,
   tags,
   users,
@@ -89,11 +90,12 @@ import type { AllowedImageMime, StorageService } from '../services/storage-r2';
 import {
   loadPostTagsMap,
   publishDueScheduledPosts,
+  refreshPostTagCounts,
   savePostRevision,
   syncPostTags,
 } from '../services/blog-helpers';
-import { dispatchRuntimeWebhooks, notifyNewsletterSubscribers } from '../services/extensions';
-import { extractPlainExcerpt } from '../../shared/excerpt';
+import { dispatchRuntimeWebhooks } from '../services/extensions';
+import { deliverPublication, recordFirstPublication } from '../services/publication';
 import {
   fail,
   hasExecutionCtx,
@@ -113,7 +115,7 @@ import {
   type HydratedMediaItem,
 } from './context';
 import { isNotEffectivelyBannedOrNullSql, isNotEffectivelyBannedSql } from './ban-filter';
-import { publicPostCondition } from './seo';
+import { publicPostCondition } from '../db/queries/public-post';
 
 interface NormalizedPollOption {
   index: number;
@@ -594,14 +596,14 @@ export function createPostRoutes(deps: AppDeps) {
       const rawId = c.req.query('id');
       const rawSlug = c.req.query('slug');
 
-      /* 触发到期的定时发布文章 */
-      await publishDueScheduledPosts(db, {
+      // Local and embedded applications may not have a scheduler.
+      if (!deps.schedulerEnabled) await publishDueScheduledPosts(db, {
         kv,
         mailSender: deps.mailSender,
         siteOrigin: env.SITE_ORIGIN || new URL(c.req.url).origin,
         fetchFn: deps.fetchFn,
         now: new Date(deps.now ? deps.now() : Date.now()),
-      }).catch(() => 0);
+      }).catch(error => console.error('[scheduler]', error));
 
       /* 1. 单帖详情（支持数字 ID 或语义化 slug） */
       if (rawId !== undefined || rawSlug !== undefined) {
@@ -619,7 +621,7 @@ export function createPostRoutes(deps: AppDeps) {
           .leftJoin(blocks, eq(blocks.id, posts.blockId))
           .where(
             and(
-              cleanSlug ? eq(posts.slug, cleanSlug) : eq(posts.id, idInput),
+              cleanSlug ? and(eq(posts.slug, cleanSlug), eq(posts.isDeleted, false)) : eq(posts.id, idInput),
               isNull(posts.parentId),
             ),
           )
@@ -813,7 +815,7 @@ export function createPostRoutes(deps: AppDeps) {
 
       if (draftsOnly && user) {
         conds.push(eq(posts.authorId, user.id));
-        conds.push(inArray(posts.status, ['draft', 'scheduled']));
+        conds.push(or(inArray(posts.status, ['draft', 'scheduled']), and(eq(posts.status, 'pending'), isNotNull(posts.scheduledAt)))!);
       } else if (mineOnly && user) {
         conds.push(eq(posts.authorId, user.id));
       } else {
@@ -1072,6 +1074,7 @@ export function createPostRoutes(deps: AppDeps) {
         title: rawTitle,
         content: rawContent,
         extraText: poll?.text,
+        skipDuplicateCheck: body.status === 'draft',
         userId: user.id,
         isAnonymous: isAnon,
         userPostCount,
@@ -1169,11 +1172,9 @@ export function createPostRoutes(deps: AppDeps) {
       const postStatus: Exclude<PostStatus, 'folded'> =
         desiredStatus === 'draft'
           ? 'draft'
-          : desiredStatus === 'scheduled'
-            ? 'scheduled'
-            : hasReviewMedia || poll?.hitReview || modResult.postStatus === 'pending'
-              ? 'pending'
-              : 'published';
+          : hasReviewMedia || poll?.hitReview || modResult.postStatus === 'pending'
+            ? 'pending'
+            : desiredStatus;
 
       const internalReasonParts: string[] = [];
       if (modResult.internalDetail.reasonSummary) {
@@ -1182,7 +1183,7 @@ export function createPostRoutes(deps: AppDeps) {
       if (poll?.hitReview) internalReasonParts.push('投票选项命中人工审核规则');
       if (hasReviewMedia) internalReasonParts.push('附带待审核图片');
       const internalReviewReason =
-        postStatus === 'pending' && internalReasonParts.length > 0
+        (postStatus === 'pending' || poll?.hitReview) && internalReasonParts.length > 0
           ? internalReasonParts.join('；')
           : null;
 
@@ -1232,7 +1233,7 @@ export function createPostRoutes(deps: AppDeps) {
               slug: cleanSlug,
               seriesName: cleanSeriesName,
               scheduledAt: scheduledAtDate,
-              publishedAt: postStatus === 'published' ? now : null,
+              publishedAt: null,
               tocEnabled: body.tocEnabled !== false,
               customSeo: body.customSeo ?? null,
               content: finalContent,
@@ -1281,9 +1282,7 @@ export function createPostRoutes(deps: AppDeps) {
             }
 
             if (postStatus === 'published') {
-              postExpAwarded = Boolean(await bumpUserExp(tx, user.id, POST_EXP_REWARD, {
-                now, levelsEnabled: isPluginEnabled(config, 'levels'),
-              }));
+              postExpAwarded = (await recordFirstPublication(tx, candidate, now))?.expAwarded ?? false;
             }
 
             if (modResult.internalDetail.stages.length > 0) {
@@ -1346,29 +1345,9 @@ export function createPostRoutes(deps: AppDeps) {
 
       if (postStatus === 'published') {
         await invalidateBlocksCache(kv);
-        if (body.visibility === 'public') {
-          const siteOrigin = env.SITE_ORIGIN || new URL(c.req.url).origin;
-          const postPath = `/post/${cleanSlug || pid}`;
-          const postUrl = `${siteOrigin.replace(/\/+$/, '')}${postPath}`;
-          const hookPromise = dispatchRuntimeWebhooks(
-            db,
-            'post.published',
-            { postId: pid, slug: cleanSlug, title: finalTitle, url: postUrl },
-            { fetchFn: deps.fetchFn },
-          );
-          const mailPromise = notifyNewsletterSubscribers(db, deps.mailSender, {
-            siteName: config.siteName,
-            siteOrigin,
-            postTitle: finalTitle,
-            postUrl,
-            excerpt: extractPlainExcerpt(finalContent, 180),
-          });
-          if (hasExecutionCtx(c) || deps.waitUntil) {
-            scheduleBackground(c, deps, Promise.allSettled([hookPromise, mailPromise]));
-          } else {
-            void Promise.allSettled([hookPromise, mailPromise]);
-          }
-        }
+        scheduleBackground(c, deps, deliverPublication(db, pid, {
+          kv, now, mailSender: deps.mailSender, siteOrigin: env.SITE_ORIGIN || new URL(c.req.url).origin, fetchFn: deps.fetchFn,
+        }));
       }
 
       if (modResult.shouldAlertAdmin) {
@@ -1513,6 +1492,7 @@ export function createPostRoutes(deps: AppDeps) {
           seriesName: posts.seriesName,
           scheduledAt: posts.scheduledAt,
           publishedAt: posts.publishedAt,
+          updatedAt: posts.updatedAt,
           tocEnabled: posts.tocEnabled,
           customSeo: posts.customSeo,
           content: posts.content,
@@ -1558,7 +1538,7 @@ export function createPostRoutes(deps: AppDeps) {
         parsed.data.title !== undefined ||
         parsed.data.content !== undefined ||
         parsed.data.mediaIds !== undefined ||
-        parsed.data.status !== undefined;
+        parsed.data.status !== undefined || parsed.data.scheduledAt !== undefined;
 
       const nextSlug =
         parsed.data.slug !== undefined
@@ -1586,8 +1566,10 @@ export function createPostRoutes(deps: AppDeps) {
       const nextCustomSeo = parsed.data.customSeo !== undefined ? parsed.data.customSeo : row.customSeo;
       let nextScheduledAt = row.scheduledAt;
       if (parsed.data.status === 'scheduled' || parsed.data.scheduledAt !== undefined) {
-        const cand = parsed.data.scheduledAt ? new Date(parsed.data.scheduledAt) : row.scheduledAt;
-        if (parsed.data.status === 'scheduled' && (!cand || Number.isNaN(cand.getTime()) || cand.getTime() <= nowMs)) {
+        const cand = parsed.data.scheduledAt === undefined ? row.scheduledAt
+          : parsed.data.scheduledAt ? new Date(parsed.data.scheduledAt) : null;
+        if ((parsed.data.status === 'scheduled' || (!parsed.data.status && row.status === 'scheduled')) &&
+            (!cand || Number.isNaN(cand.getTime()) || cand.getTime() <= nowMs)) {
           return fail(c, ERROR_CODES.VALIDATION_ERROR, '定时发布时间必须晚于当前时间', 400);
         }
         nextScheduledAt = cand ?? null;
@@ -1605,7 +1587,7 @@ export function createPostRoutes(deps: AppDeps) {
 
       let hasReviewMedia = false;
       if (
-        (parsed.data.mediaIds !== undefined || (nextVisibility === 'public' && row.visibility !== 'public')) &&
+        (isContentEdit || (nextVisibility === 'public' && row.visibility !== 'public')) &&
         nextMediaIds.length > 0
       ) {
         const mediaRows = await db
@@ -1685,6 +1667,7 @@ export function createPostRoutes(deps: AppDeps) {
         editModResult = await moderation.moderateContent({
           targetType: 'post',
           title: rawNextTitle,
+          skipDuplicateCheck: row.status !== 'draft' || (parsed.data.status ?? 'draft') === 'draft' || Boolean(row.publishedAt),
           content: rawNextContent,
           userId: user.id,
           isAnonymous: row.isAnonymous,
@@ -1759,21 +1742,27 @@ export function createPostRoutes(deps: AppDeps) {
           return fail(c, ERROR_CODES.CONTENT_BLOCKED, '内容不符合社区规范，暂无法保存', 400);
         }
 
-        if (parsed.data.status === 'draft') {
+        const requested = parsed.data.status ?? row.status;
+        if (row.status === 'folded') {
+          nextStatus = 'folded';
+        } else if (row.status === 'pending' && requested === 'draft') {
           nextStatus = 'draft';
-          nextReviewReason = null;
-        } else if (parsed.data.status === 'scheduled') {
-          nextStatus = 'scheduled';
-          nextReviewReason = null;
-        } else if (row.status === 'folded' || (row.status === 'pending' && parsed.data.status !== 'published')) {
-          nextStatus = row.status;
+          nextReviewReason = row.reviewReason ?? '待人工审核';
+        } else if (row.status === 'pending') {
+          // Edits cannot release a moderation hold. Cancelling a plan keeps the hold.
+          nextStatus = 'pending';
+          if (parsed.data.status === 'draft' || parsed.data.status === 'published') nextScheduledAt = null;
+        } else if (requested === 'draft') {
+          nextStatus = 'draft';
+          nextReviewReason = row.reviewReason;
         } else {
-          nextStatus =
-            hasReviewMedia || editModResult.postStatus === 'pending' ? 'pending' : 'published';
-          nextReviewReason =
-            nextStatus === 'pending'
-              ? editModResult.internalDetail.reasonSummary || (hasReviewMedia ? '附带待审核图片' : null)
-              : null;
+          const heldDraft = row.status === 'draft' && Boolean(row.reviewReason);
+          nextStatus = hasReviewMedia || heldDraft || editModResult.postStatus === 'pending'
+            ? 'pending' : requested === 'scheduled' ? 'scheduled' : 'published';
+          if (requested !== 'scheduled') nextScheduledAt = null;
+          nextReviewReason = nextStatus === 'pending'
+            ? editModResult.internalDetail.reasonSummary || (hasReviewMedia ? '附带待审核图片' : row.reviewReason)
+            : null;
         }
       }
 
@@ -1932,8 +1921,6 @@ export function createPostRoutes(deps: AppDeps) {
         }
 
         const shouldUnpin = nextVisibility !== 'public' || nextStatus !== 'published';
-        const publishedAtPatch =
-          nextStatus === 'published' && !row.publishedAt ? { publishedAt: now } : {};
         const res = await tx
           .update(posts)
           .set({
@@ -1941,10 +1928,9 @@ export function createPostRoutes(deps: AppDeps) {
             content: finalContent,
             slug: nextSlug,
             seriesName: nextSeriesName,
-            scheduledAt: nextStatus === 'scheduled' ? nextScheduledAt : null,
+            scheduledAt: nextStatus === 'scheduled' || nextStatus === 'pending' ? nextScheduledAt : null,
             tocEnabled: nextTocEnabled,
             customSeo: nextCustomSeo,
-            ...publishedAtPatch,
             mediaIds: nextMediaIds,
             visibility: nextVisibility,
             status: nextStatus,
@@ -1959,7 +1945,8 @@ export function createPostRoutes(deps: AppDeps) {
               isNull(posts.parentId),
               eq(posts.isDeleted, false),
               eq(posts.isArchived, false),
-              ne(posts.status, 'rejected')
+              eq(posts.status, row.status),
+              sql`date_trunc('milliseconds', ${posts.updatedAt}) = ${row.updatedAt.toISOString()}::timestamptz`
             )
           )
           .returning({ id: posts.id });
@@ -1968,6 +1955,11 @@ export function createPostRoutes(deps: AppDeps) {
 
         if (parsed.data.tags !== undefined) {
           await syncPostTags(tx, id, parsed.data.tags);
+        } else if (nextStatus !== row.status || nextVisibility !== row.visibility) {
+          await refreshPostTagCounts(tx, id);
+        }
+        if (nextStatus === 'published' && !row.publishedAt) {
+          await recordFirstPublication(tx, id, now);
         }
         if (finalTitle !== row.title || finalContent !== row.content || parsed.data.revisionSummary) {
           await savePostRevision(tx, {
@@ -2121,6 +2113,11 @@ export function createPostRoutes(deps: AppDeps) {
         }
       }
 
+      if (nextStatus === 'published' && !row.publishedAt) {
+        scheduleBackground(c, deps, deliverPublication(db, id, {
+          kv, now, mailSender: deps.mailSender, siteOrigin: env.SITE_ORIGIN || new URL(c.req.url).origin, fetchFn: deps.fetchFn,
+        }));
+      }
       if (row.visibility !== nextVisibility || row.status !== nextStatus) {
         await invalidateBlocksCache(kv);
       }
@@ -2208,6 +2205,7 @@ export function createPostRoutes(deps: AppDeps) {
           .returning({ id: posts.id, status: posts.status });
         if (res.length === 0) return false;
         const deletedStatus = res[0]!.status;
+        await refreshPostTagCounts(tx, id);
 
         await tx
           .update(posts)
@@ -2226,17 +2224,16 @@ export function createPostRoutes(deps: AppDeps) {
             .from(users)
             .where(and(
               eq(users.id, user.id),
-              sql`NOT EXISTS (
+              sql`COALESCE((SELECT ${publicationOutbox.expAwarded} FROM ${publicationOutbox} WHERE ${publicationOutbox.id} = ${id}), NOT EXISTS (
                 SELECT 1 FROM ${auditLogs}
                 WHERE ${auditLogs.targetId} = ${id} AND ${auditLogs.targetType} = 'post'
                   AND ${auditLogs.action} = 'create_post' AND ${auditLogs.detail}->>'expAwarded' = 'false'
-              )`,
-              sql`NOT EXISTS (
+              ) AND NOT EXISTS (
                 SELECT 1 FROM ${moderationLogs}
                 WHERE ${moderationLogs.targetId} = ${id} AND ${moderationLogs.targetType} = 'post'
                   AND ${moderationLogs.stage} = 'human' AND ${moderationLogs.decision} = 'approve'
                   AND ${moderationLogs.detail}->>'expAwarded' = 'false'
-              )`,
+              ))`,
             ))
             .for('update')
             .limit(1);

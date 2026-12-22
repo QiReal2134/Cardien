@@ -25,6 +25,8 @@ import {
 import { checkRouteRateLimit } from '../middleware/rate-limit';
 import { sanitizeTextInput } from '../middleware/security';
 import { evaluateReportThreshold } from '../services/moderation';
+import { dispatchRuntimeWebhooks } from '../services/extensions';
+import { refreshPostTagCounts } from '../services/blog-helpers';
 import { randomId } from '../services/password';
 import {
   broadcastChatEvent,
@@ -287,6 +289,7 @@ export function createReportRoutes(deps: AppDeps) {
             if (foldedRows.length > 0) {
               newlyFolded = true;
               await recountParentComments(tx, foldedRows[0]?.parentId ?? null);
+              if (targetType === 'post') await refreshPostTagCounts(tx, targetId);
               await tx
                 .delete(pinnedItems)
                 .where(and(eq(pinnedItems.targetType, 'post'), eq(pinnedItems.targetId, targetId)));
@@ -348,6 +351,10 @@ export function createReportRoutes(deps: AppDeps) {
       }
       throw err;
     }
+
+    scheduleBackground(c, deps, dispatchRuntimeWebhooks(
+      db, 'report.created', { reportId, targetType, targetId, reasonCode, autoFolded }, { fetchFn: deps.fetchFn },
+    ));
 
     if (newlyFolded) {
       if (targetType === 'post') {
