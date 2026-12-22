@@ -10,10 +10,16 @@ import { MemoryKvStore } from '@server/services/cache-kv';
 const origin = 'https://blog.example.test';
 const setupToken = 'blog-test-012345678901234567890123456789';
 let dbh: PgliteDbHandle;
-afterEach(async () => dbh?.close());
+const background: Promise<unknown>[] = [];
+afterEach(async () => {
+  // Posting may return while the publication outbox is still using PGlite.
+  while (background.length) await Promise.allSettled(background.splice(0));
+  await dbh?.close();
+});
 async function setup(siteMode?: 'blog' | 'forum') {
   dbh = await createPgliteDb({ applySchema: true });
   const app = createApp({ db: dbh.db, kv: new MemoryKvStore(), pageTemplate: readFileSync(new URL('../web/index.html', import.meta.url), 'utf8'),
+    waitUntil: task => background.push(task),
     env: { NODE_ENV: 'test', SETUP_TOKEN: setupToken, SITE_ORIGIN: origin, IP_RATE_LIMIT: 500 } });
   async function api(path: string, body?: object, cookie = '', method = body ? 'POST' : 'GET') {
     const res = await app.request(origin + '/api/' + path, { method,
