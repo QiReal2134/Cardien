@@ -101,8 +101,14 @@ npm run release -- --version 2.10.0
 # 只验证不发布（不提交、不打 tag、不创建 Release）
 npm run release -- --version 2.10.0 --dry-run
 
-# 工作区有并行 WIP 时：从 HEAD 的干净 worktree 构建，产物严格等于 tag 指向的提交
+# 工作区有并行 WIP 时：从 HEAD 的干净 worktree 构建（lockfile 未变自动复用本机 node_modules 联接）
 npm run release -- --version 2.10.0 --clean-build
+
+# 一键双包发布（纯核心 + 配对 GXSC-plugin 组合包，复用同一 worktree 与 node_modules，并行上传两个 Release）
+npm run release -- --version 2.22.5 --clean-build --with-gxsc ../GXSC-plugin
+
+# 强制在干净 worktree 重装依赖 / 核心阶段也跑全量测试 / 显式指定代理
+npm run release -- --version 2.22.5 --clean-build --with-gxsc ../GXSC-plugin --fresh-install --full-core-tests --proxy http://127.0.0.1:7890
 
 # 资源紧张时，强制串行执行检查与构建
 npm run release -- --version 2.10.0 --serial

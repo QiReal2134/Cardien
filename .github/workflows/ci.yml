@@ -62,11 +62,5 @@ jobs:
       - name: Install dependencies
         run: npm --prefix core ci --no-audit --no-fund
 
-      - name: Typecheck
-        run: npm --prefix core run typecheck
-
-      - name: Test
-        run: npm --prefix core test -- --maxWorkers=3 --minWorkers=1
-
-      - name: Build web
-        run: npm --prefix core run build
+      - name: Check (typecheck + test + build in parallel)
+        run: npm --prefix core run check

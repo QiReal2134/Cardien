@@ -37,14 +37,15 @@ function runStep(cwd, { name, pkg, binName, fallbackBin, args }) {
   });
 }
 
-export async function runChecks({ cwd, test = true, build = true, serial = false }) {
-  // 为 vue-tsc、Vite 和系统预留资源；多个 PGlite 测试进程同时启动时内存开销较大。
+export async function runChecks({ cwd, test = true, build = true, serial = false, testFiles = [] }) {
+  // 为 vue-tsc、Vite 和系统预留资源；多个 PGlite WASM 测试进程同时启动时会争抢 CPU 缓存，
+  // 实测 16 核机器上 11 workers 总 CPU 耗时反而飙升近 4 倍，上限收紧到 6 更稳更快。
   const cores = availableParallelism();
   const memoryGiB = Math.floor(process.availableMemory() / 2 ** 30);
   const parallel = !serial && cores >= 4 && memoryGiB >= 5 && (test || build);
   const cpuBudget = cores - (parallel ? 2 : 1);
   const memoryBudget = memoryGiB - (parallel ? 3 : 1);
-  const workers = Math.max(1, Math.min(12, cpuBudget, memoryBudget));
+  const workers = Math.max(1, Math.min(6, cpuBudget, memoryBudget));
   const steps = [
     { name: 'typecheck', pkg: 'vue-tsc', binName: 'vue-tsc', fallbackBin: 'vue-tsc/bin/vue-tsc.js', args: ['--noEmit'] },
   ];
@@ -54,7 +55,7 @@ export async function runChecks({ cwd, test = true, build = true, serial = false
       pkg: 'vitest',
       binName: 'vitest',
       fallbackBin: 'vitest/vitest.mjs',
-      args: ['run', '--minWorkers=1', `--maxWorkers=${workers}`],
+      args: ['run', '--minWorkers=1', `--maxWorkers=${workers}`, ...testFiles],
     });
   }
   if (build) {

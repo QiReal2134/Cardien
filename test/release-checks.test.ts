@@ -7,7 +7,7 @@ vi.mock('node:child_process', () => ({ spawn }));
 vi.mock('node:os', () => ({ availableParallelism: () => 8 }));
 
 const { runChecks } = await vi.importActual<{
-  runChecks: (options: { cwd: string; serial?: boolean; test?: boolean; build?: boolean }) => Promise<number>;
+  runChecks: (options: { cwd: string; serial?: boolean; test?: boolean; build?: boolean; testFiles?: string[] }) => Promise<number>;
 }>('../scripts/run-checks.mjs');
 
 beforeEach(() => {
@@ -54,5 +54,22 @@ it('keeps typechecking when tests and build are explicitly omitted', async () =>
   expect(spawn).toHaveBeenCalledTimes(1);
   expect(spawn).toHaveBeenCalledWith(process.execPath, [join('node_modules', 'vue-tsc/bin/vue-tsc.js'), '--noEmit'], expect.anything());
   finish(0, 0);
+  expect(await checks).toBe(0);
+});
+
+it('forwards testFiles and caps workers at 6 on high-memory machines', async () => {
+  vi.spyOn(process, 'availableMemory').mockReturnValue(16 * 2 ** 30);
+  const checks = runChecks({
+    cwd: 'worktree',
+    testFiles: ['test/cardien-core.integration.test.ts'],
+  });
+  expect(spawn).toHaveBeenCalledTimes(3);
+  expect(spawn).toHaveBeenNthCalledWith(2, process.execPath, [
+    join('worktree', 'node_modules/vitest/vitest.mjs'),
+    'run', '--minWorkers=1', '--maxWorkers=6', 'test/cardien-core.integration.test.ts',
+  ], { cwd: 'worktree', stdio: 'inherit' });
+  finish(0, 0);
+  finish(1, 0);
+  finish(2, 0);
   expect(await checks).toBe(0);
 });
