@@ -850,8 +850,8 @@ export function createPostRoutes(deps: AppDeps) {
         const endDate = mo
           ? new Date(Date.UTC(yr, mo, 1, 0, 0, 0))
           : new Date(Date.UTC(yr + 1, 0, 1, 0, 0, 0));
-        conds.push(sql`COALESCE(${posts.publishedAt}, ${posts.createdAt}) >= ${startDate}`);
-        conds.push(sql`COALESCE(${posts.publishedAt}, ${posts.createdAt}) < ${endDate}`);
+        conds.push(sql`COALESCE(${posts.publishedAt}, ${posts.createdAt}) >= ${startDate.toISOString()}::timestamptz`);
+        conds.push(sql`COALESCE(${posts.publishedAt}, ${posts.createdAt}) < ${endDate.toISOString()}::timestamptz`);
       }
 
       // Filter and rank the entire personal collection before paginating.

@@ -13,8 +13,10 @@ import {
   gt,
   gte,
   inArray,
+  isNotNull,
   isNull,
   lt,
+  lte,
   ne,
   or,
   sql,
@@ -2380,7 +2382,7 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
             eq(users.role, 'super_admin'),
             or(
               eq(users.isBanned, false),
-              and(sql`${users.bannedUntil} IS NOT NULL`, sql`${users.bannedUntil} <= ${now}`)
+              and(isNotNull(users.bannedUntil), lte(users.bannedUntil, now))
             ),
             sql`(${users.permissions} & ${SUPER_ADMIN_REQUIRED_SELF_PERMS}) = ${SUPER_ADMIN_REQUIRED_SELF_PERMS}`,
             ne(users.id, targetId)

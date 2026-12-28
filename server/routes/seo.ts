@@ -164,7 +164,15 @@ async function listHtml(deps: AppDeps, path: string, slug?: string, blog = false
   }
   if (path === '/series') {
     const rows = await deps.db.selectDistinct({ seriesName: posts.seriesName })
-      .from(posts).where(and(publicPostCondition(new Date(deps.now?.() ?? Date.now())), isNotNull(posts.seriesName))).limit(50);
+      .from(posts)
+      .innerJoin(users, eq(users.id, posts.authorId))
+      .leftJoin(blocks, eq(blocks.id, posts.blockId))
+      .where(and(
+        publicPostCondition(new Date(deps.now?.() ?? Date.now())),
+        blog ? and(eq(users.role, 'super_admin'), eq(posts.isAnonymous, false)) : undefined,
+        isNotNull(posts.seriesName),
+      ))
+      .limit(50);
     return rows.length
       ? `<ul>${rows.filter(r => r.seriesName).map(r => `<li><a href="/series?name=${esc(encodeURIComponent(r.seriesName!))}">${esc(r.seriesName!)}</a></li>`).join('')}</ul>`
       : '';

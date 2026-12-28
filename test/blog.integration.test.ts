@@ -86,4 +86,38 @@ describe('personal blog mode', () => {
     expect(boot.blocks[0].id).not.toBe('closed');
     expect((await api('post', { title: '第一篇文章', content: '新博客首次发表文章。' }, owner)).status).toBe(200);
   });
+
+  it('renders /series SSR page with joined users and blocks without leaking private boards or non-owner posts', async () => {
+    const { api, owner, reader, app } = await setup('forum');
+    await dbh.db.insert(blocks).values([
+      { id: 'pub-b', slug: 'public-b', name: '公开', isPrivate: false },
+      { id: 'priv-b', slug: 'private-b', name: '私密', isPrivate: true },
+    ]);
+    const pubPost = await api('post', { title: '公开专题帖', content: '内容公开。', block: 'public-b', seriesName: '公开专题' }, owner);
+    expect(pubPost.status).toBe(200);
+    const privPost = await api('post', { title: '私密专题帖', content: '内容私密。', block: 'priv-b', seriesName: '私密专题' }, owner);
+    expect(privPost.status).toBe(200);
+    const readerPost = await api('post', { title: '读者专题帖', content: '读者内容。', block: 'public-b', seriesName: '读者专题' }, reader);
+    expect(readerPost.status).toBe(200);
+    for (const res of [pubPost, privPost, readerPost]) {
+      if (res.json.data.status === 'pending') {
+        expect((await api('admin/post-status', { id: res.json.data.id, action: 'approve' }, owner)).status).toBe(200);
+      }
+    }
+
+    const forumRes = await app.request(origin + '/series');
+    expect(forumRes.status).toBe(200);
+    const forumHtml = await forumRes.text();
+    expect(forumHtml).toContain('公开专题');
+    expect(forumHtml).toContain('读者专题');
+    expect(forumHtml).not.toContain('私密专题');
+
+    expect((await api('admin/config', { siteMode: 'blog' }, owner, 'PUT')).status).toBe(200);
+    const blogRes = await app.request(origin + '/series');
+    expect(blogRes.status).toBe(200);
+    const blogHtml = await blogRes.text();
+    expect(blogHtml).toContain('公开专题');
+    expect(blogHtml).not.toContain('读者专题');
+    expect(blogHtml).not.toContain('私密专题');
+  });
 });
