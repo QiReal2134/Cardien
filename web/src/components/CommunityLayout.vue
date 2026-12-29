@@ -4,6 +4,7 @@ import { RouterLink, useRoute } from 'vue-router';
 import { isPluginEnabled } from '@shared/plugins';
 import { api } from '@web/api/client';
 import { usePostNavigation } from '@web/composables/usePostNavigation';
+import { useHomePosters } from '@web/composables/useHomePosters';
 import { useMediaQuery } from '@web/composables/useMediaQuery';
 import { useSiteStore } from '@web/stores/site';
 import { CheckinHeroWidget, extensionRoutes, getVisiblePlayLinks } from '@web/installed';
@@ -13,19 +14,14 @@ import IconSvg, { type IconName } from './IconSvg.vue';
 
 const site = useSiteStore();
 const route = useRoute();
-const desktop = useMediaQuery('(min-width: 1024px)');
+const { desktop, posters } = useHomePosters();
 const wide = useMediaQuery('(min-width: 1280px)');
 const directory = computed(() => route.name === 'boards');
 const home = computed(() => route.name === 'feed' && !String(route.query.q ?? '').trim());
 const checkinEnabled = computed(() => isPluginEnabled(site.config, 'checkin'));
 const gameEnabled = computed(() => isPluginEnabled(site.config, 'game'));
 const toysEnabled = computed(() => isPluginEnabled(site.config, 'toys'));
-const posters = computed(() => {
-  const { posterEnabled, posterSlides } = site.config;
-  if (posterEnabled === false || !Array.isArray(posterSlides)) return [];
-  return posterSlides.filter(slide => slide?.url &&
-    (directory.value || slide.url !== '/poster-default.png' || slide.link));
-});
+const showPoster = computed(() => desktop.value && home.value && posters.value.length > 0);
 
 const visibleTools = computed<Array<{ to: string; icon: IconName; label: string }>>(() => {
   const list: Array<{ to: string; icon: IconName; label: string }> = [];
@@ -59,7 +55,7 @@ const toolsLabel = computed(() =>
   gameEnabled.value && toysEnabled.value ? '游戏与小工具' : gameEnabled.value ? '游戏' : '小工具'
 );
 const showAside = computed(() =>
-  (desktop.value || home.value) && (checkinEnabled.value || showTools.value || posters.value.length > 0 || sidebarWidgets.value.length > 0)
+  (desktop.value || home.value) && (checkinEnabled.value || showTools.value || showPoster.value || sidebarWidgets.value.length > 0)
 );
 
 const { articles, activeBlock } = usePostNavigation();
@@ -112,6 +108,7 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
     </div>
 
     <aside v-if="showAside" class="side flex flex-col gap-4">
+      <PosterCarousel v-if="showPoster" :slides="posters" />
       <CheckinHeroWidget v-if="checkinEnabled" class="checkin-strip" />
       <nav v-if="showTools" :aria-label="toolsLabel" class="tools ds-card">
         <RouterLink v-if="toysEnabled" to="/toys" class="entry font-semibold">
@@ -122,7 +119,6 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
           {{ item.label }}
         </RouterLink>
       </nav>
-      <PosterCarousel v-if="posters.length" :slides="posters" />
       <section v-for="w in sidebarWidgets" :key="w.id" class="ds-card p-4 flex flex-col gap-2">
         <h3 class="text-sm font-semibold">{{ w.title }}</h3>
         <MarkdownBody :source="w.content" />

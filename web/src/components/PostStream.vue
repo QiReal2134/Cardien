@@ -4,9 +4,11 @@ import { RouterLink } from 'vue-router';
 import { api, ApiError, type PostItem } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
+import { useHomePosters } from '@web/composables/useHomePosters';
 import { useReadingPosition } from '@web/composables/useReadingPosition';
 import { usePostStream, type StreamFilter } from '@web/composables/usePostStream';
 import PostListRow from './PostListRow.vue';
+import PosterCarousel from './PosterCarousel.vue';
 import BlogArticleIndex from './BlogArticleIndex.vue';
 import IconSvg from './IconSvg.vue';
 
@@ -27,6 +29,16 @@ const likeInFlight = new Set<string>();
 const bookmarkInFlight = new Set<string>();
 const pollsEnabled = computed(() => site.isPluginEnabled('polls'));
 const blockSlugs = computed(() => new Map(site.blocks.map(b => [b.name, b.slug])));
+
+const { desktop, posters } = useHomePosters();
+const inlinePoster = computed(() =>
+  props.mode === 'feed' && !props.query && !desktop.value && posters.value.length > 0
+);
+// Keep pagination, saved reading positions and post actions based only on actual posts.
+const rows = computed(() => {
+  const posts = items.value;
+  return inlinePoster.value ? [...posts.slice(0, 2), 'poster' as const, ...posts.slice(2)] : posts;
+});
 
 const reportTargetId = ref('');
 const reportOpen = ref(false);
@@ -129,6 +141,7 @@ function openReport(postId: string) {
         </div>
       </div>
       <div v-else-if="!items.length" key="empty" class="stream-state" role="status">
+        <PosterCarousel v-if="inlinePoster" :slides="posters" />
         <IconSvg :name="query ? 'search' : mode === 'saved' ? 'bookmark' : 'article'" :size="26" />
         <p>{{ query ? '未找到帖子' : mode === 'saved' ? '暂无收藏' : '暂无帖子' }}</p>
         <RouterLink v-if="mode === 'saved'" :to="site.config.siteMode === 'blog' ? '/' : '/articles'" class="ds-btn ds-btn--primary ds-btn--sm">
@@ -141,12 +154,15 @@ function openReport(postId: string) {
       </div>
       <div v-else ref="listEl" key="list">
         <TransitionGroup name="ds-list" tag="div" class="relative">
-          <PostListRow
-            v-for="post in items" :key="post.id" :post="post" :show-poll="pollsEnabled" :query="query"
-            @author="openUserProfile" @preview="openLightbox"
-            @block="emit('block', post.blockSlug || blockSlugs.get(post.blockName || '') || '')"
-            @like="onLike(post)" @bookmark="onBookmark(post)" @report="openReport(post.id)"
-          />
+          <template v-for="post in rows" :key="post === 'poster' ? 'home-poster' : post.id">
+            <PosterCarousel v-if="post === 'poster'" :slides="posters" class="px-4 py-3 md:px-6" />
+            <PostListRow
+              v-else :post="post" :show-poll="pollsEnabled" :query="query"
+              @author="openUserProfile" @preview="openLightbox"
+              @block="emit('block', post.blockSlug || blockSlugs.get(post.blockName || '') || '')"
+              @like="onLike(post)" @bookmark="onBookmark(post)" @report="openReport(post.id)"
+            />
+          </template>
         </TransitionGroup>
         <div ref="loadSentinel" class="stream-footer">
           <span v-if="moreError" role="alert" class="text-[var(--ds-color-danger)]">{{ moreError }}</span>
