@@ -220,7 +220,7 @@ watch(
           </t-alert>
 
           <RouterView v-else key="admin-view" v-slot="{ Component }">
-            <Transition name="ds-page" mode="out-in">
+            <Transition name="ds-page" mode="out-in" :css="!prefs.motionReduced">
               <component :is="Component" :key="route.path" />
             </Transition>
           </RouterView>
@@ -256,11 +256,14 @@ watch(
   --td-error-color: #ff9e98;
 }
 .admin-shell .t-button--variant-base:not(.t-button--theme-default):not(:disabled) {
-  color: #fff;
+  color: var(--action-fg, #fff);
   background: var(--action-bg);
   border-color: var(--action-bg);
 }
-.admin-shell .t-button--theme-primary { --action-bg: var(--ds-color-brand); }
+.admin-shell .t-button--theme-primary {
+  --action-bg: var(--ds-color-brand);
+  --action-fg: var(--ds-color-on-brand);
+}
 .admin-shell .t-button--theme-success { --action-bg: #10714c; }
 .admin-shell .t-button--theme-danger { --action-bg: #b72d33; }
 .admin-shell .t-button--theme-warning { --action-bg: #964308; }
@@ -308,7 +311,7 @@ watch(
 }
 .admin-link:hover { background: var(--ds-color-surface-soft); }
 .admin-link[aria-current="page"] {
-  color: var(--ds-color-brand-text);
+  color: var(--ds-color-brand-strong);
   background: var(--ds-color-brand-soft);
   font-weight: 600;
 }

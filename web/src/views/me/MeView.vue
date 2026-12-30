@@ -980,7 +980,7 @@ onUnmounted(() => {
                 <article
                   v-for="post in visibleItems"
                   :key="post.id" :data-article="post.id"
-                  v-memo="[post.title, post.content, post.blockName, post.status, post.isPinned, post.likeCount, post.commentCount, post.viewCount, post.createdAt, postCoverUrl(post)]"
+                  v-memo="[post.title, post.content, post.blockName, post.status, post.isPinned, post.likeCount, post.commentCount, post.viewCount, post.publishedAt, post.createdAt, postCoverUrl(post)]"
                   class="ds-cv-row group relative py-4 flex items-start gap-3 focus-within:outline-2 focus-within:outline-[var(--ds-color-focus)]"
                 >
                   <img
@@ -1014,7 +1014,7 @@ onUnmounted(() => {
                     <div
                       class="mt-1 flex flex-wrap gap-2 items-center justify-between text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums"
                     >
-                      <span>{{ formatRelativeTime(post.createdAt) }}</span>
+                      <span>{{ formatRelativeTime(post.status === 'published' ? post.publishedAt ?? post.createdAt : post.createdAt) }}</span>
                       <span class="inline-flex items-center gap-3">
                         <span class="inline-flex items-center gap-1"><IconSvg name="heart" :size="12" /> {{ post.likeCount ?? 0 }}</span>
                         <span class="inline-flex items-center gap-1"><IconSvg name="comment" :size="12" /> {{ post.commentCount ?? 0 }}</span>

@@ -8,12 +8,12 @@ export interface PluginDefinition {
   apiPaths?: readonly string[];
 }
 
-import { GXSC_INSTALLED, PLUGIN_DEFINITIONS, FORUM_PLUGINS, LEGACY_PLUGINS } from './installed';
-export { GXSC_INSTALLED, PLUGIN_DEFINITIONS, FORUM_PLUGINS, LEGACY_PLUGINS };
+import { GXSC_INSTALLED, GAME_INSTALLED, EXTENSIONS_INSTALLED, PLUGIN_DEFINITIONS, FORUM_PLUGINS, LEGACY_PLUGINS } from './installed';
+export { GXSC_INSTALLED, GAME_INSTALLED, EXTENSIONS_INSTALLED, PLUGIN_DEFINITIONS, FORUM_PLUGINS, LEGACY_PLUGINS };
 export const PLUGIN_IDS: readonly PluginId[] = PLUGIN_DEFINITIONS.map((p) => p.id);
 
 function readPluginFlag(raw: unknown, id: PluginId): boolean {
-  if (!GXSC_INSTALLED) return false;
+  if (!PLUGIN_IDS.includes(id)) return false;
   if (raw === undefined) return LEGACY_PLUGINS[id];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
   if (!Object.hasOwn(raw, id)) return FORUM_PLUGINS[id];

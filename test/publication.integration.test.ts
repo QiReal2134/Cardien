@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { GXSC_INSTALLED } from '@shared/plugins';
 import { eq } from 'drizzle-orm';
 import { createApp } from '@server/app';
 import { createPgliteDb, type PgliteDbHandle } from '@server/db/client';
@@ -64,11 +65,31 @@ async function fixture() {
   const schedule = () => ({ status: 'scheduled', scheduledAt: new Date(now + 60_000).toISOString() });
   const opts = () => ({ now: new Date(now), siteOrigin: origin, mailSender, fetchFn });
   const tick = () => publishDueScheduledPosts(db, opts());
-  const advance = () => { now += 120_000; };
+  const advance = (ms = 120_000) => { now += ms; };
   return { request, create, patch, approve, schedule, advance, tick, db, received, opts, mailSender };
 }
 
 describe('Publication lifecycle', () => {
+  it('preserves the latest metadata and mixed media across a title-only PATCH', async () => {
+    const { create, patch, request, db } = await fixture();
+    const [owner] = await db.select({ id: users.id }).from(users);
+    const mediaIds = ['audio-first', 'image-second'];
+    await db.insert(mediaAssets).values(mediaIds.map((id, i) => ({
+      id, uploaderId: owner!.id, status: 'approved' as const, r2Key: 'public/' + id,
+      sha256: String(i).repeat(64), sizeBytes: 100,
+      mediaKind: i === 0 ? 'audio' as const : 'image' as const,
+      mimeType: i === 0 ? 'audio/mpeg' : 'image/png',
+    })));
+    const article = await create('Initial title');
+    const customSeo = { canonicalUrl: 'https://example.test/original', metaTitle: 'New metadata' };
+    await patch(article.id, { customSeo, tags: ['Machine Learning'], mediaIds });
+    await patch(article.id, { title: 'Revised title' });
+    const { post } = await request('post?id=' + article.id);
+    expect(post).toMatchObject({ title: 'Revised title', customSeo, mediaIds });
+    expect(post.tags).toHaveLength(1);
+    expect(post.tags[0].name).toBe('Machine Learning');
+  });
+
   it('publishes once per article across direct, draft, scheduled and moderator paths', async () => {
     const { request, create, patch, approve, schedule, advance, tick, db, received, opts, mailSender } = await fixture();
     await handle.client.exec("insert into email_subscriptions(id,email,unsubscribe_token) values ('a','a@example.test','a')");
@@ -161,3 +182,74 @@ describe('Publication lifecycle', () => {
     expect(new Set(mailSender.sent.map(m => m.to)).size).toBe(501);
   });
 });
+
+it('uses publication time for latest and keeps colliding tags independent across board changes', async () => {
+  const { create, patch, request, advance } = await fixture();
+  const draft = await create('Old draft', { status: 'draft', tags: ['C++'] });
+  advance();
+  const immediate = await create('Immediate', { tags: ['C#'] });
+  advance();
+  await patch(draft.id, { status: 'published' });
+  const feed = (await request('post?sort=latest')).items;
+  expect(feed.map((p: { id: string }) => p.id)).toEqual([draft.id, immediate.id]);
+  expect(feed[0].publishedAt).toBe((await request('archives')).archives[0].items[0].createdAt);
+  const post = (await request('post?id=' + immediate.id)).post;
+  expect(post.tags[0].name).toBe('C#');
+  expect(post.tags[0].slug).not.toBe(feed[0].tags[0].slug);
+  const named = await request('tags', { name: 'C#', description: 'language' });
+  expect(named.tag.id).toBe(post.tags[0].id);
+  for (const isPrivate of [true, false]) {
+    await request('admin/blocks', { id: post.blockId, isPrivate }, 'PATCH');
+    const counts = (await request('tags')).tags.map((tag: { postCount: number }) => tag.postCount);
+    expect(counts).toEqual(isPrivate ? [0, 0] : [1, 1]);
+  }
+});
+
+it('keeps sub-millisecond message cursors exact in both directions', async () => {
+  const { request, db } = await fixture();
+  const [owner] = await db.select().from(users);
+  await db.insert(users).values({ id: 'peer', username: 'peer', name: 'Peer', passwordHash: 'unused' });
+  await handle.client.query(`insert into direct_messages(id,sender_id,recipient_id,content,created_at) values
+    ('message01','peer',$1,'earlier','2026-05-01T00:00:00.123400Z'),
+    ('message02','peer',$1,'later','2026-05-01T00:00:00.123800Z')`, [owner!.id]);
+  const { items } = await request('messages/with/peer');
+  const anchor = items[1];
+  const after = await request(`messages/with/peer?after=${anchor.createdAt}&afterId=${anchor.id}`);
+  const before = await request(`messages/with/peer?before=${anchor.createdAt}&beforeId=${anchor.id}`);
+  expect(after.items).toEqual([]);
+  expect(before.items).toMatchObject([{ id: 'message01' }]);
+});
+
+if (GXSC_INSTALLED) {
+  it('reverses an actual first award on deletion even after withdrawal, only once', async () => {
+    const { create, patch, request, db } = await fixture();
+    const exp = async () => (await db.select({ exp: users.exp }).from(users))[0]!.exp;
+    const start = await exp();
+    const p = await create('Withdraw first');
+    expect(await exp()).toBeGreaterThan(start);
+    await patch(p.id, { status: 'draft' });
+    for (const id of [p.id, p.id, (await create('Never published', { status: 'draft' })).id]) {
+      await request('post', { id }, 'DELETE');
+      expect(await exp()).toBe(start);
+    }
+  });
+
+  it('starts poll durations once at actual publication, including old scheduled clients', async () => {
+    const { create, request, tick, advance, opts, patch } = await fixture();
+    const day = 86400000;
+    const now = opts().now.getTime();
+    const pollOptions = ['morning', 'evening'];
+    const p = await create('When to meet', { status: 'scheduled', scheduledAt: new Date(now + 2 * day).toISOString(),
+      pollOptions, pollExpiresAt: new Date(now + day).toISOString() });
+    const draft = await create('Draft poll', { status: 'draft', pollOptions, pollDurationHours: 24 });
+    advance(3 * day);
+    await tick();
+    await patch(draft.id, { status: 'published' });
+    const deadline = new Date(opts().now.getTime() + day).toISOString();
+    for (const id of [p.id, draft.id]) expect((await request('post?id=' + id)).post.poll.expiresAt).toBe(deadline);
+    advance();
+    await patch(draft.id, { status: 'draft' });
+    await patch(draft.id, { status: 'published' });
+    expect((await request('post?id=' + draft.id)).post.poll.expiresAt).toBe(deadline);
+  });
+}

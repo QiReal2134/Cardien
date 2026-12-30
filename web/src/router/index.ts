@@ -126,6 +126,12 @@ const routes: RouteRecordRaw[] = [
   },
   // ALL /admin/* routes are strictly lazy-loaded so TDesign Vue Next is NEVER in foreground chunks!
   {
+    path: '/admin-retry',
+    name: 'admin-retry',
+    component: () => import('@web/views/admin/AdminRetry.vue'),
+    meta: { layout: 'app', title: '后台加载失败' },
+  },
+  {
     path: '/admin',
     component: () => import('@web/views/admin/AdminLayout.vue'),
     meta: { layout: 'admin', adminCap: 'overview', title: '管理后台' },
@@ -208,6 +214,12 @@ router.beforeEach(async (to) => {
     }
   }
 
+  // A failed bootstrap does not establish that the visitor is a guest.
+  if (requiredCap && !site.bootstrapped) {
+    await site.loadBootstrap();
+    if (!site.bootstrapped) return { name: 'admin-retry', replace: true };
+  }
+
   if (to.name === 'compose' && site.config.siteMode === 'blog' && (!auth.isLoggedIn || auth.user?.role !== 'super_admin')) {
     return { path: '/', replace: true };
   }
@@ -230,6 +242,7 @@ router.beforeEach(async (to) => {
   // Unified capability guard using `@shared/permissions` `canAdminCap` (fixes P1-8)
   if (requiredCap) {
     if (!auth.isLoggedIn) {
+      auth.pendingAdminPath = to.fullPath;
       auth.openAuthModal('login', '请先登录管理员账号');
       return '/';
     }

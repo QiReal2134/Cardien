@@ -105,12 +105,17 @@ export const createPostSchema = z
       .max(MAX_POLL_OPTIONS, `投票最多支持 ${MAX_POLL_OPTIONS} 个选项`)
       .optional(),
     pollMultiple: z.boolean().optional(),
+    pollDurationHours: z.number().int().min(1).max(720).optional(),
     pollExpiresAt: z
       .string()
       .datetime({ offset: true, message: '投票截止时间需为合法 ISO 时间' })
       .nullable()
       .optional(),
   })
+  .refine(
+    data => !data.pollDurationHours || !data.pollExpiresAt,
+    { message: '投票有效期与截止时间不能同时设置', path: ['pollDurationHours'] },
+  )
   .refine(
     (data) => !data.pollOptions || data.pollOptions.length === 0 || data.pollOptions.length >= MIN_POLL_OPTIONS,
     {

@@ -103,7 +103,8 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
       </footer>
     </div>
 
-    <div class="min-w-0" :class="{ 'reading-pane': route.name === 'post-detail' || route.name === 'credits' }">
+    <div id="community-content" tabindex="-1" role="region" aria-label="正文"
+      class="min-w-0" :class="{ 'reading-pane': route.name === 'post-detail' || route.name === 'credits' }">
       <slot />
     </div>
 
@@ -129,6 +130,7 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
 
 <style scoped>
 .blog-reading { max-width: 46rem; margin-inline: auto; }
+#community-content:focus { outline: 2px solid var(--ds-color-focus); outline-offset: -2px; }
 .community {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -200,7 +202,7 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
 .tools { padding: 8px; }
 .tools .entry:hover { background: var(--ds-color-surface-soft); }
 .tools .entry:first-child { font-size: var(--ds-text-sm); }
-@media (min-width: 768px) {
+@media (min-width: 48rem) {
   .reading-pane, .side .checkin-strip {
     background: var(--ds-color-surface);
     border: 1px solid var(--ds-color-border);

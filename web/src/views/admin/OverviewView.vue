@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { GXSC_INSTALLED } from '@shared/plugins';
+import { GAME_INSTALLED, GXSC_INSTALLED } from '@shared/plugins';
 import type { UpdateComponent } from '@shared/updates';
 import { RouterLink } from 'vue-router';
 import PostingTrend from './PostingTrend.vue';
@@ -55,7 +55,8 @@ const updateStatus = ref<UpdateStatusPayload | null>(null);
 const updateApplying = ref(false);
 const updateRestarting = ref(false);
 const showUpdateLog = ref(false);
-let updatePollTimer: ReturnType<typeof setInterval> | null = null;
+let updatePollTimer: ReturnType<typeof setTimeout> | null = null;
+let pollGeneration = 0;
 let consecutivePollErrors = 0;
 let isUnmounted = false;
 const MAX_POLL_ERRORS = 30;
@@ -139,25 +140,32 @@ async function checkUpdate(component: UpdateComponent) {
   }
 }
 
-async function loadUpdateStatus(fromPolling = false) {
+async function loadUpdateStatus(generation = pollGeneration, requestId?: string | null) {
   if (!canCheckUpdate.value || isUnmounted) return null;
   try {
     const res = await api.adminUpdateStatus();
-    if (isUnmounted) return null;
+    if (isUnmounted || generation !== pollGeneration) return null;
+    if (requestId && res.status.requestId !== requestId) {
+      // A runner may briefly expose the previous task while starting a new one.
+      if (++consecutivePollErrors < MAX_POLL_ERRORS) return null;
+      updateError.value = '更新任务已变更，请刷新查看';
+      updateRestarting.value = false;
+      return 'failed' as const;
+    }
     consecutivePollErrors = 0;
     updateConfigured.value = res.configured;
     updateStatus.value = res.status;
     updateRestarting.value = false;
     return res.status.stale ? 'failed' as const : res.status.state;
   } catch (err) {
-    if (isUnmounted) return null;
+    if (isUnmounted || generation !== pollGeneration) return null;
     if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
       stopUpdatePolling();
       updateRestarting.value = false;
       updateError.value = err.message;
       return 'failed' as const;
     }
-    if (!fromPolling) {
+    if (requestId === undefined) {
       updateRestarting.value = false;
       return null;
     }
@@ -175,8 +183,9 @@ async function loadUpdateStatus(fromPolling = false) {
 }
 
 function stopUpdatePolling() {
-  if (updatePollTimer) {
-    clearInterval(updatePollTimer);
+  ++pollGeneration;
+  if (updatePollTimer !== null) {
+    clearTimeout(updatePollTimer);
     updatePollTimer = null;
   }
 }
@@ -185,28 +194,24 @@ function startUpdatePolling() {
   stopUpdatePolling();
   if (isUnmounted) return;
   consecutivePollErrors = 0;
-  updatePollTimer = setInterval(() => {
-    void (async () => {
-      if (isUnmounted) {
-        stopUpdatePolling();
-        return;
+  const generation = pollGeneration;
+  const requestId = updateStatus.value?.requestId ?? null;
+  async function poll() {
+    if (isUnmounted || generation !== pollGeneration || !canCheckUpdate.value) return;
+    const state = await loadUpdateStatus(generation, requestId);
+    if (isUnmounted || generation !== pollGeneration) return;
+    if (state === 'success' || state === 'failed' || state === 'idle') {
+      stopUpdatePolling();
+      if (state === 'success') {
+        site.notify('更新完成', 'success');
+        results.value = {};
+        components.forEach(component => void checkUpdate(component));
       }
-      const state = await loadUpdateStatus(true);
-      if (isUnmounted) {
-        stopUpdatePolling();
-        return;
-      }
-      if (state === 'success' || state === 'failed') {
-        stopUpdatePolling();
-        if (state === 'success') {
-          site.notify('更新完成', 'success');
-          /* 重启后版本已变化，重新比对一次 */
-          results.value = {};
-          components.forEach(component => void checkUpdate(component));
-        }
-      }
-    })();
-  }, 2000);
+      return;
+    }
+    updatePollTimer = setTimeout(poll, 2000);
+  }
+  updatePollTimer = setTimeout(poll, 2000);
 }
 
 async function applyUpdate(component: UpdateComponent) {
@@ -220,8 +225,9 @@ async function applyUpdate(component: UpdateComponent) {
     confirmText: '更新',
     danger: true,
   });
-  if (!confirmed || isUnmounted) return;
+  if (!confirmed || isUnmounted || updateInProgress.value) return;
 
+  stopUpdatePolling();
   updateApplying.value = true;
   updateError.value = '';
   try {
@@ -403,13 +409,14 @@ onUnmounted(() => {
                 class="ml-1 text-[var(--ds-color-brand-text)]">更新说明</a>
             </div>
           </div>
-          <t-button v-if="results[component]?.hasUpdate && results[component]?.assetUrl"
+          <t-button v-if="!GAME_INSTALLED && results[component]?.hasUpdate && results[component]?.assetUrl"
             size="small" theme="primary" :disabled="updateInProgress || !updateConfigured || updateChecking[component]"
             @click="applyUpdate(component)">更新 {{ labels[component] }}</t-button>
           <t-button v-else size="small" variant="outline" :loading="updateChecking[component]"
             :disabled="updateInProgress" @click="checkUpdate(component)">检查 {{ labels[component] }} 更新</t-button>
         </div>
-        <t-tag v-if="updateConfigured === false" theme="warning" variant="light" size="small">自动更新未部署</t-tag>
+        <t-tag v-if="GAME_INSTALLED" theme="warning" variant="light" size="small">Game 需手动更新组合包</t-tag>
+        <t-tag v-else-if="updateConfigured === false" theme="warning" variant="light" size="small">自动更新未部署</t-tag>
 
         <!-- 更新进度 -->
         <div v-if="applyStateTag" class="mt-3 flex flex-wrap items-center gap-2 text-[0.8125rem]">

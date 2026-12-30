@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
-import { useMediaQuery } from '@web/composables/useMediaQuery';
+import { DESKTOP_QUERY, useMediaQuery } from '@web/composables/useMediaQuery';
 import { useRoute, useRouter } from 'vue-router';
 import { api, ApiError } from '@web/api/client';
 import { isPluginEnabled } from '@shared/plugins';
@@ -51,7 +51,7 @@ const filteredConversations = computed(() => {
 });
 const initialPeerQuery = typeof route.query.peer === 'string' ? route.query.peer.trim() : '';
 const activePeerId = ref<string>(initialPeerQuery);
-const desktop = useMediaQuery('(min-width: 768px)');
+const desktop = useMediaQuery(DESKTOP_QUERY);
 const chatEnabled = computed(() => isPluginEnabled(site.config, 'chat'));
 const activeRoom = computed(() =>
   chatEnabled.value && !activePeerId.value && (route.query.room === '1' || desktop.value)
@@ -737,7 +737,7 @@ onUnmounted(() => {
   min-height: 360px;
 }
 
-@media (max-width: 767px) {
+@media (width < 48rem) {
   .message-workspace {
     height: calc(100vh - var(--ds-tabbar) - env(safe-area-inset-bottom));
     height: calc(100dvh - var(--ds-tabbar) - env(safe-area-inset-bottom));
@@ -785,7 +785,7 @@ onUnmounted(() => {
   font-size: var(--ds-text-sm);
 }
 .conversation-filter input::placeholder { color: var(--ds-color-muted); }
-@media (max-width: 767px) {
+@media (width < 48rem) {
   .conversation-filter input { font-size: 16px; height: 44px; }
 }
 .conversation {

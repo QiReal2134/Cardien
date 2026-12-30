@@ -163,13 +163,13 @@ export function pageMetadata(
       });
     }
     if (detail) {
-      meta('article:published_time', detail.createdAt);
+      meta('article:published_time', detail.publishedAt ?? detail.createdAt);
       if (detail.updatedAt) meta('article:modified_time', detail.updatedAt);
       graph.push({
         '@type': site.siteMode === 'blog' ? 'BlogPosting' : 'DiscussionForumPosting', '@id': canonical + '#post', url: canonical,
         mainEntityOfPage: { '@id': pageId }, headline: heading, inLanguage: 'zh-CN',
         author: { '@type': 'Person', name: publicAuthor(detail) },
-        datePublished: detail.createdAt, dateModified: detail.updatedAt,
+        datePublished: detail.publishedAt ?? detail.createdAt, dateModified: detail.updatedAt,
         text: postText(detail),
       });
     }

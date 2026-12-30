@@ -13,6 +13,7 @@ import {
   upsertRuntimeExtensionSchema,
 } from '../../shared/schemas/blog';
 import { z } from 'zod';
+import { publicationTime } from '../db/queries/public-post';
 import { getCachedSiteConfigRow } from '../db/queries/config';
 import {
   blocks,
@@ -26,7 +27,7 @@ import {
 import { checkRouteRateLimit } from '../middleware/rate-limit';
 import { dispatchRuntimeWebhooks, isSafeExternalUrl } from '../services/extensions';
 import { randomId } from '../services/password';
-import { savePostRevision, slugifyTag } from '../services/blog-helpers';
+import { savePostRevision, resolvePostTag } from '../services/blog-helpers';
 import { isNotEffectivelyBannedOrNullSql } from './ban-filter';
 import {
   fail,
@@ -56,7 +57,6 @@ function extractMetaTag(html: string, attrName: string, attrValue: string): stri
 }
 
 // Use the database timestamp including microseconds, then the id as a tie-breaker.
-const publicationTime = sql`COALESCE(${posts.publishedAt}, ${posts.createdAt})`;
 const publicationCursor = sql<string>`(${publicationTime})::text`;
 
 function parsePage(query: Record<string, string>) {
@@ -107,7 +107,16 @@ export function createBlogRoutes(deps: AppDeps) {
       const parsed = await parseJsonBody(c, createTagSchema);
       if (!parsed.ok) return parsed.response;
       const { name, description, color } = parsed.data;
-      const slug = parsed.data.slug || slugifyTag(name);
+      const slug = parsed.data.slug;
+      if (!slug) {
+        const tag = await db.transaction(async tx => {
+          const resolved = await resolvePostTag(tx, name);
+          const [updated] = await tx.update(tags).set({ name, description, color })
+            .where(eq(tags.id, resolved.id)).returning();
+          return updated;
+        });
+        return ok(c, { tag });
+      }
       const [existing] = await db.select().from(tags).where(eq(tags.slug, slug)).limit(1);
       if (existing) {
         const [updated] = await db

@@ -245,14 +245,14 @@ export function createMessageRoutes(deps: AppDeps) {
       );
 
       /* 优先用 cursorId 回查 DB 原始微秒级 created_at，消除 toISOString() 截断为毫秒导致的重复或漏消息 */
-      let cursorTs: Date | null = date;
+      let cursorTs: Date | ReturnType<typeof sql> | null = date;
       if (cursorId) {
         const [anchor] = await deps.db
-          .select({ createdAt: directMessages.createdAt })
+          .select({ createdAt: sql<string>`${directMessages.createdAt}::text` })
           .from(directMessages)
           .where(and(eq(directMessages.id, cursorId), pairCond))
           .limit(1);
-        if (anchor) cursorTs = anchor.createdAt;
+        if (anchor) cursorTs = sql`${anchor.createdAt}::timestamptz`;
       }
 
       const compare = isDelta ? gt : lt;

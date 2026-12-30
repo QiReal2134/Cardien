@@ -235,6 +235,9 @@ export async function isKnownMigrationApplied(db: DbExecutor, tag: string): Prom
       );
       return extractRows<{ is_nullable?: string }>(res)[0]?.is_nullable === 'YES';
     }
+    case '0024_publication_feed_tags':
+      return (await indexExists(db, 'idx_tags_lower_name')) &&
+        (await indexExists(db, 'idx_posts_publication_feed'));
     case '0023_publication_outbox':
       return (await columnExists(db, 'publication_outbox', 'progress')) &&
         (await indexExists(db, 'idx_publication_outbox_due'));

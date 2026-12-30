@@ -1,26 +1,28 @@
 # Cardien · 论坛与个人博客
 
-> 单机部署的论坛与个人博客：**Nginx（TLS / 静态资源 / 反代）+ Node.js 22 常驻进程（Hono / Zod / Drizzle ORM）+ 自建 PostgreSQL + Cloudflare R2**，前端为 Vite 6 / Vue 3。架构说明见 [docs/architecture-v2.md](docs/architecture-v2.md)，可选 GXSC 扩展说明见 [docs/plugins.md](docs/plugins.md)。
+> 单机部署的论坛与个人博客：**Nginx（TLS / 静态资源 / 反代）+ Node.js 22 常驻进程（Hono / Zod / Drizzle ORM）+ 自建 PostgreSQL + Cloudflare R2**，前端为 Vite 6 / Vue 3。架构说明见 [docs/architecture-v2.md](docs/architecture-v2.md)，可选扩展说明见 [docs/plugins.md](docs/plugins.md)。
 
 ## 选择交付组件
 
 | 组件 | 可独立启动 | 用途 |
 | --- | --- | --- |
 | Cardien | 是 | 社区论坛或个人博客，含账号、内容、评论、审核、媒体、私信和后台 |
-| GXSC-plugin | 否 | 安装到兼容的 Cardien，提供游戏、小工具、聊天室、签到、等级称号、邀请码、投票与推荐 |
+| GXSC-plugin | 否 | 安装到兼容的 Cardien，提供小工具、聊天室、签到、等级称号、邀请码、投票与推荐 |
+| Game-plugin | 否 | 可独立安装到 Cardien，提供游戏、云存档、排行榜、好友房、随机匹配与 P2P 联机 |
 
-本仓库仅包含核心。[GXSC-plugin](https://github.com/QiReal2134/GXSC-plugin) 独立发布；需要时将它检出到同级目录。以下操作在核心目录执行，不改数据库：
+核心分发包不带扩展。Cardien v2.23.0 配套 [GXSC-plugin v1.4.0](https://github.com/QiReal2134/GXSC-plugin/releases/tag/v1.4.0) 和 [Game-plugin v1.0.0](https://github.com/QiReal2134/Game-plugin/releases/tag/v1.0.0)。按需检出到同级目录，在核心目录执行以下命令。安装插件不会修改数据库。
 
 ```bash
 cd Cardien
 npm run gxsc:status
 npm run gxsc:install -- ../GXSC-plugin   # 可选
+npm run game:install -- ../Game-plugin   # 可选，可与拆分版 GXSC 共存
 # 或：npm run gxsc:uninstall
 npm ci
 npm run build
 ```
 
-更换组件后，部署匹配的后端源码与新构建的 `web/dist` 并重启 API。安装扩展和在后台启停其八项功能是两件事。详见 [组件说明](docs/plugins.md)。
+更换组件后，部署匹配的后端源码与新构建的 `web/dist` 并重启 API。新论坛默认关闭游戏，在后台启用后生效。详见 [组件说明](docs/plugins.md)。
 
 ## 目录结构
 
@@ -31,6 +33,7 @@ npm run build
 ├── drizzle.config.ts     # Drizzle Kit PostgreSQL 迁移配置
 ├── vitest.config.ts      # Vitest 单元测试与 PGlite 集成测试配置
 ├── .env.example          # 环境变量模板（复制为 .env 后填写）
+├── Game-plugin/          # 可选游戏扩展，包含 WebRTC 和 HTTP/SSE 传输
 ├── GXSC-plugin/          # 可选扩展（独立核心分发包不含此目录）
 ├── shared/               # 前后端单一数据源（38 位权限、插件注册表、等级/称号、常量、Zod Schema）
 ├── server/               # Hono 后端应用、Drizzle 数据层与四层内容审查服务
@@ -134,7 +137,9 @@ sudo nano /etc/cardien/api.env
 | `SETUP_TOKEN` | 首次初始化令牌，建议 `openssl rand -hex 24`；初始化完成后可移除 |
 | `R2_ENDPOINT` / `R2_BUCKET` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` | 图片对象存储，四项必须齐全（生产缺失会启动失败） |
 
-在线双人对战默认优先使用 WebRTC 数据通道。直连会向对手暴露网络地址，玩家可在匹配前关闭「P2P 直连」。协商期间或直连不可用时，角色状态走 HTTP/SSE 中继；匹配、回合和积分仍由服务器处理。可选环境变量 `GAME_STUN_URLS` 默认为 `stun:stun.cloudflare.com:3478`，多个 STUN 地址用逗号分隔，置空则不使用外部 STUN。
+安装 Game-plugin 后，在线双人对战默认使用「自动选择」。匹配后先通过 HTTP/SSE 同步，同时尝试 WebRTC 直连或 TURN 中继。持续拥塞或断线时自动回退，重连时保留对局进度。匹配前也可选「P2P 优先」或「服务器中继」。WebRTC 可能向对手暴露网络地址，选择「服务器中继」可关闭 WebRTC。
+
+`GAME_STUN_URLS` 和 `GAME_TURN_URLS` 支持逗号分隔的多个地址。启用 TURN 还需设置 `GAME_TURN_USERNAME` 与 `GAME_TURN_CREDENTIAL`。请使用受限的 TURN 客户端凭据，这些值会下发给参与协商的玩家。详见 Game-plugin 的 README。
 
 ### 4. 初始化数据库
 
@@ -186,7 +191,7 @@ sudo nginx -t && sudo systemctl reload nginx
 
 ### 双仓验证
 
-核心和 GXSC-plugin 分开维护。核心 CI 在纯核心与已装插件两种模式下运行，插件 CI 用对应核心验证。默认取对方 main。发版时分别将仓库变量 `GXSC_PLUGIN_REF`、`CARDIEN_CORE_REF` 指向已核对的提交号，或在手动工作流中传入对应提交。构建记录需同时包含两仓提交号。版本字符串和 cardienApi 相同不代表内容相同。
+核心和两个插件分开维护。核心 CI 验证纯核心和 GXSC 组合，Game CI 验证游戏单装和双插件组合。默认取对方 main。发版时用仓库变量 `GXSC_PLUGIN_REF`、`CARDIEN_CORE_REF` 或手动工作流指定已核对的提交。构建记录需包含各仓提交号。版本字符串和 cardienApi 相同不代表内容相同。
 
 本地安装会接管三个 `installed.ts`。修改插件源码后，在核心目录执行 `node scripts/components.mjs replace ../GXSC-plugin` 更新已安装副本，执行 `npm run gxsc:status` 复核。提交纯核心前先卸载扩展，确保三个入口与 `scripts/cardien-stubs` 的模板一致。需要同时保留组合工作区和纯核心交付物时可运行 `npm run components:pack`。若入口或摘要不符，先保存目录和回执，再从干净核心安装经核对的插件。安装器在回滚不完整时会打印保留的暂存目录。
 

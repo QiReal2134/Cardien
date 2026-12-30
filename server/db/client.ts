@@ -3,8 +3,11 @@
    + Injectable PGlite for Hermetic Unit & Integration Tests
    ========================================================================== */
 
-import { readdir, readFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sql, type ExtractTablesWithRelations } from 'drizzle-orm';
 import type { PgDatabase, PgQueryResultHKT, PgTransaction } from 'drizzle-orm/pg-core';
@@ -63,6 +66,8 @@ export interface CreatePgliteDbOptions {
 
 let cachedInitialSql: string | null = null;
 let cachedAllMigrationSql: string | null = null;
+type Snapshot = { path: string; blob: Blob };
+let snapshotPromise: Promise<Snapshot> | undefined;
 
 function getDrizzleMigrationsDir(): string {
   const currentDir = dirname(fileURLToPath(import.meta.url));
@@ -208,6 +213,39 @@ export async function applyInitialSchemaToPg(client: PostgresSql): Promise<void>
   });
 }
 
+// Vitest only. Store the checksum and tar together so a concurrent reader
+// always sees a complete generation, including during cache replacement.
+async function loadOrBuildPgliteSnapshot(PGliteCtor: typeof PGlite): Promise<Snapshot> {
+  const ddl = await readAllMigrationSql();
+  const entry = createRequire(import.meta.url).resolve('@electric-sql/pglite');
+  const engine = JSON.parse(await readFile(resolve(dirname(entry), '../package.json'), 'utf8'));
+  const key = createHash('sha256').update('v2:' + engine.version + ':').update(ddl).digest('hex');
+  const path = join(tmpdir(), 'cardien-pglite-snap-' + key + '.bin');
+  const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest();
+  try {
+    const cached = await readFile(path);
+    const bytes = cached.subarray(32);
+    if (bytes.length && cached.subarray(0, 32).equals(digest(bytes))) return { path, blob: new Blob([bytes]) };
+  } catch { /* cache miss */ }
+
+  const seed = new PGliteCtor();
+  try {
+    await applyInitialSchemaToPglite(seed);
+    const blob = await seed.dumpDataDir('none');
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const temp = path + '.' + randomUUID() + '.tmp';
+    try {
+      await writeFile(temp, Buffer.concat([digest(bytes), bytes]));
+      await rename(temp, path);
+    } catch {
+      await rm(temp, { force: true }).catch(() => {});
+    }
+    return { path, blob };
+  } finally {
+    await seed.close().catch(() => {});
+  }
+}
+
 /**
  * Creates a hermetic Drizzle client backed by PGlite (lazy-imported so production
  * serverless bundles do not eagerly load PGlite WASM).
@@ -227,10 +265,32 @@ export async function createPgliteDb(
 
   let client = opts.pglite;
   let ownsClient = false;
+  let schemaLoadedFromSnapshot = false;
 
   if (!client) {
     const { PGlite: PGliteCtor } = await import('@electric-sql/pglite');
-    client = opts.dataDir ? new PGliteCtor(opts.dataDir) : new PGliteCtor();
+    if (opts.applySchema && !opts.dataDir && process.env.VITEST) {
+      const pending = snapshotPromise ??= loadOrBuildPgliteSnapshot(PGliteCtor);
+      let snapshot: Snapshot | undefined;
+      try {
+        snapshot = await pending;
+        // The snapshot is immutable. Only the PGlite instance is private to each test.
+        client = new PGliteCtor({ loadDataDir: snapshot.blob });
+        await client.waitReady;
+        await client.query('SELECT 1 FROM posts LIMIT 0');
+        schemaLoadedFromSnapshot = true;
+      } catch {
+        if (snapshotPromise === pending) {
+          snapshotPromise = undefined;
+          if (snapshot) await rm(snapshot.path, { force: true }).catch(() => {});
+        }
+        await client?.close().catch(() => {});
+        client = undefined;
+      }
+    }
+    if (!client) {
+      client = opts.dataDir ? new PGliteCtor(opts.dataDir) : new PGliteCtor();
+    }
     ownsClient = true;
   }
 
@@ -241,7 +301,7 @@ export async function createPgliteDb(
     await applyInitialSchemaToPglite(client);
   };
 
-  if (opts.applySchema) {
+  if (opts.applySchema && !schemaLoadedFromSnapshot) {
     await applySchema();
   }
 

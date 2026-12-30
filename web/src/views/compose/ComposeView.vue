@@ -30,6 +30,7 @@ import IconSvg from '@web/components/IconSvg.vue';
 
 interface UploadedImageEntry {
   localId: string;
+  order: number;
   mediaId?: string;
   previewUrl: string;
   visibility: MediaVisibility;
@@ -41,6 +42,7 @@ interface UploadedImageEntry {
 
 interface UploadedAttachmentEntry {
   localId: string;
+  order: number;
   mediaId?: string;
   name: string;
   mimeType: string;
@@ -65,6 +67,11 @@ const blogReadOnly = computed(() => blog.value && (!auth.isLoggedIn || auth.user
 const editPostId = typeof route.query.edit === 'string' ? route.query.edit.trim() : '';
 const isEditMode = Boolean(editPostId);
 const originalStatus = ref<PostStatus>();
+let originalFields: ReturnType<typeof draftFields> | undefined;
+let originalMediaIds: string[] = [];
+let originalCanonicalUrl: string | undefined;
+const commaSeparatedTags = ref(false);
+let nextMediaOrder = 0;
 const editableSchedule = computed(() => !isEditMode || ['draft', 'scheduled', 'published'].includes(originalStatus.value ?? ''));
 const editReady = ref(!isEditMode);
 const editBlockIsPrivate = ref(false);
@@ -179,14 +186,13 @@ const requiredMediaVisibility = computed<MediaVisibility>(() =>
   visibility.value === 'public' && !editBlockIsPrivate.value && !selectedBlock.value?.isPrivate ? 'public' : 'private'
 );
 
-const readyMediaIds = computed(() => [
-  ...images.value
-    .filter((i) => (i.status === 'approved' || i.status === 'review') && i.mediaId)
-    .map((i) => i.mediaId!),
-  ...attachments.value
-    .filter((a) => (a.status === 'approved' || a.status === 'review') && a.mediaId)
-    .map((a) => a.mediaId!),
-]);
+const readyMediaIds = computed(() => {
+  const ready = [...images.value, ...attachments.value]
+    .filter(m => m.status === 'approved' || m.status === 'review')
+    .sort((a, b) => a.order - b.order)
+    .map(m => m.mediaId).filter((id): id is string => Boolean(id));
+  return [...new Set(ready)];
+});
 
 const hasUploadingImage = computed(() =>
   images.value.some((i) => i.status === 'compressing' || i.status === 'uploading' || i.status === 'checking') ||
@@ -390,6 +396,7 @@ async function addImages(files: File[]) {
     if (isUnmounted || session !== editorSession.value || !remainingMedia.value) return;
     const mediaVisibility = requiredMediaVisibility.value;
     const entry = reactive<UploadedImageEntry>({
+      order: nextMediaOrder++,
       localId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
       previewUrl: '',
       visibility: mediaVisibility,
@@ -528,6 +535,7 @@ async function addAttachments(files: File[]) {
         : 'file';
     const mediaVisibility = requiredMediaVisibility.value;
     const entry = reactive<UploadedAttachmentEntry>({
+      order: nextMediaOrder++,
       localId: `att-${Date.now()}-${Math.random().toString(36).slice(2)}`,
       name: file.name,
       mimeType: mime,
@@ -586,15 +594,18 @@ function removeAttachment(localId: string) {
 }
 
 function parseTagList(): string[] {
-  return [...new Set(tagsText.value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean))].slice(0, MAX_TAGS_PER_POST);
+  const separator = commaSeparatedTags.value ? /[,，]/ : /[,，\s]+/;
+  return [...new Set(tagsText.value.split(separator).map(s => s.trim()).filter(Boolean))].slice(0, MAX_TAGS_PER_POST);
 }
 
 function buildCustomSeoPayload() {
   const metaTitle = seoMetaTitle.value.trim();
   const metaDescription = seoMetaDescription.value.trim();
   const keywords = seoKeywords.value.trim();
-  if (!metaTitle && !metaDescription && !keywords) return undefined;
+  const canonicalUrl = originalCanonicalUrl;
+  if (!metaTitle && !metaDescription && !keywords && !canonicalUrl) return undefined;
   return {
+    ...(canonicalUrl ? { canonicalUrl } : {}),
     ...(metaTitle ? { metaTitle } : {}),
     ...(metaDescription ? { metaDescription } : {}),
     ...(keywords ? { keywords } : {}),
@@ -675,7 +686,7 @@ async function submitPost(submitAsDraft = false) {
   }
 
   let validPollOptions: string[] | undefined;
-  let pollExpiresAt: string | null | undefined;
+  let pollDurationHours: number | undefined;
   if (!isEditMode && pollsAvailable.value && pollEnabled.value) {
     validPollOptions = pollOptions.value.map((o) => o.trim()).filter(Boolean);
     if (validPollOptions.length < MIN_POLL_OPTIONS) {
@@ -686,14 +697,7 @@ async function submitPost(submitAsDraft = false) {
       submitError.value = `投票最多支持 ${MAX_POLL_OPTIONS} 个选项`;
       return;
     }
-    if (pollExpireHours.value) {
-      const hours = Number(pollExpireHours.value);
-      if (Number.isFinite(hours) && hours > 0) {
-        pollExpiresAt = new Date(Date.now() + hours * 3600_000).toISOString();
-      }
-    } else {
-      pollExpiresAt = null;
-    }
+    if (pollExpireHours.value) pollDurationHours = Number(pollExpireHours.value);
   }
 
   const allowedUserIds =
@@ -715,22 +719,38 @@ async function submitPost(submitAsDraft = false) {
   submitting.value = true;
   try {
     if (isEditMode) {
-      const res = await api.updatePost({
-        id: editPostId,
-        title: trimmedTitle,
-        content: trimmedContent,
-        slug: cleanSlug ?? null,
-        seriesName: cleanSeries ?? null,
-        tags: parsedTags,
-        tocEnabled: tocEnabled.value,
-        customSeo: customSeo ?? null,
-        ...(submitAsDraft || targetStatus === 'scheduled' || originalStatus.value === 'draft' ||
-          originalStatus.value === 'scheduled' ? { status: targetStatus } : {}),
-        ...(scheduledIso ? { scheduledAt: scheduledIso } : {}),
-        mediaIds: readyMediaIds.value,
-        visibility: visibility.value,
-        allowedUserIds,
-      });
+      // Keep untouched fields out of PATCH. Another editor may have changed
+      // them since this form loaded, including the post's visibility.
+      const before = originalFields;
+      if (!before) return;
+      const patch: Parameters<typeof api.updatePost>[0] = { id: editPostId };
+      if (title.value !== before.title) patch.title = trimmedTitle;
+      if (content.value !== before.content) patch.content = trimmedContent;
+      if (slug.value !== before.slug) patch.slug = cleanSlug ?? null;
+      if (seriesName.value !== before.seriesName) patch.seriesName = cleanSeries ?? null;
+      if (tagsText.value !== before.tagsText) patch.tags = parsedTags;
+      if (tocEnabled.value !== before.tocEnabled) patch.tocEnabled = tocEnabled.value;
+      if (seoMetaTitle.value !== before.seoMetaTitle || seoMetaDescription.value !== before.seoMetaDescription ||
+          seoKeywords.value !== before.seoKeywords) patch.customSeo = customSeo ?? null;
+      if (visibility.value !== before.visibility || allowedUserIdsText.value !== before.allowedUserIdsText) {
+        patch.visibility = visibility.value;
+        if (allowedUserIds) patch.allowedUserIds = allowedUserIds;
+      }
+      const ids = readyMediaIds.value;
+      if (ids.length !== originalMediaIds.length || ids.some((id, i) => id !== originalMediaIds[i])) {
+        patch.mediaIds = ids;
+      }
+      if (submitAsDraft || originalStatus.value === 'draft' ||
+          (targetStatus === 'scheduled' && originalStatus.value !== 'scheduled') ||
+          (originalStatus.value === 'scheduled' && targetStatus === 'published')) {
+        patch.status = targetStatus;
+      }
+      if (scheduledIso && scheduledAtLocal.value !== before.scheduledAtLocal) patch.scheduledAt = scheduledIso;
+      if (Object.keys(patch).length === 1) {
+        site.notify('没有修改');
+        return;
+      }
+      const res = await api.updatePost(patch);
       if (!isCurrent()) return;
       submitted.value = true;
       const status = res.status ?? res.post?.status ?? (submitAsDraft ? 'draft' : originalStatus.value);
@@ -762,7 +782,7 @@ async function submitPost(submitAsDraft = false) {
       visibility: visibility.value,
       allowedUserIds,
       mediaIds: readyMediaIds.value.length ? readyMediaIds.value : undefined,
-      ...(validPollOptions ? { pollOptions: validPollOptions, pollMultiple: pollMultiple.value, pollExpiresAt } : {}),
+      ...(validPollOptions ? { pollOptions: validPollOptions, pollMultiple: pollMultiple.value, pollDurationHours } : {}),
     });
 
     if (!isCurrent()) return;
@@ -873,7 +893,10 @@ async function loadEditPost() {
     content.value = p.content || '';
     slug.value = p.slug || '';
     seriesName.value = p.seriesName || '';
-    tagsText.value = Array.isArray(p.tags) ? p.tags.map((t) => t.name).join(', ') : '';
+    const tagNames = (p.tags ?? []).map(t => t.name);
+    commaSeparatedTags.value = tagNames.some(name => /\s/.test(name));
+    tagsText.value = tagNames.join(', ');
+    originalCanonicalUrl = p.customSeo?.canonicalUrl;
     tocEnabled.value = p.tocEnabled !== false;
     seoMetaTitle.value = p.customSeo?.metaTitle || '';
     seoMetaDescription.value = p.customSeo?.metaDescription || '';
@@ -902,12 +925,14 @@ async function loadEditPost() {
         ? 'private'
         : 'public';
     const allMediaIds = p.mediaIds ?? [...previews.keys()];
+    nextMediaOrder = allMediaIds.length;
     images.value = [];
     attachments.value = [];
     allMediaIds.forEach((id, i) => {
       const m = previews.get(id);
       if (m && m.mediaKind && m.mediaKind !== 'image') {
         attachments.value.push({
+          order: i,
           localId: `existing-att-${id}-${i}`,
           mediaId: id,
           name: m.originalName || id,
@@ -920,6 +945,7 @@ async function loadEditPost() {
         });
       } else {
         images.value.push({
+          order: i,
           localId: `existing-${id}-${i}`,
           mediaId: id,
           previewUrl: m?.url || '',
@@ -930,6 +956,8 @@ async function loadEditPost() {
         });
       }
     });
+    originalFields = draftFields();
+    originalMediaIds = readyMediaIds.value;
     initialEdit = editSnapshot();
     editReady.value = true;
     const privateItems = (p.media || []).filter((m) => !m.url && m.visibility === 'private' && m.id);
@@ -1149,7 +1177,7 @@ onUnmounted(() => {
                 v-model="tagsText"
                 type="text"
                 class="ds-input"
-                placeholder="标签，空格或逗号分隔"
+                :placeholder="commaSeparatedTags ? '标签，逗号分隔' : '标签，空格或逗号分隔'"
                 aria-label="文章标签"
               />
               <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2">
@@ -1186,9 +1214,15 @@ onUnmounted(() => {
               <details class="text-xs text-[var(--ds-color-text-3)]">
                 <summary class="cursor-pointer select-none py-1">SEO 设置</summary>
                 <div class="flex flex-col gap-2 pt-2">
-                  <input v-model="seoMetaTitle" type="text" maxlength="120" class="ds-input" placeholder="SEO 标题" />
-                  <input v-model="seoKeywords" type="text" maxlength="160" class="ds-input" placeholder="关键词" />
-                  <textarea v-model="seoMetaDescription" rows="2" maxlength="300" class="ds-textarea" placeholder="SEO 摘要" />
+                  <label class="flex flex-col gap-1 text-[var(--ds-color-text-2)]">SEO 标题
+                    <input id="seo-title" v-model="seoMetaTitle" type="text" maxlength="120" class="ds-input" />
+                  </label>
+                  <label class="flex flex-col gap-1 text-[var(--ds-color-text-2)]">关键词
+                    <input v-model="seoKeywords" type="text" maxlength="160" class="ds-input" />
+                  </label>
+                  <label class="flex flex-col gap-1 text-[var(--ds-color-text-2)]">SEO 摘要
+                    <textarea v-model="seoMetaDescription" rows="2" maxlength="300" class="ds-textarea" />
+                  </label>
                 </div>
               </details>
             </div>

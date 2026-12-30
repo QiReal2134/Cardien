@@ -19,7 +19,6 @@ import {
 import type { PluginFlags } from '@shared/plugins';
 import type { AdminCapKey, UserRole } from '@shared/permissions';
 import type { CustomTitleBadge } from '@shared/levels';
-import type { GameMatchSignal, GameMatchState } from '@shared/schemas/game';
 
 export type { PluginFlags, RegistrationMode, SetupPreset };
 
@@ -537,6 +536,7 @@ function resolveFriendlyMessage(code?: string, serverMsg?: string): string {
 }
 
 export interface RequestOptions {
+  referrerPolicy?: ReferrerPolicy;
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;
   query?: Record<string, string | number | boolean | null | undefined>;
@@ -754,6 +754,7 @@ async function performApiRequest<T>(
   try {
     response = await fetch(url, {
       method,
+      referrerPolicy: opts.referrerPolicy,
       credentials: 'same-origin',
       headers,
       body: serializedBody,
@@ -1365,6 +1366,7 @@ export const api = {
     mediaIds?: string[];
     pollOptions?: string[];
     pollMultiple?: boolean;
+    pollDurationHours?: number;
     pollExpiresAt?: string | null;
   }) =>
     apiRequest<{
@@ -1562,6 +1564,7 @@ export const api = {
     contact?: string;
   }) => apiRequest<{ issueId: string; deliveredCount: number; message: string }>('/api/feedback', {
     method: 'POST',
+    referrerPolicy: 'origin',
     body: payload,
   }),
 
@@ -1991,144 +1994,5 @@ export const api = {
     apiRequest<{ deleted: boolean }>('/api/toys/ama/question', {
       method: 'DELETE',
       query: { id },
-    }),
-
-  /* -------- Game: Level Devil Leaderboard & Online 2P Matchmaking -------- */
-  getGameLeaderboard: (mode: 'campaign' | 'versus' = 'campaign', limit = 30) =>
-    apiRequest<{
-      mode: 'campaign' | 'versus';
-      totalLevels: number;
-      items: Array<{
-        rank: number;
-        userId: string;
-        name: string;
-        avatarUrl: string | null;
-        role: UserRole;
-        level: number;
-        nameColor: string;
-        isVerified: boolean;
-        completedCount: number;
-        keysCount: number;
-        totalDeaths: number;
-        playSeconds: number;
-        versusWins: number;
-        versusLosses: number;
-        versusRating: number;
-        updatedAt: string;
-      }>;
-      myStats: {
-        rank: number | null;
-        completedCount: number;
-        keysCount: number;
-        totalDeaths: number;
-        playSeconds: number;
-        versusWins: number;
-        versusLosses: number;
-        versusRating: number;
-      } | null;
-      lobby: {
-        queuedCount: number;
-        activeMatches: number;
-        waitingRooms: number;
-      };
-    }>('/api/game/leaderboard', { query: { mode, limit }, fresh: true }),
-
-  getGameLobby: () =>
-    apiRequest<{
-      queuedCount: number;
-      activeMatches: number;
-      waitingRooms: number;
-      recentMatches: Array<{
-        id: string;
-        p1UserId: string;
-        p1Name: string;
-        p2UserId: string;
-        p2Name: string;
-        p1Score: number;
-        p2Score: number;
-        winnerUserId: string | null;
-        finishReason: string;
-        createdAt: string;
-      }>;
-    }>('/api/game/lobby', { fresh: true }),
-
-  getGameProgress: () =>
-    apiRequest<{
-      completed: number[];
-      keys: string[];
-      totalDeaths: number;
-      playSeconds: number;
-      versusWins: number;
-      versusLosses: number;
-      versusRating: number;
-    }>('/api/game/progress', { fresh: true }),
-
-  syncGameProgress: (payload: {
-    completed: number[];
-    keys: string[];
-    totalDeaths: number;
-    playSeconds: number;
-  }) =>
-    apiRequest<{
-      completed: number[];
-      keys: string[];
-      completedCount: number;
-      keysCount: number;
-      totalDeaths: number;
-      playSeconds: number;
-    }>('/api/game/progress', { method: 'POST', body: payload }),
-
-  joinGameQueue: () =>
-    apiRequest<{
-      status: 'matched' | 'queued';
-      queuedCount: number;
-      match?: {
-        matchId: string;
-        mySlot: 0 | 1;
-        p1: { userId: string; name: string; avatarUrl: string | null; rating: number };
-        p2: { userId: string; name: string; avatarUrl: string | null; rating: number };
-        scores: { p1: number; p2: number };
-        round: number;
-        levelIdx: number;
-        winScore: number;
-      };
-    }>('/api/game/match/queue', { method: 'POST', body: {} }),
-
-  cancelGameQueue: () =>
-    apiRequest<{ cancelled: boolean }>('/api/game/match/queue/cancel', { method: 'POST', body: {} }),
-
-  createGameRoom: () =>
-    apiRequest<{ code: string }>('/api/game/match/room', { method: 'POST', body: {} }),
-
-  joinGameRoom: (code: string) =>
-    apiRequest<{
-      match: {
-        matchId: string;
-        mySlot: 0 | 1;
-        p1: { userId: string; name: string; avatarUrl: string | null; rating: number };
-        p2: { userId: string; name: string; avatarUrl: string | null; rating: number };
-        scores: { p1: number; p2: number };
-        round: number;
-        levelIdx: number;
-        winScore: number;
-      };
-    }>('/api/game/match/room/join', { method: 'POST', body: { code } }),
-
-  signalGameMatch: (payload: GameMatchSignal) =>
-    apiRequest<{ ok: boolean }>('/api/game/match/signal', { method: 'POST', body: payload }),
-
-  syncGameMatchState: (payload: GameMatchState) =>
-    apiRequest<{ ok: boolean }>('/api/game/match/sync', { method: 'POST', body: payload }),
-
-  claimGameRoundWin: (payload: { matchId: string; round: number }) =>
-    apiRequest<{ accepted: boolean; finished?: boolean }>('/api/game/match/round-win', {
-      method: 'POST',
-      body: payload,
-    }),
-
-  leaveGameMatch: (matchId?: string) =>
-    apiRequest<{ forfeited: boolean }>('/api/game/match/leave', {
-      method: 'POST',
-      body: matchId ? { matchId } : {},
     }),
 };

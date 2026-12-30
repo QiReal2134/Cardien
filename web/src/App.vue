@@ -36,7 +36,7 @@ onMounted(() => {
   <RouterView v-if="isAdminRoute && isRouteReady" />
   <AppShell v-else-if="!isAdminRoute">
     <RouterView v-slot="{ Component }">
-      <Transition name="ds-page" mode="out-in">
+      <Transition name="ds-page" mode="out-in" :css="!prefs.motionReduced">
         <component :is="Component" :key="pageKey" />
       </Transition>
     </RouterView>

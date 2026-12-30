@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { createApp, nextTick, type App, type Component } from 'vue';
+import { createApp, h, nextTick, ref, type App, type Component } from 'vue';
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router';
 import { createPinia, setActivePinia } from 'pinia';
 import { api, type PostItem } from '@web/api/client';
@@ -13,6 +13,9 @@ import Detail from '@web/views/post/PostDetailView.vue';
 import Archives from '@web/views/blog/ArchivesView.vue';
 import Series from '@web/views/blog/SeriesView.vue';
 import Management from '@web/views/admin/PagesExtensionsView.vue';
+import ReviewQueue from '@web/views/admin/ReviewQueueView.vue';
+import FeedbackModal from '@web/components/FeedbackModal.vue';
+import { feedbackPage } from '@shared/feedback-page';
 
 let app: App | undefined;
 const article = { id: '123', title: '标题', content: '正文', createdAt: '2026-09-01T00:00:00Z' };
@@ -35,8 +38,8 @@ async function mount(view: Component, path: string) {
   ] });
   await router.push(path);
   app = createApp(RouterView);
-  if (view === Management) {
-    for (const tag of ['t-button','t-card','t-tag','t-input','t-textarea','t-alert']) {
+  if (view === Management || view === ReviewQueue) {
+    for (const tag of ['t-button','t-card','t-tag','t-input','t-textarea','t-alert','t-radio-group','t-radio-button']) {
       app.component(tag, { template: tag === 't-button' ? '<button><slot/></button>' : '<div><slot/></div>' });
     }
   }
@@ -57,9 +60,135 @@ afterEach(() => {
   app?.unmount();
   app = undefined;
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
   document.body.replaceChildren();
   localStorage.clear();
+});
+
+it('keeps queue shortcuts usable after approval without stealing focus during a request', async () => {
+  vi.spyOn(api, 'adminReviewQueue').mockResolvedValue({
+    items: ['1', '2', '3'].map(id => ({ ...article, id, status: 'pending' as const })),
+  });
+  const approve = vi.spyOn(api, 'adminPostStatus').mockResolvedValue({ updated: true });
+  await mount(ReviewQueue, '/admin/review');
+  const rows = document.querySelectorAll<HTMLButtonElement>('.review-row');
+  const shortcut = () => document.activeElement!.dispatchEvent(
+    new KeyboardEvent('keydown', { key: 'a', altKey: true, bubbles: true, cancelable: true }),
+  );
+  rows[0].focus();
+  shortcut();
+  await flush();
+  expect(document.activeElement).toBe(rows[1]);
+
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  approve.mockImplementationOnce(async () => { await pending; return { updated: true }; });
+  shortcut();
+  await nextTick();
+  const other = document.body.appendChild(document.createElement('button'));
+  other.focus();
+  finish();
+  await flush();
+  expect(approve.mock.calls.map(([payload]) => payload.postId)).toEqual(['1', '2']);
+  expect(document.activeElement).toBe(other);
+});
+
+it.each([
+  ['/toys/transfer/example?from=here#test', '/toys/transfer'],
+  ['/?q=example', '/'],
+  ['/messages?peer=example', '/messages'],
+  ['/post/example', '/post'],
+  ['/future/example', undefined],
+  ['/toys/future/example', undefined],
+])('limits automatic feedback context for %s to a known page', (path, expected) => {
+  expect(feedbackPage(path)).toBe(expected);
+});
+
+async function mountFeedback() {
+  const open = ref(true);
+  const sent = vi.fn();
+  await mount({
+    render: () => h(FeedbackModal, {
+      open: open.value, onClose: () => { open.value = false; }, onSubmitted: sent,
+    }),
+  }, '/toys/transfer/example?from=here#test');
+  expect(get('code').textContent).toBe('/toys/transfer');
+  fill('#feedback-title', '反馈测试');
+  fill('#feedback-content', '首次提交的内容，必须保留直到送达。');
+  get('[type="submit"]').click();
+  await flush();
+  return { open, sent };
+}
+
+it.each(['success', 'failure'])('ignores a late feedback %s after reopening the form', async result => {
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  const send = vi.spyOn(api, 'submitFeedback').mockImplementationOnce(async () => {
+    await pending;
+    if (result === 'failure') throw new Error('offline');
+    return { issueId: 'first', deliveredCount: 1, message: 'ok' };
+  });
+  const { open, sent } = await mountFeedback();
+  expect(send.mock.calls[0][0].pageUrl).toBe('/toys/transfer');
+  button('取消').click();
+  await flush();
+  open.value = true;
+  await flush();
+  fill('#feedback-title', '第二份反馈');
+  finish();
+  await flush();
+  expect(open.value).toBe(true);
+  expect(get('#feedback-title').value).toBe('第二份反馈');
+  expect(get('[role="alert"]')).toBeNull();
+  expect(sent).not.toHaveBeenCalled();
+});
+
+it('preserves failed feedback in memory until a successful retry', async () => {
+  vi.spyOn(api, 'submitFeedback')
+    .mockResolvedValueOnce({ issueId: 'first', deliveredCount: 0, message: '' })
+    .mockResolvedValueOnce({ issueId: 'retry', deliveredCount: 1, message: '' });
+  const { open, sent } = await mountFeedback();
+  expect(get('[role="alert"]').textContent).toContain('未送达');
+  expect(sent).not.toHaveBeenCalled();
+  button('取消').click();
+  await flush();
+  open.value = true;
+  await flush();
+  expect(get('#feedback-content').value).toContain('首次提交的内容');
+  get('[type="submit"]').click();
+  await flush();
+  expect(sent).toHaveBeenCalledWith('retry');
+  expect(open.value).toBe(false);
+  open.value = true;
+  await flush();
+  expect(get('#feedback-content').value).toBe('');
+});
+
+it('traps edit history focus and restores the persistent menu trigger on Escape', async () => {
+  vi.spyOn(api, 'getPost').mockResolvedValue({ post: article, isOwner: true });
+  vi.spyOn(api, 'getComments').mockResolvedValue({ items: [] });
+  vi.spyOn(api, 'listPostRevisions').mockResolvedValue({ revisions: [] });
+  vi.spyOn(HTMLElement.prototype, 'getClientRects').mockReturnValue([new DOMRect()] as unknown as DOMRectList);
+  await mount(Detail, '/post/123');
+  const trigger = get('[aria-label="更多操作"]');
+  trigger.click();
+  await flush();
+  button('编辑历史').focus();
+  button('编辑历史').click();
+  await flush();
+  const close = get('[role="dialog"][aria-label="编辑历史"] button');
+  expect(document.activeElement).toBe(close);
+  for (const shiftKey of [false, true]) {
+    const tab = new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true });
+    close.dispatchEvent(tab);
+    expect(tab.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(close);
+  }
+  close.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  await flush();
+  expect(document.activeElement).toBe(trigger);
+  expect(trigger.getAttribute('aria-expanded')).toBe('false');
 });
 
 it('keeps untouched GFM source across visual mode, paragraph edits and autosave', async () => {
@@ -106,7 +235,7 @@ it('round-trips compose metadata and clears it together', async () => {
   fill('#compose-body', '正文');
   fill('[aria-label="文章标签"]', 'ABC');
   fill('[aria-label="专题合集"]', '专题1');
-  fill('[placeholder="SEO 标题"]', '搜索标题');
+  fill('[id="seo-title"]', '搜索标题');
   fill('[type="datetime-local"]', '2099-05-01T01:00');
   await vi.advanceTimersByTimeAsync(600);
   expect(usePrefsStore().readComposeDraft('author')).toMatchObject({
@@ -117,7 +246,7 @@ it('round-trips compose metadata and clears it together', async () => {
   await flush();
   expect(get('[aria-label="专题合集"]').value).toBe('');
   expect(get('[type="datetime-local"]').value).toBe('');
-  expect(get('[placeholder="SEO 标题"]').value).toBe('');
+  expect(get('[id="seo-title"]').value).toBe('');
   expect(usePrefsStore().readComposeDraft('author')).toBeNull();
 });
 
@@ -130,10 +259,12 @@ async function edit(post: Partial<PostItem>) {
 
 it.each(['pending','published','folded'] as const)('retains %s on ordinary save and allows clearing metadata', async status => {
   const send = await edit({ status, slug: 'slug', seriesName: '专题', customSeo: { metaTitle: 'old' },
+    tags: [{ id: 'ml', slug: 'machine-learning', name: 'Machine Learning', color: '#376bb3' }],
     scheduledAt: '2020-01-01T00:00:00Z' });
+  fill('[aria-label="文章标签"]', '');
   fill('[aria-label="专题合集"]', '');
   fill('[aria-label="自定义链接 slug"]', '');
-  fill('[placeholder="SEO 标题"]', '');
+  fill('[id="seo-title"]', '');
   button('保存修改').click();
   const payload = send.mock.calls[0]![0];
   expect(payload).toMatchObject({ tags: [], slug: null, seriesName: null, customSeo: null });
@@ -203,4 +334,89 @@ it('isolates newsletter failures and confirms page deletion by name', async () =
   resolveConfirm(true);
   await flush();
   expect(remove).toHaveBeenCalledWith('1');
+});
+
+it('omits untouched metadata and media so a title edit cannot overwrite newer values', async () => {
+  const customSeo = { metaTitle: 'Example', canonicalUrl: 'https://example.test/original' };
+  const mediaIds = ['audio', 'image'];
+  const send = await edit({ status: 'published', customSeo, mediaIds,
+    tags: [{ id: 'ml', slug: 'machine-learning', name: 'Machine Learning', color: '#376bb3' }],
+    media: [{ id: 'audio', mediaKind: 'audio', url: '/song.ogg' }, { id: 'image', mediaKind: 'image', url: '/pic.jpg' }],
+  });
+  fill('#compose-title', 'Revised');
+  button('保存修改').click();
+  expect(send.mock.calls[0]![0]).toStrictEqual({ id: '123', title: 'Revised' });
+});
+
+it('does not send an empty PATCH after undoing an edit', async () => {
+  const send = await edit({ status: 'published' });
+  fill('#compose-title', 'Revised');
+  fill('#compose-title', article.title);
+  button('保存修改').click();
+  await flush();
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('sends selected visibility together with a changed allow list', async () => {
+  const send = await edit({ status: 'published', visibility: 'selected', allowedUserIds: ['reader1'] });
+  fill('#compose-allow', 'reader1, reader2');
+  button('保存修改').click();
+  expect(send.mock.calls[0]![0]).toStrictEqual({
+    id: '123', visibility: 'selected', allowedUserIds: ['reader1', 'reader2'],
+  });
+});
+
+it('keeps the full precision schedule on a title-only save', async () => {
+  const send = await edit({ status: 'scheduled', scheduledAt: '2099-05-01T01:00:37.123Z' });
+  fill('#compose-title', 'Revised');
+  button('定时发布').click();
+  expect(send.mock.calls[0]![0]).toStrictEqual({ id: '123', title: 'Revised' });
+});
+
+it('requests immediate publication when the author clears a schedule', async () => {
+  const send = await edit({ status: 'scheduled', scheduledAt: '2099-05-01T01:00:37.123Z' });
+  fill('[type="datetime-local"]', '');
+  await flush();
+  button('立即发布').click();
+  expect(send.mock.calls[0]![0]).toStrictEqual({ id: '123', status: 'published' });
+});
+
+it('sends the status when withdrawing an otherwise unmodified post', async () => {
+  const send = await edit({ status: 'published' });
+  button('撤回为草稿').click();
+  await flush();
+  resolveConfirm(true);
+  await flush();
+  expect(send.mock.calls[0]![0]).toStrictEqual({ id: '123', status: 'draft' });
+});
+
+it('keeps the relative order of audio and images when a different attachment is removed', async () => {
+  const send = await edit({ status: 'published', mediaIds: ['file', 'audio', 'image'], media: [
+    { id: 'file', mediaKind: 'file', url: '/file.txt' },
+    { id: 'audio', mediaKind: 'audio', url: '/song.ogg' },
+    { id: 'image', mediaKind: 'image', url: '/pic.jpg' },
+  ] });
+  button('移除').click();
+  await flush();
+  button('保存修改').click();
+  expect(send.mock.calls[0]![0].mediaIds).toEqual(['audio', 'image']);
+});
+
+it('sends an empty media list when the last image is removed', async () => {
+  const send = await edit({ status: 'published', mediaIds: ['image'],
+    media: [{ id: 'image', mediaKind: 'image', url: '/pic.jpg' }] });
+  get('[aria-label="移除图片"]').click();
+  await flush();
+  button('保存修改').click();
+  expect(send.mock.calls[0]![0].mediaIds).toEqual([]);
+});
+
+it('preserves the original canonical URL when editing SEO and adding a tag', async () => {
+  const canonicalUrl = 'https://example.test/original';
+  const send = await edit({ status: 'published', customSeo: { canonicalUrl },
+    tags: [{ id: 'ml', slug: 'machine-learning', name: 'Machine Learning', color: '#376bb3' }] });
+  fill('[id="seo-title"]', 'Updated');
+  fill('[aria-label="文章标签"]', 'Machine Learning, Vue');
+  button('保存修改').click();
+  expect(send.mock.calls[0]![0]).toMatchObject({ customSeo: { canonicalUrl, metaTitle: 'Updated' }, tags: ['Machine Learning', 'Vue'] });
 });

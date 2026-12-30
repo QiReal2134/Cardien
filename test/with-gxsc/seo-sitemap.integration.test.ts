@@ -7,7 +7,7 @@ import { blocks, posts, users } from '@server/db/schema';
 import { MemoryKvStore } from '@server/services/cache-kv';
 import { hashPassword } from '@server/services/password';
 import { MemoryStorageService } from '@server/services/storage-r2';
-import { FORUM_PLUGINS } from '@shared/plugins';
+import { GAME_INSTALLED, FORUM_PLUGINS } from '@shared/plugins';
 
 const ORIGIN = 'https://forum.example';
 const SETUP_TOKEN = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718';
@@ -262,7 +262,7 @@ describe('SEO · public HTML and discovery endpoints', () => {
   it('publishes working canonical documents, not search results, codes or app-only URLs', async () => {
     await h.initSite('none', 'legacy');
     const xml = await (await h.app.request('/sitemap.xml')).text();
-    for (const path of ['/', '/articles', '/boards', '/toys', '/game', '/privacy', '/guidelines']) {
+    for (const path of ['/', '/articles', '/boards', '/toys', ...(GAME_INSTALLED ? ['/game'] : []), '/privacy', '/guidelines']) {
       const res = await h.app.request(path);
       const html = await res.text();
       expect(xml).toContain(`<loc>${ORIGIN}${path}</loc>`);
@@ -313,6 +313,11 @@ describe('SEO · public HTML and discovery endpoints', () => {
     await saveSiteConfig(h.dbHandle.db, { plugins: { ...FORUM_PLUGINS, game: true } }, true, h.kv);
 
     const xmlGameOnly = await (await h.app.request(`${ORIGIN}/sitemap.xml`)).text();
+    if (!GAME_INSTALLED) {
+      expect(xmlGameOnly).not.toContain('/game');
+      expect((await h.app.request('/game')).status).toBe(404);
+      return;
+    }
     expect(xmlGameOnly).toContain(`<loc>${ORIGIN}/game</loc>`);
     expect(xmlGameOnly).not.toContain('/toys');
 

@@ -61,6 +61,7 @@ export interface PostPollJson {
   voteId?: string;
   title?: string;
   question?: string;
+  durationMs?: number;
   options: string[];
   expiresAt?: string | null;
   multiple?: boolean;
@@ -286,6 +287,8 @@ export const posts = pgTable(
       foreignColumns: [t.id],
       name: 'fk_posts_root_comment',
     }).onDelete('cascade'),
+    index('idx_posts_publication_feed').on(t.isPinned.desc(), sql`COALESCE(${t.publishedAt}, ${t.createdAt}) DESC`, t.id.asc())
+      .where(sql`${t.parentId} IS NULL AND ${t.isDeleted} = FALSE AND ${t.isArchived} = FALSE AND ${t.status} = 'published'`),
     index('idx_posts_feed').on(t.parentId, t.isDeleted, t.isArchived, t.status, t.createdAt),
     index('idx_posts_block_feed').on(t.blockId, t.parentId, t.isDeleted, t.isArchived, t.status, t.isPinned, t.createdAt),
     index('idx_posts_pinned').on(t.isPinned, t.createdAt),
@@ -1067,6 +1070,7 @@ export const tags = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
+    index('idx_tags_lower_name').on(sql`LOWER(${t.name})`),
     index('idx_tags_post_count').on(t.postCount, t.createdAt),
     check('chk_tags_post_count_nonneg', sql`${t.postCount} >= 0`),
   ],

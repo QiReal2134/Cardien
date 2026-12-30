@@ -6,7 +6,7 @@ import { createMemoryHistory, createRouter } from 'vue-router';
 import { installPageMetadata, setPostMetadata } from '@web/utils/seo';
 import { useSiteStore } from '@web/stores/site';
 import type { PostItem } from '@web/api/client';
-import { FORUM_PLUGINS, LEGACY_PLUGINS, type PluginFlags } from '@shared/plugins';
+import { GAME_INSTALLED, FORUM_PLUGINS, LEGACY_PLUGINS, type PluginFlags } from '@shared/plugins';
 import type { SiteConfig } from '@shared/constants';
 
 type SiteConfigWithPlugins = SiteConfig & { plugins?: PluginFlags };
@@ -44,12 +44,14 @@ it('keeps one canonical and removes public metadata on private navigation or vis
     const post = reactive<PostItem>({
       id: '123', title: '公开标题', content: '</script><img src=x>', isAnonymous: true,
       authorRealName: '真实姓名', authorName: '真实姓名', publiclyVisible: true,
-      createdAt: new Date().toISOString(), status: 'published', visibility: 'public',
+      createdAt: '2026-01-01T00:00:00Z', publishedAt: '2026-03-01T00:00:00Z', status: 'published', visibility: 'public',
     });
     setPostMetadata(post);
     await nextTick();
     expect(canonical()).toBe('https://wall.example/post/123');
     expect(document.title).toBe('公开标题 · 测试社区');
+    expect(document.head.querySelector('meta[property="article:published_time"], meta[name="article:published_time"]')?.getAttribute('content')).toBe(post.publishedAt);
+    expect(document.head.querySelector('script[type="application/ld+json"]')?.textContent).toContain('"datePublished":"2026-03-01T00:00:00Z"');
     expect(document.head.innerHTML).not.toContain('真实姓名');
     expect(document.querySelector('img')).toBeNull();
     post.visibility = 'private';
@@ -117,8 +119,10 @@ it('omits canonical and metadata for disabled game and toys routes', async () =>
 
     (site.config as SiteConfigWithPlugins).plugins = { ...LEGACY_PLUGINS };
     await nextTick();
-    expect(canonical()).toBe('https://forum.example/game');
-    expect(document.title).toBe('游戏 · 测试社区');
+    if (GAME_INSTALLED) {
+      expect(canonical()).toBe('https://forum.example/game');
+      expect(document.title).toBe('游戏 · 测试社区');
+    } else expectNoindex();
   } finally {
     scope.stop();
     document.head.replaceChildren();

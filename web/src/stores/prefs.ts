@@ -288,10 +288,10 @@ export const usePrefsStore = defineStore('prefs', () => {
     return true;
   });
 
-  const richMotionEnabled = computed<boolean>(() => {
-    if (reduceMotion.value || osReducedMotion.value) return false;
-    return resolvedPerfTier.value === 'high';
-  });
+  const motionReduced = computed(() =>
+    reduceMotion.value || osReducedMotion.value || resolvedPerfTier.value === 'low'
+  );
+  const richMotionEnabled = computed(() => !motionReduced.value && resolvedPerfTier.value === 'high');
 
   function applyDomTheme(): void {
     if (typeof document === 'undefined') return;
@@ -303,7 +303,7 @@ export const usePrefsStore = defineStore('prefs', () => {
     root.setAttribute('theme-mode', mode);
     root.setAttribute('data-perf', tier);
     root.setAttribute('data-glass', glassEnabled.value ? 'on' : 'off');
-    if (reduceMotion.value || osReducedMotion.value || tier === 'low') {
+    if (motionReduced.value) {
       root.setAttribute('data-motion', 'reduce');
     } else if (tier === 'balanced') {
       root.setAttribute('data-motion', 'reduced');
@@ -562,6 +562,7 @@ export const usePrefsStore = defineStore('prefs', () => {
     siteDefaultTheme,
     resolvedTheme,
     reduceMotion,
+    motionReduced,
     perfMode,
     resolvedPerfTier,
     glassEnabled,

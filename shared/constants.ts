@@ -552,6 +552,7 @@ export const ERROR_CODES = {
   QUOTA_EXCEEDED: 'QUOTA_EXCEEDED',
   MEDIA_NOT_READY: 'MEDIA_NOT_READY',
   STORAGE_UNAVAILABLE: 'STORAGE_UNAVAILABLE',
+  FEEDBACK_UNAVAILABLE: 'FEEDBACK_UNAVAILABLE',
 
   // 自动更新
   UPDATE_UNAVAILABLE: 'UPDATE_UNAVAILABLE',
@@ -618,6 +619,7 @@ export const ERROR_CODE_MESSAGES: Readonly<Record<ErrorCode, string>> = {
   QUOTA_EXCEEDED: '上传配额已达上限，请稍后再试',
   MEDIA_NOT_READY: '图片尚未完成上传或安全校验',
   STORAGE_UNAVAILABLE: '图片存储服务暂未配置或不可用',
+  FEEDBACK_UNAVAILABLE: '暂无反馈接收人，反馈未送达',
 
   UPDATE_UNAVAILABLE: '自动更新尚未部署，请先在服务器安装 cardien-update 单元',
   UPDATE_IN_PROGRESS: '已有更新任务正在执行',

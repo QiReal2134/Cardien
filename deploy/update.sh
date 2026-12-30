@@ -231,6 +231,9 @@ if ! validate_repo "$REPO"; then
   fail "非法的 REPO 格式：$REPO"
 fi
 
+if [ -e Game-plugin ] || [ -e .game-install.json ]; then
+  fail "已安装独立 Game-plugin，请用匹配的源码和前端产物一起更新"
+fi
 if [ -e GXSC-plugin ] || [ -e .gxsc-install.json ]; then
   [ -f .gxsc-install.json ] || fail "扩展不受安装器管理，拒绝覆盖"
   node scripts/components.mjs status || fail "扩展校验失败"
@@ -415,9 +418,6 @@ tar --no-same-owner --no-same-permissions -xzf "$TMP_DIR/dist.tar.gz" -C "$TMP_D
 [ -f "$TMP_DIR/dist/index.html" ] && [ ! -L "$TMP_DIR/dist/index.html" ] \
   || fail "解压结果异常：未找到普通文件 dist/index.html"
 
-if [ -n "$GXSC_VERSION" ]; then
-  [ -f "$TMP_DIR/dist/game/js/engine.js" ] || fail "组合包缺少 GXSC 资源"
-fi
 if [ "$COMPONENT" = gxsc ]; then
   status_step "plugin" "更新 GXSC-plugin"
   git init -q "$TMP_DIR/plugin"
@@ -432,6 +432,8 @@ if [ "$COMPONENT" = gxsc ]; then
   node scripts/components.mjs replace "$TMP_DIR/plugin"
   PLUGIN_UPDATED=1
 fi
+
+[ ! -d "$TMP_DIR/dist/game" ] || fail "前端包含未安装的游戏资源"
 
 # 原子替换：先暂存旧目录，待数据库迁移成功后才删除，确保迁移失败时可回滚
 log "替换 web/dist …"

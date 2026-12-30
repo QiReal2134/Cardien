@@ -30,6 +30,7 @@ export const useAuthStore = defineStore('auth', () => {
 
   const authModalOpen = ref(false);
   const authModalTab = ref<AuthModalTab>('login');
+  const pendingAdminPath = ref('');
   const pendingInviteCode = ref('');
   let sessionPromise: Promise<SessionUser | null> | null = null;
 
@@ -108,6 +109,7 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   function closeAuthModal(): void {
+    pendingAdminPath.value = '';
     authModalOpen.value = false;
     if (!sessionExpired.value) {
       sessionExpiredNotice.value = '';
@@ -245,6 +247,7 @@ export const useAuthStore = defineStore('auth', () => {
       user.value = null;
       permissionsRaw.value = '0';
       lastKnownUid.value = null;
+      pendingAdminPath.value = '';
       sessionExpired.value = false;
       sessionExpiredNotice.value = '';
       pendingInviteCode.value = '';
@@ -300,6 +303,7 @@ export const useAuthStore = defineStore('auth', () => {
     lastKnownUid,
     authModalOpen,
     authModalTab,
+    pendingAdminPath,
     pendingInviteCode,
     isLoggedIn,
     currentUid,

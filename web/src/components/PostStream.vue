@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref } from 'vue';
+import { computed, defineAsyncComponent, inject, ref, watchPostEffect } from 'vue';
 import { RouterLink } from 'vue-router';
 import { api, ApiError, type PostItem } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { useHomePosters } from '@web/composables/useHomePosters';
 import { useReadingPosition } from '@web/composables/useReadingPosition';
+import { searchFocusKey } from '@web/composables/usePostNavigation';
 import { usePostStream, type StreamFilter } from '@web/composables/usePostStream';
 import PostListRow from './PostListRow.vue';
 import PosterCarousel from './PosterCarousel.vue';
@@ -24,6 +25,35 @@ const { items, total, loading, loadingMore, waiting, busy, hasMore, error, moreE
   loadSentinel, load, loadMore, removeSaved } = usePostStream(props);
 const listEl = useReadingPosition({
   count: computed(() => items.value.length), busy, hasMore, moreError, loadMore,
+});
+const stream = ref<HTMLElement | null>(null);
+const searchFocus = inject(searchFocusKey, null);
+
+function focusResults() {
+  const root = props.mode === 'blog' ? listEl.value : stream.value;
+  const heading = root?.querySelector<HTMLElement>('[data-search-heading]');
+  if (!heading) return;
+  heading.focus({ preventScroll: true });
+  heading.scrollIntoView?.({ block: 'nearest' });
+}
+
+// Consume explicit submissions only. Back navigation restores the original post link.
+watchPostEffect(() => {
+  if (props.query && searchFocus?.pending.value === props.query) {
+    searchFocus.pending.value = '';
+    focusResults();
+  }
+});
+
+function retry() {
+  void load();
+  if (props.query) focusResults();
+}
+
+const searchStatus = computed(() => {
+  if (!props.query || error.value) return '';
+  if (waiting.value || loading.value) return '搜索中…';
+  return total.value == null ? '' : `搜索结果 ${total.value} 条`;
 });
 const likeInFlight = new Set<string>();
 const bookmarkInFlight = new Set<string>();
@@ -122,25 +152,26 @@ function openReport(postId: string) {
       :items="items" :can-write="auth.isLoggedIn && auth.user?.role === 'super_admin'"
       :loading="waiting || loading" :error="error" :more-error="moreError" :searching="Boolean(query)"
       :query="query" :has-more="hasMore" :loading-more="loadingMore"
-      @retry="load()" @more="loadMore" @clear="emit('clear')" />
+      @retry="retry" @more="loadMore" @clear="emit('clear')" />
   </div>
-  <section v-else class="ds-mobile-flat post-stream min-w-0">
+  <section v-else ref="stream" class="ds-mobile-flat post-stream min-w-0">
     <slot :total="total" />
+    <p role="status" aria-atomic="true" class="sr-only">{{ searchStatus }}</p>
     <Transition name="ds-fade" mode="out-in">
       <div v-if="error" key="error" class="stream-state" role="alert">
         <IconSvg name="alert" :size="24" class="text-[var(--ds-color-danger)]" />
         <p>{{ error }}</p>
-        <button type="button" class="ds-btn ds-btn--sm" @click="load()">
+        <button type="button" class="ds-btn ds-btn--sm" @click="retry">
           <IconSvg name="refresh" :size="14" /> 重试
         </button>
       </div>
-      <div v-else-if="waiting || loading" key="loading" role="status" class="px-4 md:px-6">
-        <span class="sr-only">加载中…</span>
+      <div v-else-if="waiting || loading" key="loading" :role="query ? undefined : 'status'" class="px-4 md:px-6">
+        <span v-if="!query" class="sr-only">加载中…</span>
         <div v-for="i in 4" :key="i" aria-hidden="true" class="stream-skeleton animate-pulse">
           <span class="w-2/5" /><span class="w-4/5" /><span class="w-1/4" />
         </div>
       </div>
-      <div v-else-if="!items.length" key="empty" class="stream-state" role="status">
+      <div v-else-if="!items.length" key="empty" class="stream-state" :role="query ? undefined : 'status'">
         <PosterCarousel v-if="inlinePoster" :slides="posters" />
         <IconSvg :name="query ? 'search' : mode === 'saved' ? 'bookmark' : 'article'" :size="26" />
         <p>{{ query ? '未找到帖子' : mode === 'saved' ? '暂无收藏' : '暂无帖子' }}</p>

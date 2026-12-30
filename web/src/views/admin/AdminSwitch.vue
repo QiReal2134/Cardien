@@ -38,7 +38,10 @@ const emit = defineEmits<{ 'update:modelValue': [value: boolean] }>();
   background: white;
 }
 .admin-switch[aria-checked=true] > span { background: var(--ds-color-brand); }
-.admin-switch[aria-checked=true] > span::before { transform: translateX(14px); }
+.admin-switch[aria-checked=true] > span::before {
+  background: var(--ds-color-on-brand);
+  transform: translateX(14px);
+}
 .admin-switch:disabled { opacity: .5; cursor: not-allowed; }
 @media (pointer: coarse), (max-width: 767px) {
   .admin-switch { height: 44px; }

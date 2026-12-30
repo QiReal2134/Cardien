@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, provide, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { siteDescription } from '@shared/seo';
 import { isPluginEnabled } from '@shared/plugins';
@@ -9,8 +9,8 @@ import { useAuthStore } from '@web/stores/auth';
 import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
 import { useDmStore } from '@web/stores/dm';
-import { usePostNavigation } from '@web/composables/usePostNavigation';
-import { useMediaQuery } from '@web/composables/useMediaQuery';
+import { searchFocusKey, usePostNavigation } from '@web/composables/usePostNavigation';
+import { DESKTOP_QUERY, useMediaQuery } from '@web/composables/useMediaQuery';
 import {
   onSystemNotificationClick,
   registerNotificationServiceWorker,
@@ -50,6 +50,9 @@ const searchTrigger = ref<HTMLButtonElement | null>(null);
 const mainContent = ref<HTMLElement | null>(null);
 const searchInput = ref<HTMLInputElement | null>(null);
 const searchText = ref(searchQuery.value);
+const searchShortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K';
+const pendingSearch = ref('');
+provide(searchFocusKey, { pending: pendingSearch, focusControl: focusSearchControl });
 
 const unreadMessages = computed(() => site.unreadMessages);
 const unreadNotifications = computed(() => site.unreadNotifications);
@@ -168,6 +171,7 @@ const shouldBlockByWall = computed(
 watch(
   () => [route.path, searchQuery.value] as const,
   ([, q]) => {
+    pendingSearch.value = '';
     searchText.value = q;
     searchOpen.value = false;
   }
@@ -204,7 +208,11 @@ function prefetchGameEntry() {
   preloadGameAssets();
 }
 
-const isMobile = useMediaQuery('(max-width: 767px)');
+const desktop = useMediaQuery(DESKTOP_QUERY);
+const isMobile = computed(() => !desktop.value);
+function prefetchPlayLink(id: string) {
+  if (id === 'game') prefetchGameEntry();
+}
 const visiblePlayLinks = computed(() => blog.value ? [] : getVisiblePlayLinks(site.config));
 
 const mobileTabItems: NavItem[] = [
@@ -223,6 +231,15 @@ const ownHeader = computed(() => mobileChat.value || (
   (route.name === 'post-detail' || (route.name === 'compose' && auth.isLoggedIn))
 ));
 const communityPage = computed(() => ['feed', 'boards', 'articles', 'post-detail', 'saved', 'credits', 'tags', 'tag-detail', 'archives', 'series', 'custom-page'].includes(String(route.name)));
+const skipTarget = computed(() => communityPage.value && !blog.value && !shouldBlockByWall.value
+  ? '#community-content' : '#main-content');
+
+function skipToContent() {
+  const content = mainContent.value?.querySelector<HTMLElement>(skipTarget.value) ?? mainContent.value;
+  content?.focus({ preventScroll: true });
+  content?.scrollIntoView({ block: 'start' });
+}
+
 const wide = useMediaQuery('(min-width: 1280px)');
 const workspace = computed(() => !blog.value && wide.value && communityPage.value && !shouldBlockByWall.value);
 const flatPage = computed(() => communityPage.value || route.path.startsWith('/toys/') || ['compose', 'me', 'messages', 'toys', 'privacy', 'guidelines'].includes(String(route.name)));
@@ -328,37 +345,45 @@ function scrollToTop() {
 
 function openSearch() {
   if (ownHeader.value) return;
+  pendingSearch.value = '';
   closeMore();
   notifOpen.value = false;
   if (!workspace.value) searchOpen.value = true;
   void nextTick(() => searchInput.value?.focus({ preventScroll: true }));
 }
 
-function submitSearch() {
+async function submitSearch() {
   const q = searchText.value.trim();
-  if (!q) {
-    clearSearch();
-    return;
-  }
+  if (!q) return cancelSearch();
   searchText.value = q;
-  searchInput.value?.blur();
-  // The result heading carries the query. Give the compact toolbar back to navigation.
+  await router.push(articles(activeBlock.value, q));
+  if (searchQuery.value !== q || shouldBlockByWall.value) return;
   searchOpen.value = false;
-  if (!workspace.value) mainContent.value?.focus({ preventScroll: true });
-  void router.push(articles(activeBlock.value, q));
+  // The page transition may mount the results after router.push resolves.
+  pendingSearch.value = q;
+}
+
+function focusSearchControl() {
+  void nextTick(() => (workspace.value ? searchInput : searchTrigger).value?.focus({ preventScroll: true }));
+}
+
+function cancelSearch() {
+  searchText.value = searchQuery.value;
+  searchOpen.value = false;
+  focusSearchControl();
 }
 
 function clearSearch() {
   searchText.value = '';
   searchOpen.value = false;
-  clearSearchQuery();
-  void nextTick(() => (workspace.value ? searchInput : searchTrigger).value?.focus({ preventScroll: true }));
+  void clearSearchQuery();
+  focusSearchControl();
 }
 
 function escapeSearch(e: KeyboardEvent) {
   if (e.isComposing) return;
   e.preventDefault();
-  clearSearch();
+  cancelSearch();
 }
 
 function onGlobalKeydown(e: KeyboardEvent) {
@@ -373,23 +398,7 @@ function onGlobalKeydown(e: KeyboardEvent) {
   if (ownHeader.value || document.querySelector('[aria-modal="true"]')) {
     return;
   }
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-    e.preventDefault();
-    openSearch();
-    return;
-  }
-  const activeEl = document.activeElement as HTMLElement | null;
-  const activeTag = activeEl?.tagName;
-  if (
-    e.key === '/' &&
-    !e.ctrlKey &&
-    !e.metaKey &&
-    !e.altKey &&
-    activeTag !== 'INPUT' &&
-    activeTag !== 'TEXTAREA' &&
-    activeTag !== 'SELECT' &&
-    !activeEl?.isContentEditable
-  ) {
+  if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
     e.preventDefault();
     openSearch();
   }
@@ -397,6 +406,7 @@ function onGlobalKeydown(e: KeyboardEvent) {
 
 function onOutsideInteraction(e: Event) {
   const target = e.target as Node;
+  if (pendingSearch.value) pendingSearch.value = '';
   if (searchOpen.value && !workspace.value && searchInput.value?.form &&
       !searchInput.value.form.contains(target) && !searchTrigger.value?.contains(target)) {
     searchOpen.value = false;
@@ -437,6 +447,8 @@ let stopNotifClick: (() => void) | null = null;
 watch(
   () => auth.isLoggedIn ? auth.currentUid : null,
   (uid) => {
+    feedbackOpen.value = false;
+    feedbackMounted.value = false;
     ++notifSeq;
     notifItems.value = [];
     notifError.value = '';
@@ -492,7 +504,7 @@ onUnmounted(() => {
 
 <template>
   <div class="min-h-dvh flex flex-col" :class="{ workspace, 'community-shell': communityPage && !shouldBlockByWall, 'blog-shell': blog && communityPage }">
-    <a href="#main-content" class="skip-link" @click.prevent="mainContent?.focus()">跳到正文</a>
+    <a :href="skipTarget" class="skip-link" @click.prevent="skipToContent">跳到正文</a>
     <header v-if="!ownHeader" class="site-header sticky top-0 z-40 h-14 flex items-center justify-between gap-3 border-b border-[var(--ds-color-border)] bg-[var(--ds-color-surface)]">
       <div class="flex items-center gap-3 lg:gap-5 min-w-0" :inert="isMobile && searchOpen">
         <RouterLink to="/" :aria-label="site.config.siteName" class="flex items-center gap-2 min-w-0 no-underline text-[var(--ds-color-text)]">
@@ -532,8 +544,8 @@ onUnmounted(() => {
             :to="link.to"
             class="ds-toptab play-tab"
             :aria-current="link.match(route.path) ? 'page' : undefined"
-            @pointerenter="link.id === 'game' && prefetchGameEntry()"
-            @focus="link.id === 'game' && prefetchGameEntry()"
+            @pointerenter="prefetchPlayLink(link.id)"
+            @focus="prefetchPlayLink(link.id)"
           >
             {{ link.label }}
           </RouterLink>
@@ -571,24 +583,25 @@ onUnmounted(() => {
           role="search"
           class="header-search flex items-center gap-1.5 h-9 pl-3 pr-1.5 rounded-[var(--ds-radius-sm)] border border-[var(--ds-color-border)] md:w-[232px] transition-shadow"
           @submit.prevent="submitSearch"
+          @keydown.esc.stop="escapeSearch"
         >
           <IconSvg name="search" :size="15" class="text-[var(--ds-color-text-3)] shrink-0" />
           <input
             ref="searchInput"
             v-model="searchText"
             type="search" maxlength="100" enterkeyhint="search"
+            aria-keyshortcuts="Control+K Meta+K"
             :aria-label="blog ? '搜索文章' : activeBlock ? '搜索当前板块' : '搜索帖子'"
             :placeholder="blog ? '搜索文章' : activeBlock ? '搜索当前板块' : '搜索帖子'"
             class="flex-1 min-w-0 bg-transparent border-0 outline-none text-[0.8125rem] max-sm:text-[16px] text-[var(--ds-color-text)]"
-            @keydown.esc.stop="escapeSearch"
           />
-          <kbd v-if="workspace && !searchText && !route.query.q" aria-hidden="true" class="search-key">/</kbd>
+          <kbd v-if="workspace && !searchText && !searchQuery" aria-hidden="true" class="search-key">{{ searchShortcut }}</kbd>
           <button
             v-else
             type="button"
             class="w-8 h-8 rounded-full inline-flex items-center justify-center border-0 bg-transparent text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-soft)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
-            :aria-label="workspace ? '清除关键词' : '关闭搜索'"
-            @click="clearSearch"
+            :aria-label="workspace ? (searchQuery ? '清除搜索' : '清空输入') : '关闭搜索'"
+            @click="workspace ? clearSearch() : cancelSearch()"
           >
             <IconSvg name="x" :size="13" />
           </button>
@@ -598,7 +611,7 @@ onUnmounted(() => {
           ref="searchTrigger"
           type="button"
           class="ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0"
-          aria-keyshortcuts="/ Control+K Meta+K"
+          aria-keyshortcuts="Control+K Meta+K"
           title="搜索"
           aria-label="搜索"
           @click="openSearch"
@@ -938,7 +951,7 @@ onUnmounted(() => {
   transform: translateY(-150%);
 }
 .skip-link:focus { transform: none; }
-#main-content { scroll-margin-top: var(--ds-topbar); outline: none; }
+#main-content:focus { outline: 2px solid var(--ds-color-focus); outline-offset: -2px; }
 .community-shell {
   --reading-width: 832px;
   --aside-width: clamp(240px, 22vw, 268px);
@@ -987,7 +1000,8 @@ onUnmounted(() => {
 .search-key {
   display: grid;
   place-items: center;
-  width: 19px;
+  padding-inline: 5px;
+  white-space: nowrap;
   height: 20px;
   color: var(--ds-color-muted);
   font: 12px var(--ds-mono);
@@ -1029,14 +1043,14 @@ onUnmounted(() => {
   color: var(--ds-color-brand-text);
   background: var(--ds-color-brand-soft);
 }
-@media (min-width: 768px) {
+@media (min-width: 48rem) {
   .compose-link { order: 1; margin-inline: 6px 2px; height: 34px; font-size: 14px; }
   .site-actions > :last-child { order: 2; }
   .workspace .compose-link { border-radius: var(--ds-radius-sm); padding-inline: 15px; }
   .site-actions > :last-child:is(button) { font-size: var(--ds-text-sm); color: var(--ds-color-text); }
   .site-actions > :last-child:is(.ds-btn--primary) { color: var(--ds-color-on-brand); }
 }
-@media (min-width: 768px) and (max-width: 1279px) {
+@media (min-width: 48rem) and (max-width: 1279px) {
   .header-search {
     position: absolute;
     top: calc(100% + 4px);
@@ -1044,7 +1058,7 @@ onUnmounted(() => {
     box-shadow: var(--ds-shadow-pop);
   }
 }
-@media (max-width: 767px) {
+@media (width < 48rem) {
   .site-header { gap: 6px; height: 56px; padding-inline: 16px 8px; }
   .site-actions { gap: 0; }
   .site-actions .header-search { border: 1px solid var(--ds-color-border); }
@@ -1066,7 +1080,7 @@ onUnmounted(() => {
   .site-header > div:first-child { overflow: hidden; }
   .site-header > div:first-child > a { gap: 5px; min-height: 44px; min-width: 44px; }
 }
-@media (min-width: 768px) and (max-width: 919px) {
+@media (min-width: 48rem) and (max-width: 919px) {
   .ds-toptab-group .ds-toptab { padding-inline: 6px; }
 }
 </style>

@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import type { PosterSlide } from '@shared/constants';
 import { sanitizeUrl } from '@web/utils/text';
+import { usePrefsStore } from '@web/stores/prefs';
 import IconSvg from './IconSvg.vue';
 
 const props = defineProps<{
@@ -30,24 +31,19 @@ const safeSlides = computed<SafeSlide[]>(() =>
 );
 
 const activeIndex = ref(0);
+const prefs = usePrefsStore();
 const hovering = ref(false);
 const focused = ref(false);
-const isPaused = computed(() => hovering.value || focused.value);
+const pausedByUser = ref(false);
+const touching = ref(false);
+const isPaused = computed(() =>
+  pausedByUser.value || prefs.motionReduced || touching.value || hovering.value || focused.value
+);
 let timerId: number | null = null;
-let touchStartX = 0;
+let touchStart: Touch | undefined;
 
 const multi = computed(() => safeSlides.value.length > 1);
 const slidesSignature = computed(() => JSON.stringify(safeSlides.value));
-
-function isReducedMotion(): boolean {
-  if (typeof document === 'undefined') return false;
-  if (document.documentElement.getAttribute('data-motion') === 'reduce') return true;
-  return (
-    typeof window !== 'undefined' &&
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  );
-}
 
 function go(nextIdx: number) {
   const count = safeSlides.value.length;
@@ -68,11 +64,10 @@ function startTimer() {
     safeSlides.value.length > 1 &&
     !isPaused.value &&
     typeof document !== 'undefined' &&
-    !document.hidden &&
-    !isReducedMotion()
+    !document.hidden
   ) {
     timerId = window.setInterval(() => {
-      go(activeIndex.value + 1);
+      if (!isPaused.value && !document.hidden) go(activeIndex.value + 1);
     }, 5000);
   }
 }
@@ -92,21 +87,6 @@ function onSelectDot(idx: number) {
   if (!isPaused.value) startTimer();
 }
 
-function onMouseEnter() {
-  hovering.value = true;
-  stopTimer();
-}
-
-function onMouseLeave() {
-  hovering.value = false;
-  startTimer();
-}
-
-function onFocusIn() {
-  focused.value = true;
-  stopTimer();
-}
-
 function onFocusOut(e: FocusEvent) {
   const container = e.currentTarget as HTMLElement | null;
   const nextTarget = e.relatedTarget as Node | null;
@@ -114,21 +94,28 @@ function onFocusOut(e: FocusEvent) {
     return;
   }
   focused.value = false;
-  startTimer();
 }
 
 function onTouchStart(e: TouchEvent) {
-  touchStartX = e.touches[0]?.clientX ?? 0;
-  stopTimer();
+  touchStart = !touching.value && e.touches.length === 1 ? e.touches[0] : undefined;
+  touching.value = true;
+}
+
+function onTouchCancel(e: TouchEvent) {
+  touchStart = undefined;
+  touching.value = e.touches.length > 0;
 }
 
 function onTouchEnd(e: TouchEvent) {
-  const endX = e.changedTouches[0]?.clientX ?? 0;
-  const dx = endX - touchStartX;
-  if (multi.value && Math.abs(dx) > 36) {
+  const start = touchStart;
+  const end = e.changedTouches[0];
+  onTouchCancel(e);
+  if (!start || !end || touching.value || end.identifier !== start.identifier) return;
+  const dx = end.clientX - start.clientX;
+  const dy = end.clientY - start.clientY;
+  if (multi.value && Math.abs(dx) > 36 && Math.abs(dx) > Math.abs(dy)) {
     go(dx < 0 ? activeIndex.value + 1 : activeIndex.value - 1);
   }
-  startTimer();
 }
 
 function onVisibilityChange() {
@@ -136,6 +123,7 @@ function onVisibilityChange() {
   else startTimer();
 }
 
+watch(isPaused, startTimer);
 watch(slidesSignature, () => {
   activeIndex.value = 0;
   startTimer();
@@ -159,15 +147,15 @@ onUnmounted(() => {
     role="region" aria-roledescription="轮播"
     aria-label="精选海报"
     class="home-poster flex flex-col min-w-0 w-full max-w-md mx-auto"
-    @mouseenter="onMouseEnter"
-    @mouseleave="onMouseLeave"
-    @focusin="onFocusIn"
+    @mouseenter="hovering = true"
+    @mouseleave="hovering = false"
+    @focusin="focused = true"
     @focusout="onFocusOut"
     @keydown.left.prevent="onPrev"
     @keydown.right.prevent="onNext"
     @touchstart.passive="onTouchStart"
     @touchend.passive="onTouchEnd"
-    @touchcancel.passive="startTimer"
+    @touchcancel.passive="onTouchCancel"
   >
     <!-- Poster Viewport -->
     <div class="relative rounded-[var(--ds-radius-md)] overflow-hidden bg-[var(--ds-color-surface-soft)]">
@@ -228,7 +216,19 @@ onUnmounted(() => {
       </template>
     </div>
 
-    <div v-if="multi" class="flex items-center justify-center">
+    <div v-if="multi" class="flex flex-wrap items-center justify-center">
+      <button
+        v-if="!prefs.motionReduced"
+        type="button"
+        class="w-11 h-11 inline-flex items-center justify-center cursor-pointer rounded-full text-[var(--ds-color-text-2)]"
+        :aria-label="pausedByUser ? '继续轮播' : '暂停轮播'"
+        :title="pausedByUser ? '继续轮播' : '暂停轮播'"
+        @click="pausedByUser = !pausedByUser"
+      >
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+          <path :d="pausedByUser ? 'M4 2L14 8L4 14Z' : 'M3 2h3v12H3zM10 2h3v12h-3z'" />
+        </svg>
+      </button>
       <button
         v-for="(_, idx) in safeSlides"
         :key="idx"
@@ -290,7 +290,7 @@ onUnmounted(() => {
     transition: none !important;
   }
 }
-:global(:root[data-motion='reduce']) .poster-track {
+:root[data-motion='reduce'] .poster-track {
   transition: none !important;
 }
 </style>

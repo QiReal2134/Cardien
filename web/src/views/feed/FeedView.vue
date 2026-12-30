@@ -70,8 +70,10 @@ watch([() => props.mode, () => site.loading], ([mode, booting]) => {
       <FeedTabs v-if="mode === 'feed' && !searchQuery && recommendEnabled" :hot="sortBy === 'hot'" />
       <h2 v-else-if="mode === 'feed' && !searchQuery">最新</h2>
       <h1 v-else-if="mode === 'saved'">收藏</h1>
-      <h2 v-else>搜索结果 <span v-if="total != null" class="stream-total">{{ total }} 条</span></h2>
-      <button v-if="searchQuery" type="button" class="stream-query" aria-label="清除搜索" @click="clearSearch">
+      <h2 v-else data-search-heading tabindex="-1">搜索结果<span class="sr-only">「{{ searchQuery }}」</span>
+        <span v-if="total != null" class="stream-total">{{ total }} 条</span>
+      </h2>
+      <button v-if="searchQuery" type="button" class="stream-query" :aria-label="`${searchQuery}，清除搜索`" @click="clearSearch">
         <span class="truncate">{{ searchQuery }}</span><IconSvg name="x" :size="16" />
       </button>
       <PlayLinks v-else-if="mode === 'feed'" />
@@ -124,7 +126,7 @@ watch([() => props.mode, () => site.loading], ([mode, booting]) => {
 }
 .board-description { display: block; margin-top: 3px; font-size: var(--ds-text-sm); }
 .board-count { font-size: var(--ds-text-xs); font-variant-numeric: tabular-nums; }
-@media (min-width: 768px) {
+@media (min-width: 48rem) {
   .board-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); padding-bottom: 20px; }
 }
 </style>

@@ -8,6 +8,7 @@ import { and, desc, eq, gt, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import { resolveUserTitles, type CustomTitleBadge } from '@shared/levels';
 import { BLOCK_PERM, PERM, canManageAllBlocks, hasBlockPerm, hasPerm, type PermInput } from '@shared/permissions';
 import type { DbExecutor } from '../client.js';
+import { publicationTime } from './public-post.js';
 import { loadCustomTitlesForUsers } from './custom-titles.js';
 import {
   blockMembers,
@@ -515,6 +516,7 @@ export async function listActivePinned(
         reportCount: posts.reportCount,
         isDeleted: posts.isDeleted,
         isArchived: posts.isArchived,
+        publishedAt: posts.publishedAt,
         createdAt: posts.createdAt,
         updatedAt: posts.updatedAt,
         authorName: users.name,
@@ -544,7 +546,7 @@ export async function listActivePinned(
           or(isNull(users.isBanned), eq(users.isBanned, false)),
         ),
       )
-      .orderBy(desc(posts.createdAt))
+      .orderBy(desc(publicationTime))
       .limit(100),
     opts.pollsEnabled === false ? [] : db
       .select()

@@ -104,6 +104,10 @@ export const envSchema = z.object({
   IP_RATE_WINDOW_MS: numberWithDefault(1_000, 100, 600_000),
 
   GAME_STUN_URLS: optionalTrimmedString('stun:stun.miwifi.com:3478,stun:stun.cloudflare.com:3478'),
+  /** Optional TURN URLs for networks where direct ICE candidates are blocked. */
+  GAME_TURN_URLS: optionalTrimmedString(''),
+  GAME_TURN_USERNAME: optionalTrimmedString(''),
+  GAME_TURN_CREDENTIAL: optionalTrimmedString(''),
 
   /* 数据库与 Supabase Realtime */
   DATABASE_URL: optionalTrimmedString(''),

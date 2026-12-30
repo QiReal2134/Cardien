@@ -36,6 +36,8 @@ cardien-web-dist-*.zip
 # 本地 PGlite 验证库（临时目录，勿入库）
 .tmp-pglite-verify/
 
+/Game-plugin/
+/.game-install.json
 /GXSC-plugin/
 /.gxsc-install.json
 /.cardien-stage-*/

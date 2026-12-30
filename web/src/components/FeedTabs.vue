@@ -30,6 +30,7 @@ defineProps<{ hot: boolean }>();
   text-decoration: none;
 }
 .feed-tabs a:hover { color: var(--ds-color-text); }
+.feed-tabs a:focus-visible { outline-offset: -4px; }
 .feed-tabs a[aria-current="page"] {
   color: var(--ds-color-brand-text);
   font-weight: 600;
@@ -42,7 +43,7 @@ defineProps<{ hot: boolean }>();
   border-radius: 2px 2px 0 0;
   background: var(--ds-color-indicator);
 }
-@media (min-width: 768px) {
+@media (min-width: 48rem) {
   .feed-tabs a { font-size: var(--ds-text-lg); }
 }
 </style>

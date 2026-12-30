@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import AdminSwitch from './AdminSwitch.vue';
-import { hasGxscPlugin } from '@web/installed';
+import { hasGamePlugin, hasGxscPlugin } from '@web/installed';
 import { confirmAction } from '@web/composables/useConfirm';
 import { useUnsavedChanges } from '@web/composables/useUnsavedChanges';
 import { computed, onMounted, onUnmounted, ref, toRaw } from 'vue';
@@ -42,7 +42,7 @@ import {
 
 const MAX_POSTER_SLIDES = 10;
 
-type ConfigFormState = Omit<SiteConfigState, 'plugins'>;
+type ConfigFormState = Omit<SiteConfigState, 'plugins'> & { gameEnabled: boolean };
 
 const site = useSiteStore();
 const chatEnabled = computed(() => site.isPluginEnabled('chat'));
@@ -130,6 +130,7 @@ function hydrateFormConfig(cfg: PartialSiteConfigInput): ConfigFormState {
   return cloneConfig({
     ...(baseDefaults as ConfigFormState),
     ...(restCfg as Partial<ConfigFormState>),
+    gameEnabled: _cfgPlugins?.game === true,
     registrationMode,
     themePreset,
     customCss: typeof cfg.customCss === 'string' ? cfg.customCss : '',
@@ -476,6 +477,9 @@ async function saveConfig() {
       const k = key as keyof ConfigFormState;
       return JSON.stringify(form.value[k]) !== JSON.stringify(baseline[k]);
     }));
+    if (hasGamePlugin && !hasGxscPlugin && baseline.gameEnabled !== form.value.gameEnabled) {
+      Object.assign(changed, { plugins: { game: form.value.gameEnabled } });
+    }
     const res = await api.adminUpdateConfig(changed as SiteConfigUpdatePayload);
     if (!res.config) throw new Error('保存失败');
     form.value = hydrateFormConfig(res.config);
@@ -603,6 +607,12 @@ onUnmounted(() => {
         </div>
       </t-card>
 
+      <t-card v-if="hasGamePlugin && !hasGxscPlugin" :bordered="true">
+        <div class="flex items-center justify-between gap-3">
+          <span>游戏</span>
+          <AdminSwitch v-model="form.gameEnabled" aria-label="游戏" />
+        </div>
+      </t-card>
       <t-card v-if="hasGxscPlugin" :bordered="true">
         <div class="flex items-center justify-between gap-3">
           <span class="text-sm font-medium text-[var(--ds-color-text)]">GXSC 扩展</span>

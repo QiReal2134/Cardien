@@ -7,7 +7,7 @@ import { SITE_CONFIG_CACHE_KEY, SITE_CONFIG_KEY } from '@server/db/queries/confi
 import { siteConfig } from '@server/db/schema';
 import { MemoryKvStore } from '@server/services/cache-kv';
 import { MemoryStorageService } from '@server/services/storage-r2';
-import { GXSC_INSTALLED, PLUGIN_DEFINITIONS, type PluginId } from '@shared/plugins';
+import { GAME_INSTALLED, GXSC_INSTALLED, PLUGIN_DEFINITIONS, type PluginId } from '@shared/plugins';
 
 // This file ships in the independent core; import only public core contracts.
 it('runs a complete forum lifecycle with the installed component set', async () => {
@@ -71,13 +71,21 @@ it('runs a complete forum lifecycle with the installed component set', async () 
     expect((await request('/api/recommend/pin', { targetType: 'post', targetId: id }, admin.cookie, 'DELETE')).status).toBe(200);
 
     const config = (await request('/api/config')).data;
+    const active = ids.filter(id => id === 'game' ? GAME_INSTALLED : GXSC_INSTALLED);
+    expect(PLUGIN_DEFINITIONS.map(d => d.id).sort()).toEqual(active.sort());
+    expect((await request('/api/game/lobby', undefined, admin.cookie)).status).toBe(404);
+    expect((await patch({ plugins: { game: true } })).status).toBe(GAME_INSTALLED ? 200 : 400);
+    if (GAME_INSTALLED) {
+      await kv.delete(SITE_CONFIG_CACHE_KEY);
+      expect((await request('/api/game/lobby', undefined, admin.cookie)).status).toBe(200);
+      expect((await patch({ plugins: { game: false } })).status).toBe(200);
+    }
     if (GXSC_INSTALLED) {
       const manifest = JSON.parse(await readFile(new URL('../GXSC-plugin/manifest.json', import.meta.url), 'utf8'));
       expect(manifest).toMatchObject({
         id: 'GXSC-plugin', cardienApi: 1,
         entries: { server: 'server/index.ts', shared: 'shared/index.ts', web: 'web/index.ts' },
       });
-      expect(PLUGIN_DEFINITIONS.map(d => d.id).sort()).toEqual([...ids].sort());
       expect(config.plugins).toEqual({ game: false, toys: false, chat: false, checkin: false, levels: true, invites: true, polls: true, recommend: true });
       expect((await request('/api/recommend')).status).toBe(200);
       expect((await patch({ plugins: { recommend: false } })).status).toBe(200);
@@ -85,7 +93,6 @@ it('runs a complete forum lifecycle with the installed component set', async () 
       expect((await patch({ plugins: { recommend: true } })).status).toBe(200);
       expect((await request('/api/recommend')).status).toBe(200);
     } else {
-      expect(PLUGIN_DEFINITIONS).toHaveLength(0);
       const disabled = Object.fromEntries(ids.map(key => [key, false]));
       expect(config.plugins).toEqual(disabled);
       expect(post.data.expAwarded).toBe(0);
@@ -104,7 +111,7 @@ it('runs a complete forum lifecycle with the installed component set', async () 
       await kv.delete(SITE_CONFIG_CACHE_KEY);
       expect((await request('/api/config')).data.plugins).toEqual(disabled);
       expect((await patch({ siteIntro: '核心独立站点' })).status).toBe(200);
-      expect((await db.db.select().from(siteConfig).where(where))[0].value.plugins).toEqual(dormant);
+      expect((await db.db.select().from(siteConfig).where(where))[0].value.plugins).toEqual(GAME_INSTALLED ? { ...dormant, game: false } : dormant);
       const signup = { nickname: '新成员', password: 'AnotherPass123!' };
       expect((await request('/api/auth/register', signup)).status).toBe(403);
       expect((await request('/api/auth/register', { ...signup, inviteCode: 'AABBCCDD' })).status).toBe(403);

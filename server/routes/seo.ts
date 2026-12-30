@@ -15,7 +15,7 @@ import {
   type PublicPost,
 } from '../../shared/seo';
 import { getCachedSiteConfigRow } from '../db/queries/config';
-import { publicPostCondition } from '../db/queries/public-post';
+import { publicPostCondition, publicationTime } from '../db/queries/public-post';
 import { blocks, customPages, posts, postTags, tags, users } from '../db/schema';
 import { loadPostTagsMap } from '../services/blog-helpers';
 import { isNotEffectivelyBannedSql } from './ban-filter';
@@ -179,15 +179,15 @@ async function listHtml(deps: AppDeps, path: string, slug?: string, blog = false
   }
   if (path !== '/' && path !== '/articles' && path !== '/archives') return '';
   const rows = await deps.db.select({
-    id: posts.id, slug: posts.slug, title: posts.title, content: sql<string>`left(${posts.content}, 160)`, createdAt: posts.createdAt,
+    id: posts.id, slug: posts.slug, title: posts.title, content: sql<string>`left(${posts.content}, 160)`, publishedAt: posts.publishedAt, createdAt: posts.createdAt,
   }).from(posts)
     .innerJoin(users, eq(users.id, posts.authorId))
     .leftJoin(blocks, eq(blocks.id, posts.blockId))
     .where(and(publicPostCondition(new Date(deps.now?.() ?? Date.now())), blog ? and(eq(users.role, 'super_admin'), eq(posts.isAnonymous, false)) : undefined,
       slug ? eq(blocks.slug, slug) : undefined))
-    .orderBy(desc(posts.createdAt), desc(posts.id)).limit(path === '/archives' ? 50 : 20);
+    .orderBy(desc(publicationTime), desc(posts.id)).limit(path === '/archives' ? 50 : 20);
   const items = rows.filter(p => isValidPostId(p.id)).map(p =>
-    `<li><a href="/post/${esc(p.slug || p.id)}">${esc(postHeading(p))}</a> <time>${p.createdAt.toISOString().slice(0, 10)}</time></li>`);
+    `<li><a href="/post/${esc(p.slug || p.id)}">${esc(postHeading(p))}</a> <time>${(p.publishedAt ?? p.createdAt).toISOString().slice(0, 10)}</time></li>`);
   return items.length ? `<h2>${blog ? '最新文章' : '最新帖子'}</h2><ul>${items.join('')}</ul>` : '';
 }
 
@@ -230,7 +230,7 @@ export function createSeoRoutes(deps: AppDeps, template?: string) {
         publicPostCondition(new Date(nowMs)),
         config.siteMode === 'blog' ? and(eq(users.role, 'super_admin'), eq(posts.isAnonymous, false)) : undefined,
       ))
-      .orderBy(desc(sql`COALESCE(${posts.publishedAt}, ${posts.createdAt})`), desc(posts.id))
+      .orderBy(desc(publicationTime), desc(posts.id))
       .limit(30);
   }
 
@@ -345,7 +345,7 @@ ${entriesXml}
             .leftJoin(blocks, eq(blocks.id, posts.blockId))
             .where(and(publicPostCondition(new Date(nowMs)),
               config.siteMode === 'blog' ? and(eq(users.role, 'super_admin'), eq(posts.isAnonymous, false)) : undefined))
-            .orderBy(desc(posts.createdAt), desc(posts.id))
+            .orderBy(desc(publicationTime), desc(posts.id))
             .limit(45_000),
         ]);
         for (const t of tagRows) {
@@ -436,7 +436,7 @@ ${entriesXml}
       const commentsHtml = ssrComments.length
         ? `<section aria-label="评论列表"><h2>评论 (${ssrComments.length})</h2><ul>${ssrComments.map(cm => `<li><strong>${esc(cm.authorName)}</strong>: ${renderServerSafeMarkdown(cm.content)}</li>`).join('')}</ul></section>`
         : '';
-      body = `<article><h1>${esc(meta.heading)}</h1><p>${esc(publicAuthor(post))} · <time datetime="${post.createdAt}">${post.createdAt.slice(0, 10)}</time></p>${tagLinks}<div class="ssr-prose">${renderedContent}</div>${commentsHtml}</article>`;
+      body = `<article><h1>${esc(meta.heading)}</h1><p>${esc(publicAuthor(post))} · <time datetime="${post.publishedAt ?? post.createdAt}">${(post.publishedAt ?? post.createdAt).slice(0, 10)}</time></p>${tagLinks}<div class="ssr-prose">${renderedContent}</div>${commentsHtml}</article>`;
     } else if (tagObj) {
       const tagPostRows = await db.select({ id: posts.id, slug: posts.slug, title: posts.title, content: sql<string>`left(${posts.content}, 120)` })
         .from(posts)
@@ -445,7 +445,7 @@ ${entriesXml}
         .innerJoin(users, eq(users.id, posts.authorId))
         .leftJoin(blocks, eq(blocks.id, posts.blockId))
         .where(and(eq(tags.slug, tagObj.slug), publicPostCondition(new Date(deps.now?.() ?? Date.now()))))
-        .orderBy(desc(posts.createdAt))
+        .orderBy(desc(publicationTime))
         .limit(30);
       body = `<h1>#${esc(tagObj.name)}</h1><p>${esc(tagObj.description)}</p><ul>${tagPostRows.map(p => `<li><a href="/post/${esc(p.slug || p.id)}">${esc(postHeading(p))}</a></li>`).join('')}</ul>`;
     } else if (meta.indexable) {

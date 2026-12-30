@@ -1,7 +1,12 @@
-import { computed } from 'vue';
+import { computed, inject, type InjectionKey, type Ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { isPluginEnabled } from '@shared/plugins';
 import { useSiteStore } from '@web/stores/site';
+
+export const searchFocusKey: InjectionKey<{
+  pending: Ref<string>;
+  focusControl: () => void;
+}> = Symbol('searchFocus');
 
 function text(value: unknown) {
   return typeof value === 'string' ? value.trim() : '';
@@ -12,6 +17,7 @@ export function usePostNavigation() {
   const route = useRoute();
   const router = useRouter();
   const site = useSiteStore();
+  const searchFocus = inject(searchFocusKey, null);
   const isList = computed(() => route.path === '/' || route.path === '/articles');
   const blog = computed(() => site.config.siteMode === 'blog');
   const activeBlock = computed(() => !blog.value && isList.value ? text(route.query.block) : '');
@@ -38,11 +44,12 @@ export function usePostNavigation() {
     void router.push(articles(slug));
   }
 
-  function clearSearch() {
+  async function clearSearch() {
     if (!searchQuery.value) return;
     const query = { ...route.query };
     delete query.q;
-    void router.replace({ path: route.path, query });
+    const failure = await router.replace({ path: route.path, query, hash: route.hash });
+    if (!failure) searchFocus?.focusControl();
   }
 
   return { activeBlock, searchQuery, recommendEnabled, sortBy, articles, selectBlock, clearSearch };

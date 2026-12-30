@@ -3,11 +3,12 @@ import { nextTick, ref, watch } from 'vue';
 import IconSvg from './IconSvg.vue';
 
 const props = withDefaults(defineProps<{
+  label?: string;
   bookmarked?: boolean;
   onBookmark?: () => void;
   canReport?: boolean;
   direction?: 'up' | 'down';
-}>(), { canReport: true, direction: 'up' });
+}>(), { label: '更多操作', canReport: true, direction: 'up' });
 defineEmits<{ report: [] }>();
 
 const open = ref(false);
@@ -74,7 +75,7 @@ function onTab(event: KeyboardEvent) {
     ref="trigger"
     type="button"
     class="inline-flex items-center justify-center w-11 h-11 shrink-0 rounded-full cursor-pointer text-[var(--ds-color-muted)] hover:text-[var(--ds-color-text)] hover:bg-[var(--ds-color-surface-soft)]"
-    aria-label="更多操作"
+    :aria-label="label"
     :aria-expanded="open"
     @click.stop="open = !open"
     @keydown.esc.stop="close"
@@ -88,7 +89,7 @@ function onTab(event: KeyboardEvent) {
       ref="panel"
       class="post-overflow ds-popover fixed z-50 min-w-36 max-h-[calc(100vh-16px)] overflow-y-auto p-1 rounded-[var(--ds-radius-md)]"
       role="group"
-      aria-label="更多操作"
+      :aria-label="label"
       @keydown.esc.stop.prevent="close"
       @keydown.tab="onTab"
       @click.capture="returnFocus"
@@ -109,7 +110,7 @@ function onTab(event: KeyboardEvent) {
 
 <style scoped>
 .post-overflow > :deep(:is(button, a)) {
-  display: var(--post-menu-display, flex);
+  display: flex;
   align-items: center;
   gap: 10px;
   width: 100%;

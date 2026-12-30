@@ -89,6 +89,7 @@ import {
   moderationLogs,
   notifications,
   pinnedItems,
+  postTags,
   posts,
   sessions,
   users,
@@ -103,7 +104,7 @@ import {
   normalizeWord,
 } from '../services/moderation';
 import { randomId } from '../services/password';
-import { refreshPostTagCounts } from '../services/blog-helpers';
+import { refreshPostTagCounts, refreshTagCounts } from '../services/blog-helpers';
 import { deliverPublication, recordFirstPublication } from '../services/publication';
 import { validateNicknameWithRules } from '../services/profile';
 import { checkForUpdate } from '../services/update-check';
@@ -1863,6 +1864,11 @@ export function createAdminRoutes(deps: AppDeps) {
 
       await db.transaction(async (tx) => {
         await tx.update(blocks).set(next).where(eq(blocks.id, id));
+        if (isPrivate !== undefined) {
+          const affected = await tx.selectDistinct({ id: postTags.tagId }).from(postTags)
+            .innerJoin(posts, eq(posts.id, postTags.postId)).where(eq(posts.blockId, id));
+          await refreshTagCounts(tx, affected.map(tag => tag.id));
+        }
         await writeAudit(
           tx,
           { id: user.id, name: user.name },

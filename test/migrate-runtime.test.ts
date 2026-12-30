@@ -75,3 +75,18 @@ describe('scripts/migrate-runtime.ts baseline coverage (P1-15)', () => {
     }
   }, 60_000);
 });
+
+it('repairs old tag counts once and recognizes the publication feed indexes', async () => {
+  const h = await createPgliteDb({ applySchema: true });
+  try {
+    const tag = '0024_publication_feed_tags';
+    await h.client.exec(`DROP INDEX idx_tags_lower_name;
+      INSERT INTO tags (id, name, slug, post_count) VALUES ('unused', 'Unused', 'unused', 9);`);
+    expect(await isKnownMigrationApplied(h.db, tag)).toBe(false);
+    const migration = readFileSync(resolve(resolveMigrationsFolder(), tag + '.sql'), 'utf8');
+    await h.client.exec(migration);
+    await h.client.exec(migration);
+    expect(await isKnownMigrationApplied(h.db, tag)).toBe(true);
+    expect((await h.client.query('SELECT post_count FROM tags')).rows).toEqual([{ post_count: 0 }]);
+  } finally { await h.close(); }
+});

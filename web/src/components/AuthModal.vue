@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { useRouter } from 'vue-router';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { useModalA11y } from '@web/composables/useModalA11y';
@@ -11,6 +12,7 @@ type LegalDocKey = 'privacy' | 'guidelines';
 const LegalDocModal = defineAsyncComponent(() => import('./LegalDocModal.vue'));
 
 const auth = useAuthStore();
+const router = useRouter();
 const site = useSiteStore();
 
 const account = ref('');
@@ -27,7 +29,7 @@ const emailSending = ref(false);
 const emailCooldown = ref(0);
 const resetChannel = ref<'phone' | 'email'>('phone');
 const oauthProviders = ref<Array<{ id: string; label: string }>>([]);
-const remember = ref(true);
+const remember = ref(false);
 const showPassword = ref(false);
 const agreed = ref(false);
 const legalOpen = ref(false);
@@ -85,6 +87,7 @@ function onAuthTabKeydown(event: KeyboardEvent) {
 watch(
   () => [auth.authModalOpen, auth.authModalTab, auth.pendingInviteCode] as const,
   ([open, tab, pendingInvite]) => {
+    if (!open) remember.value = false;
     if (open) {
       errorMsg.value = '';
       showPassword.value = false;
@@ -202,7 +205,7 @@ async function sendEmailCode() {
 
 function startOAuthLogin(providerId: string) {
   if (typeof window === 'undefined') return;
-  const next = encodeURIComponent(`${window.location.pathname}${window.location.search}`);
+  const next = encodeURIComponent(auth.pendingAdminPath || `${window.location.pathname}${window.location.search}`);
   window.location.assign(`/api/auth/oauth/${encodeURIComponent(providerId)}/start?redirect=${next}`);
 }
 
@@ -359,7 +362,13 @@ async function submit() {
       );
     }
     clearSensitiveFields(!auth.sessionExpired);
+    const target = auth.pendingAdminPath;
+    auth.pendingAdminPath = '';
     await site.loadBootstrap();
+    // Enter through the normal guard again so this account's capabilities are enforced.
+    if (target && auth.isLoggedIn && router.resolve(target).meta.adminCap) {
+      await router.replace(target);
+    }
   } catch (err) {
     if (err instanceof ApiError) {
       errorMsg.value = err.message;

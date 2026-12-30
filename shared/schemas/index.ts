@@ -11,7 +11,6 @@ export * from './feedback';
 export * from './admin';
 export * from './blog';
 export * from './toys';
-export * from './game';
 
 export interface ApiErrorBody {
   code: string;

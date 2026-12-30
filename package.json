@@ -1,6 +1,6 @@
 {
   "name": "cardien-v2",
-  "version": "2.22.4",
+  "version": "2.23.0",
   "private": true,
   "type": "module",
   "description": "社区论坛（Cardien）v2 — 单机部署（Nginx + Node/Hono + 自建 PostgreSQL）+ Vue 3 + Drizzle ORM",
@@ -10,8 +10,13 @@
   "scripts": {
     "components:pack": "node scripts/components.mjs pack",
     "gxsc:install": "node scripts/components.mjs install",
+    "gxsc:replace": "node scripts/components.mjs replace",
     "gxsc:uninstall": "node scripts/components.mjs uninstall",
     "gxsc:status": "node scripts/components.mjs status",
+    "game:install": "node scripts/game-components.mjs install",
+    "game:replace": "node scripts/game-components.mjs replace",
+    "game:uninstall": "node scripts/game-components.mjs uninstall",
+    "game:status": "node scripts/game-components.mjs status",
     "start": "tsx server/prod-server.ts",
     "dev": "node scripts/dev.mjs",
     "dev:debug": "node scripts/dev.mjs --debug",

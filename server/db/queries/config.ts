@@ -481,10 +481,16 @@ export async function saveSiteConfig(
     const initVal = Boolean(markInitialized || existing?.initialized);
     if (normalizedPartial.siteMode === 'blog') await ensurePublicWritingBlock(tx, 'blog');
     const persisted: Record<string, unknown> = { ...merged };
-    if (!GXSC_INSTALLED) {
-      // The extension is absent, not disabled: its persisted configuration belongs to it.
-      if (existing?.value && Object.hasOwn(existing.value, 'plugins')) persisted.plugins = existing.value.plugins;
+    // Only write flags owned by installed plugins. Preserve dormant modules across a reinstall.
+    const previous = existing?.value?.plugins;
+    if (PLUGIN_DEFINITIONS.length === 0) {
+      if (existing?.value && Object.hasOwn(existing.value, 'plugins')) persisted.plugins = previous;
       else delete persisted.plugins;
+    } else {
+      const flags: Record<string, unknown> = previous && typeof previous === 'object' && !Array.isArray(previous)
+        ? { ...previous } : {};
+      for (const { id } of PLUGIN_DEFINITIONS) flags[id] = merged.plugins[id];
+      persisted.plugins = flags;
     }
 
     await tx

@@ -11,9 +11,9 @@
  *   --version <v>     目标版本号（语义化，可带 v 前缀）。省略则使用 package.json 当前版本。
  *   --dry-run         只执行校验/构建/打包/自检，不改 git、不发布。
  *   --clean-build     在临时 git worktree（HEAD 的干净检出）里构建，
- *                     保证产物与 tag 指向的提交完全一致；lockfile 未变时自动复用 node_modules 联接。
- *   --fresh-install   配合 --clean-build 强制执行完整 npm ci（不复用本机 node_modules）。
- *   --with-gxsc <dir> 一次构建纯核心包与配对 GXSC-plugin 组合包（复用同一 worktree 与 node_modules）。
+ *                     两个工作树锁定同一提交，安装记录与锁文件匹配时复用 node_modules。
+ *   --fresh-install   配合 --clean-build 强制执行一次完整 npm ci，双包共享新安装的依赖。
+ *   --with-gxsc <dir> 一次构建纯核心包与配对 GXSC-plugin 组合包（独立 worktree，插件按标签检出）。
  *   --full-core-tests 配合 --with-gxsc 在核心阶段也跑全量测试（默认仅跑核心边界测试，组合阶段跑全量）。
  *   --gxsc-tag <tag>  配对 GXSC-plugin 标签（默认读 <dir>/manifest.json 的 version）。
  *   --gxsc-repo <r>   GXSC-plugin GitHub 仓库（默认 QiReal2134/GXSC-plugin）。
@@ -35,7 +35,8 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, rmdirSync
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
-import { runChecks } from './run-checks.mjs';
+import { pairBudget, runChecks, runPair } from './run-checks.mjs';
+import { canReuseDependencies, remoteTagCommit } from './release-inputs.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
@@ -73,9 +74,13 @@ function parseArgs(argv) {
     else if (arg === '--dry-run') opts.dryRun = true;
     else if (arg === '--clean-build') opts.cleanBuild = true;
     else if (arg === '--fresh-install') opts.freshInstall = true;
-    else if (arg === '--with-gxsc') opts.withGxsc = argv[++i] ?? null;
+    else if (arg === '--with-gxsc' || arg === '--gxsc-tag') {
+      const value = argv[++i];
+      if (!value || value.startsWith('--')) die(arg + ' 缺少参数');
+      if (arg === '--with-gxsc') opts.withGxsc = value;
+      else opts.gxscTag = value;
+    }
     else if (arg === '--full-core-tests') opts.fullCoreTests = true;
-    else if (arg === '--gxsc-tag') opts.gxscTag = argv[++i] ?? null;
     else if (arg === '--gxsc-repo') opts.gxscRepo = argv[++i] ?? opts.gxscRepo;
     else if (arg === '--proxy') opts.proxy = argv[++i] ?? null;
     else if (arg === '--no-publish') opts.publish = false;
@@ -95,6 +100,7 @@ function die(message) {
   process.exit(1);
 }
 
+const started = performance.now();
 function step(title) {
   console.log(`\n=== ${title} ===`);
 }
@@ -298,8 +304,7 @@ function buildNotes(version, tag, lastTag, notesFile, comboAsset = null, gxscVer
   return `${lines.join('\n')}\n`;
 }
 
-let activeWorktree = null;
-let linkedNodeModules = null;
+const activeWorktrees = new Map();
 
 function unlinkNodeModulesIfLinked(dir) {
   const target = dir ? join(dir, 'node_modules') : null;
@@ -312,61 +317,54 @@ function unlinkNodeModulesIfLinked(dir) {
   } catch {
     /* ignore */
   }
-  if (linkedNodeModules === target) linkedNodeModules = null;
 }
 
-// die() 走 process.exit()，不会执行 finally；这里用 exit 事件兜底解除联接并清理临时 worktree
+// die() 走 process.exit()，不会执行 finally；这里用 exit 事件兜底解除联接并清理所有临时 worktree
 process.on('exit', () => {
-  if (!activeWorktree) return;
-  unlinkNodeModulesIfLinked(activeWorktree);
-  const opts = { cwd: ROOT, shell: false };
-  try {
-    spawnSync('git', ['worktree', 'remove', '--force', activeWorktree], opts);
-    spawnSync('git', ['worktree', 'prune'], opts);
-  } catch {
-    /* 清理失败不阻断退出 */
+  if (activeWorktrees.size === 0) return;
+  for (const [dir, cwd] of [...activeWorktrees].reverse()) {
+    unlinkNodeModulesIfLinked(dir);
+    try {
+      spawnSync('git', ['worktree', 'remove', '--force', dir], { cwd, shell: false });
+    } catch {
+      /* 清理失败不阻断退出 */
+    }
   }
 });
 
-function canReuseRootNodeModules(buildRoot) {
-  const rootModules = join(ROOT, 'node_modules');
-  const rootLock = join(ROOT, 'package-lock.json');
-  const wtLock = join(buildRoot, 'package-lock.json');
-  if (!existsSync(rootModules) || !existsSync(rootLock) || !existsSync(wtLock)) return false;
-  return sha256File(rootLock) === sha256File(wtLock);
-}
-
-function createCleanWorktree() {
-  const dir = join(tmpdir(), `cardien-release-wt-${process.pid}-${Date.now()}`);
-  const res = git(['worktree', 'add', '--detach', dir, 'HEAD'], { allowFail: true });
+function createCleanWorktree(label = 'wt', cwd = ROOT, revision = 'HEAD') {
+  const dir = join(tmpdir(), `cardien-release-${label}-${process.pid}-${Date.now()}`);
+  const res = git(['worktree', 'add', '--detach', dir, revision], { cwd, allowFail: true });
   if (!res.ok) {
     console.error(res.stderr || '');
     die(`无法创建干净 worktree：${dir}`);
   }
-  activeWorktree = dir;
+  activeWorktrees.set(dir, cwd);
   return dir;
 }
 
 function removeCleanWorktree(dir) {
   if (!dir) return;
   unlinkNodeModulesIfLinked(dir);
-  const res = git(['worktree', 'remove', '--force', dir], { allowFail: true });
+  const res = git(['worktree', 'remove', '--force', dir], { cwd: activeWorktrees.get(dir), allowFail: true });
   if (!res.ok) {
     console.error(res.stderr || '');
     console.error(`[release][WARN] worktree 清理失败，请手动执行：git worktree remove --force ${dir}`);
   }
-  git(['worktree', 'prune'], { allowFail: true });
-  activeWorktree = null;
+  activeWorktrees.delete(dir);
 }
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const netEnv = buildEnv(opts.proxy);
-  const pkg = opts.cleanBuild ? JSON.parse(git(['show', 'HEAD:package.json']).stdout) : readPkg();
+  const head = git(['rev-parse', '--verify', 'HEAD']).stdout.trim();
+  const pkg = opts.cleanBuild ? JSON.parse(git(['show', `${head}:package.json`]).stdout) : readPkg();
   const current = normalizeVersion(pkg.version);
   const target = opts.version ? normalizeVersion(opts.version) : current;
   let gxscDir = null;
   let gxscMeta = null;
+  let gxscCommit = null;
+  if (opts.gxscTag && !opts.withGxsc) die('--gxsc-tag 必须配合 --with-gxsc 使用');
   if (opts.withGxsc) {
     if (!opts.cleanBuild) die('--with-gxsc 必须配合 --clean-build 使用，以免污染当前工作区');
     gxscDir = resolve(ROOT, opts.withGxsc);
@@ -374,6 +372,14 @@ async function main() {
     if (!existsSync(manifestPath)) die(`未找到 GXSC-plugin/manifest.json：${manifestPath}`);
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
     gxscMeta = normalizeVersion(opts.gxscTag || manifest.version);
+    if (manifest.version !== gxscMeta.version) die('插件清单与 --gxsc-tag 版本不一致');
+    const ref = 'refs/tags/' + gxscMeta.tag;
+    const local = git(['rev-parse', '--verify', ref + '^{commit}'], { cwd: gxscDir, allowFail: true });
+    if (!local.ok) die('插件仓库缺少标签 ' + gxscMeta.tag);
+    gxscCommit = local.stdout.trim();
+    const tagged = git(['show', gxscCommit + ':manifest.json'], { cwd: gxscDir });
+    if (JSON.parse(tagged.stdout).version !== gxscMeta.version) die('插件标签中的清单版本不一致');
+    console.log('[release] 插件仅使用标签提交 ' + gxscMeta.tag + ' ' + gxscCommit);
   }
 
   console.log(`[release] 仓库：${ROOT}`);
@@ -383,8 +389,6 @@ async function main() {
   if (opts.proxy) console.log(`[release] 代理：${opts.proxy}`);
 
   step('环境与前置检查');
-  requireCmd('git');
-  if (opts.cleanBuild) requireCmd('npm');
   requireCmd('tar');
   if (opts.publish && !opts.dryRun) requireCmd('gh');
 
@@ -408,7 +412,17 @@ async function main() {
   if (git(['rev-parse', '-q', '--verify', `refs/tags/${target.tag}`], { allowFail: true }).ok) {
     die(`本地已存在 tag ${target.tag}`);
   }
-  const remoteTag = git(['ls-remote', '--tags', '--exit-code', 'origin', `refs/tags/${target.tag}`], { allowFail: true, env: netEnv });
+  const gxscRef = gxscMeta && `refs/tags/${gxscMeta.tag}`;
+  const [remoteTag, pluginTag] = await Promise.all([
+    runAsync('git', ['ls-remote', '--tags', '--exit-code', 'origin', `refs/tags/${target.tag}`], { env: netEnv }),
+    gxscRef && !opts.dryRun && opts.publish
+      ? runAsync('git', ['ls-remote', '--tags', '--exit-code', `https://github.com/${opts.gxscRepo}.git`, gxscRef, `${gxscRef}^{}`], { env: netEnv })
+      : null,
+  ]);
+  if (pluginTag) {
+    if (!pluginTag.ok) die(`无法确认插件远端标签：${pluginTag.stderr.trim() || gxscMeta.tag}`);
+    if (remoteTagCommit(pluginTag.stdout, gxscMeta.tag) !== gxscCommit) die('插件本地标签与远端提交不一致');
+  }
   if (remoteTag.ok && remoteTag.stdout.trim()) {
     const sha = remoteTag.stdout.trim().split(/\s+/)[0].slice(0, 7);
     die(`远端已存在 tag ${target.tag}（指向 ${sha}）。产物必须与 tag 指向的提交一致，请改用新的版本号`);
@@ -417,7 +431,8 @@ async function main() {
     die(`无法确认远端 tag 状态：${remoteTag.stderr.trim()}`);
   }
 
-  const buildRoot = opts.cleanBuild ? createCleanWorktree() : ROOT;
+  const buildRoot = opts.cleanBuild ? createCleanWorktree('core', ROOT, head) : ROOT;
+  let comboRoot = null;
   let tarPath = null;
   let shaPath = null;
   let comboTarPath = null;
@@ -425,74 +440,105 @@ async function main() {
   try {
     if (opts.cleanBuild) {
       step('干净 worktree 准备依赖');
-      console.log(`  worktree：${buildRoot}`);
-      if (!opts.freshInstall && canReuseRootNodeModules(buildRoot)) {
-        const dest = join(buildRoot, 'node_modules');
-        symlinkSync(join(ROOT, 'node_modules'), dest, IS_WIN ? 'junction' : 'dir');
-        linkedNodeModules = dest;
-        console.log('  package-lock.json 未变化，已联接复用本机 node_modules（跳过 npm ci）');
+      const reuse = !opts.freshInstall && canReuseDependencies(ROOT, buildRoot);
+      const modules = join(reuse ? ROOT : buildRoot, 'node_modules');
+      const linkDeps = (dir) => symlinkSync(modules, join(dir, 'node_modules'), IS_WIN ? 'junction' : 'dir');
+      console.log(`  core worktree：${buildRoot}`);
+      if (reuse) {
+        linkDeps(buildRoot);
+        console.log('  锁文件与已安装依赖匹配，复用本机 node_modules');
       } else {
-        console.log(`  执行 npm ci${opts.freshInstall ? '（--fresh-install）' : '（lockfile 与本机不一致）'}...`);
+        console.log('  在核心工作树执行一次 npm ci');
         run('npm', ['ci', '--prefer-offline', '--no-audit', '--no-fund'], { cwd: buildRoot, env: netEnv });
+      }
+      if (gxscMeta && gxscDir) {
+        comboRoot = createCleanWorktree('combo', ROOT, head);
+        console.log(`  combo worktree：${comboRoot}`);
+        linkDeps(comboRoot);
+        const pluginRoot = createCleanWorktree('plugin', gxscDir, gxscCommit);
+        try {
+          run(process.execPath, [join('scripts', 'components.mjs'), 'install', pluginRoot], { cwd: comboRoot });
+        } finally {
+          removeCleanWorktree(pluginRoot);
+        }
       }
     }
 
-    if (existsSync(join(buildRoot, 'GXSC-plugin'))) die('纯核心发布请使用干净检出；组合包按 RELEASE.md 或 --with-gxsc 构建');
-    step('发布检查与前端构建（纯核心）');
-    const coreTestFiles = gxscMeta && !opts.fullCoreTests ? CORE_BOUNDARY_TESTS : [];
-    if (opts.skipTests) console.log('[release][WARN] 已按 --skip-tests 跳过测试');
-    else if (coreTestFiles.length > 0) console.log(`  --with-gxsc 模式：核心阶段运行边界测试（${coreTestFiles.join(', ')}），全量测试在组合阶段执行`);
-    const status = await runChecks({ cwd: buildRoot, test: !opts.skipTests, serial: opts.serial, testFiles: coreTestFiles });
-    if (status !== 0) die('发布检查失败，未打包、未提交、未推送');
-    if (!existsSync(join(buildRoot, 'web', 'dist', 'index.html'))) die('构建产物缺少 web/dist/index.html');
-
-    step('打包纯核心产物 + SHA-256');
+    if (['GXSC-plugin', 'Game-plugin'].some(dir => existsSync(join(buildRoot, dir)))) die('纯核心发布请使用干净检出；组合包按 RELEASE.md 或 --with-gxsc 构建');
     const assetName = ASSET_TEMPLATE(target.version);
     tarPath = join(ROOT, assetName);
     shaPath = `${tarPath}.sha256`;
-    // 注意：tar 参数一律用相对路径 + cwd。
-    // Windows 下 GNU tar 会把 `C:\...` 当成 `host:file` 远程路径而报
-    // "Cannot connect to C: resolve failed"。
-    run('tar', ['-czf', assetName, '-C', 'web', 'dist'], { cwd: buildRoot });
-    const digest = sha256File(join(buildRoot, assetName));
-    writeFileSync(join(buildRoot, `${assetName}.sha256`), `${digest}  ${assetName}\n`, 'utf8');
-    console.log(`  ${assetName}`);
-    console.log(`  sha256 ${digest}`);
-
-    step('纯核心产物自检（单遍 tar -tvzf）');
-    verifyTarball(assetName, buildRoot);
-
-    if (buildRoot !== ROOT) {
-      rmSync(tarPath, { force: true });
-      rmSync(shaPath, { force: true });
-      copyFileSync(join(buildRoot, assetName), tarPath);
-      copyFileSync(join(buildRoot, `${assetName}.sha256`), shaPath);
-      console.log(`  已复制到仓库根目录：${tarPath}`);
-    }
-
     let comboAssetName = null;
-    if (gxscMeta && gxscDir) {
-      step(`安装配对插件 GXSC-plugin v${gxscMeta.version} 并构建组合包`);
-      run(process.execPath, [join('scripts', 'components.mjs'), 'install', gxscDir], { cwd: buildRoot });
-      if (opts.skipTests) console.log('[release][WARN] 已按 --skip-tests 跳过测试');
-      const comboStatus = await runChecks({ cwd: buildRoot, test: !opts.skipTests, serial: opts.serial });
-      if (comboStatus !== 0) die('组合包检查失败，未提交、未推送');
-      if (!existsSync(join(buildRoot, 'web', 'dist', 'index.html'))) die('组合构建产物缺少 web/dist/index.html');
-
+    if (gxscMeta && comboRoot) {
       comboAssetName = COMBO_ASSET_TEMPLATE(target.version, gxscMeta.version);
       comboTarPath = join(ROOT, comboAssetName);
       comboShaPath = `${comboTarPath}.sha256`;
-      run('tar', ['-czf', comboAssetName, '-C', 'web', 'dist'], { cwd: buildRoot });
-      const comboDigest = sha256File(join(buildRoot, comboAssetName));
-      writeFileSync(join(buildRoot, `${comboAssetName}.sha256`), `${comboDigest}  ${comboAssetName}\n`, 'utf8');
-      console.log(`  ${comboAssetName}`);
-      console.log(`  sha256 ${comboDigest}`);
-      verifyTarball(comboAssetName, buildRoot);
-      rmSync(comboTarPath, { force: true });
-      rmSync(comboShaPath, { force: true });
-      copyFileSync(join(buildRoot, comboAssetName), comboTarPath);
-      copyFileSync(join(buildRoot, `${comboAssetName}.sha256`), comboShaPath);
-      console.log(`  已复制到仓库根目录：${comboTarPath}`);
+      const coreTestFiles = opts.fullCoreTests ? [] : CORE_BOUNDARY_TESTS;
+      const budget = pairBudget(opts.serial, opts.fullCoreTests);
+      step((budget.parallel ? '并行' : '串行') + '执行纯核心与组合包检查/构建（GXSC-plugin v' + gxscMeta.version + '）');
+      if (opts.skipTests) console.log('[release][WARN] 已按 --skip-tests 跳过测试');
+      else if (coreTestFiles.length) console.log('  core：边界测试，combo：全量测试');
+      const common = { test: !opts.skipTests, serial: opts.serial };
+      const [coreStatus, comboStatus] = await runPair(budget.parallel,
+        () => runChecks({ ...common, variant: 'core', cwd: buildRoot, testFiles: coreTestFiles, maxWorkers: budget.core }),
+        () => runChecks({ ...common, variant: 'gxsc', cwd: comboRoot, maxWorkers: budget.combo }),
+      );
+      if (coreStatus !== 0) die('纯核心发布检查失败，未打包、未提交、未推送');
+      if (comboStatus !== 0) die('组合包发布检查失败，未打包、未提交、未推送');
+      if (!existsSync(join(buildRoot, 'web', 'dist', 'index.html'))) die('纯核心构建产物缺少 web/dist/index.html');
+      if (!existsSync(join(comboRoot, 'web', 'dist', 'index.html'))) die('组合构建产物缺少 web/dist/index.html');
+
+      step('打包纯核心与组合产物 + SHA-256 + 自检');
+      const [corePack, comboPack] = await runPair(budget.parallel,
+        () => runAsync('tar', ['-czf', assetName, '-C', 'web', 'dist'], { cwd: buildRoot }),
+        () => runAsync('tar', ['-czf', comboAssetName, '-C', 'web', 'dist'], { cwd: comboRoot }),
+      );
+      if (!corePack.ok) die(`纯核心打包失败：${corePack.stderr}`);
+      if (!comboPack.ok) die(`组合打包失败：${comboPack.stderr}`);
+      const digest = sha256File(join(buildRoot, assetName));
+      writeFileSync(join(buildRoot, `${assetName}.sha256`), `${digest}  ${assetName}\n`, 'utf8');
+      const comboDigest = sha256File(join(comboRoot, comboAssetName));
+      writeFileSync(join(comboRoot, `${comboAssetName}.sha256`), `${comboDigest}  ${comboAssetName}\n`, 'utf8');
+      console.log(`  ${assetName}  sha256 ${digest}`);
+      verifyTarball(assetName, buildRoot);
+      console.log(`  ${comboAssetName}  sha256 ${comboDigest}`);
+      verifyTarball(comboAssetName, comboRoot);
+      for (const [src, dst] of [
+        [join(buildRoot, assetName), tarPath],
+        [join(buildRoot, `${assetName}.sha256`), shaPath],
+        [join(comboRoot, comboAssetName), comboTarPath],
+        [join(comboRoot, `${comboAssetName}.sha256`), comboShaPath],
+      ]) {
+        rmSync(dst, { force: true });
+        copyFileSync(src, dst);
+      }
+    } else {
+      step('发布检查与前端构建（纯核心）');
+      if (opts.skipTests) console.log('[release][WARN] 已按 --skip-tests 跳过测试');
+      const status = await runChecks({ cwd: buildRoot, variant: 'core', test: !opts.skipTests, serial: opts.serial });
+      if (status !== 0) die('发布检查失败，未打包、未提交、未推送');
+      if (!existsSync(join(buildRoot, 'web', 'dist', 'index.html'))) die('构建产物缺少 web/dist/index.html');
+
+      step('打包纯核心产物 + SHA-256');
+      // 注意：tar 参数一律用相对路径 + cwd。
+      // Windows 下 GNU tar 会把 `C:\...` 当成 `host:file` 远程路径而报
+      // "Cannot connect to C: resolve failed"。
+      run('tar', ['-czf', assetName, '-C', 'web', 'dist'], { cwd: buildRoot });
+      const digest = sha256File(join(buildRoot, assetName));
+      writeFileSync(join(buildRoot, `${assetName}.sha256`), `${digest}  ${assetName}\n`, 'utf8');
+      console.log(`  ${assetName}`);
+      console.log(`  sha256 ${digest}`);
+
+      step('纯核心产物自检（单遍 tar -tvzf）');
+      verifyTarball(assetName, buildRoot);
+
+      if (buildRoot !== ROOT) {
+        rmSync(tarPath, { force: true });
+        rmSync(shaPath, { force: true });
+        copyFileSync(join(buildRoot, assetName), tarPath);
+        copyFileSync(join(buildRoot, `${assetName}.sha256`), shaPath);
+        console.log(`  已复制到仓库根目录：${tarPath}`);
+      }
     }
 
     if (opts.dryRun) {
@@ -503,6 +549,9 @@ async function main() {
     }
 
     // ---- 校验/测试/构建全部通过后再提交版本号，避免失败时在 main 上留下 bump 提交 ----
+    if (git(['rev-parse', 'HEAD']).stdout.trim() !== head || git(['branch', '--show-current']).stdout.trim() !== 'main') {
+      die('检查期间 HEAD 或分支已变动，请重新发布');
+    }
     if (target.version !== current.version) {
       step('写入版本号并提交');
       // A clean build may coexist with unrelated staged work. Never include
@@ -597,8 +646,12 @@ async function main() {
         if (f) rmSync(f, { force: true });
       }
     }
-    if (opts.cleanBuild) removeCleanWorktree(buildRoot);
+    if (opts.cleanBuild) {
+      removeCleanWorktree(comboRoot);
+      removeCleanWorktree(buildRoot);
+    }
   }
 }
 
 await main();
+console.log(`[release] 总耗时 ${((performance.now() - started) / 1000).toFixed(2)}s`);

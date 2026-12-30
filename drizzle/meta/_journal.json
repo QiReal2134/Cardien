@@ -162,6 +162,13 @@
       "when": 1742688000000,
       "tag": "0023_publication_outbox",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1742774400000,
+      "tag": "0024_publication_feed_tags",
+      "breakpoints": true
     }
   ]
 }

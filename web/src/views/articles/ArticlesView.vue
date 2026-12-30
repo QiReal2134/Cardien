@@ -27,7 +27,7 @@ function moveSort() {
   if (!recommendEnabled.value) return;
   const next = sortBy.value === 'latest' ? 'hot' : 'latest';
   selectSort(next);
-  sortListRef.value?.querySelectorAll('button')[next === 'hot' ? 1 : 0]?.focus();
+  sortListRef.value?.querySelector<HTMLButtonElement>(`button[value="${next}"]`)?.focus();
 }
 
 // Only move the horizontal strip. scrollIntoView would also move the document.
@@ -59,21 +59,22 @@ watch(blockListRef, (el, _, cleanup) => {
     </div>
     <div v-else class="stream-heading article-heading">
       <div class="min-w-0">
-        <h1>
+        <h1 :data-search-heading="searchQuery ? '' : undefined" :tabindex="searchQuery ? -1 : undefined">
           {{ activeBlockInfo?.name || (searchQuery ? '搜索结果' : '全部帖子') }}
+          <span v-if="searchQuery" class="sr-only">「{{ searchQuery }}」{{ activeBlockInfo ? '搜索结果' : '' }}</span>
           <span v-if="searchQuery && total != null" class="stream-total">{{ total }} 条</span>
         </h1>
-        <button v-if="searchQuery" type="button" class="stream-query" aria-label="清除搜索" @click="clearSearch">
+        <button v-if="searchQuery" type="button" class="stream-query" :aria-label="`${searchQuery}，清除搜索`" @click="clearSearch">
           <IconSvg name="search" :size="15" /><span class="truncate">{{ searchQuery }}</span>
           <IconSvg name="x" :size="15" />
         </button>
       </div>
       <div v-if="recommendEnabled" ref="sortListRef" class="sort-tabs" role="tablist" aria-label="排序方式"
         @keydown.left.prevent="moveSort" @keydown.right.prevent="moveSort">
-        <button type="button" role="tab" :aria-selected="sortBy === 'latest'"
-          :tabindex="sortBy === 'latest' ? 0 : -1" @click="selectSort('latest')">最新</button>
-        <button type="button" role="tab" :aria-selected="sortBy === 'hot'"
+        <button type="button" role="tab" value="hot" :aria-selected="sortBy === 'hot'"
           :tabindex="sortBy === 'hot' ? 0 : -1" @click="selectSort('hot')">热门</button>
+        <button type="button" role="tab" value="latest" :aria-selected="sortBy === 'latest'"
+          :tabindex="sortBy === 'latest' ? 0 : -1" @click="selectSort('latest')">最新</button>
       </div>
       <p v-if="activeBlockInfo?.description && !searchQuery">{{ activeBlockInfo.description }}</p>
     </div>

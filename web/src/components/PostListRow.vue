@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
+import { postHeading } from '@shared/seo';
 import type { PostItem } from '@web/api/client';
 import { displayAuthorName, formatRelativeTime, formatShanghaiFull } from '@web/utils/format';
 import { extractPlainExcerpt, highlightSearchHtml } from '@web/utils/text';
@@ -20,7 +21,8 @@ const emit = defineEmits<{
 }>();
 
 const router = useRouter();
-const title = computed(() => highlightSearchHtml(props.post.title || '无标题', props.query));
+const heading = computed(() => postHeading(props.post));
+const title = computed(() => highlightSearchHtml(heading.value, props.query));
 const excerpt = computed(() => highlightSearchHtml(extractPlainExcerpt(props.post.content, 160), props.query));
 const authorId = computed(() => props.post.isAnonymous ? null : props.post.authorId);
 const thumbnail = computed(() => props.post.media?.find(item => item.url &&
@@ -64,7 +66,7 @@ function openPost(event: MouseEvent) {
       <button
         v-if="thumbnail"
         type="button"
-        aria-label="预览图片"
+        :aria-label="`预览图片，《${heading}》`"
         class="w-[24%] max-w-32 aspect-square md:aspect-[3/2] shrink-0 overflow-hidden rounded-[var(--ds-radius-sm)] bg-[var(--ds-color-surface-soft)] cursor-zoom-in"
         @click="emit('preview', thumbnail)"
       >
@@ -96,7 +98,7 @@ function openPost(event: MouseEvent) {
           />
         </component>
       </header>
-      <time :datetime="post.createdAt" :title="formatShanghaiFull(post.createdAt)" class="shrink-0">{{ formatRelativeTime(post.createdAt) }}</time>
+      <time :datetime="post.publishedAt ?? post.createdAt" :title="formatShanghaiFull(post.publishedAt ?? post.createdAt)" class="shrink-0">{{ formatRelativeTime(post.publishedAt ?? post.createdAt) }}</time>
       <button
         v-if="post.blockName"
         type="button"
@@ -105,27 +107,24 @@ function openPost(event: MouseEvent) {
       >
         <span aria-hidden="true" class="mr-0.5">#</span>{{ post.blockName }}
       </button>
-      <div class="flex items-center ml-auto shrink-0 tabular-nums">
+      <div class="post-actions flex items-center ml-auto shrink-0 tabular-nums">
         <button
           type="button"
           class="post-action"
-          aria-label="点赞"
+          :aria-label="`点赞，《${heading}》，${post.likeCount ?? 0} 个赞`"
           :aria-pressed="Boolean(post.liked)"
           @click="emit('like')"
         >
           <IconSvg :name="post.liked ? 'heart-filled' : 'heart'" :size="17" />
           <span v-if="post.likeCount">{{ post.likeCount }}</span>
         </button>
-        <RouterLink :to="`/post/${post.id}#comments`" class="post-action" aria-label="评论">
+        <RouterLink :to="`/post/${post.id}#comments`" class="post-action"
+          :aria-label="`评论，《${heading}》，${post.commentCount ?? 0} 条评论`">
           <IconSvg name="comment" :size="17" />
           <span v-if="post.commentCount">{{ post.commentCount }}</span>
         </RouterLink>
-        <PostOverflow :bookmarked="post.bookmarked" @bookmark="emit('bookmark')" @report="emit('report')">
-          <button v-if="post.blockName" type="button" class="board-shortcut" @click="emit('block')">
-            <IconSvg name="grid" :size="17" />
-            <span class="max-w-40 truncate">{{ post.blockName }}</span>
-          </button>
-        </PostOverflow>
+        <PostOverflow :label="`更多操作，《${heading}》`" :bookmarked="post.bookmarked"
+          @bookmark="emit('bookmark')" @report="emit('report')" />
       </div>
     </div>
   </article>
@@ -149,15 +148,6 @@ function openPost(event: MouseEvent) {
 @media (min-width: 768px) {
   .post-row { padding-block: 20px 10px; }
   .post-meta { gap: 12px; }
-}
-@media (min-width: 461px) {
-  .board-shortcut { --post-menu-display: none; }
-}
-@media (max-width: 460px) {
-  .post-board { display: none; }
-}
-@media (max-width: 339px) {
-  .post-meta time { display: none; }
 }
 @media (hover: hover) and (min-width: 768px) {
   .post-row:hover { background: var(--ds-color-surface-soft); }
@@ -186,7 +176,10 @@ function openPost(event: MouseEvent) {
 }
 .post-action > span { max-width: 5em; overflow: hidden; text-overflow: ellipsis; }
 @media (max-width: 460px) {
-  .post-meta { gap: 6px; }
+  .post-meta { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 6px; }
+  .post-meta time { justify-self: end; margin-right: 8px; }
+  .post-board { max-width: 100%; justify-self: start; padding-inline: 0; }
+  .post-actions { grid-column: 2; }
   .post-action { gap: 4px; padding-inline: 5px; }
   .post-action > span { max-width: 3.5em; }
 }

@@ -101,10 +101,13 @@ npm run release -- --version 2.10.0
 # 只验证不发布（不提交、不打 tag、不创建 Release）
 npm run release -- --version 2.10.0 --dry-run
 
-# 工作区有并行 WIP 时：从 HEAD 的干净 worktree 构建（lockfile 未变自动复用本机 node_modules 联接）
+# 从 HEAD 的干净工作树构建，未提交的改动不会进入产物
 npm run release -- --version 2.10.0 --clean-build
 
-# 一键双包发布（纯核心 + 配对 GXSC-plugin 组合包，复用同一 worktree 与 node_modules，并行上传两个 Release）
+# 一键双包发布，去掉 --dry-run 即可正式发布
+npm run release -- --version 2.22.5 --clean-build --with-gxsc ../GXSC-plugin --dry-run
+
+# 正式发布纯核心与 GXSC-plugin 组合包
 npm run release -- --version 2.22.5 --clean-build --with-gxsc ../GXSC-plugin
 
 # 强制在干净 worktree 重装依赖 / 核心阶段也跑全量测试 / 显式指定代理
@@ -116,7 +119,15 @@ npm run release -- --version 2.10.0 --serial
 
 `npm run release` 与 `npm run check` 共用本地检查流程，发布前无需再单独跑一遍 `check`。
 可用逻辑核数至少 4、可用内存至少 5 GiB 时，默认并行执行类型检查、全量测试和前端构建，否则自动串行。
-Vitest 进程数随可用资源调整。日志分别显示各项耗时和总耗时；任一项失败都不会进入打包或推送。
+Vitest 使用线程池，线程上限随可用资源调整。日志分别显示 `core`、`gxsc` 各阶段耗时和发布总耗时。任一检查失败都不会进入打包或推送。
+
+### 双包构建与缓存
+
+- 两个核心工作树检出同一提交，插件从本地版本标签单独检出。正式发布前并行检查核心和插件远端标签。插件清单、标签版本和远端提交必须匹配。
+- 可用逻辑核数至少 6 且可用内存至少 8 GiB 时，两个工作树共享测试线程预算。资源不足时按包依次执行。`--serial` 还会串行执行各包的类型检查、测试、构建及打包。
+- 默认纯核心包运行核心生命周期和插件装卸边界测试，组合包运行全量测试。`--full-core-tests` 会让两个包都跑全量测试。只发布核心时也会跑全量测试。
+- `npm run typecheck` 和 `npm run check` 共用 TypeScript 增量信息。发布时纯核心与组合包分别保存增量信息，Vitest 也分别保存用例耗时。缓存位于 `node_modules/.cache/cardien/`。CI 按组件、锁文件和类型配置分开恢复缓存。每次仍执行类型检查、所选测试、Vite 构建和产物自检。
+- 本机安装记录缺失、与锁文件不符或指定 `--fresh-install` 时，干净核心工作树执行一次 `npm ci --prefer-offline --no-audit --no-fund`。两个包共享这次安装，清理时先解除组合包的联接。需要排除本机依赖和增量缓存的影响时可使用 `--clean-build --fresh-install`。
 
 正式发布使用一次 `git push --atomic` 同时推送 `main` 和版本标签，远端不支持原子推送时会中止。
 
@@ -133,7 +144,7 @@ Vitest 进程数随可用资源调整。日志分别显示各项耗时和总耗�
 | 产物体积 200 KB ~ 12 MB（防把 `node_modules` 打进去） | 直接退出 |
 | Release 创建后回读资产列表，`.tar.gz` 与 `.sha256` 必须都在 | 报错提示 |
 
-`--clean-build` 在临时 `git worktree`（`HEAD` 的干净检出）里执行 `npm ci --prefer-offline`，按锁文件安装依赖，优先使用 npm 缓存，缺包时联网下载；随后执行同一套检查、构建与打包。升版提交只包含 `package.json` 和 `package-lock.json`；这两个文件若有本地改动，脚本会停止，其他暂存内容不会进入升版提交。
+`--clean-build` 在临时 `git worktree`（`HEAD` 的干净检出）中构建。工作区锁文件与检出版本一致，且本机安装记录匹配时，用目录联接复用本机依赖。升版提交只包含 `package.json` 和 `package-lock.json`。这两个文件若有本地改动，脚本会停止，其他暂存内容不会进入升版提交。
 这样即使你正在工作区写未完成的功能，产物也不会被污染，且**产物与 tag 指向的提交严格一致**。
 
 
@@ -313,3 +324,7 @@ sudo cat /var/lib/cardien/update/steps-applied.json
 - 需要重装 systemd 单元 / 重载 Nginx（用 `requiresRoot`）
 - 需要做一次性的数据修正（**务必确认命令可重入**，或依赖 `id` 机制保证只跑一次）
 
+
+## 独立 Game-plugin
+
+Game 是独立的源码组件。运行 `npm run components:pack` 分发核心和已安装插件。需要游戏的站点在构建机安装相应组件后运行 `npm run check`，部署同一次构建的源码、组件回执与 `web/dist`，并重启 API。原有核心和 GXSC 两种预编译产物不包含独立 Game。安装 Game 时，在线更新脚本会在替换文件前停止，以免覆盖游戏入口。

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import type { PostStatus } from '@shared/constants';
 import { api, ApiError, type ReviewQueueItem } from '@web/api/client';
@@ -224,45 +224,32 @@ async function handleAction(action: 'approve' | 'reject' | 'delete', banAuthor =
   }
 }
 
-function onKeydown(e: KeyboardEvent) {
+async function onRowKeydown(e: KeyboardEvent, idx: number) {
   if (e.defaultPrevented || e.isComposing || e.repeat || acting.value || loading.value || loadError.value) return;
+  if (e.target !== e.currentTarget || document.activeElement !== e.currentTarget) return;
   if (document.querySelector('[data-admin-menu], [aria-modal="true"]')) return;
   if (confirmState.open || auth.authModalOpen || lightboxSrc.value) return;
-  const activeEl = document.activeElement as HTMLElement | null;
-  const tag = activeEl?.tagName;
-  if (
-    tag === 'INPUT' ||
-    tag === 'TEXTAREA' ||
-    tag === 'SELECT' ||
-    activeEl?.isContentEditable ||
-    e.ctrlKey ||
-    e.metaKey ||
-    e.altKey
-  ) {
-    return;
-  }
+  if (e.ctrlKey || e.metaKey || e.shiftKey) return;
   const key = e.key.toLowerCase();
-  if (key === 'a') {
+  if (e.altKey) {
+    if (idx !== selectedIdx.value) return;
+    const action = key === 'a' ? 'approve' : key === 'r' ? 'reject' : key === 'd' ? 'delete' : null;
+    if (!action || (action === 'delete' && !canBanUsers.value)) return;
     e.preventDefault();
-    void handleAction('approve', false);
-  } else if (key === 'r') {
+    const row = e.currentTarget;
+    await handleAction(action, action === 'delete');
+    await nextTick();
+    // Disabling or removing the reviewed row can leave keyboard focus on the body.
+    if (document.activeElement !== document.body && document.activeElement !== row) return;
+    if (document.querySelector('[data-admin-menu], [aria-modal="true"]')) return;
+  } else {
+    const delta = key === 'j' || key === 'arrowdown' ? 1 : key === 'k' || key === 'arrowup' ? -1 : 0;
+    if (!delta) return;
     e.preventDefault();
-    void handleAction('reject', false);
-  } else if (key === 'd') {
-    if (!canBanUsers.value) return;
-    e.preventDefault();
-    void handleAction('delete', true);
-  } else if (key === 'j' || key === 'arrowdown') {
-    if (items.value.length) {
-      e.preventDefault();
-      selectedIdx.value = Math.min(items.value.length - 1, selectedIdx.value + 1);
-    }
-  } else if (key === 'k' || key === 'arrowup') {
-    if (items.value.length) {
-      e.preventDefault();
-      selectedIdx.value = Math.max(0, selectedIdx.value - 1);
-    }
+    selectedIdx.value = Math.max(0, Math.min(items.value.length - 1, idx + delta));
+    await nextTick();
   }
+  queueList.value?.querySelector<HTMLButtonElement>('button[aria-current="true"]:enabled')?.focus();
 }
 
 watch(currentItem, () => {
@@ -280,12 +267,10 @@ watch(statusFilter, () => {
 });
 onMounted(() => {
   void loadQueue(true);
-  window.addEventListener('keydown', onKeydown);
 });
 onUnmounted(() => {
   isUnmounted = true;
   ++loadSeq;
-  window.removeEventListener('keydown', onKeydown);
 });
 </script>
 
@@ -331,6 +316,7 @@ onUnmounted(() => {
               class="review-row w-full text-left p-3 rounded-[var(--ds-radius-md)] border-0 cursor-pointer transition-colors flex flex-col gap-1"
               :disabled="acting"
               @click="selectedIdx = idx"
+              @keydown="onRowKeydown($event, idx)"
             >
               <div class="w-full flex items-center justify-between gap-2">
                 <div class="flex items-center gap-1.5 min-w-0">
@@ -453,11 +439,11 @@ onUnmounted(() => {
                 <input v-model="rejectReason" class="ds-input" type="text" :disabled="acting"
                   aria-label="审核备注" maxlength="120" />
                 <div class="grid grid-cols-2 sm:flex items-center gap-2 flex-wrap">
-                  <t-button theme="primary" aria-keyshortcuts="A" :loading="acting" @click="handleAction('approve', false)">
-                    通过<kbd>A</kbd>
+                  <t-button theme="primary" aria-keyshortcuts="Alt+A" :loading="acting" @click="handleAction('approve', false)">
+                    通过<kbd>Alt+A</kbd>
                   </t-button>
-                  <t-button variant="outline" aria-keyshortcuts="R" :loading="acting" @click="handleAction('reject', false)">
-                    驳回<kbd>R</kbd>
+                  <t-button variant="outline" aria-keyshortcuts="Alt+R" :loading="acting" @click="handleAction('reject', false)">
+                    驳回<kbd>Alt+R</kbd>
                   </t-button>
                   <t-button
                     theme="danger"
@@ -472,11 +458,11 @@ onUnmounted(() => {
                     v-if="canBanUsers"
                     theme="danger"
                     variant="outline"
-                    aria-keyshortcuts="D"
+                    aria-keyshortcuts="Alt+D"
                     :loading="acting"
                     @click="handleAction('delete', true)"
                   >
-                    删除并封禁<kbd>D</kbd>
+                    删除并封禁<kbd>Alt+D</kbd>
                   </t-button>
                 </div>
               </div>

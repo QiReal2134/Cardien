@@ -9,6 +9,7 @@ import {
   FEEDBACK_LIMITS,
 } from '../../shared/constants';
 import { resolveUserTitles } from '../../shared/levels';
+import { feedbackPage } from '../../shared/feedback-page';
 import { PERM, hasPerm } from '../../shared/permissions';
 import { createFeedbackSchema } from '../../shared/schemas/feedback';
 import { getCachedSiteConfigRow } from '../db/queries/config';
@@ -76,9 +77,7 @@ export function createFeedbackRoutes(deps: AppDeps) {
     const category = parsed.data.category;
     const title = sanitizeTextInput(parsed.data.title).slice(0, FEEDBACK_LIMITS.TITLE_MAX);
     const content = sanitizeTextInput(parsed.data.content).slice(0, FEEDBACK_LIMITS.CONTENT_MAX);
-    const pageUrl = parsed.data.pageUrl
-      ? sanitizeTextInput(parsed.data.pageUrl).slice(0, FEEDBACK_LIMITS.PAGE_URL_MAX)
-      : '';
+    const pageUrl = feedbackPage(parsed.data.pageUrl);
     const contact = parsed.data.contact
       ? sanitizeTextInput(parsed.data.contact).slice(0, FEEDBACK_LIMITS.CONTACT_MAX)
       : '';
@@ -116,44 +115,7 @@ export function createFeedbackRoutes(deps: AppDeps) {
       return fail(c, ERROR_CODES.DUPLICATE_SPAM, '请勿重复提交相同的反馈内容', 429);
     }
 
-    /* 4. 用户维度冷却期 + 每日配额 */
-    const userCooldown = await checkRouteRateLimit(
-      kv,
-      'feedback_user_cd',
-      user.id,
-      1,
-      FEEDBACK_LIMITS.USER_COOLDOWN_MS,
-      nowMs,
-    );
-    if (!userCooldown.allowed) {
-      c.header('Retry-After', String(userCooldown.retryAfterSec));
-      return fail(
-        c,
-        ERROR_CODES.RATE_LIMITED,
-        `反馈提交过于频繁，请 ${userCooldown.retryAfterSec} 秒后再试`,
-        429,
-      );
-    }
-
-    const userDaily = await checkRouteRateLimit(
-      kv,
-      'feedback_user_day',
-      user.id,
-      FEEDBACK_LIMITS.USER_DAILY_MAX,
-      86_400_000,
-      nowMs,
-    );
-    if (!userDaily.allowed) {
-      c.header('Retry-After', String(userDaily.retryAfterSec));
-      return fail(
-        c,
-        ERROR_CODES.RATE_LIMITED,
-        `今日反馈次数已达上限（${FEEDBACK_LIMITS.USER_DAILY_MAX} 次），请明天再试`,
-        429,
-      );
-    }
-
-    /* 5. 查找所有标签为 dev 的活跃用户（限制最大扇出数量防止放大攻击） */
+    /* 4. 先确认收件人，未送达时不扣用户配额。 */
     const candidateDevs = await db
       .select({
         id: users.id,
@@ -190,6 +152,47 @@ export function createFeedbackRoutes(deps: AppDeps) {
       )
       .slice(0, FEEDBACK_LIMITS.MAX_DEV_RECIPIENTS);
 
+    if (!devRecipients.length) {
+      return fail(c, ERROR_CODES.FEEDBACK_UNAVAILABLE, '暂无反馈接收人，反馈未送达', 503);
+    }
+
+    /* 5. 用户维度冷却期 + 每日配额 */
+    const userCooldown = await checkRouteRateLimit(
+      kv,
+      'feedback_user_cd',
+      user.id,
+      1,
+      FEEDBACK_LIMITS.USER_COOLDOWN_MS,
+      nowMs,
+    );
+    if (!userCooldown.allowed) {
+      c.header('Retry-After', String(userCooldown.retryAfterSec));
+      return fail(
+        c,
+        ERROR_CODES.RATE_LIMITED,
+        `反馈提交过于频繁，请 ${userCooldown.retryAfterSec} 秒后再试`,
+        429,
+      );
+    }
+
+    const userDaily = await checkRouteRateLimit(
+      kv,
+      'feedback_user_day',
+      user.id,
+      FEEDBACK_LIMITS.USER_DAILY_MAX,
+      86_400_000,
+      nowMs,
+    );
+    if (!userDaily.allowed) {
+      c.header('Retry-After', String(userDaily.retryAfterSec));
+      return fail(
+        c,
+        ERROR_CODES.RATE_LIMITED,
+        `今日反馈次数已达上限（${FEEDBACK_LIMITS.USER_DAILY_MAX} 次），请明天再试`,
+        429,
+      );
+    }
+
     const issueId = randomId('fb');
     const { config } = await getCachedSiteConfigRow(db, kv);
     const categoryLabel = config.feedbackCategoryLabels[category] ?? category;
@@ -206,32 +209,30 @@ export function createFeedbackRoutes(deps: AppDeps) {
     const dmContent = dmLines.join('\n').slice(0, 2000);
 
     await db.transaction(async (tx) => {
-      if (devRecipients.length > 0) {
-        await tx.insert(directMessages).values(
-          devRecipients.map((devUser) => ({
-            id: randomId('dm'),
-            senderId: user.id,
-            recipientId: devUser.id,
-            content: dmContent,
-            isRead: false,
-            createdAt: now,
-          })),
-        );
+      await tx.insert(directMessages).values(
+        devRecipients.map((devUser) => ({
+          id: randomId('dm'),
+          senderId: user.id,
+          recipientId: devUser.id,
+          content: dmContent,
+          isRead: false,
+          createdAt: now,
+        })),
+      );
 
-        await tx.insert(notifications).values(
-          devRecipients.map((devUser) => ({
-            id: randomId('ntf'),
-            userId: devUser.id,
-            actorId: user.id,
-            type: 'feedback',
-            title: `[Issue反馈] ${user.name}：${safeTitle.slice(0, 60)}`,
-            body: `${categoryLabel} · ${safeContent.slice(0, 100)}`,
-            link: `/messages?peer=${encodeURIComponent(user.id)}`,
-            isRead: false,
-            createdAt: now,
-          })),
-        );
-      }
+      await tx.insert(notifications).values(
+        devRecipients.map((devUser) => ({
+          id: randomId('ntf'),
+          userId: devUser.id,
+          actorId: user.id,
+          type: 'feedback',
+          title: `[Issue反馈] ${user.name}：${safeTitle.slice(0, 60)}`,
+          body: `${categoryLabel} · ${safeContent.slice(0, 100)}`,
+          link: `/messages?peer=${encodeURIComponent(user.id)}`,
+          isRead: false,
+          createdAt: now,
+        })),
+      );
 
       await writeAudit(
         tx,

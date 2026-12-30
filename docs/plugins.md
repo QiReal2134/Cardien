@@ -1,20 +1,27 @@
-# Cardien 与可选 GXSC 扩展
+# Cardien、GXSC 与 Game 扩展
 
-论坛和个人博客都属于 Cardien 核心；GXSC-plugin 是本地可选组件，不是独立服务，不支持在网页上传、下载或运行任意第三方代码。
+论坛和个人博客都属于 Cardien 核心；GXSC-plugin 和 Game-plugin 是本地可选组件，不是独立服务，不支持在网页上传、下载或运行任意第三方代码。
 
 ## 1. 核心与扩展的组装
 
-核心和 [GXSC-plugin](https://github.com/QiReal2134/GXSC-plugin) 分仓发布。可将两个仓库并排检出，纯核心不需要插件。
+Cardien v2.23.0、[GXSC-plugin v1.4.0](https://github.com/QiReal2134/GXSC-plugin/releases/tag/v1.4.0) 和 [Game-plugin v1.0.0](https://github.com/QiReal2134/Game-plugin/releases/tag/v1.0.0) 分仓发布。按需将仓库并排检出，纯核心可跳过插件安装。
 
 ```bash
 cd Cardien
 npm run gxsc:status
 npm run gxsc:install -- ../GXSC-plugin
+npm run game:install -- ../Game-plugin
 npm ci
 npm run build
 ```
 
-卸载使用 `npm run gxsc:uninstall`，然后重新构建。安装和卸载后必须同时部署新后端源码与 `web/dist` 并重启 API。安装器操作源码入口和扩展目录，不修改数据库。纯核心不会暴露 GXSC 管理入口或运行扩展路由。
+两个插件可以任意顺序安装，也可以只安装其中一个。从内置游戏的 GXSC v1.3.x 升级时，请备份数据库和站点配置，在新目录检出配套版本并一起部署。旧版后台无法跨这次拆分逐个更新组件。若新版核心目录中已有受安装器管理的旧版 GXSC，先执行 `npm run gxsc:replace -- ../GXSC-plugin` 再安装 Game。
+
+使用 `npm run game:status` 查看状态，`npm run game:replace -- ../Game-plugin` 更新游戏。用 `npm run gxsc:uninstall` 或 `npm run game:uninstall` 分别卸载，再重新构建。
+
+运行 `npm run components:pack` 将纯核心和已安装插件分别输出到 `dist/`。分发时只取本次命令列出的目录。游戏的匹配服务、信令、WebRTC、HTTP/SSE 中继、客户端接口、协议和 94 个静态文件均在 Game-plugin。数据库迁移与全站配置留在核心，卸载后保留历史数据。
+
+安装和卸载后必须同时部署新后端源码与 `web/dist` 并重启 API。安装器操作源码入口和扩展目录，不修改数据库。纯核心不会暴露 GXSC 管理入口或运行扩展路由。
 
 ### 扩展包含的模块
 
@@ -31,7 +38,7 @@ npm run build
 
 ## 2. 安装后：后台开关与存量兼容
 
-- **后台管理入口**：具备 `manageConfig` 权限的管理员可在 `/admin/plugins` 启停上述 8 个模块。未安装 GXSC 时，八项有效状态均为关闭，普通配置保存不覆盖原开关。
+- **后台管理入口**：具备 `manageConfig` 权限的管理员可在 `/admin/plugins` 管理已安装模块。仅安装 Game 时在「站点配置」切换游戏。未安装模块的开关在运行时关闭，保存配置时保留其原值。
 - **禁用行为**：专属 API 返回 `404`（`NOT_FOUND`）；兼有核心功能的路由仅禁止对应插件操作。停用不清空数据库：经验、称号分配、邀请码及用量、投票选项与投票记录等均保留，重新启用可继续使用。
 - **邀请码联动**：物理卸载前也建议先关闭强制邀请码。若保留该设置，纯核心将继续拒绝注册而不是自动放开；管理员仍可显式解除。启用插件不会自动强制注册使用邀请码；若已开启“注册需邀请码”，须先在站点配置中取消该要求才能停用插件。邀请码仍启用、但等级称号停用时，普通用户按基础等级计算邀请配额。
 - **新建站点默认（通用论坛预设）**：
@@ -49,7 +56,7 @@ npm run build
 
 设置 `siteMode: "forum" | "blog"` 与安装 GXSC 无关。论坛保留多用户发帖、板块和评论；博客只允许站长发表根文章，原有阅读范围、评论权限和历史内容不变。在初始化向导或后台「站点配置」选择模式即可。升级没有该字段的数据库时默认仍为论坛。
 
-组件分发使用本地源码和匹配的前端构建，部署步骤见 [README](../README.md#生产部署)。站长在后台「系统更新」分别更新 Cardien 或 GXSC-plugin。两项更新互斥，只接受与另一组件版本匹配的预编译包。先备份数据库与环境变量，保留现有登录墙、媒体存储和迁移历史，不向生产库写入演示或测试数据。
+组件分发使用本地源码和匹配的前端构建，部署步骤见 [README](../README.md#生产部署)。安装 Game 时请手工部署匹配的源码和构建产物。未安装 Game 的站点可以在后台「系统更新」分别更新 Cardien 或 GXSC-plugin。两项更新互斥，只接受与另一组件版本匹配的预编译包。先备份数据库与环境变量，保留现有登录墙、媒体存储和迁移历史，不向生产库写入演示或测试数据。
 
 ## 4. 尚未实现：可切换的存储后端
 

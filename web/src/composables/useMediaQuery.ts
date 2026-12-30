@@ -1,5 +1,8 @@
 import { onUnmounted, ref, type Ref } from 'vue';
 
+// Match Tailwind’s md variant, including browser default font overrides.
+export const DESKTOP_QUERY = '(min-width: 48rem)';
+
 /**
  * Reactive `window.matchMedia` wrapper.
  * Returns a ref that tracks whether the given media query currently matches.

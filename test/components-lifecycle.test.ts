@@ -3,7 +3,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { componentState } from '../scripts/component-files.mjs';
+import { componentState, digest } from '../scripts/component-files.mjs';
 
 let root: string;
 let cli: string;
@@ -26,10 +26,18 @@ beforeEach(() => {
     id:'GXSC-plugin', version:'1.3.0', cardienApi:1,
     entries:{ server:'server/index.ts', web:'web/index.ts', shared:'shared/index.ts' },
   }));
-  for (const name of ['server/index.ts','shared/index.ts','web/index.ts','web/views/game/GameView.vue',
-    'web/views/admin/PluginsView.vue', ...['audio','engine','sprites-inline','renderer','worlds'].map(k => 'public/game/js/' + k + '.js')]) {
+  for (const name of ['server/index.ts','shared/index.ts','web/index.ts','web/views/admin/PluginsView.vue']) {
     write('input/' + name, 'original');
   }
+  write('game/manifest.json', JSON.stringify({
+    id: 'Game-plugin', version: '1.0.0', cardienApi: 1,
+    entries: { server: 'server/index.ts', web: 'web/index.ts', shared: 'shared/index.ts' },
+  }));
+  for (const name of ['server/index.ts', 'shared/index.ts', 'shared/game.ts', 'web/index.ts', 'web/game-api.ts',
+    'server/routes/game.ts', 'server/services/game-matchmaker.ts', 'web/play-links.ts', 'web/components/GamePlayLinks.vue',
+    ...['GameView.vue', 'gamePeer.ts', 'gameRelay.ts', 'levelDevilController.ts', 'progressStore.ts'].map(k => 'web/views/game/' + k),
+    ...['audio','engine','sprites-inline','renderer','worlds'].map(k => 'public/game/js/' + k + '.js'),
+    ...['ch1','ch2','ch3','versus'].map(k => 'public/game/data/' + k + '.json')]) write('game/' + name, 'original');
 });
 afterEach(() => { rmSync(root, { recursive:true, force:true }); });
 
@@ -42,6 +50,7 @@ it('agrees on core, installed, updated, relinked and uninstalled states', () => 
   expect(readFileSync(join(root,'GXSC-plugin/shared/index.ts'),'utf8')).toBe('replacement');
   write('server/installed.ts', readFileSync('scripts/cardien-stubs/server.txt','utf8'));
   expect(() => componentState(root)).toThrow(/server\/installed.ts=core.*摘要=一致/);
+  expect(run('uninstall').status).not.toBe(0);
   expect(run('relink').status).toBe(0);
   expect(run('uninstall').status).toBe(0);
   expect(componentState(root)).toBe('core');
@@ -76,4 +85,59 @@ it('retains recoverable files after a second rename error during rollback', () =
   expect(result.stderr).toContain(stage);
   expect(existsSync(join(root, stage!, 'old/manifest.json'))).toBe(true);
   expect(existsSync(join(root, '.gxsc-install.json'))).toBe(true);
+});
+
+function runGame(...args: string[]) {
+  return spawnSync(process.execPath, [join(root, 'scripts/game-components.mjs'), ...args], { cwd: root, encoding: 'utf8' });
+}
+
+it.each([true, false])('installs and removes both plugins independently (game first: %s)', gameFirst => {
+  const game = () => runGame('install', 'game');
+  const gxsc = () => run('install', 'input');
+  expect((gameFirst ? game : gxsc)().status).toBe(0);
+  expect((gameFirst ? run : runGame)('uninstall').status).toBe(0);
+  expect(componentState(root)).toBe('installed');
+  expect((gameFirst ? gxsc : game)().status).toBe(0);
+  const entry = () => readFileSync(join(root, 'server/installed.ts'), 'utf8');
+  expect(entry()).toContain('Game-plugin/server');
+  expect(entry()).toContain('GXSC-plugin/server');
+  expect((gameFirst ? runGame : run)('uninstall').status).toBe(0);
+  expect(entry()).toContain(gameFirst ? 'GXSC-plugin/server' : 'Game-plugin/server');
+  expect(entry()).not.toContain(gameFirst ? 'Game-plugin/server' : 'GXSC-plugin/server');
+  expect((gameFirst ? run : runGame)('uninstall').status).toBe(0);
+  expect(componentState(root)).toBe('core');
+});
+
+it('protects both plugins, modified entries and orphan receipts during Game operations', () => {
+  expect(runGame('install', 'game').status).toBe(0);
+  write('game/web/views/game/gamePeer.ts', 'next');
+  expect(runGame('install', 'game').status).not.toBe(0);
+  expect(runGame('replace', 'game').status).toBe(0);
+  write('web/src/installed.ts', 'custom');
+  expect(runGame('relink').status).not.toBe(0);
+  expect(readFileSync(join(root, 'web/src/installed.ts'), 'utf8')).toBe('custom');
+  write('web/src/installed.ts', readFileSync('scripts/cardien-stubs/web.txt', 'utf8'));
+  expect(runGame('relink').status).toBe(0);
+  write('.gxsc-install.json', '{}');
+  expect(runGame('uninstall').status).not.toBe(0);
+  rmSync(join(root, '.gxsc-install.json'));
+  write('Game-plugin/web/views/game/gamePeer.ts', 'local edits');
+  expect(runGame('replace', 'game').status).not.toBe(0);
+  expect(runGame('uninstall').status).not.toBe(0);
+  expect(run('install', 'input').status).not.toBe(0);
+});
+
+it('upgrades a verified pre-split GXSC checkout without mixing game providers', () => {
+  expect(run('install', 'input').status).toBe(0);
+  for (const [file, ref] of [['server/installed.ts', '../GXSC-plugin/server/index'],
+    ['shared/installed.ts', '../GXSC-plugin/shared/index'], ['web/src/installed.ts', '../../GXSC-plugin/web/index']]) {
+    write(file, `export * from '${ref}';\n`);
+  }
+  write('GXSC-plugin/public/game/js/engine.js', 'legacy');
+  write('.gxsc-install.json', JSON.stringify({ digest: digest(join(root, 'GXSC-plugin')) }));
+  expect(runGame('install', 'game').status).not.toBe(0);
+  expect(run('replace', 'input').status).toBe(0);
+  expect(existsSync(join(root, 'GXSC-plugin/public/game'))).toBe(false);
+  expect(runGame('install', 'game').status).toBe(0);
+  expect(componentState(root)).toBe('installed');
 });

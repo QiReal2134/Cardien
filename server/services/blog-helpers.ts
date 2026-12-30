@@ -2,6 +2,7 @@
    Blog Helpers · Tags Sync, Post Revisions & Scheduled Post Publisher
    ========================================================================== */
 
+import { createHash } from 'node:crypto';
 import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from 'drizzle-orm';
 import { MAX_TAGS_PER_POST } from '../../shared/constants';
 import type { DbClient, DbExecutor } from '../db/client';
@@ -26,7 +27,30 @@ export function slugifyTag(raw: string): string {
     .replace(/[^a-z0-9\u4e00-\u9fa5_-]/g, '')
     .replace(/-+/g, '-')
     .replace(/^-|-$/g, '');
-  return clean.slice(0, 48) || `tag-${randomId('').slice(0, 6)}`;
+  return clean.slice(0, 48) || 'tag-' + tagSuffix(raw);
+}
+
+function tagSuffix(name: string) {
+  return createHash('sha256').update(name.toLowerCase()).digest('hex').slice(0, 10);
+}
+
+// A slug is a URL component, not the identity of the label. A concurrent
+// insert may win either candidate, so check its name before reusing it.
+export async function resolvePostTag(tx: DbExecutor, name: string) {
+  const [existing] = await tx.select().from(tags)
+    .where(sql`LOWER(${tags.name}) = LOWER(${name})`).limit(1);
+  if (existing) return existing;
+  const base = slugifyTag(name);
+  const suffix = tagSuffix(name);
+  for (let attempt = 0; ; attempt++) {
+    const tail = attempt === 0 ? '' : '-' + suffix + (attempt > 1 ? '-' + attempt : '');
+    const slug = base.slice(0, 48 - tail.length) + tail;
+    const [created] = await tx.insert(tags).values({ id: randomId('tag'), name, slug })
+      .onConflictDoNothing({ target: tags.slug }).returning();
+    if (created) return created;
+    const [winner] = await tx.select().from(tags).where(eq(tags.slug, slug)).limit(1);
+    if (winner?.name.toLowerCase() === name.toLowerCase()) return winner;
+  }
 }
 
 export async function syncPostTags(
@@ -53,54 +77,10 @@ export async function syncPostTags(
 
   const resolvedTags: Array<{ id: string; slug: string; name: string; color: string }> = [];
   for (const name of uniqueNames) {
-    const baseSlug = slugifyTag(name);
-    let [tag] = await tx
-      .select({ id: tags.id, slug: tags.slug, name: tags.name, color: tags.color })
-      .from(tags)
-      .where(eq(tags.slug, baseSlug))
-      .limit(1);
-
-    if (!tag) {
-      const [byName] = await tx
-        .select({ id: tags.id, slug: tags.slug, name: tags.name, color: tags.color })
-        .from(tags)
-        .where(sql`LOWER(${tags.name}) = LOWER(${name})`)
-        .limit(1);
-      tag = byName;
-    }
-
-    if (!tag) {
-      const tid = randomId('tag');
-      const [created] = await tx
-        .insert(tags)
-        .values({
-          id: tid,
-          slug: baseSlug,
-          name: name.slice(0, 64),
-          description: '',
-          color: '#376bb3',
-          postCount: 0,
-        })
-        .onConflictDoNothing()
-        .returning({ id: tags.id, slug: tags.slug, name: tags.name, color: tags.color });
-
-      if (created) {
-        tag = created;
-      } else {
-        const [retried] = await tx
-          .select({ id: tags.id, slug: tags.slug, name: tags.name, color: tags.color })
-          .from(tags)
-          .where(eq(tags.slug, baseSlug))
-          .limit(1);
-        tag = retried;
-      }
-    }
-
-    if (tag) {
-      await tx.insert(postTags).values({ postId, tagId: tag.id }).onConflictDoNothing();
-      affectedTagIds.add(tag.id);
-      resolvedTags.push(tag);
-    }
+    const { id, slug, name: label, color } = await resolvePostTag(tx, name);
+    await tx.insert(postTags).values({ postId, tagId: id }).onConflictDoNothing();
+    affectedTagIds.add(id);
+    resolvedTags.push({ id, slug, name: label, color });
   }
 
   await refreshPostTagCounts(tx, postId, [...affectedTagIds]);
@@ -110,7 +90,15 @@ export async function syncPostTags(
 export async function refreshPostTagCounts(tx: DbExecutor, postId: string, affectedIds?: string[]) {
   const ids = affectedIds ?? (await tx.select({ id: postTags.tagId }).from(postTags)
     .where(eq(postTags.postId, postId))).map(t => t.id);
-  if (ids.length) {
+  await refreshTagCounts(tx, ids);
+}
+
+export async function refreshTagCounts(tx: DbExecutor, affected: string[]) {
+  // A board may have many tags. Keep SQL parameters bounded and take locks in
+  // the same order across batches, including when two boards share tags.
+  const unique = [...new Set(affected)].sort();
+  for (let start = 0; start < unique.length; start += 500) {
+    const ids = unique.slice(start, start + 500);
     // FK inserts already hold KEY SHARE. Serialize recounts without upgrading
     // those locks to exclusive key locks across simultaneous post creations.
     await tx.select({ id: tags.id }).from(tags).where(inArray(tags.id, ids)).orderBy(asc(tags.id)).for('no key update');
@@ -134,10 +122,11 @@ export async function refreshPostTagCounts(tx: DbExecutor, postId: string, affec
         ),
       )
       .groupBy(postTags.tagId);
-    const countMap = new Map(counts.map((r) => [r.tagId, Number(r.cnt ?? 0)]));
-    for (const tid of ids) {
-      await tx.update(tags).set({ postCount: countMap.get(tid) ?? 0 }).where(eq(tags.id, tid));
-    }
+    const countMap = new Map(counts.map(r => [r.tagId, r.cnt]));
+    const values = ids.map(id => sql`(${id}::varchar, ${countMap.get(id) ?? 0}::integer)`);
+    await tx.execute(sql`UPDATE tags AS t SET post_count = v.n
+      FROM (VALUES ${sql.join(values, sql`, `)}) AS v(id, n)
+      WHERE t.id = v.id AND t.post_count IS DISTINCT FROM v.n`);
   }
 }
 

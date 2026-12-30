@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { createApp } from '@server/app';
 import { createPgliteDb } from '@server/db/client';
-import { blockMembers, mediaAssets, posts, sessions, users } from '@server/db/schema';
+import { auditLogs, blockMembers, mediaAssets, posts, sessions, users } from '@server/db/schema';
 import { assertProductionStartupReady, parseEnv, StartupEnvError } from '@server/env';
 import { MemoryKvStore } from '@server/services/cache-kv';
 import { hashPasswordLegacyPbkdf2, sha256Hex } from '@server/services/password';
@@ -1251,6 +1251,22 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
       });
       expect(unauth.status).toBe(401);
 
+      // The only developer is the sender. Failed delivery must not consume the
+      // sender's cooldown or block an identical retry after a recipient is added.
+      const retry = {
+        cookie: adminCookie,
+        ip: '203.0.113.153',
+        body: {
+          category: 'bug',
+          title: '快传页面反馈',
+          content: '页面加载失败，重新打开后仍然无法显示。',
+          pageUrl: '/toys/transfer/example-pickup?search=example-query#example-fragment',
+        },
+      };
+      const unavailable = await h.json('/api/feedback', retry);
+      expect(unavailable.status).toBe(503);
+      expect(unavailable.body.error?.code).toBe('FEEDBACK_UNAVAILABLE');
+
       // Grant bob the 'dev' specialTitle (and charlie 'Admin' to ensure Admin-only does not get dev issue DMs)
       const grantBob = await h.json('/api/admin/users', {
         method: 'PATCH',
@@ -1258,6 +1274,19 @@ describe('Full-stack PGlite API Security & Functional Regression Suite', () => {
         body: { userId: bobId, specialTitle: 'dev' },
       });
       expect(grantBob.status).toBe(200);
+
+      const retried = await h.json<{ issueId: string; deliveredCount: number }>('/api/feedback', retry);
+      expect(retried.status).toBe(201);
+      expect(retried.body.data?.deliveredCount).toBe(1);
+      const issue = retried.body.data!.issueId;
+      const [audit] = await h.db.select().from(auditLogs).where(eq(auditLogs.targetId, issue));
+      expect(audit?.detail).toMatchObject({ pageUrl: '/toys/transfer', recipientCount: 1 });
+      const dm = await h.json<{ items: Array<{ content: string }> }>(`/api/messages/with/${bobId}`, {
+        cookie: adminCookie,
+      });
+      const content = dm.body.data?.items.find(message => message.content.includes(issue))?.content;
+      expect(content).toContain('页面：/toys/transfer\n');
+      expect(content).not.toContain('example-');
 
       const grantCharlie = await h.json('/api/admin/users', {
         method: 'PATCH',

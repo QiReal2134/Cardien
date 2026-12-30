@@ -2,7 +2,8 @@ import { fileURLToPath, URL } from 'node:url';
 import { tmpdir } from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
-import { gzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { gzip } from 'node:zlib';
 import { defineConfig, type Connect, type Plugin } from 'vite';
 import vue from '@vitejs/plugin-vue';
 import tailwindcss from '@tailwindcss/vite';
@@ -25,8 +26,9 @@ function legacyPosterMime(server: { middlewares: Connect.Server }) {
 // Emit only regular files under game/, with the same URLs in dev and production.
 function installedExtensionAssets(): Plugin | false {
   if (componentState(rootDir) === 'core') return false;
-  const extensionDir = path.join(rootDir, 'GXSC-plugin');
-  const gameDir = path.join(extensionDir, 'public/game');
+  const gameDir = path.join(rootDir, 'Game-plugin', 'public/game');
+  const sources = ['GXSC-plugin', 'Game-plugin'].filter(name => fs.existsSync(path.join(rootDir, name, 'web')))
+    .map(name => '\n@source "../../../' + name + '/web";').join('');
 
   const files = new Map<string, string>();
   function walk(dir: string) {
@@ -36,7 +38,7 @@ function installedExtensionAssets(): Plugin | false {
       else if (item.isFile()) files.set('/game/' + path.relative(gameDir, file).split(path.sep).join('/'), file);
     }
   }
-  walk(gameDir);
+  if (fs.existsSync(gameDir)) walk(gameDir);
   const mime: Record<string, string> = {
     '.js': 'text/javascript', '.json': 'application/json', '.png': 'image/png', '.ogg': 'audio/ogg',
   };
@@ -45,7 +47,10 @@ function installedExtensionAssets(): Plugin | false {
     enforce: 'pre',
     transform(code, id) {
       if (id.split('?')[0]?.replace(/\\/g, '/') !== path.join(webDir, 'src/styles/base.css').replace(/\\/g, '/')) return;
-      return { code: code + '\n@source "../../../GXSC-plugin/web";\n', map: null };
+      return {
+        code: code + sources + '\n',
+        map: null,
+      };
     },
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
@@ -114,6 +119,7 @@ function tdesignIconImports(): Plugin {
 }
 
 const GZIP_EXTS = new Set(['.js', '.css', '.html', '.svg', '.webmanifest', '.json']);
+const gzipAsync = promisify(gzip);
 
 function gzipStaticPlugin(): Plugin {
   let outDir: string;
@@ -123,24 +129,30 @@ function gzipStaticPlugin(): Plugin {
     configResolved(config) {
       outDir = path.resolve(config.root, config.build.outDir);
     },
-    closeBundle() {
+    async writeBundle() {
+      const files: string[] = [];
       const walk = (dir: string) => {
-        if (!fs.existsSync(dir)) return;
         for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
           const full = path.join(dir, entry.name);
           if (entry.isDirectory()) {
             walk(full);
           } else if (entry.isFile() && GZIP_EXTS.has(path.extname(entry.name).toLowerCase())) {
-            const raw = fs.readFileSync(full);
-            if (raw.byteLength < 256) continue;
-            const gz = gzipSync(raw, { level: 9 });
-            if (gz.byteLength < raw.byteLength) {
-              fs.writeFileSync(`${full}.gz`, gz);
-            }
+            files.push(full);
           }
         }
       };
       walk(outDir);
+      // Limit in-flight buffers when both the core and GXSC bundles are being written.
+      async function compress() {
+        let file: string | undefined;
+        while ((file = files.pop())) {
+          const raw = await fs.promises.readFile(file);
+          if (raw.byteLength < 256) continue;
+          const gz = await gzipAsync(raw, { level: 9 });
+          if (gz.byteLength < raw.byteLength) await fs.promises.writeFile(`${file}.gz`, gz);
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(4, files.length) }, compress));
     },
   };
 }

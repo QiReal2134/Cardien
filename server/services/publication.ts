@@ -27,8 +27,19 @@ export async function recordFirstPublication(tx: DbTransaction, id: string, now:
       eq(posts.id, id), isNull(posts.parentId), isNull(posts.publishedAt),
       eq(posts.status, 'published'), eq(posts.isArchived, false), eq(posts.isDeleted, false),
     ))
-    .returning({ authorId: posts.authorId, visibility: posts.visibility });
+    .returning({ authorId: posts.authorId, visibility: posts.visibility, poll: posts.pollJson, createdAt: posts.createdAt });
   if (!first) return null;
+  if (first.poll) {
+    const { durationMs, ...poll } = first.poll;
+    // Older clients stored the selected duration as a deadline at creation.
+    // Preserve valid absolute deadlines and rescue expired, never-opened polls.
+    const deadline = poll.expiresAt ? Date.parse(poll.expiresAt) : NaN;
+    const duration = durationMs ?? (deadline <= now.getTime() ? deadline - first.createdAt.getTime() : 0);
+    if (duration > 0) {
+      poll.expiresAt = new Date(now.getTime() + duration).toISOString();
+      await tx.update(posts).set({ pollJson: poll }).where(eq(posts.id, id));
+    }
+  }
   const expAwarded = Boolean(await bumpUserExp(tx, first.authorId, POST_EXP_REWARD, { now }));
   await tx.insert(publicationOutbox).values({
     id, expAwarded, createdAt: now, availableAt: now,

@@ -115,7 +115,7 @@ import {
   type HydratedMediaItem,
 } from './context';
 import { isNotEffectivelyBannedOrNullSql, isNotEffectivelyBannedSql } from './ban-filter';
-import { publicPostCondition } from '../db/queries/public-post';
+import { publicPostCondition, publicationTime } from '../db/queries/public-post';
 
 interface NormalizedPollOption {
   index: number;
@@ -850,8 +850,8 @@ export function createPostRoutes(deps: AppDeps) {
         const endDate = mo
           ? new Date(Date.UTC(yr, mo, 1, 0, 0, 0))
           : new Date(Date.UTC(yr + 1, 0, 1, 0, 0, 0));
-        conds.push(sql`COALESCE(${posts.publishedAt}, ${posts.createdAt}) >= ${startDate.toISOString()}::timestamptz`);
-        conds.push(sql`COALESCE(${posts.publishedAt}, ${posts.createdAt}) < ${endDate.toISOString()}::timestamptz`);
+        conds.push(sql`${publicationTime} >= ${startDate.toISOString()}::timestamptz`);
+        conds.push(sql`${publicationTime} < ${endDate.toISOString()}::timestamptz`);
       }
 
       // Filter and rank the entire personal collection before paginating.
@@ -861,7 +861,7 @@ export function createPostRoutes(deps: AppDeps) {
       } else if (q && (mineOnly || savedOnly || likedOnly)) {
         conds.push(or(ilikeEscaped(posts.title, q), ilikeEscaped(posts.content, q), ilikeEscaped(blocks.name, q))!);
       }
-      const chronological = [desc(posts.createdAt), asc(posts.id)];
+      const chronological = [desc(draftsOnly ? posts.createdAt : publicationTime), asc(posts.id)];
       const personalOrder = sort === 'likes' ? [desc(posts.likeCount), ...chronological]
         : sort === 'views' ? [desc(posts.viewCount), ...chronological]
         : sort === 'latest' ? chronological : null;
@@ -1188,6 +1188,9 @@ export function createPostRoutes(deps: AppDeps) {
           : null;
 
       const pollJson = poll?.build(finalTitle) ?? null;
+      if (pollJson && body.pollDurationHours) {
+        pollJson.durationMs = body.pollDurationHours * 3600_000;
+      }
 
       let pid = '';
       let postExpAwarded = false;
@@ -2202,9 +2205,9 @@ export function createPostRoutes(deps: AppDeps) {
               eq(posts.isDeleted, false)
             )
           )
-          .returning({ id: posts.id, status: posts.status });
+          .returning({ id: posts.id, status: posts.status, publishedAt: posts.publishedAt });
         if (res.length === 0) return false;
-        const deletedStatus = res[0]!.status;
+        const wasPublished = res[0]!.publishedAt != null || res[0]!.status === 'published';
         await refreshPostTagCounts(tx, id);
 
         await tx
@@ -2216,7 +2219,7 @@ export function createPostRoutes(deps: AppDeps) {
           .delete(pinnedItems)
           .where(and(eq(pinnedItems.targetType, 'post'), eq(pinnedItems.targetId, id)));
 
-        if (deletedStatus === 'published' && isPluginEnabled(config, 'levels')) {
+        if (wasPublished && isPluginEnabled(config, 'levels')) {
           // Legacy posts earned EXP by default. New posts explicitly record a skipped
           // award at publication or first approval, even across plugin toggles.
           const uRows = await tx
@@ -3103,7 +3106,7 @@ export function createPostRoutes(deps: AppDeps) {
             ...(parsed.data.sort === 'hot'
               ? [desc(posts.isPinned), desc(sql`${posts.likeCount} * 2 + ${posts.commentCount}`)]
               : parsed.data.sort === 'latest' ? [desc(posts.isPinned)] : [desc(scoreExpr)]),
-            desc(posts.createdAt), asc(posts.id)
+            desc(publicationTime), asc(posts.id)
           )
           .limit(limit + 1)
           .offset(offset),
@@ -3231,7 +3234,7 @@ export function createPostRoutes(deps: AppDeps) {
           .leftJoin(users, eq(users.id, posts.authorId))
           .leftJoin(blocks, eq(blocks.id, posts.blockId))
           .where(publicProfilePostCond)
-          .orderBy(desc(posts.createdAt), asc(posts.id))
+          .orderBy(desc(publicationTime), asc(posts.id))
           .limit(10),
         user?.id === u.id
           ? db.select({ views: sql<string>`coalesce(sum(${posts.viewCount}), 0)` })

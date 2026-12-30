@@ -65,7 +65,7 @@ const badges = computed<BadgeItem[]>(() => {
         />
         <path
           d="M10.4 15.6l-3.1-3.1 1.3-1.3 1.8 1.8 4.9-4.9 1.3 1.3-6.2 6.2z"
-          fill="#FFFFFF"
+          :fill="b.key === 'verified' ? '#472b00' : '#fff'"
         />
       </svg>
     </span>

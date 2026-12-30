@@ -1,0 +1,121 @@
+// @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { afterEach, beforeAll, expect, it, vi } from 'vitest';
+import { createApp, h, nextTick, type App } from 'vue';
+import { parse } from 'vue/compiler-sfc';
+import { createMemoryHistory, createRouter } from 'vue-router';
+import { createPinia } from 'pinia';
+import Cardien from '@web/App.vue';
+import VerifiedBadges from '@web/components/VerifiedBadges.vue';
+import { usePrefsStore } from '@web/stores/prefs';
+import { useSiteStore } from '@web/stores/site';
+
+vi.mock('@web/layouts/AppShell.vue', () => ({ default: { template: '<main><slot/></main>' } }));
+
+let app: App | undefined;
+const style = (selector: string) => getComputedStyle(document.querySelector(selector)!);
+const rgb = (color: string) => color.match(/[\d.]+/g)!.map(Number);
+
+function luminance(channels: number[]) {
+  return channels.map(channel => channel / 255)
+    .map(v => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)
+    .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i]!, 0);
+}
+
+function contrast(fg: string, bg: string, under = 'rgb(255, 255, 255)') {
+  const background = rgb(bg);
+  const alpha = background[3] ?? 1;
+  const base = rgb(under);
+  const a = luminance(rgb(fg)) + 0.05;
+  const b = luminance(background.slice(0, 3).map((v, i) => v * alpha + base[i]! * (1 - alpha))) + 0.05;
+  return Math.max(a, b) / Math.min(a, b);
+}
+
+beforeAll(() => {
+  const read = (path: string) => readFileSync(`web/src/${path}`, 'utf8');
+  const sheets = ['components/CommunityLayout', 'views/admin/AdminLayout', 'views/admin/AdminSwitch']
+    .flatMap(file => parse(read(`${file}.vue`)).descriptor.styles.map(s => s.content));
+  const css = document.head.appendChild(document.createElement('style'));
+  // jsdom has no pointer states or pseudo-element rendering. Expose them on the fixture.
+  css.textContent = [read('styles/tokens.css'), read('styles/base.css'), ...sheets].join('\n')
+    .replace(/^@import.+/gm, '').replaceAll(':hover', '.hover').replaceAll(':active', '.active')
+    .replaceAll('::before', ' > i');
+});
+
+afterEach(() => {
+  app?.unmount();
+  app = undefined;
+  document.body.replaceChildren();
+  localStorage.clear();
+  vi.unstubAllGlobals();
+});
+
+it.each(['default', 'editorial', 'midnight', 'forest', 'sunset'])('keeps controls legible in both %s palettes', preset => {
+  document.body.innerHTML = `
+    <a class="entry" aria-current="page"></a>
+    <div class="admin-shell" style="background:var(--ds-color-surface)">
+      <a class="admin-link" aria-current="page"></a>
+      <button class="t-button--variant-base t-button--theme-primary"></button>
+      <button class="admin-switch" aria-checked="true"><span><i></i></span></button>
+    </div>
+    <button class="ds-btn ds-btn--danger"></button>
+    <button class="ds-btn ds-btn--danger hover"></button>
+    <button class="ds-btn ds-btn--danger hover active"></button>`;
+  for (const theme of ['light', 'dark']) {
+    Object.assign(document.documentElement.dataset, { theme, themePreset: preset });
+    for (const el of document.querySelectorAll('.t-button--theme-primary, .ds-btn, .entry, .admin-link')) {
+      const { color, backgroundColor } = getComputedStyle(el);
+      const surface = getComputedStyle(el.parentElement!).backgroundColor;
+      expect(contrast(color, backgroundColor, surface), `${theme} ${el.className}`).toBeGreaterThanOrEqual(4.5);
+    }
+    expect(contrast(style('.admin-switch i').backgroundColor, style('.admin-switch span').backgroundColor))
+      .toBeGreaterThanOrEqual(3);
+    if (preset !== 'default') {
+      expect(style('.entry').color).toBe(style('.admin-link').color);
+      expect(style('html').getPropertyValue('--ds-color-brand-strong'))
+        .toBe(style('html').getPropertyValue('--ds-color-brand-hover'));
+    }
+  }
+});
+
+it('keeps the gold check legible in each badge size', () => {
+  app = createApp({ render: () => h('div', (['xs', 'sm', 'md'] as const)
+    .map(size => h(VerifiedBadges, { size, isVerified: true }))) });
+  app.mount(document.body.appendChild(document.createElement('div')));
+  const badges = [...document.querySelectorAll('svg')];
+  expect(badges.map(svg => svg.getAttribute('width'))).toEqual(['14', '16', '18']);
+  for (const svg of badges) {
+    const [bg, fg] = [...svg.querySelectorAll('path')].map(path => {
+      const color = document.createElement('span').style;
+      color.color = path.getAttribute('fill')!;
+      return color.color;
+    });
+    expect(contrast(fg!, bg!)).toBeGreaterThanOrEqual(3);
+  }
+});
+
+it('renders the latest route without waiting for animation frames in reduced motion', async () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+  const pinia = createPinia();
+  useSiteStore(pinia).bootstrapped = true;
+  const prefs = usePrefsStore(pinia);
+  prefs.setPerfMode('high');
+  prefs.setReduceMotion(true);
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: ['/', '/next', '/last'].map(path => ({ path, component: { render: () => h('p', path) } })),
+  });
+  await router.push('/');
+  app = createApp(Cardien);
+  app.use(pinia).use(router).mount(document.body.appendChild(document.createElement('div')));
+  try {
+    for (const path of ['/next', '/last']) {
+      await router.push(path);
+      await nextTick();
+      expect(document.querySelector('main')?.textContent).toBe(path);
+      expect(document.querySelector('[class*="ds-page-"]')).toBeNull();
+    }
+  } finally {
+    prefs.cleanupThemeListener();
+  }
+});

@@ -19,8 +19,9 @@ const date = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateS
       <RouterLink v-if="canWrite && !searching" to="/compose" class="ds-btn ds-btn--primary ds-btn--sm">写文章</RouterLink>
     </header>
     <div class="section-label">
-      <h2>{{ searching ? '搜索结果' : '最新文章' }}</h2>
-      <button v-if="query" type="button" class="stream-query" aria-label="清除搜索" @click="$emit('clear')">
+      <h2 v-if="searching" data-search-heading tabindex="-1">搜索结果<span class="sr-only">「{{ query }}」</span></h2>
+      <h2 v-else>最新文章</h2>
+      <button v-if="query" type="button" class="stream-query" :aria-label="`${query}，清除搜索`" @click="$emit('clear')">
         <span class="truncate">{{ query }}</span><IconSvg name="x" :size="16" />
       </button>
     </div>
@@ -29,7 +30,7 @@ const date = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateS
     <p v-else-if="!items.length" class="empty">{{ searching ? '未找到文章' : '暂无文章' }}</p>
     <template v-else>
       <article v-for="post in items" :key="post.id" :data-article="post.id">
-        <time :datetime="post.createdAt">{{ date.format(new Date(post.createdAt)) }}</time>
+        <time :datetime="post.publishedAt ?? post.createdAt">{{ date.format(new Date(post.publishedAt ?? post.createdAt)) }}</time>
         <h3><RouterLink :to="'/post/' + post.id">{{ postHeading(post) }}</RouterLink></h3>
         <p>{{ extractPlainExcerpt(post.content, 150) }}</p>
       </article>

@@ -7,6 +7,8 @@ import { POST_SLUG_PATTERN, type PostVisibility } from '@shared/constants';
 import { PERM } from '@shared/permissions';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
+import { usePrefsStore } from '@web/stores/prefs';
+import { useModalA11y } from '@web/composables/useModalA11y';
 import { confirmAction } from '@web/composables/useConfirm';
 import { extractMarkdownToc, renderSafeMarkdown } from '@web/utils/markdown';
 import MarkdownBody from '@web/components/MarkdownBody.vue';
@@ -26,6 +28,7 @@ const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
 const site = useSiteStore();
+const prefs = usePrefsStore();
 const pollsEnabled = computed(() => site.isPluginEnabled('polls'));
 
 const post = ref<PostItem | null>(null);
@@ -84,6 +87,10 @@ const liking = ref(false);
 const bookmarking = ref(false);
 const pinning = ref(false);
 const revisionsOpen = ref(false);
+const revisionsDialog = ref<HTMLElement | null>(null);
+useModalA11y(revisionsOpen, revisionsDialog, {
+  onClose: () => { revisionsOpen.value = false; },
+});
 const revisionsLoading = ref(false);
 const revisions = ref<PostRevisionItem[]>([]);
 const rollbackBusyId = ref<string | null>(null);
@@ -263,7 +270,7 @@ const tocItems = computed(() =>
 
 function scrollToHeading(id: string) {
   const el = document.getElementById(id);
-  el?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+  el?.scrollIntoView?.({ behavior: prefs.motionReduced ? 'instant' : 'smooth', block: 'start' });
 }
 
 const canPin = computed(() => serverCanPin.value || auth.can(PERM.PIN_POST));
@@ -311,17 +318,22 @@ async function loadComments(seq = loadSeq, targetId = post.value?.id || postId.v
   }
 }
 
+let revisionsRequest = 0;
 async function openRevisionsModal() {
   if (!post.value) return;
+  const request = ++revisionsRequest;
   revisionsOpen.value = true;
+  revisions.value = [];
   revisionsLoading.value = true;
   try {
     const res = await api.listPostRevisions(post.value.id);
+    if (request !== revisionsRequest || !revisionsOpen.value) return;
     revisions.value = res.revisions || [];
   } catch (err) {
+    if (request !== revisionsRequest || !revisionsOpen.value) return;
     site.notify(err instanceof ApiError ? err.message : '加载修订历史失败', 'error');
   } finally {
-    revisionsLoading.value = false;
+    if (request === revisionsRequest) revisionsLoading.value = false;
   }
 }
 
@@ -747,6 +759,7 @@ watch(
   [postId, () => auth.currentUid, () => auth.isLoggedIn],
   ([id, uid], [previousId, previousUid]) => {
     ++actionVersion;
+    revisionsOpen.value = false;
     // Let a guest finish writing after sign-in. Never carry drafts across accounts.
     if (id !== previousId || (previousUid && uid !== previousUid)) {
       commentInput.value = '';
@@ -788,10 +801,22 @@ watch(
 // A post loaded while polls were disabled has no poll data in its response.
 watch(pollsEnabled, enabled => { if (enabled) void loadPostAndComments(); });
 
-onMounted(() => window.addEventListener('scroll', onScroll, { passive: true }));
+let progressObserver: ResizeObserver | undefined;
+onMounted(() => {
+  window.addEventListener('scroll', onScroll, { passive: true });
+  window.addEventListener('resize', onScroll);
+  if (typeof ResizeObserver !== 'undefined') {
+    progressObserver = new ResizeObserver(onScroll);
+    progressObserver.observe(document.body);
+  }
+  onScroll();
+});
 onUnmounted(() => {
+  ++revisionsRequest;
   ++actionVersion;
   ++loadSeq;
+  progressObserver?.disconnect();
+  window.removeEventListener('resize', onScroll);
   window.removeEventListener('scroll', onScroll);
   if (scrollRafId) {
     cancelAnimationFrame(scrollRafId);
@@ -974,7 +999,7 @@ onUnmounted(() => {
                   />
                 </div>
                 <div class="flex flex-wrap items-center gap-x-2 text-[0.8125rem] text-[var(--ds-color-text-3)]">
-                  <time :datetime="post.createdAt" class="tabular-nums">{{ formatShanghaiFull(post.createdAt) }}</time>
+                  <time :datetime="post.publishedAt ?? post.createdAt" class="tabular-nums">{{ formatShanghaiFull(post.publishedAt ?? post.createdAt) }}</time>
                   <span v-if="post.viewCount != null" class="min-[420px]:hidden tabular-nums">{{ post.viewCount }} 次浏览</span>
                   <template v-if="post.blockName && site.config.siteMode !== 'blog'">
                     <RouterLink v-if="post.blockSlug" :to="{ path: '/articles', query: { block: post.blockSlug } }"
@@ -1355,7 +1380,7 @@ onUnmounted(() => {
         aria-label="编辑历史"
         @click.self="revisionsOpen = false"
       >
-        <div class="ds-modal max-w-[560px]">
+        <div ref="revisionsDialog" tabindex="-1" class="ds-modal max-w-[560px]">
           <div class="flex items-center justify-between mb-3">
             <h2 class="text-base font-semibold">编辑历史</h2>
             <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="revisionsOpen = false">关闭</button>
@@ -1409,7 +1434,7 @@ onUnmounted(() => {
   color: var(--ds-color-text-3);
 }
 .comment-actions time { margin-right: auto; }
-@media (min-width: 768px) {
+@media (min-width: 48rem) {
   .post-action { min-height: 34px; }
 }
 </style>

@@ -1,6 +1,7 @@
 /* Cardien · 色阶、主题与界面语义 */
 
 :root {
+  --ds-color-on-danger: #fff;
   --ds-workspace-width: 1440px;
   --td-screen-xs: 320px;
   --td-screen-sm: 768px;
@@ -532,6 +533,7 @@
 
 /* ---------- Theme Presets (themePreset) ---------- */
 :root[data-theme-preset='editorial'] {
+  --ds-color-brand-strong: var(--ds-color-brand-hover);
   --td-font-family: 'Noto Serif SC', 'Source Han Serif SC', Georgia, 'Songti SC', serif;
   --ds-color-bg: #faf7f2;
   --ds-color-surface: #fffdf9;
@@ -552,6 +554,7 @@
 }
 
 :root[data-theme-preset='midnight'] {
+  --ds-color-brand-strong: var(--ds-color-brand-hover);
   --ds-color-brand: #6d28d9;
   --ds-color-brand-hover: #5b21b6;
   --ds-color-brand-text: #6d28d9;
@@ -568,6 +571,7 @@
 }
 
 :root[data-theme-preset='forest'] {
+  --ds-color-brand-strong: var(--ds-color-brand-hover);
   --ds-color-bg: #f3f7f4;
   --ds-color-surface: #ffffff;
   --ds-color-surface-soft: #e6efe8;
@@ -587,6 +591,7 @@
 }
 
 :root[data-theme-preset='sunset'] {
+  --ds-color-brand-strong: var(--ds-color-brand-hover);
   --ds-color-bg: #fff8f3;
   --ds-color-surface: #ffffff;
   --ds-color-surface-soft: #ffede0;

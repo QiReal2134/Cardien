@@ -279,7 +279,7 @@ watch(
                   </div>
                   <div class="text-[0.75rem] text-[var(--ds-color-text-3)] mt-0.5 flex items-center gap-2 tabular-nums">
                     <span v-if="p.blockName">{{ p.blockName }}</span>
-                    <span>{{ formatRelativeTime(p.createdAt) }}</span>
+                    <span>{{ formatRelativeTime(p.publishedAt ?? p.createdAt) }}</span>
                     <span>赞 {{ p.likeCount ?? 0 }}</span>
                   </div>
                 </button>

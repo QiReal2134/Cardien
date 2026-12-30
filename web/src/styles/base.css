@@ -20,8 +20,15 @@ html {
   scrollbar-color: var(--td-scrollbar-color) transparent;
 }
 
-@media (max-width: 767px) {
+/* The document scrolls behind the sticky header and the phone navigation. */
+html:has(.site-header) {
+  scroll-padding-top: calc(var(--ds-topbar) + 6px);
+}
+@media (width < 48rem) {
   html { scrollbar-gutter: auto; }
+  html:has(.rail) {
+    scroll-padding-bottom: calc(var(--ds-tabbar) + env(safe-area-inset-bottom) + 6px);
+  }
 }
 
 body {
@@ -98,7 +105,7 @@ body {
 }
 /* Tailwind utilities are layered, this component class is not — hide it explicitly on phones
    so the top tab group never doubles up with the bottom tab bar. */
-@media (max-width: 767px) {
+@media (width < 48rem) {
   .ds-toptab-group {
     display: none;
   }
@@ -181,7 +188,7 @@ body {
 }
 .stream-query > svg { flex-shrink: 0; }
 .stream-query:hover { color: var(--ds-color-brand-text); }
-@media (min-width: 768px) {
+@media (min-width: 48rem) {
   .stream-heading { min-height: 58px; }
   .post-stream, .board-directory {
     background: var(--ds-color-surface);
@@ -273,10 +280,11 @@ body {
 }
 .ds-btn--danger:hover:not(:disabled) {
   background: var(--ds-color-danger-solid);
-  color: var(--ds-color-on-brand);
+  color: var(--ds-color-on-danger);
 }
 .ds-btn--danger:active:not(:disabled) {
   background: var(--ds-color-danger-solid-hover);
+  color: var(--ds-color-on-danger);
 }
 
 /* ---------- Inputs ---------- */
@@ -476,6 +484,7 @@ body {
   text-decoration: none;
   touch-action: manipulation;
 }
+.rail-btn:focus-visible { outline-offset: -4px; }
 .rail-label {
   font-size: 0.75rem;
   line-height: 1.2;
@@ -494,17 +503,18 @@ body {
   border-radius: 0 0 2px 2px;
   background: var(--ds-color-indicator);
 }
-@media (max-width: 767px) {
+@media (width < 48rem) {
   :root { --ds-tabbar: max(60px, 1.25rem + 32px); }
   .app-page {
-    padding-bottom: calc(var(--ds-tabbar) + env(safe-area-inset-bottom));
+    padding-bottom: calc(var(--ds-tabbar) + env(safe-area-inset-bottom) + 6px);
   }
   .app-page--flat {
     background: var(--ds-color-surface);
   }
   .ds-mobile-guest { border: none; }
   .ds-mobile-flat {
-    margin-inline: -12px;
+    /* Offset the shell's px-3 gutter even when the browser default font changes. */
+    margin-inline: calc(-3 * var(--spacing, 0.25rem));
     border: 0;
     border-radius: 0;
     box-shadow: none;
@@ -521,7 +531,7 @@ body {
 }
 
 /* Comfortable touch targets on phones */
-@media (max-width: 767px) {
+@media (width < 48rem) {
   .ds-btn--lg { min-height: 44px; }
   .ds-btn--sm {
     min-height: 44px;
@@ -672,7 +682,7 @@ mark.search-hl {
 }
 
 /* Mobile bottom-sheet variant for every .ds-modal */
-@media (max-width: 767px) {
+@media (width < 48rem) {
   .ds-modal-backdrop {
     align-items: flex-end;
     padding: 0;
@@ -689,7 +699,7 @@ mark.search-hl {
 }
 
 /* ---------- Mobile Typography Readability Bump ---------- */
-@media (max-width: 767px) {
+@media (width < 48rem) {
   body {
     font-size: var(--ds-text-md);
     line-height: 1.6;
@@ -980,8 +990,6 @@ mark.search-hl {
   --dur-slow: 180ms;
   --dur-slower: 220ms;
 }
-:root[data-motion='reduced'] .ds-page-enter-active,
-:root[data-motion='reduced'] .ds-page-leave-active,
 :root[data-motion='reduced'] .ds-modal-enter-active,
 :root[data-motion='reduced'] .ds-modal-leave-active,
 :root[data-motion='reduced'] .ds-modal-enter-active .ds-modal,
@@ -1028,7 +1036,10 @@ mark.search-hl {
     animation: none !important;
   }
   .ds-page-enter-active,
-  .ds-page-leave-active,
+  .ds-page-leave-active {
+    transition: none !important;
+    opacity: 1 !important;
+  }
   .ds-modal-enter-active,
   .ds-modal-leave-active,
   .ds-modal-enter-active .ds-modal,
@@ -1057,8 +1068,6 @@ mark.search-hl {
   .ds-list-move {
     transition: none !important;
   }
-  .ds-page-enter-from,
-  .ds-page-leave-to,
   .ds-modal-enter-from .ds-modal,
   .ds-modal-leave-to .ds-modal,
   .ds-lightbox-enter-from img,
@@ -1087,7 +1096,10 @@ mark.search-hl {
   animation: none !important;
 }
 :root[data-motion='reduce'] .ds-page-enter-active,
-:root[data-motion='reduce'] .ds-page-leave-active,
+:root[data-motion='reduce'] .ds-page-leave-active {
+  transition: none !important;
+  opacity: 1 !important;
+}
 :root[data-motion='reduce'] .ds-modal-enter-active,
 :root[data-motion='reduce'] .ds-modal-leave-active,
 :root[data-motion='reduce'] .ds-modal-enter-active .ds-modal,
@@ -1116,8 +1128,6 @@ mark.search-hl {
 :root[data-motion='reduce'] .ds-list-move {
   transition: none !important;
 }
-:root[data-motion='reduce'] .ds-page-enter-from,
-:root[data-motion='reduce'] .ds-page-leave-to,
 :root[data-motion='reduce'] .ds-modal-enter-from .ds-modal,
 :root[data-motion='reduce'] .ds-modal-leave-to .ds-modal,
 :root[data-motion='reduce'] .ds-lightbox-enter-from img,

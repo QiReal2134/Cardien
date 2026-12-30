@@ -27,14 +27,14 @@ async function mountRow(overrides: Partial<PostItem> = {}) {
   });
   app.use(router);
   app.mount(document.body.appendChild(document.createElement('div')));
-  const trigger = document.querySelector<HTMLButtonElement>('button[aria-label="更多操作"]')!;
+  const trigger = document.querySelector<HTMLButtonElement>('button[aria-label^="更多操作"]')!;
   async function open() {
     trigger.click();
     await nextTick();
     await nextTick();
-    return Array.from(document.querySelectorAll<HTMLButtonElement>('[role="group"][aria-label="更多操作"] button'));
+    return Array.from(document.querySelectorAll<HTMLButtonElement>('[role="group"][aria-label^="更多操作"] button'));
   }
-  return { onAuthor, onBookmark, onReport, onPreview, trigger, open, router };
+  return { post, onAuthor, onBookmark, onReport, onPreview, trigger, open, router };
 }
 
 afterEach(() => {
@@ -113,10 +113,28 @@ it('gives missing avatars a stable tone without overriding an actual image', asy
 it('preserves author, thumbnail, highlight and comment links on the shared row', async () => {
   const { onAuthor, onPreview } = await mountRow({ media: [{ id: '1', url: '/photo.jpg' }] });
   document.querySelector<HTMLButtonElement>('article header button')!.click();
-  document.querySelector<HTMLButtonElement>('button[aria-label="预览图片"]')!.click();
+  document.querySelector<HTMLButtonElement>('button[aria-label="预览图片，《今天的晚霞》"]')!.click();
   expect(onAuthor).toHaveBeenCalledWith('7');
   expect(document.querySelector('article header .av[data-tone]')).toBeNull();
   expect(onPreview).toHaveBeenCalledWith('/photo.jpg');
   expect(document.querySelector('article mark')?.textContent).toBe('晚霞');
-  expect(document.querySelector('a[aria-label="评论"]')?.getAttribute('href')).toBe('/post/123#comments');
+  expect(document.querySelector('a[aria-label="评论，《今天的晚霞》，0 条评论"]')?.getAttribute('href')).toBe('/post/123#comments');
+});
+
+it('identifies the post and current counts even when the action icons are read separately', async () => {
+  const { post, trigger, open } = await mountRow({ likeCount: 28, commentCount: 2, blockName: '日常' });
+  const like = document.querySelector('button[aria-pressed]')!;
+  expect(like.getAttribute('aria-label')).toBe('点赞，《今天的晚霞》，28 个赞');
+  expect(like.getAttribute('aria-pressed')).toBe('false');
+  expect(document.querySelector('a[href$="#comments"]')?.getAttribute('aria-label')).toBe('评论，《今天的晚霞》，2 条评论');
+  post.liked = true;
+  post.likeCount = 29;
+  await nextTick();
+  expect(like.getAttribute('aria-pressed')).toBe('true');
+  expect(like.getAttribute('aria-label')).toBe('点赞，《今天的晚霞》，29 个赞');
+  expect(trigger.getAttribute('aria-label')).toBe('更多操作，《今天的晚霞》');
+  await open();
+  expect(document.querySelector('.post-overflow')?.getAttribute('aria-label')).toBe(trigger.getAttribute('aria-label'));
+  expect(document.querySelector('.post-board')?.textContent).toContain('日常');
+  expect(document.querySelector('.post-overflow')?.textContent).not.toContain('日常');
 });
