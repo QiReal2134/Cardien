@@ -135,7 +135,8 @@ sudo nano /etc/cardien/api.env
 | `DATABASE_URL` | 本机 PostgreSQL 连接串，如 `postgresql://cardien:<密码>@127.0.0.1:5432/cardien` |
 | `SITE_ORIGIN` | 完整 `https://` 站点地址（CSRF 同源判定必需，缺失则启动失败） |
 | `SETUP_TOKEN` | 首次初始化令牌，建议 `openssl rand -hex 24`；初始化完成后可移除 |
-| `R2_ENDPOINT` / `R2_BUCKET` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` | 图片对象存储，四项必须齐全（生产缺失会启动失败） |
+| `STORAGE_DRIVER` | 默认 `r2`，也支持 `s3` 和 `local`。本地磁盘模式应将 `LOCAL_STORAGE_DIR` 指向可写的持久目录 |
+| `R2_ENDPOINT` / `R2_BUCKET` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` | 生产环境使用 R2 时需配齐四项。兼容 S3 的对象存储可使用对应的 `S3_` 配置 |
 
 安装 Game-plugin 后，在线双人对战默认使用「自动选择」。匹配后先通过 HTTP/SSE 同步，同时尝试 WebRTC 直连或 TURN 中继。持续拥塞或断线时自动回退，重连时保留对局进度。匹配前也可选「P2P 优先」或「服务器中继」。WebRTC 可能向对手暴露网络地址，选择「服务器中继」可关闭 WebRTC。
 
@@ -171,6 +172,8 @@ sudo nginx -t && sudo systemctl reload nginx
 ```
 
 > **关键安全项**：`deploy/nginx.conf` 中的 `proxy_set_header EO-Connecting-IP $remote_addr` 必须保留。应用在生产环境只信任该头获取客户端 IP，若反代未覆写，客户端可伪造 IP 绕过限流。
+
+已有站点升级时，请同步 [Nginx 的上传与审核配置](docs/architecture-v2.md#104-更新与数据安全)，检查通过后重载。更新脚本会保留系统中的站点配置。
 
 ### 7. 完成站点初始化
 
@@ -245,4 +248,5 @@ sudo nginx -t && sudo systemctl reload nginx
 
 - **KV**：单机部署不注入外部 KV 绑定，`server/services/cache-kv.ts` 使用进程内内存 LRU；限流与锁定计数在进程重启后重置。如需多实例部署，需自行接入外部 KV 或改为 PostgreSQL 计数表。
 - **聊天室实时性**：默认通过增量轮询同步消息；仅在配置了 `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` 时才启用 Realtime 广播，自建 PostgreSQL 场景通常不配置。
-- **对象存储**：R2 为生产必需依赖，尚不支持切换本地磁盘或通用 S3 后端。图片走预签名直传，不经过应用服务器，因此不占用服务器带宽。
+- **附件和音视频**按上传者等级限制单个文件。LV1 至 LV6 分别为 50、100、150、200、300、400 MB，普通管理员按等级计算，站长为 1 GB（1024 MB）。图片仍限每张 5 MB。每日上传次数和全站存储配额仍然有效。
+- **媒体存储**支持 R2、兼容 S3 的对象存储和本地磁盘。对象存储模式下，浏览器直接上传到存储端。本地模式通过 Nginx 和应用服务器写入磁盘。

@@ -3,7 +3,6 @@
    全量统一使用 @shared/permissions `canAdminCap()` 门禁（根治 CODE-REVIEW P1-8）
    ========================================================================== */
 
-import { createHash } from 'node:crypto';
 import { Hono } from 'hono';
 import {
   and,
@@ -34,6 +33,7 @@ import {
   clampLevel,
   computeLevelFromExp,
   computeLevelInfo,
+  getAttachmentSizeLimit,
   getShanghaiDateKey,
   normalizeSpecialTitle,
   resolveUserTitles,
@@ -73,7 +73,7 @@ import {
   adminUpdateUserSchema,
   adminUsersQuerySchema,
 } from '../../shared/schemas/admin';
-import { MIN_IMAGE_SIZE_BYTES } from '../../shared/schemas/upload';
+import { MIN_IMAGE_SIZE_BYTES, MIN_UPLOAD_SIZE_BYTES } from '../../shared/schemas/upload';
 import { isPgUniqueViolation, type DbExecutor } from '../db/client';
 import { ilikeEscaped } from '../db/escape';
 import { getCachedSiteConfigRow, getSiteConfigRow, InvitePluginConflictError, saveSiteConfig } from '../db/queries/config';
@@ -108,6 +108,7 @@ import { randomId } from '../services/password';
 import { refreshPostTagCounts, refreshTagCounts } from '../services/blog-helpers';
 import { deliverPublication, recordFirstPublication } from '../services/publication';
 import { validateNicknameWithRules } from '../services/profile';
+import { inspectUploadContent } from '../services/upload-content';
 import { checkForUpdate } from '../services/update-check';
 import { formatBackupFilename, streamDatabaseBackup } from '../services/backup';
 import {
@@ -805,12 +806,10 @@ export function createAdminRoutes(deps: AppDeps) {
         ? postRow.scheduledAt : null;
 
       /* 先在数据库事务内原子抢占状态更新，提交成功后再执行对象存储转正（避免并发冲突导致隔离源对象被提前删光） */
-      const reviewMediasToPromote: Array<{
-        id: string;
-        r2Key: string;
-        visibility: 'public' | 'private';
-        mimeType: string;
-      }> = [];
+      const reviewMediasToPromote: Array<
+        Pick<typeof mediaAssets.$inferSelect, 'id' | 'r2Key' | 'visibility' | 'mimeType' | 'mediaKind' | 'sizeBytes'> &
+        { uploader: Pick<typeof users.$inferSelect, 'role' | 'level' | 'exp'> }
+      > = [];
 
       type Outcome = { kind: 'ok' } | { kind: 'conflict' } | { kind: 'not_found' };
       const modTargetType = postRow.parentId ? ('comment' as const) : ('post' as const);
@@ -979,8 +978,12 @@ export function createAdminRoutes(deps: AppDeps) {
                 r2Key: mediaAssets.r2Key,
                 visibility: mediaAssets.visibility,
                 mimeType: mediaAssets.mimeType,
+                mediaKind: mediaAssets.mediaKind,
+                sizeBytes: mediaAssets.sizeBytes,
+                uploader: { role: users.role, level: users.level, exp: users.exp },
               })
               .from(mediaAssets)
+              .innerJoin(users, eq(users.id, mediaAssets.uploaderId))
               .where(and(inArray(mediaAssets.id, currentMediaIds), eq(mediaAssets.status, 'review')));
             for (const m of reviewMedias) {
               if (m.r2Key.startsWith('quarantine/')) {
@@ -1170,23 +1173,30 @@ export function createAdminRoutes(deps: AppDeps) {
       let pendingMediaCount = 0;
       for (const m of reviewMediasToPromote) {
         try {
-          const magic = await storage.inspectObjectMagicBytes(m.r2Key);
-          const rawBytes = await storage.getObjectBytes(m.r2Key, MAX_IMAGE_SIZE_BYTES + 1);
-          if (
-            !magic.valid ||
-            !magic.detectedMime ||
-            !rawBytes ||
-            rawBytes.byteLength < MIN_IMAGE_SIZE_BYTES ||
-            rawBytes.byteLength > MAX_IMAGE_SIZE_BYTES
-          ) {
-            if (magic.failureKind === 'content' || (rawBytes && (rawBytes.byteLength < MIN_IMAGE_SIZE_BYTES || rawBytes.byteLength > MAX_IMAGE_SIZE_BYTES))) {
+          const isImage = m.mediaKind === 'image';
+          const invalidReservation = !isImage && (
+            m.sizeBytes < MIN_UPLOAD_SIZE_BYTES || m.sizeBytes > getAttachmentSizeLimit({
+              role: m.uploader.role,
+              level: computeLevelInfo(m.uploader.exp, m.uploader.level).level,
+            })
+          );
+          const magic = invalidReservation ? null : await storage.inspectObjectMagicBytes(m.r2Key, m.mimeType);
+          const content = magic?.valid && magic.detectedMime
+            ? await inspectUploadContent(storage, m.r2Key, m.sizeBytes, isImage)
+            : null;
+          const invalidSize = content && (isImage
+            ? content.sizeBytes < MIN_IMAGE_SIZE_BYTES || content.sizeBytes > MAX_IMAGE_SIZE_BYTES
+            : content.sizeBytes !== m.sizeBytes);
+          if (!magic?.valid || !magic.detectedMime || !content || invalidSize) {
+            if (invalidReservation || magic?.failureKind === 'content' || invalidSize) {
               await storage.deleteObject(m.r2Key).catch(() => {});
               await db
                 .update(mediaAssets)
                 .set({
                   status: 'blocked',
-                  modProvider: 'human',
-                  modDetail: { reason: 'failed_reverify_before_promote', magicReason: magic.reason ?? null },
+                  // 登记摘要尚未通过内容复核，不能作为全站附件黑名单。
+                  modProvider: isImage ? 'human' : 'invalid_upload',
+                  modDetail: { reason: 'failed_reverify_before_promote', magicReason: magic?.reason ?? null },
                   updatedAt: now,
                 })
                 .where(and(eq(mediaAssets.id, m.id), eq(mediaAssets.status, 'review')));
@@ -1196,7 +1206,7 @@ export function createAdminRoutes(deps: AppDeps) {
             continue;
           }
 
-          const actualSha256 = createHash('sha256').update(rawBytes).digest('hex');
+          const actualSha256 = content.sha256;
           const blockedHit = await db
             .select({ id: mediaAssets.id })
             .from(mediaAssets)
@@ -1236,7 +1246,7 @@ export function createAdminRoutes(deps: AppDeps) {
                 r2Key: promoted.key,
                 sha256: actualSha256,
                 mimeType: magic.detectedMime,
-                sizeBytes: rawBytes.byteLength,
+                sizeBytes: content.sizeBytes,
                 status: 'approved',
                 updatedAt: now,
               })

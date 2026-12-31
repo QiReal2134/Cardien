@@ -33,6 +33,7 @@ import {
   type ModerationService,
 } from './services/moderation';
 import { LocalDiskStorageService } from './services/storage-local';
+import { redactLocalMediaPath } from './middleware/security';
 import { createR2Storage, MemoryStorageService, type StorageService } from './services/storage-r2';
 import { createSmsSender, type SmsSender } from './services/sms';
 import {
@@ -319,7 +320,7 @@ export function createApp(options: CreateAppOptions) {
         ? err.code
         : ERROR_CODES.INTERNAL_ERROR;
     console.error('[API Error]', {
-      path: c.req.path,
+      path: redactLocalMediaPath(c.req.path),
       method: c.req.method,
       code,
       message: err instanceof Error ? err.message : String(err),

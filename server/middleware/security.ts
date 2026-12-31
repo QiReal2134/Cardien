@@ -8,6 +8,11 @@ import type { AppEnv } from '../env';
 
 export { MAX_JSON_BODY_BYTES };
 
+/** 本地上传和私有下载的签名在路径中，不能写入访问记录或错误日志。 */
+export function redactLocalMediaPath(path: string): string {
+  return path.replace(/^(\/api\/upload\/local-(?:put|private)\/).+$/, '$1[redacted]');
+}
+
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const IPV4_RE = /^(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 const CONTROL_OR_BIDI_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\u202A-\u202E\u2066-\u2069]/g;
@@ -284,11 +289,12 @@ export interface BodyLimitMiddlewareOptions {
 async function enforceRequestBodyLimit(c: Context, maxBodyBytes: number): Promise<Response | null> {
   if (!WRITE_METHODS.has(c.req.method)) return null;
 
+  const localPut = c.req.method === 'PUT' && c.req.path.startsWith('/api/upload/local-put/');
   const effectiveMaxBodyBytes =
     c.req.method === 'POST' && c.req.path === '/api/toys/transfer/file'
       ? 10 * 1024 * 1024 + 64 * 1024
-      : c.req.method === 'PUT' && c.req.path.startsWith('/api/upload/local-put/')
-        ? MAX_ATTACHMENT_SIZE_BYTES + 64 * 1024
+      : localPut
+        ? MAX_ATTACHMENT_SIZE_BYTES
         : maxBodyBytes;
   const rawLen = c.req.header('content-length');
   if (rawLen !== undefined && rawLen.trim() !== '') {
@@ -315,6 +321,10 @@ async function enforceRequestBodyLimit(c: Context, maxBodyBytes: number): Promis
       );
     }
   }
+
+  // Signed PUTs have no multipart overhead. The disk writer validates the signature
+  // before reading and enforces the signed length even for chunked requests.
+  if (localPut) return null;
 
   if (c.req.raw.body !== null) {
     const readResult = await readBodyWithLimit(c.req.raw, effectiveMaxBodyBytes);

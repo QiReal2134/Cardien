@@ -8,6 +8,7 @@
 import { serve } from '@hono/node-server';
 import { readFileSync } from 'node:fs';
 import { eq } from 'drizzle-orm';
+import { ATTACHMENT_UPLOAD_TIMEOUT_MS } from '../shared/constants';
 import { parseEnv, validateStartupEnv, type RawEnvInput } from './env';
 import { createPgDb, type DbHandle } from './db/client';
 import { getSiteConfigRow } from './db/queries/config';
@@ -124,6 +125,7 @@ async function startProdServer(): Promise<void> {
 
   const server = serve(
     {
+      serverOptions: env.STORAGE_DRIVER === 'local' ? { requestTimeout: ATTACHMENT_UPLOAD_TIMEOUT_MS } : undefined,
       hostname: env.HOST || '127.0.0.1',
       port: env.PORT,
       fetch: (request, serverBindings) => {

@@ -10,6 +10,7 @@ import {
   MAX_IMAGE_SIZE_BYTES,
   MEDIA_VISIBILITIES,
 } from '../constants';
+import { formatUploadSizeError } from '../levels';
 
 export const sha256HexSchema = z
   .string()
@@ -30,20 +31,21 @@ export const MIN_UPLOAD_SIZE_BYTES = 1;
 export const UPLOAD_PURPOSES = ['post', 'poster', 'attachment'] as const;
 export type UploadPurpose = (typeof UPLOAD_PURPOSES)[number];
 
-export const uploadPresignSchema = z
+const uploadPresignFields = z
   .object({
     sha256: sha256HexSchema,
     mimeType: allowedUploadMimeSchema,
     sizeBytes: z
       .number()
       .int('文件大小必须为整数字节')
-      .min(MIN_UPLOAD_SIZE_BYTES, '文件不能为空')
-      .max(MAX_ATTACHMENT_SIZE_BYTES, `单文件不能超过 ${Math.floor(MAX_ATTACHMENT_SIZE_BYTES / (1024 * 1024))} MB`),
+      .min(MIN_UPLOAD_SIZE_BYTES, '文件不能为空'),
     visibility: z.enum(MEDIA_VISIBILITIES).default('public'),
     purpose: z.enum(UPLOAD_PURPOSES).default('post'),
     filename: z.string().trim().max(160).optional(),
-  })
-  .superRefine((data, ctx) => {
+  });
+
+export function createUploadPresignSchema(attachmentLimit: number) {
+  return uploadPresignFields.superRefine((data, ctx) => {
     const isImage = (ALLOWED_IMAGE_MIME_TYPES as readonly string[]).includes(data.mimeType);
     if (isImage) {
       if (data.sizeBytes < MIN_IMAGE_SIZE_BYTES) {
@@ -56,7 +58,7 @@ export const uploadPresignSchema = z
       if (data.sizeBytes > MAX_IMAGE_SIZE_BYTES) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
-          message: `单张图片不能超过 ${Math.floor(MAX_IMAGE_SIZE_BYTES / (1024 * 1024))} MB`,
+          message: formatUploadSizeError(MAX_IMAGE_SIZE_BYTES, true),
           path: ['sizeBytes'],
         });
       }
@@ -66,8 +68,20 @@ export const uploadPresignSchema = z
         message: '站点海报仅支持图片格式',
         path: ['mimeType'],
       });
+    } else if (data.sizeBytes > attachmentLimit) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.too_big,
+        type: 'number',
+        maximum: attachmentLimit,
+        inclusive: true,
+        message: formatUploadSizeError(attachmentLimit, false),
+        path: ['sizeBytes'],
+      });
     }
   });
+}
+
+export const uploadPresignSchema = createUploadPresignSchema(MAX_ATTACHMENT_SIZE_BYTES);
 
 export const uploadCompleteSchema = z.object({
   mediaId: z.string().trim().min(1, '缺少 mediaId').max(64, '无效的 mediaId'),

@@ -1,4 +1,5 @@
 import {
+  ATTACHMENT_VERIFY_TIMEOUT_MS,
   DEFAULT_CHAT_ROOM_ID,
   ERROR_CODE_MESSAGES,
   type ChatRoomId,
@@ -1089,7 +1090,7 @@ async function downloadFileRequest(
 }
 
 /**
- * Direct PUT upload to R2 presigned URL (完全绕过应用服务器，不经过 Node 进程).
+ * Direct PUT upload to a presigned storage URL.
  */
 export function uploadFileToPresignedUrl(
   uploadUrl: string,
@@ -1105,9 +1106,22 @@ export function uploadFileToPresignedUrl(
       return;
     }
     const xhr = new XMLHttpRequest();
+    const isImage = contentType.startsWith('image/');
+    const label = isImage ? '图片' : '附件';
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
     const onAbort = () => xhr.abort();
     const cleanup = () => {
+      clearTimeout(idleTimer);
       if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    // A large attachment can take many minutes. Only time out a stalled transfer.
+    const resetIdleTimeout = () => {
+      if (isImage) return;
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        reject(new Error('附件直传超时，请重试'));
+        xhr.abort();
+      }, 60_000);
     };
     xhr.open('PUT', uploadUrl, true);
     xhr.setRequestHeader('Content-Type', contentType);
@@ -1119,6 +1133,7 @@ export function uploadFileToPresignedUrl(
       }
     }
     xhr.upload.onprogress = (evt) => {
+      resetIdleTimeout();
       if (evt.lengthComputable && evt.total > 0) {
         onProgress?.(Math.min(100, Math.round((evt.loaded / evt.total) * 100)));
       }
@@ -1129,7 +1144,7 @@ export function uploadFileToPresignedUrl(
         onProgress?.(100);
         resolve();
       } else {
-        reject(new Error(`图片直传失败（HTTP ${xhr.status}）`));
+        reject(new Error(`${label}直传失败（HTTP ${xhr.status}）`));
       }
     };
     xhr.onabort = () => {
@@ -1138,15 +1153,16 @@ export function uploadFileToPresignedUrl(
     };
     xhr.onerror = () => {
       cleanup();
-      reject(new Error('图片直传网络中断，请重试'));
+      reject(new Error(`${label}直传网络中断，请重试`));
     };
     xhr.ontimeout = () => {
       cleanup();
-      reject(new Error('图片直传超时，请重试'));
+      reject(new Error(`${label}直传超时，请重试`));
     };
-    xhr.timeout = 30_000;
+    if (isImage) xhr.timeout = 30_000;
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
     xhr.send(blob);
+    resetIdleTimeout();
   });
 }
 
@@ -1552,8 +1568,8 @@ export const api = {
     purpose?: 'post' | 'poster' | 'attachment';
     filename?: string;
   }) => apiRequest<UploadPresignResult>('/api/upload/presign', { method: 'POST', body: payload }),
-  completeUpload: (payload: { mediaId: string }) =>
-    apiRequest<UploadCompleteResult>('/api/upload/complete', { method: 'POST', body: payload }),
+  completeUpload: (payload: { mediaId: string }, options: Pick<RequestOptions, 'timeoutMs' | 'signal'> = {}) =>
+    apiRequest<UploadCompleteResult>('/api/upload/complete', { method: 'POST', body: payload, ...options }),
   getPrivateMediaUrl: (mediaId: string) =>
     apiRequest<{ url: string; expiresIn?: number }>(`/api/upload/private/${encodeURIComponent(mediaId)}`),
 
@@ -1665,6 +1681,7 @@ export const api = {
   }) =>
     apiRequest<{ updated: boolean; status?: PostStatus; bannedAuthor?: boolean }>('/api/admin/post-status', {
       method: 'POST',
+      timeoutMs: payload.action === 'approve' ? ATTACHMENT_VERIFY_TIMEOUT_MS : undefined,
       body: {
         id: payload.postId,
         action: payload.action,

@@ -52,7 +52,7 @@ const ALLOWED_EXTS = new Set([
 ]);
 
 export const MIN_UPLOAD_BYTES = 1;
-export const DEFAULT_MAX_UPLOAD_BYTES = MAX_ATTACHMENT_SIZE_BYTES; // 50 MiB ceiling for attachments
+export const DEFAULT_MAX_UPLOAD_BYTES = MAX_ATTACHMENT_SIZE_BYTES; // 1 GiB storage ceiling
 export const DEFAULT_UPLOAD_EXPIRES_SEC = 60;
 export const DEFAULT_READ_EXPIRES_SEC = 300;
 
@@ -67,7 +67,7 @@ export interface R2StorageConfig {
   secretAccessKey: string;
   /** 可选的公开 CDN 源（如 `https://img.yourdomain.com`） serving `approved/public/*`. */
   publicCdnOrigin?: string;
-  /** Maximum permitted single-object size in bytes (default 50 MiB). */
+  /** Maximum permitted single-object size in bytes (default 1 GiB). */
   maxUploadBytes?: number;
   /** Optional custom S3Client instance (useful for advanced mocking). */
   s3Client?: S3Client;
@@ -115,6 +115,8 @@ export interface PromoteResult {
 export interface StorageService {
   createPresignedUploadUrl(params: PresignedUploadParams): Promise<PresignedUploadResult>;
   inspectObjectMagicBytes(key: string, expectedMime?: string): Promise<MagicBytesResult>;
+  /** Stream attachment data without allocating a buffer the size of the object. */
+  openObjectStream(key: string): Promise<ReadableStream<Uint8Array> | null>;
   promoteFromQuarantine(
     quarantineKey: string,
     visibility: MediaVisibility,
@@ -831,6 +833,37 @@ export class R2StorageService implements StorageService {
     return getSignedUrl(this.presignClient, cmd, { expiresIn: safeExpires });
   }
 
+  async openObjectStream(key: string): Promise<ReadableStream<Uint8Array> | null> {
+    if (!isSafeStorageKey(key)) return null;
+    try {
+      const res = await this.client.send(new GetObjectCommand({
+        Bucket: this.bucket,
+        Key: key,
+      }));
+      const body = res.Body as {
+        transformToWebStream?: () => ReadableStream<Uint8Array>;
+        [Symbol.asyncIterator]?: () => AsyncIterator<Uint8Array>;
+      } | undefined;
+      if (typeof body?.[Symbol.asyncIterator] === 'function') {
+        const iterable = body as AsyncIterable<Uint8Array>;
+        const iterator = iterable[Symbol.asyncIterator]();
+        return new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            const next = await iterator.next();
+            if (next.done) controller.close();
+            else controller.enqueue(next.value);
+          },
+          async cancel() {
+            await iterator.return?.();
+          },
+        });
+      }
+      return body?.transformToWebStream?.() ?? null;
+    } catch {
+      return null;
+    }
+  }
+
   async putObjectBytes(key: string, bytes: Uint8Array, contentType: string): Promise<void> {
     if (!isSafeStorageKey(key) || !key.startsWith('quarantine/')) throw new Error('Invalid import key');
     if (bytes.byteLength <= 0 || bytes.byteLength > this.maxUploadBytes) {
@@ -1040,6 +1073,25 @@ export class MemoryStorageService implements StorageService {
       return obj.bytes.subarray(0, Math.floor(maxBytes));
     }
     return new Uint8Array(obj.bytes);
+  }
+
+  async openObjectStream(key: string): Promise<ReadableStream<Uint8Array> | null> {
+    if (!isSafeStorageKey(key)) return null;
+    const obj = this.objects.get(key);
+    if (!obj) return null;
+    const bytes = obj.bytes;
+    let offset = 0;
+    return new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (offset >= bytes.byteLength) {
+          controller.close();
+          return;
+        }
+        const end = Math.min(bytes.byteLength, offset + 64 * 1024);
+        controller.enqueue(bytes.slice(offset, end));
+        offset = end;
+      },
+    });
   }
 }
 

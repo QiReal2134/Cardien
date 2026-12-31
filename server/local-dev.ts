@@ -5,12 +5,14 @@
 
 import { serve } from '@hono/node-server';
 import { eq } from 'drizzle-orm';
+import { ATTACHMENT_UPLOAD_TIMEOUT_MS } from '../shared/constants';
 import { loadLocalEnvFiles, parseEnv, validateStartupEnv, type RawEnvInput } from './env';
 import { createPgDb, createPgliteDb, type DbHandle } from './db/client';
 import { getSiteConfigRow } from './db/queries/config';
 import { users } from './db/schema';
 import { createApp } from './app';
 import { flushIpAccessLogs } from './middleware/rate-limit';
+import { redactLocalMediaPath } from './middleware/security';
 
 async function startLocalServer(): Promise<void> {
   const loadedEnvFiles = loadLocalEnvFiles();
@@ -68,6 +70,7 @@ async function startLocalServer(): Promise<void> {
   const logRequests = process.env.DEV_LOG_REQUESTS !== 'false';
   const server = serve(
     {
+      serverOptions: env.STORAGE_DRIVER === 'local' ? { requestTimeout: ATTACHMENT_UPLOAD_TIMEOUT_MS } : undefined,
       hostname: env.HOST || '127.0.0.1',
       port: env.PORT,
       fetch: async (request, serverBindings) => {
@@ -85,7 +88,7 @@ async function startLocalServer(): Promise<void> {
         const url = new URL(request.url);
         if (url.pathname !== '/api/health' || response.status >= 400) {
           const ms = (performance.now() - startedAt).toFixed(1);
-          console.info(`[api] ${request.method} ${url.pathname}${url.search} -> ${response.status} (${ms}ms)`);
+          console.info(`[api] ${request.method} ${redactLocalMediaPath(url.pathname)} -> ${response.status} (${ms}ms)`);
         }
         return response;
       },

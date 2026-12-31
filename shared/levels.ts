@@ -2,14 +2,31 @@
    Levels & Titles · 等级经验（Lv1~Lv6）、共存称号（Lv1~Lv6 + Admin/dev）与签到日期工具
    ========================================================================== */
 
+import { MAX_ATTACHMENT_SIZE_BYTES } from './constants';
 import { DAILY_QUOTES } from './daily-quotes';
-import { computeNameColor } from './permissions';
+import { computeNameColor, isSiteOwner } from './permissions';
 
 export { DAILY_QUOTES };
 
 export const MIN_LEVEL = 1;
 export const MAX_LEVEL = 6;
 export const LEVEL_THRESHOLDS = [0, 50, 150, 350, 700, 1200] as const;
+
+const ATTACHMENT_LIMIT_MB = [50, 100, 150, 200, 300, 400] as const;
+const MB = 1024 ** 2;
+
+export function getAttachmentSizeLimit(user?: { role?: string | null; level?: number | null } | null): number {
+  if (isSiteOwner(user?.role)) return MAX_ATTACHMENT_SIZE_BYTES;
+  return ATTACHMENT_LIMIT_MB[clampLevel(user?.level) - 1] * MB;
+}
+
+export function formatAttachmentSizeLimit(bytes: number): string {
+  return bytes === 1024 * MB ? '1 GB' : `${bytes / MB} MB`;
+}
+
+export function formatUploadSizeError(limit: number, isImage: boolean): string {
+  return `${isImage ? '单张图片' : '单文件'}不能超过 ${formatAttachmentSizeLimit(limit)}`;
+}
 
 export const SPECIAL_TITLE_VALUES = ['Admin', 'dev'] as const;
 export type SpecialTitle = (typeof SPECIAL_TITLE_VALUES)[number];

@@ -6,6 +6,8 @@ import {
   ALLOWED_AUDIO_MIME_TYPES,
   ALLOWED_FILE_MIME_TYPES,
   ALLOWED_VIDEO_MIME_TYPES,
+  ATTACHMENT_VERIFY_TIMEOUT_MS,
+  MAX_IMAGE_SIZE_BYTES,
   MAX_IMAGES_PER_POST,
   MAX_POLL_OPTIONS,
   MAX_SERIES_NAME_LENGTH,
@@ -16,11 +18,13 @@ import {
   type PostVisibility,
   type PostStatus,
 } from '@shared/constants';
+import { formatAttachmentSizeLimit, formatUploadSizeError, getAttachmentSizeLimit } from '@shared/levels';
 import { api, ApiError, uploadFileToPresignedUrl } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
 import MarkdownEditor from './MarkdownEditor.vue';
+import { computeAttachmentSha256 } from '@web/utils/attachment-hash';
 import { compressImageForUpload, formatBytes } from '@web/utils/image-compress';
 import { formatShanghaiTime } from '@web/utils/format';
 import { useFieldError } from '@web/composables/useFieldError';
@@ -50,6 +54,7 @@ interface UploadedAttachmentEntry {
   mediaKind: 'audio' | 'video' | 'file';
   visibility: MediaVisibility;
   status: 'uploading' | 'checking' | 'approved' | 'review' | 'error';
+  cancel?: () => void;
   progress: number;
   sizeText: string;
   errorText?: string;
@@ -103,6 +108,8 @@ const pollOptions = ref<string[]>(['', '']);
 const editorSession = ref(0);
 const fileInputEl = ref<HTMLInputElement | null>(null);
 const attachInputEl = ref<HTMLInputElement | null>(null);
+const attachmentLimit = computed(() => getAttachmentSizeLimit(auth.user));
+const attachmentLimitText = computed(() => formatAttachmentSizeLimit(attachmentLimit.value));
 const attachmentAccept = [
   ...ALLOWED_AUDIO_MIME_TYPES,
   ...ALLOWED_VIDEO_MIME_TYPES,
@@ -342,6 +349,7 @@ function resetComposeFields() {
     }
   }
   images.value = [];
+  for (const entry of attachments.value) entry.cancel?.();
   attachments.value = [];
   editorSession.value++;
   clearError();
@@ -543,12 +551,6 @@ function removeImage(localId: string) {
   }
 }
 
-async function computeFileSha256(file: File): Promise<string> {
-  const buf = await file.arrayBuffer();
-  const digest = await crypto.subtle.digest('SHA-256', buf);
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
 function handleAttachSelected(evt: Event) {
   const input = evt.target as HTMLInputElement;
   const files = Array.from(input.files || []);
@@ -563,10 +565,20 @@ async function addAttachments(files: File[]) {
     return;
   }
   const session = editorSession.value;
-  if (files.length > remainingAttachments.value) {
+  const warnings = new Set<string>();
+  const accepted = files.filter(file => {
+    // The file picker can override `accept`. This path sends original bytes without image compression.
+    const isImage = file.type.startsWith('image/');
+    const limit = isImage ? MAX_IMAGE_SIZE_BYTES : attachmentLimit.value;
+    if (file.size <= limit) return true;
+    warnings.add(formatUploadSizeError(limit, isImage));
+    return false;
+  });
+  for (const warning of warnings) site.notify(warning, 'warning');
+  if (accepted.length > remainingAttachments.value) {
     site.notify(`还可添加 ${remainingAttachments.value} 个附件`, 'warning');
   }
-  for (const file of files.slice(0, remainingAttachments.value)) {
+  for (const file of accepted.slice(0, remainingAttachments.value)) {
     if (isUnmounted || session !== editorSession.value || !remainingAttachments.value) return;
     const mime = (file.type || 'application/octet-stream').toLowerCase();
     const kind: 'audio' | 'video' | 'file' = mime.startsWith('audio/')
@@ -575,6 +587,7 @@ async function addAttachments(files: File[]) {
         ? 'video'
         : 'file';
     const mediaVisibility = requiredMediaVisibility.value;
+    const controller = new AbortController();
     const entry = reactive<UploadedAttachmentEntry>({
       order: nextMediaOrder++,
       localId: `att-${Date.now()}-${Math.random().toString(36).slice(2)}`,
@@ -583,12 +596,15 @@ async function addAttachments(files: File[]) {
       mediaKind: kind,
       visibility: mediaVisibility,
       status: 'uploading',
-      progress: 10,
+      progress: 0,
+      cancel: () => controller.abort(),
       sizeText: formatBytes(file.size),
     });
     attachments.value.push(entry);
     try {
-      const sha256 = await computeFileSha256(file);
+      const sha256 = await computeAttachmentSha256(file, controller.signal, fraction => {
+        entry.progress = Math.round(fraction * 20);
+      });
       if (isUnmounted || session !== editorSession.value || !attachments.value.includes(entry)) continue;
       const presign = await api.presignUpload({
         sha256,
@@ -612,9 +628,13 @@ async function addAttachments(files: File[]) {
         mime,
         (pct) => { entry.progress = 20 + Math.round(pct * 0.7); },
         presign.requiredHeaders,
+        controller.signal,
       );
+      if (controller.signal.aborted) continue;
       entry.status = 'checking';
-      const done = await api.completeUpload({ mediaId: presign.mediaId });
+      const done = await api.completeUpload({ mediaId: presign.mediaId }, {
+        timeoutMs: ATTACHMENT_VERIFY_TIMEOUT_MS, signal: controller.signal,
+      });
       if (done.status === 'blocked') {
         entry.status = 'error';
         entry.errorText = done.message || '附件未通过审核';
@@ -623,15 +643,18 @@ async function addAttachments(files: File[]) {
         entry.progress = 100;
       }
     } catch (err) {
+      if (controller.signal.aborted) continue;
       entry.status = 'error';
       entry.errorText = err instanceof Error ? err.message : '附件上传失败';
+    } finally {
+      entry.cancel = undefined;
     }
   }
 }
 
 function removeAttachment(localId: string) {
   const idx = attachments.value.findIndex((a) => a.localId === localId);
-  if (idx !== -1) attachments.value.splice(idx, 1);
+  if (idx !== -1) attachments.value.splice(idx, 1)[0]?.cancel?.();
 }
 
 function parseTagList(): string[] {
@@ -1036,6 +1059,7 @@ async function loadEditPost() {
 
 onUnmounted(() => {
   isUnmounted = true;
+  for (const entry of attachments.value) entry.cancel?.();
   if (draftTimer !== null) saveDraftNow();
   for (const img of images.value) {
     if (img.previewUrl.startsWith('blob:')) URL.revokeObjectURL(img.previewUrl);
@@ -1211,9 +1235,13 @@ onUnmounted(() => {
                 <IconSvg name="image" :size="18" /> 添加图片
                 <span v-if="mediaCount" class="tabular-nums text-[0.8125rem]">{{ mediaCount }}/{{ MAX_IMAGES_PER_POST }}</span>
               </button>
-              <button type="button" class="compose-tool" :disabled="!remainingAttachments" @click="attachInputEl?.click()">
-                <IconSvg name="upload" :size="17" /> 附件/音视频
-              </button>
+              <div class="inline-flex items-center gap-1.5">
+                <button type="button" class="compose-tool" :disabled="!remainingAttachments"
+                  aria-describedby="compose-attachment-limit" @click="attachInputEl?.click()">
+                  <IconSvg name="upload" :size="17" /> 附件/音视频
+                </button>
+                <span id="compose-attachment-limit" class="text-xs text-[var(--ds-color-text-3)]">单文件 ≤ {{ attachmentLimitText }}</span>
+              </div>
               <label v-if="!isEditMode && pollsAvailable" class="compose-choice">
                 <input v-model="pollEnabled" type="checkbox" />
                 <IconSvg name="poll" :size="17" /> 添加投票
@@ -1227,10 +1255,12 @@ onUnmounted(() => {
                 class="flex items-center justify-between gap-2 px-3 py-2 rounded-[var(--ds-radius-sm)] border border-[var(--ds-color-border)] text-xs"
               >
                 <span class="truncate">{{ att.name }} <span class="text-[var(--ds-color-text-3)]">{{ att.sizeText }}</span></span>
-                <span v-if="att.status === 'uploading' || att.status === 'checking'" class="text-[var(--ds-color-text-3)] shrink-0">{{ att.progress }}%</span>
+                <span v-if="att.status === 'uploading'" class="text-[var(--ds-color-text-3)] shrink-0">{{ att.progress }}%</span>
+                <span v-else-if="att.status === 'checking'" class="text-[var(--ds-color-text-3)] shrink-0" role="status">校验中…</span>
                 <span v-else-if="att.status === 'error'" class="text-[var(--ds-color-danger)]">{{ att.errorText }}</span>
                 <span v-else-if="att.visibility !== requiredMediaVisibility" class="text-[var(--ds-color-danger)]">可见性不匹配</span>
-                <button type="button" class="text-[var(--ds-color-danger)] shrink-0 cursor-pointer" @click="removeAttachment(att.localId)">移除</button>
+                <button type="button" class="text-[var(--ds-color-danger)] shrink-0 cursor-pointer min-h-11 min-w-11"
+                  :aria-label="'移除附件 ' + att.name" @click="removeAttachment(att.localId)">移除</button>
               </div>
             </div>
 

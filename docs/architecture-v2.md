@@ -139,7 +139,7 @@ flowchart TB
 | 5 | `createAuthMiddleware` | HttpOnly Cookie 会话解析、封禁校验、会话续期 |
 | 6 | `createLoginWallMiddleware` | 三档登录墙（`none` / `soft` / `hard`；新建站点初始化默认 `none` 公开浏览，存量站点保留既有 `loginWall`） |
 | 7 | `createPluginGateMiddleware` | 内置插件开关门禁：按 `shared/plugins.ts` 与缓存站点配置拦截已关闭模块，返回 `404` 且保留数据 |
-| 8 | `createBodyLimitMiddleware` | Body 256KB 上限与预读缓冲（置于限流 / CSRF / 登录墙之后） |
+| 8 | `createBodyLimitMiddleware` | 普通 JSON 请求体上限 256 KB，限流、CSRF 和登录墙之后预读。签名的本地 PUT 经存储层流式校验长度。 |
 | 9 | `compress()` + `createEtagMiddleware` | gzip/deflate 压缩（跳过认证 / 管理 / 私密 / 私信 / SSE 接口防 BREACH）、弱 ETag 与 `If-None-Match` → 304 |
 
 ### 4.2 16 组路由模块
@@ -168,7 +168,7 @@ flowchart TB
 - **新建站点默认（通用论坛预设）**：初始化默认公开浏览（`loginWall: "none"`）、昵称与密码注册（`registrationMode: "account"`），关闭匿名发帖与轮播海报。已安装 GXSC 时，8 个开关中，`game`、`toys`、`chat`、`checkin` 关闭；`levels`、`invites`、`polls`、`recommend` 开启。可切换为短信验证码注册，仅绑定手机号的账号可通过手机号找回密码。
 - **存量站点兼容**：安装 GXSC 后，无 `plugins` 字段的老站点及显式选择 legacy 预设的站点，8 个插件默认全开。已有开关对象保留显式值；缺失键按通用论坛预设补齐。无 `registrationMode` 字段时保持短信注册（`sms`）；不改变已有 `loginWall`。
 - **内置插件管理**：`/admin/plugins`（`manageConfig`）保存局部开关。插件专属 API 由统一中间件返回 `404`；混合路由仅禁止插件操作，不阻断普通发帖、搜索、置顶或私信。注册强制邀请码与停用邀请码插件不可并存。暂停等级奖励、投票交互或推荐排序均不删除历史数据。详见 [内置插件说明](plugins.md)。
-- **存储边界**：插件开关不是存储适配器。生产环境仍依赖 Cloudflare R2，切换对象存储后端待实现。
+- 生产环境通过 `STORAGE_DRIVER` 选择 R2、兼容 S3 的对象存储或本地磁盘。插件开关不改变存储后端。
 
 统一响应信封：`{ success: true, data }` / `{ success: false, error: { code, message, details? } }`。
 
@@ -330,15 +330,23 @@ Node 进程只监听 `127.0.0.1`，公网无法直连；`systemd` 负责守护�
 3. **生产必须配置 `SITE_ORIGIN`（`https://`）**，否则启动 Fail-Fast（CSRF 同源判定依赖它）。
 4. **未初始化前必须配置 `SETUP_TOKEN`**（建议 `openssl rand -hex 24`），初始化完成后可移除。
 5. **PostgreSQL 只监听回环**（`listen_addresses = 'localhost'`），不暴露公网。
-6. **R2 为生产必需**：`R2_ENDPOINT` / `R2_BUCKET` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` 四项必须齐全，否则启动即报错。图片预签名直传依赖 S3 协议，这是当前唯一保留的外部服务。
+6. **生产存储**可用 R2 或兼容 S3 的对象存储直传，也可设置 `STORAGE_DRIVER=local`。本地模式下，`LOCAL_STORAGE_DIR` 应位于服务可写的持久目录（使用仓库的 systemd 单元时可用 `/var/lib/cardien/uploads`），为上传临时文件和转正副本预留空间。
 
 ### 10.4 更新与数据安全
+
+**已有站点升级附件功能时需同步 Nginx 配置。** 更新脚本保留系统站点配置。将 `deploy/nginx.conf` 的以下四个子块合并到现有 `location /api/` 内，保留站点域名、证书和上游配置。执行 `sudo nginx -t && sudo systemctl reload nginx`。
+
+- `/api/upload/local-put/` 仅供本地签名上传使用，关闭请求缓冲并允许最大 1 GiB，实际限额由账户等级和签名决定。如果另有前置代理，也要检查这条路径的请求体上限。R2 和 S3 直传不经过这条路径。
+- `/api/upload/local-private/` 和本地上传路径均关闭访问日志，以免记录签名。
+- `/api/upload/complete` 与 `/api/admin/post-status` 保留 JSON 请求体上限，等待响应的超时延长至 300 秒，以便完成大附件校验或人工复审。
+
+上传签名在 60 秒内使用。启用本地磁盘时，Node 的请求接收时限为 1 小时。未完成的音视频及附件预留 66 分钟的空间，包含签名、传输和校验时间。图片仍预留 5 分钟。下一次签发上传地址时清理过期记录，仍在校验的文件继续占用配额。
 
 **组件交付目录不运行上游 Release 更新器。** 按 [README 的更新步骤](../README.md#更新与回滚) 备份、用匹配的本地核心和扩展构建、迁移并重启；以下传统发布脚本只适用于维护同版本完整 Release 的环境。
 
 - `deploy/update.sh` 只做「拉代码 → 装运行时依赖 → 替换预编译前端 → 运行时迁移 → 重启」，**不触碰任何业务数据**：
   - `drizzle/*.sql` 全部幂等（`IF NOT EXISTS` / `ON CONFLICT` / `DO $$ … EXCEPTION`），只新增结构与索引，不删除或截断既有表；
   - 站点自定义内容（板块、聊天室名、举报理由、反馈分类、违禁词、轮播图）存于 `site_config`，更新过程不覆盖；
-  - 图片对象在 R2，更新过程不触碰；
+  - 媒体存储独立备份，更新过程不触碰；
   - 环境变量文件不在仓库内，不会被 `git reset --hard` 覆盖。
 - 更新失败时服务由 systemd 按 `Restart=on-failure` 拉起；如需回滚，`git reset --hard <上一 SHA>` 后重新执行脚本即可（已应用的迁移均为新增结构，回滚代码不需要回滚数据库）。

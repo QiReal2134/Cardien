@@ -5,8 +5,9 @@
  */
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { mkdir, open, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, open, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, relative, resolve, sep } from 'node:path';
+import { Readable } from 'node:stream';
 import { MAX_ATTACHMENT_SIZE_BYTES } from '../../shared/constants';
 import { safeTokenEqual } from './password';
 import {
@@ -46,6 +47,36 @@ function assertSafeKey(key: string): string {
     throw new Error('Invalid local storage key');
   }
   return clean;
+}
+
+async function writeAtomically(path: string, write: (temp: string) => Promise<void>) {
+  await mkdir(dirname(path), { recursive: true });
+  const temp = `${path}.${randomBytes(12).toString('hex')}.tmp`;
+  try {
+    await write(temp);
+    await rename(temp, path);
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+/** writeFile consumes one chunk at a time. Never trust a client-supplied Content-Length. */
+async function* checkedChunks(body: ReadableStream<Uint8Array>, remaining: number) {
+  const reader = body.getReader();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      remaining -= value.byteLength;
+      if (remaining < 0) throw new Error('CONTENT_LENGTH_MISMATCH');
+      yield value;
+    }
+    if (remaining !== 0) throw new Error('CONTENT_LENGTH_MISMATCH');
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 export class LocalDiskStorageService implements StorageService {
@@ -140,18 +171,27 @@ export class LocalDiskStorageService implements StorageService {
     };
   }
 
-  async handleSignedPut(token: string, bytes: Uint8Array, contentType?: string): Promise<string> {
+  async handleSignedPut(
+    token: string,
+    body: Uint8Array | ReadableStream<Uint8Array> | null,
+    contentType?: string,
+    contentLength?: string,
+  ): Promise<string> {
     const payload = this.verifyToken(token, 'put');
-    if (!payload) throw new Error('INVALID_OR_EXPIRED_UPLOAD_TOKEN');
-    if (payload.contentLength && bytes.byteLength !== payload.contentLength) {
-      throw new Error('CONTENT_LENGTH_MISMATCH');
+    const expected = payload?.contentLength;
+    if (!payload || !payload.key.startsWith('quarantine/') || !expected ||
+        !Number.isSafeInteger(expected) || expected < 1 || expected > this.maxUploadBytes) {
+      throw new Error('INVALID_OR_EXPIRED_UPLOAD_TOKEN');
     }
     if (payload.contentType && contentType && !safeTokenEqual(contentType.split(';')[0]!.trim().toLowerCase(), payload.contentType)) {
       throw new Error('CONTENT_TYPE_MISMATCH');
     }
-    const diskPath = this.resolveDiskPath(payload.key);
-    await mkdir(dirname(diskPath), { recursive: true });
-    await writeFile(diskPath, bytes);
+    if (!body || (contentLength !== undefined && Number(contentLength) !== expected)
+        || (body instanceof Uint8Array && body.byteLength !== expected)) {
+      throw new Error('CONTENT_LENGTH_MISMATCH');
+    }
+    const data = body instanceof Uint8Array ? body : checkedChunks(body, expected);
+    await writeAtomically(this.resolveDiskPath(payload.key), temp => writeFile(temp, data, { flag: 'wx' }));
     return payload.key;
   }
 
@@ -181,12 +221,10 @@ export class LocalDiskStorageService implements StorageService {
     const destKey = `approved/${visibility}/${rel}`;
     const srcPath = this.resolveDiskPath(safeSrc);
     const destPath = this.resolveDiskPath(destKey);
-    await mkdir(dirname(destPath), { recursive: true });
     if (options?.deferDelete) {
-      const bytes = await this.getObjectBytes(safeSrc);
-      if (!bytes) throw new Error('Quarantine object missing');
-      await writeFile(destPath, bytes);
+      await writeAtomically(destPath, temp => copyFile(srcPath, temp));
     } else {
+      await mkdir(dirname(destPath), { recursive: true });
       await rename(srcPath, destPath);
     }
     return {
@@ -245,6 +283,18 @@ export class LocalDiskStorageService implements StorageService {
     const diskPath = this.resolveDiskPath(clean);
     await mkdir(dirname(diskPath), { recursive: true });
     await writeFile(diskPath, bytes);
+  }
+
+  async openObjectStream(key: string): Promise<ReadableStream<Uint8Array> | null> {
+    try {
+      const diskPath = this.resolveDiskPath(key);
+      if (!(await stat(diskPath)).isFile()) return null;
+      const file = await open(diskPath, 'r');
+      // The Web stream counts chunks by default, while the file stream's watermark counts bytes.
+      return Readable.toWeb(file.createReadStream(), { strategy: { highWaterMark: 1 } }) as ReadableStream<Uint8Array>;
+    } catch {
+      return null;
+    }
   }
 
   async getObjectBytes(key: string, maxBytes?: number): Promise<Uint8Array | null> {

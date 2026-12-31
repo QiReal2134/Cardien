@@ -349,7 +349,11 @@ export const UPLOAD_MIME_TO_EXT: Readonly<Record<AllowedUploadMimeType, string>>
   'text/markdown': 'md',
 };
 
-export const MAX_ATTACHMENT_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB 音视频/附件上限
+/** 存储与传输的硬上限。用户实际可上传的音视频和附件大小由 getAttachmentSizeLimit 决定。 */
+export const MAX_ATTACHMENT_SIZE_BYTES = 1024 ** 3;
+/** 签名只限制开始上传的时间。大文件的传输与完成校验分别计时。 */
+export const ATTACHMENT_UPLOAD_TIMEOUT_MS = 60 * 60_000;
+export const ATTACHMENT_VERIFY_TIMEOUT_MS = 5 * 60_000;
 
 export const MEDIA_VISIBILITIES = ['public', 'private'] as const;
 export type MediaVisibility = (typeof MEDIA_VISIBILITIES)[number];
@@ -617,7 +621,7 @@ export const ERROR_CODE_MESSAGES: Readonly<Record<ErrorCode, string>> = {
   DUPLICATE_SPAM: '短时间内请勿重复发送相同内容',
   INVALID_MIME_TYPE: '仅支持 WebP / JPG / PNG / GIF 图片格式',
   INVALID_MAGIC_BYTES: '图片文件校验未通过，请重新选择真实图片文件',
-  FILE_TOO_LARGE: '图片大小超出限制，请压缩后重试',
+  FILE_TOO_LARGE: '文件大小超出限制',
   QUOTA_EXCEEDED: '上传配额已达上限，请稍后再试',
   MEDIA_NOT_READY: '图片尚未完成上传或安全校验',
   STORAGE_UNAVAILABLE: '图片存储服务暂未配置或不可用',

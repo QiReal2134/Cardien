@@ -153,7 +153,8 @@ export function createEtagMiddleware(): MiddlewareHandler {
       return;
     }
 
-    if (method === 'HEAD') {
+    // Immutable local media has a unique URL and can be up to 1 GiB. Never buffer it for an ETag.
+    if (method === 'HEAD' || c.req.path.startsWith('/api/upload/local-public/')) {
       return;
     }
 

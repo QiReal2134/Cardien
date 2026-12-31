@@ -10,7 +10,7 @@ import type { DbClient } from '../db/client';
 import { authLockout, ipAccessLogs } from '../db/schema';
 import type { KvStore } from '../services/cache-kv';
 import { sha256Hex } from '../services/password';
-import { sanitizeTextInput } from './security';
+import { redactLocalMediaPath, sanitizeTextInput } from './security';
 
 export const LOCKOUT_THRESHOLD = 5;
 export const MAX_LOCKOUT_FAILURES = 10;
@@ -601,7 +601,7 @@ export function createIpRateLimitMiddleware(deps: IpRateLimitMiddlewareDeps): Mi
 
     await recordIpAccess(deps.db, deps.kv, {
       ip: clientIp,
-      path: c.req.path,
+      path: redactLocalMediaPath(c.req.path),
       method: c.req.method,
       userAgent: c.req.header('user-agent') || '',
       isBlocked: !result.allowed,

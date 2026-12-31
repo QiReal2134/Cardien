@@ -2,15 +2,15 @@
    Upload Routes · R2 预签名直传（配额 + SHA-256 去重）、Magic Bytes/IMS 审核与私密图鉴权
    ========================================================================== */
 
-import { createHash } from 'node:crypto';
-import { Hono } from 'hono';
-import { and, eq, gte, inArray, isNull, lt, ne, or, sql } from 'drizzle-orm';
+import { Hono, type Context } from 'hono';
+import { and, eq, gte, inArray, isNull, lt, ne, not, or, sql } from 'drizzle-orm';
 import {
   ALLOWED_AUDIO_MIME_TYPES,
   ALLOWED_IMAGE_MIME_TYPES,
   ALLOWED_VIDEO_MIME_TYPES,
+  ATTACHMENT_UPLOAD_TIMEOUT_MS,
+  ATTACHMENT_VERIFY_TIMEOUT_MS,
   ERROR_CODES,
-  MAX_ATTACHMENT_SIZE_BYTES,
   MAX_IMAGE_SIZE_BYTES,
   MAX_UPLOADS_PER_DAY,
   PRESIGN_READ_EXPIRES_SEC,
@@ -20,27 +20,23 @@ import {
 import { PERM, canAdminCap, canManageAllBlocks, hasPerm } from '../../shared/permissions';
 import {
   MIN_IMAGE_SIZE_BYTES,
+  createUploadPresignSchema,
   privateMediaParamSchema,
   uploadCompleteSchema,
-  uploadPresignSchema,
 } from '../../shared/schemas/upload';
+import { formatUploadSizeError, getAttachmentSizeLimit } from '../../shared/levels';
 import { canUserSeePost, canUserViewPrivateBlock } from '../db/queries/pinned';
 import { blocks, mediaAssets, moderationLogs, posts, users, type MediaKind } from '../db/schema';
 import { checkRouteRateLimit } from '../middleware/rate-limit';
 import { randomId } from '../services/password';
+import { inspectUploadContent } from '../services/upload-content';
 import { LocalDiskStorageService } from '../services/storage-local';
 import {
   buildQuarantineKey,
   detectUploadMagicBytes,
   isObjectNotFoundError,
+  type PromoteResult,
 } from '../services/storage-r2';
-
-function detectMediaKind(mime: string): MediaKind {
-  if ((ALLOWED_IMAGE_MIME_TYPES as readonly string[]).includes(mime)) return 'image';
-  if ((ALLOWED_AUDIO_MIME_TYPES as readonly string[]).includes(mime)) return 'audio';
-  if ((ALLOWED_VIDEO_MIME_TYPES as readonly string[]).includes(mime)) return 'video';
-  return 'file';
-}
 import {
   fail,
   loadEnabledForbiddenWords,
@@ -51,11 +47,37 @@ import {
   type AppHonoEnv,
 } from './context';
 
+function detectMediaKind(mime: string): MediaKind {
+  if ((ALLOWED_IMAGE_MIME_TYPES as readonly string[]).includes(mime)) return 'image';
+  if ((ALLOWED_AUDIO_MIME_TYPES as readonly string[]).includes(mime)) return 'audio';
+  if ((ALLOWED_VIDEO_MIME_TYPES as readonly string[]).includes(mime)) return 'video';
+  return 'file';
+}
+
 const SHANGHAI_OFFSET_MS = 8 * 3600_000;
-const QUARANTINE_EXPIRE_MS = Math.max(300_000, PRESIGN_UPLOAD_EXPIRES_SEC * 5 * 1000);
-const PROCESSING_STALE_MS = 120_000;
+const DAILY_QUOTA_MESSAGE = `今日上传已达 ${MAX_UPLOADS_PER_DAY} 次，请明天再试`;
+const STORAGE_QUOTA_MESSAGE = '全站存储配额已满，请联系管理员清理';
+const IMAGE_QUARANTINE_MS = Math.max(300_000, PRESIGN_UPLOAD_EXPIRES_SEC * 5 * 1000);
+const ATTACHMENT_QUARANTINE_MS = PRESIGN_UPLOAD_EXPIRES_SEC * 1000
+  + ATTACHMENT_UPLOAD_TIMEOUT_MS + ATTACHMENT_VERIFY_TIMEOUT_MS;
 const IMS_BASE64_THRESHOLD_BYTES = 3 * 1024 * 1024;
 const VERIFIED_BLOCKLIST_PROVIDERS = ['tencent-ims', 'aliyun-green', 'human', 'sha256_blocklist'] as const;
+
+function olderThan(nowMs: number, field: typeof mediaAssets.createdAt | typeof mediaAssets.updatedAt,
+  imageMs: number, attachmentMs: number) {
+  return or(
+    and(eq(mediaAssets.mediaKind, 'image'), lt(field, new Date(nowMs - imageMs))),
+    and(ne(mediaAssets.mediaKind, 'image'), lt(field, new Date(nowMs - attachmentMs))),
+  );
+}
+
+function processingAvailable(nowMs: number) {
+  return or(
+    isNull(mediaAssets.modProvider),
+    ne(mediaAssets.modProvider, 'processing'),
+    olderThan(nowMs, mediaAssets.updatedAt, 120_000, ATTACHMENT_VERIFY_TIMEOUT_MS + 60_000),
+  );
+}
 
 const EXT_TO_UPLOAD_MIME: Record<string, string> = Object.fromEntries(
   Object.entries(UPLOAD_MIME_TO_EXT).map(([mime, ext]) => [ext.toLowerCase(), mime]),
@@ -72,14 +94,24 @@ class UploadQuotaError extends Error {
   constructor(message: string) { super(message); this.name = 'UploadQuotaError'; }
 }
 
-function sha256BytesHex(bytes: Uint8Array): string {
-  return createHash('sha256').update(bytes).digest('hex');
-}
-
 function getShanghaiTodayStart(nowMs: number): Date {
   const startMs =
     Math.floor((nowMs + SHANGHAI_OFFSET_MS) / 86400_000) * 86400_000 - SHANGHAI_OFFSET_MS;
   return new Date(startMs);
+}
+
+async function serveLocalObject(c: Context, storage: LocalDiskStorageService, key: string, isPublic: boolean) {
+  const magic = await storage.inspectObjectMagicBytes(key, inferMimeFromKey(key));
+  if (magic.failureKind === 'storage') return fail(c, ERROR_CODES.NOT_FOUND, '文件不存在', 404);
+  const headers = {
+    'Content-Type': magic.detectedMime || 'application/octet-stream',
+    'Cache-Control': isPublic ? 'public, max-age=31536000, immutable' : 'private, no-store',
+    'X-Content-Type-Options': 'nosniff',
+  };
+  if (c.req.method === 'HEAD') return c.body(null, 200, headers);
+  const stream = await storage.openObjectStream(key);
+  if (!stream) return fail(c, ERROR_CODES.NOT_FOUND, '文件不存在', 404);
+  return c.body(stream, 200, headers);
 }
 
 export function createUploadRoutes(deps: AppDeps) {
@@ -88,9 +120,9 @@ export function createUploadRoutes(deps: AppDeps) {
   return new Hono<AppHonoEnv>()
     .post('/presign', async (c) => {
       const user = c.get('user');
-      if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录后再上传图片', 401);
+      if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录后再上传', 401);
       if (!hasPerm(user.permissions, PERM.CREATE_POST)) {
-        return fail(c, ERROR_CODES.FORBIDDEN, '当前账号暂无上传图片权限', 403);
+        return fail(c, ERROR_CODES.FORBIDDEN, '当前账号暂无上传权限', 403);
       }
 
       const nowMs = deps.now ? deps.now() : Date.now();
@@ -100,7 +132,7 @@ export function createUploadRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.RATE_LIMITED, '上传请求过于频繁，请稍后再试', 429);
       }
 
-      const parsed = await parseJsonBody(c, uploadPresignSchema);
+      const parsed = await parseJsonBody(c, createUploadPresignSchema(getAttachmentSizeLimit(user)));
       if (!parsed.ok) return parsed.response;
       const { sha256, mimeType, sizeBytes, visibility, purpose, filename } = parsed.data;
       const mediaKind = detectMediaKind(mimeType);
@@ -117,24 +149,21 @@ export function createUploadRoutes(deps: AppDeps) {
 
       /* 1. 清理过期未完成 quarantine 记录（防预签名永久占用配额）并检查全站/个人配额 */
       const todayStart = getShanghaiTodayStart(nowMs);
-      const quarantineActiveCutoff = new Date(nowMs - QUARANTINE_EXPIRE_MS);
-      const processingStaleCutoff = new Date(nowMs - PROCESSING_STALE_MS);
+      // 未完成的附件在传输和校验期间都要保留空间。清理、预检和事务内复查共用同一条件。
+      const expired = and(
+        olderThan(nowMs, mediaAssets.createdAt, IMAGE_QUARANTINE_MS, ATTACHMENT_QUARANTINE_MS),
+        processingAvailable(nowMs),
+      )!;
+      const countsTowardQuota = or(
+        inArray(mediaAssets.status, ['approved', 'review']),
+        and(eq(mediaAssets.status, 'quarantine'), not(expired)),
+      );
 
       try {
         const expiredRows = await db
           .select({ id: mediaAssets.id, r2Key: mediaAssets.r2Key })
           .from(mediaAssets)
-          .where(
-            and(
-              eq(mediaAssets.status, 'quarantine'),
-              lt(mediaAssets.createdAt, quarantineActiveCutoff),
-              or(
-                isNull(mediaAssets.modProvider),
-                ne(mediaAssets.modProvider, 'processing'),
-                lt(mediaAssets.updatedAt, processingStaleCutoff)
-              )
-            )
-          )
+          .where(and(eq(mediaAssets.status, 'quarantine'), expired))
           .limit(20);
         if (expiredRows.length > 0) {
           const deleteResults = await Promise.allSettled(
@@ -150,11 +179,7 @@ export function createUploadRoutes(deps: AppDeps) {
                 and(
                   inArray(mediaAssets.id, deletedIds),
                   eq(mediaAssets.status, 'quarantine'),
-                  or(
-                    isNull(mediaAssets.modProvider),
-                    ne(mediaAssets.modProvider, 'processing'),
-                    lt(mediaAssets.updatedAt, processingStaleCutoff)
-                  )
+                  expired
                 )
               );
           }
@@ -171,15 +196,7 @@ export function createUploadRoutes(deps: AppDeps) {
         db
           .select({ total: sql<number>`COALESCE(SUM(${mediaAssets.sizeBytes}), 0)::bigint` })
           .from(mediaAssets)
-          .where(
-            or(
-              inArray(mediaAssets.status, ['approved', 'review']),
-              and(
-                eq(mediaAssets.status, 'quarantine'),
-                gte(mediaAssets.createdAt, quarantineActiveCutoff)
-              )
-            )
-          ),
+          .where(countsTowardQuota),
         db
           .select({ id: mediaAssets.id })
           .from(mediaAssets)
@@ -194,26 +211,23 @@ export function createUploadRoutes(deps: AppDeps) {
       ]);
 
       if (blockedMatch.length > 0) {
-        return fail(c, ERROR_CODES.CONTENT_BLOCKED, '该图片未通过内容安全审核，暂无法上传', 400);
+        return fail(c, ERROR_CODES.CONTENT_BLOCKED, '该文件未通过内容安全审核，暂无法上传', 400);
       }
 
       if (Number(userDailyRows[0]?.cnt ?? 0) >= MAX_UPLOADS_PER_DAY) {
-        return fail(
-          c,
-          ERROR_CODES.QUOTA_EXCEEDED,
-          `今日上传次数已达上限（${MAX_UPLOADS_PER_DAY} 张），请明天再试`,
-          429
-        );
+        return fail(c, ERROR_CODES.QUOTA_EXCEEDED, DAILY_QUOTA_MESSAGE, 429);
       }
 
       const currentTotalBytes = Number(totalBytesRows[0]?.total ?? 0);
       if (env.MEDIA_MAX_TOTAL_BYTES > 0 && currentTotalBytes + sizeBytes > env.MEDIA_MAX_TOTAL_BYTES) {
-        return fail(c, ERROR_CODES.QUOTA_EXCEEDED, '全站图床存储配额已满，请联系管理员清理', 429);
+        return fail(c, ERROR_CODES.QUOTA_EXCEEDED, STORAGE_QUOTA_MESSAGE, 429);
       }
 
       /* 2. SHA-256 审核去重：仅复用本人已通过资源，防止跨用户探测与跨用户 mediaId 引用冲突 */
       const dedupConds = [
         eq(mediaAssets.sha256, sha256),
+        eq(mediaAssets.sizeBytes, sizeBytes),
+        eq(mediaAssets.mediaKind, mediaKind),
         eq(mediaAssets.status, 'approved'),
         eq(mediaAssets.visibility, visibility),
         eq(mediaAssets.uploaderId, user.id),
@@ -269,17 +283,14 @@ export function createUploadRoutes(deps: AppDeps) {
           hasTotalQuota
             ? tx.select({ bytes: sql<number>`COALESCE(SUM(${mediaAssets.sizeBytes}), 0)::bigint` })
                 .from(mediaAssets)
-                .where(or(
-                  inArray(mediaAssets.status, ['approved', 'review']),
-                  and(eq(mediaAssets.status, 'quarantine'), gte(mediaAssets.createdAt, quarantineActiveCutoff))
-                ))
+                .where(countsTowardQuota)
             : Promise.resolve([{ bytes: 0 }]),
         ]);
         if (Number(daily[0]?.cnt ?? 0) >= MAX_UPLOADS_PER_DAY) {
-          throw new UploadQuotaError(`今日上传次数已达上限（${MAX_UPLOADS_PER_DAY} 张），请明天再试`);
+          throw new UploadQuotaError(DAILY_QUOTA_MESSAGE);
         }
         if (hasTotalQuota && Number(total[0]?.bytes ?? 0) + sizeBytes > env.MEDIA_MAX_TOTAL_BYTES) {
-          throw new UploadQuotaError('全站图床存储配额已满，请联系管理员清理');
+          throw new UploadQuotaError(STORAGE_QUOTA_MESSAGE);
         }
         /* 配额已确认，签发 URL；此时任何失败都不会留下可上传的孤儿 URL */
         const signed = await storage.createPresignedUploadUrl({
@@ -329,7 +340,7 @@ export function createUploadRoutes(deps: AppDeps) {
       const user = c.get('user');
       if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
       if (!hasPerm(user.permissions, PERM.CREATE_POST)) {
-        return fail(c, ERROR_CODES.FORBIDDEN, '当前账号暂无上传图片权限', 403);
+        return fail(c, ERROR_CODES.FORBIDDEN, '当前账号暂无上传权限', 403);
       }
 
       const nowMs = deps.now ? deps.now() : Date.now();
@@ -355,6 +366,7 @@ export function createUploadRoutes(deps: AppDeps) {
           visibility: mediaAssets.visibility,
           status: mediaAssets.status,
           modDetail: mediaAssets.modDetail,
+          sizeBytes: mediaAssets.sizeBytes,
         })
         .from(mediaAssets)
         .where(eq(mediaAssets.id, mediaId))
@@ -381,7 +393,7 @@ export function createUploadRoutes(deps: AppDeps) {
         });
       }
       if (asset.status === 'blocked') {
-        return fail(c, ERROR_CODES.CONTENT_BLOCKED, '图片未通过内容安全审核，已被拦截', 400);
+        return fail(c, ERROR_CODES.CONTENT_BLOCKED, '文件未通过内容安全审核，已被拦截', 400);
       }
       if (asset.status === 'review') {
         return ok(c, {
@@ -389,12 +401,14 @@ export function createUploadRoutes(deps: AppDeps) {
           status: 'review' as const,
           url: null,
           visibility: asset.visibility,
-          message: '图片已转入人工审核队列',
+          message: '文件已转入人工审核队列',
         });
       }
 
+      const isImageKind = asset.mediaKind === 'image';
+      const maxKindBytes = isImageKind ? MAX_IMAGE_SIZE_BYTES : getAttachmentSizeLimit(user);
+
       const now = new Date(nowMs);
-      const processingStaleCutoff = new Date(nowMs - PROCESSING_STALE_MS);
 
       /* 0. 原子抢占处理锁（防止并发 /complete 重复执行审核与转正导致 500 与双日志） */
       const claimed = await db
@@ -404,17 +418,22 @@ export function createUploadRoutes(deps: AppDeps) {
           and(
             eq(mediaAssets.id, asset.id),
             eq(mediaAssets.status, 'quarantine'),
-            or(
-              isNull(mediaAssets.modProvider),
-              ne(mediaAssets.modProvider, 'processing'),
-              lt(mediaAssets.updatedAt, processingStaleCutoff)
-            )
+            processingAvailable(nowMs)
           )
         )
         .returning({ id: mediaAssets.id });
 
       if (claimed.length === 0) {
-        return fail(c, ERROR_CODES.CONFLICT, '图片正在审核处理中，请稍候重试', 409);
+        return fail(c, ERROR_CODES.CONFLICT, '文件正在审核，请稍候重试', 409);
+      }
+
+      const discardUpload = async () => {
+        await storage.deleteObject(asset.r2Key).catch(() => {});
+        await db.delete(mediaAssets).where(eq(mediaAssets.id, asset.id));
+      };
+      if (asset.sizeBytes > maxKindBytes) {
+        await discardUpload();
+        return fail(c, ERROR_CODES.FILE_TOO_LARGE, formatUploadSizeError(maxKindBytes, isImageKind), 400);
       }
 
       /* 1. Magic Bytes 校验：严禁 SVG/HTML/JS/伪装扩展名（不把未验真的客户端 sha256 写入全局黑名单，防止 DoS 投毒）
@@ -436,7 +455,7 @@ export function createUploadRoutes(deps: AppDeps) {
           if (isObjectNotFoundError(reason)) {
             await storage.deleteObject(asset.r2Key).catch(() => {});
             await db.delete(mediaAssets).where(eq(mediaAssets.id, asset.id));
-            return fail(c, ERROR_CODES.MEDIA_NOT_READY, '未检测到已上传的图片数据，请重新上传', 400);
+            return fail(c, ERROR_CODES.MEDIA_NOT_READY, '未检测到已上传的文件，请重新上传', 400);
           }
 
           /* 其余存储层故障：保留隔离对象并转人工审核，绝不误判为"不是图片" */
@@ -457,7 +476,7 @@ export function createUploadRoutes(deps: AppDeps) {
             status: 'review' as const,
             url: null,
             visibility: asset.visibility,
-            message: '图片校验暂时不可用，已转入人工审核',
+            message: '文件校验暂时不可用，已转入人工审核',
           });
         }
 
@@ -481,27 +500,39 @@ export function createUploadRoutes(deps: AppDeps) {
         return fail(
           c,
           ERROR_CODES.INVALID_MAGIC_BYTES,
-          '图片文件校验未通过，请重新选择真实图片文件（禁止 SVG 或非图片文件）',
+          isImageKind
+            ? '图片文件校验未通过，请重新选择真实图片文件（禁止 SVG 或非图片文件）'
+            : '附件格式校验未通过，请重新选择文件',
           400
         );
       }
 
       /* 2. 读取真实对象字节、重算 SHA-256 校验 + 图片 IMS 审核 */
-      const isImageKind = asset.mediaKind === 'image';
-      const maxKindBytes = isImageKind ? MAX_IMAGE_SIZE_BYTES : MAX_ATTACHMENT_SIZE_BYTES;
-      const [rules, rawBytes] = await Promise.all([
-        loadEnabledForbiddenWords(db, kv),
-        storage.getObjectBytes(asset.r2Key, maxKindBytes + 1),
+      const [rules, content] = await Promise.all([
+        isImageKind ? loadEnabledForbiddenWords(db, kv) : [],
+        inspectUploadContent(storage, asset.r2Key, asset.sizeBytes, isImageKind),
       ]);
 
-      if (rawBytes && rawBytes.byteLength > maxKindBytes) {
-        await storage.deleteObject(asset.r2Key).catch(() => {});
-        await db.delete(mediaAssets).where(eq(mediaAssets.id, asset.id));
-        return fail(c, ERROR_CODES.FILE_TOO_LARGE, '文件大小超出限制，请压缩后重试', 400);
+      if (!content) {
+        await db.update(mediaAssets).set({
+          status: 'review', modProvider: 'object_read_failed',
+          modDetail: { reason: 'object_read_failed' }, updatedAt: now,
+        }).where(eq(mediaAssets.id, asset.id));
+        return ok(c, {
+          mediaId: asset.id, status: 'review' as const, url: null,
+          visibility: asset.visibility, message: '文件校验暂时不可用，已转入人工审核',
+        });
       }
-      if (isImageKind && rawBytes && rawBytes.byteLength < MIN_IMAGE_SIZE_BYTES) {
-        await storage.deleteObject(asset.r2Key).catch(() => {});
-        await db.delete(mediaAssets).where(eq(mediaAssets.id, asset.id));
+      if (content.sizeBytes > maxKindBytes) {
+        await discardUpload();
+        return fail(c, ERROR_CODES.FILE_TOO_LARGE, formatUploadSizeError(maxKindBytes, isImageKind), 400);
+      }
+      if (content.sizeBytes !== asset.sizeBytes) {
+        await discardUpload();
+        return fail(c, ERROR_CODES.VALIDATION_ERROR, '上传文件大小与预登记不一致，请重新上传', 400);
+      }
+      if (isImageKind && content.sizeBytes < MIN_IMAGE_SIZE_BYTES) {
+        await discardUpload();
         return fail(
           c,
           ERROR_CODES.INVALID_MAGIC_BYTES,
@@ -510,49 +541,35 @@ export function createUploadRoutes(deps: AppDeps) {
         );
       }
 
-      let verifiedSha256 = asset.sha256;
-      if (rawBytes) {
-        const actualSha256 = sha256BytesHex(rawBytes);
-        verifiedSha256 = actualSha256;
-        const actualBlocked = await db
-          .select({ id: mediaAssets.id })
-          .from(mediaAssets)
-          .where(
-            and(
-              eq(mediaAssets.sha256, actualSha256),
-              eq(mediaAssets.status, 'blocked'),
-              inArray(mediaAssets.modProvider, [...VERIFIED_BLOCKLIST_PROVIDERS])
-            )
+      const verifiedSha256 = content.sha256;
+      const actualBlocked = await db
+        .select({ id: mediaAssets.id })
+        .from(mediaAssets)
+        .where(
+          and(
+            eq(mediaAssets.sha256, verifiedSha256),
+            eq(mediaAssets.status, 'blocked'),
+            inArray(mediaAssets.modProvider, [...VERIFIED_BLOCKLIST_PROVIDERS])
           )
-          .limit(1);
-        if (actualBlocked.length > 0) {
-          await storage.deleteObject(asset.r2Key).catch(() => {});
-          await db
-            .update(mediaAssets)
-            .set({
-              sha256: actualSha256,
-              status: 'blocked',
-              modProvider: 'sha256_blocklist',
-              modDetail: { reason: 'matched_blocked_sha256', claimedSha256: asset.sha256 },
-              updatedAt: now,
-            })
-            .where(eq(mediaAssets.id, asset.id));
-          return fail(c, ERROR_CODES.CONTENT_BLOCKED, '该图片未通过内容安全审核，暂无法上传', 400);
-        }
-      }
-      if (!rawBytes) {
-        await db.update(mediaAssets).set({
-          status: 'review', modProvider: 'object_read_failed',
-          modDetail: { reason: 'object_read_failed' }, updatedAt: now,
-        }).where(eq(mediaAssets.id, asset.id));
-        return ok(c, {
-          mediaId: asset.id, status: 'review' as const, url: null,
-          visibility: asset.visibility, message: '图片校验暂时不可用，已转入人工审核',
-        });
+        )
+        .limit(1);
+      if (actualBlocked.length > 0) {
+        await storage.deleteObject(asset.r2Key).catch(() => {});
+        await db
+          .update(mediaAssets)
+          .set({
+            sha256: verifiedSha256,
+            status: 'blocked',
+            modProvider: 'sha256_blocklist',
+            modDetail: { reason: 'matched_blocked_sha256', claimedSha256: asset.sha256 },
+            updatedAt: now,
+          })
+          .where(eq(mediaAssets.id, asset.id));
+        return fail(c, ERROR_CODES.CONTENT_BLOCKED, '该文件未通过内容安全审核，暂无法上传', 400);
       }
 
       let imsFileUrl: string | undefined;
-      if (rawBytes.byteLength > IMS_BASE64_THRESHOLD_BYTES) {
+      if (isImageKind && content.sizeBytes > IMS_BASE64_THRESHOLD_BYTES) {
         const candidateUrl = await storage
           .createPresignedReadUrl(asset.r2Key, PRESIGN_READ_EXPIRES_SEC)
           .catch(() => null);
@@ -567,7 +584,7 @@ export function createUploadRoutes(deps: AppDeps) {
 
       const imgMod = isImageKind
         ? await moderation.moderateImage({
-            fileBytes: imsFileUrl ? undefined : rawBytes,
+            fileBytes: imsFileUrl ? undefined : content.imageBytes,
             fileUrl: imsFileUrl,
             dataId: asset.id,
             forbiddenWords: rules,
@@ -659,7 +676,7 @@ export function createUploadRoutes(deps: AppDeps) {
             .set({
               sha256: verifiedSha256,
               mimeType: magic.detectedMime!,
-              sizeBytes: rawBytes.byteLength,
+              sizeBytes: content.sizeBytes,
               status: 'review',
               modProvider,
               modDetail,
@@ -691,22 +708,20 @@ export function createUploadRoutes(deps: AppDeps) {
       }
 
       /* 3. 审核通过：先复制到 approved/{visibility}/（暂不删隔离源），待 DB 提交后再删隔离对象，避免 DB 失败导致源对象丢失 */
-      const promoted = await storage.promoteFromQuarantine(
-        asset.r2Key,
-        asset.visibility,
-        magic.detectedMime!,
-        { deferDelete: true }
-      );
-
+      let promoted: PromoteResult | undefined;
       try {
+        promoted = await storage.promoteFromQuarantine(
+          asset.r2Key, asset.visibility, magic.detectedMime, { deferDelete: true },
+        );
+        const approvedKey = promoted.key;
         await db.transaction(async (tx) => {
           await tx
             .update(mediaAssets)
             .set({
-              r2Key: promoted.key,
+              r2Key: approvedKey,
               sha256: verifiedSha256,
               mimeType: magic.detectedMime!,
-              sizeBytes: rawBytes.byteLength,
+              sizeBytes: content.sizeBytes,
               status: 'approved',
               modProvider,
               modDetail,
@@ -727,9 +742,14 @@ export function createUploadRoutes(deps: AppDeps) {
             createdAt: now,
           });
         });
-      } catch (txErr) {
-        await storage.deleteObject(promoted.key).catch(() => {});
-        throw txErr;
+      } catch (err) {
+        if (promoted) await storage.deleteObject(promoted.key).catch(() => {});
+        // 保留隔离源供重试，只释放本次校验持有的处理锁。
+        await db.update(mediaAssets).set({ modProvider: null }).where(and(
+          eq(mediaAssets.id, asset.id), eq(mediaAssets.status, 'quarantine'),
+          eq(mediaAssets.modProvider, 'processing'), eq(mediaAssets.updatedAt, now),
+        )).catch(() => {});
+        throw err;
       }
 
       scheduleBackground(c, deps, storage.deleteObject(asset.r2Key));
@@ -751,9 +771,10 @@ export function createUploadRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.NOT_FOUND, '当前存储后端不支持本地直传', 404);
       }
       const token = c.req.param('token');
-      const buf = new Uint8Array(await c.req.arrayBuffer());
       try {
-        const key = await storage.handleSignedPut(token, buf, c.req.header('content-type'));
+        const key = await storage.handleSignedPut(
+          token, c.req.raw.body, c.req.header('content-type'), c.req.header('content-length'),
+        );
         return ok(c, { key, uploaded: true });
       } catch (err) {
         const msg = err instanceof Error ? err.message : '上传失败';
@@ -767,14 +788,7 @@ export function createUploadRoutes(deps: AppDeps) {
       }
       const payload = storage.verifyToken(c.req.param('token'), 'get');
       if (!payload) return fail(c, ERROR_CODES.UNAUTHORIZED, '访问凭证无效或已过期', 403);
-      const bytes = await storage.getObjectBytes(payload.key);
-      if (!bytes) return fail(c, ERROR_CODES.NOT_FOUND, '文件不存在', 404);
-      const magic = detectUploadMagicBytes(bytes, inferMimeFromKey(payload.key));
-      return c.body(bytes as Uint8Array<ArrayBuffer>, 200, {
-        'Content-Type': magic.detectedMime || 'application/octet-stream',
-        'Cache-Control': 'private, no-store',
-        'X-Content-Type-Options': 'nosniff',
-      });
+      return serveLocalObject(c, storage, payload.key, false);
     })
 
     .get('/local-public/*', async (c) => {
@@ -786,14 +800,7 @@ export function createUploadRoutes(deps: AppDeps) {
       if (!rawKey.startsWith('approved/public/')) {
         return fail(c, ERROR_CODES.NOT_FOUND, '资源不存在', 404);
       }
-      const bytes = await storage.getObjectBytes(rawKey);
-      if (!bytes) return fail(c, ERROR_CODES.NOT_FOUND, '文件不存在', 404);
-      const magic = detectUploadMagicBytes(bytes, inferMimeFromKey(rawKey));
-      return c.body(bytes as Uint8Array<ArrayBuffer>, 200, {
-        'Content-Type': magic.detectedMime || 'application/octet-stream',
-        'Cache-Control': 'public, max-age=31536000, immutable',
-        'X-Content-Type-Options': 'nosniff',
-      });
+      return serveLocalObject(c, storage, rawKey, true);
     })
 
     /* 私密图片 / 审核预览 5 分钟预签名读取链接（严格鉴权，杜绝越权与隔离区泄露） */
@@ -821,7 +828,7 @@ export function createUploadRoutes(deps: AppDeps) {
 
       const asset = rows[0];
       if (!asset || asset.status === 'blocked' || asset.status === 'quarantine') {
-        return fail(c, ERROR_CODES.NOT_FOUND, '图片不存在或无权访问', 404);
+        return fail(c, ERROR_CODES.NOT_FOUND, '文件不存在或无权访问', 404);
       }
 
       const isAdminReviewer = canAdminCap(user.permissions, 'moderatePost', user.role);
@@ -890,7 +897,7 @@ export function createUploadRoutes(deps: AppDeps) {
       }
 
       if (!allowed) {
-        return fail(c, ERROR_CODES.NOT_FOUND, '图片不存在或无权访问', 404);
+        return fail(c, ERROR_CODES.NOT_FOUND, '文件不存在或无权访问', 404);
       }
 
       const url = await storage.createPresignedReadUrl(asset.r2Key, PRESIGN_READ_EXPIRES_SEC);
