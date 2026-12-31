@@ -110,6 +110,7 @@ const userColumns = {
   totalCheckins: users.totalCheckins,
   inviteUsedCount: users.inviteUsedCount,
   invitedBy: users.invitedBy,
+  lastReturnDate: users.lastReturnDate,
   usernameChangedAt: users.usernameChangedAt,
   createdAt: users.createdAt,
   updatedAt: users.updatedAt,

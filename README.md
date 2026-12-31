@@ -10,7 +10,7 @@
 | GXSC-plugin | 否 | 安装到兼容的 Cardien，提供小工具、聊天室、签到、等级称号、邀请码、投票与推荐 |
 | Game-plugin | 否 | 可独立安装到 Cardien，提供游戏、云存档、排行榜、好友房、随机匹配与 P2P 联机 |
 
-核心分发包不带扩展。Cardien v2.23.0 配套 [GXSC-plugin v1.4.0](https://github.com/QiReal2134/GXSC-plugin/releases/tag/v1.4.0) 和 [Game-plugin v1.0.0](https://github.com/QiReal2134/Game-plugin/releases/tag/v1.0.0)。按需检出到同级目录，在核心目录执行以下命令。安装插件不会修改数据库。
+核心分发包不带扩展。Cardien v2.24.0 配套 [GXSC-plugin v1.5.0](https://github.com/QiReal2134/GXSC-plugin/releases/tag/v1.5.0) 和 [Game-plugin v1.0.0](https://github.com/QiReal2134/Game-plugin/releases/tag/v1.0.0)。按需检出到同级目录，在核心目录执行以下命令。安装插件不会修改数据库。
 
 ```bash
 cd Cardien

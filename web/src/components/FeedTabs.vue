@@ -1,13 +1,21 @@
 <script setup lang="ts">
-import { RouterLink } from 'vue-router';
+import { RouterLink, useRoute } from 'vue-router';
 
 defineProps<{ hot: boolean }>();
+const route = useRoute();
+
+function tab(hot: boolean) {
+  const query = { ...route.query };
+  if (hot) query.sort = 'hot';
+  else delete query.sort;
+  return { path: route.path, query };
+}
 </script>
 
 <template>
   <nav class="feed-tabs" aria-label="帖子排序">
-    <RouterLink to="/" :aria-current="hot ? 'page' : 'false'">热门</RouterLink>
-    <RouterLink to="/articles" :aria-current="hot ? 'false' : 'page'">最新</RouterLink>
+    <RouterLink :to="tab(false)" :aria-current="hot ? 'false' : 'page'">最新</RouterLink>
+    <RouterLink :to="tab(true)" :aria-current="hot ? 'page' : 'false'">热门</RouterLink>
   </nav>
 </template>
 
@@ -15,7 +23,7 @@ defineProps<{ hot: boolean }>();
 .feed-tabs {
   display: flex;
   align-self: stretch;
-  gap: 20px;
+  gap: 22px;
   margin-inline-start: -4px;
 }
 .feed-tabs a {
@@ -38,12 +46,15 @@ defineProps<{ hot: boolean }>();
 .feed-tabs a[aria-current="page"]::after {
   content: '';
   position: absolute;
-  inset: auto 5px -1px;
+  bottom: -1px;
+  width: 2em;
   height: 3px;
-  border-radius: 2px 2px 0 0;
-  background: var(--ds-color-indicator);
+  background: var(--ds-color-accent);
+}
+@media (forced-colors: active) {
+  .feed-tabs a[aria-current="page"] { text-decoration: underline; }
 }
 @media (min-width: 48rem) {
-  .feed-tabs a { font-size: var(--ds-text-lg); }
+  .feed-tabs a { font-size: 1.125rem; }
 }
 </style>

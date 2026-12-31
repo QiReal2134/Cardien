@@ -19,6 +19,7 @@ const props = defineProps<{
   article: boolean;
   disabled: boolean;
   canUpload: boolean;
+  bodyPlaceholder?: string;
   field: ReturnType<typeof useFieldError>['field'];
   invalidId: string;
   error: string;
@@ -376,7 +377,7 @@ function drop(e: DragEvent) {
     <div class="editor-pages" :class="{ 'is-split': mode === 'split' }" @dragover="dragOver" @drop="drop">
       <textarea v-show="mode === 'write' || mode === 'split'" ref="body" v-bind="field('compose-body')" v-model="text"
         :maxlength="MAX_POST_CONTENT_LENGTH" class="compose-body" :aria-label="article ? '文章正文' : '帖子正文'"
-        placeholder="正文…" @keydown="keydown" @paste="paste" @scroll="syncScroll" @select="selectionChanged"
+        :placeholder="bodyPlaceholder || '正文…'" @keydown="keydown" @paste="paste" @scroll="syncScroll" @select="selectionChanged"
         @keyup="selectionChanged" @pointerup="selectionChanged" />
       <WysiwygEditor v-if="mode === 'wysiwyg'" ref="wysiwygRef" v-model="text" :disabled="disabled" />
       <div v-if="mode === 'preview' || mode === 'split'" ref="preview" class="compose-preview" tabindex="0" role="region" aria-label="正文预览">

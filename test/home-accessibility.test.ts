@@ -75,7 +75,7 @@ it('skips the side navigation, ignores slash, and still opens search with Ctrl+K
   expect(content.querySelector('.community-nav')).toBeNull();
   await vi.waitFor(() => expect(get('.post-row h3 a')).toBeTruthy());
   const title = get('.post-row h3 a');
-  expect(content.querySelector('a')?.textContent).toBe(GXSC_INSTALLED ? '热门' : post.title);
+  expect(content.querySelector('a')?.textContent).toBe(GXSC_INSTALLED ? '最新' : post.title);
   title.focus();
   key(title, '/');
   await nextTick();
@@ -102,8 +102,8 @@ it('focuses the submitted query and reports only the current result count, inclu
   expect(document.activeElement?.textContent).toContain('空结果');
   expect(get('.post-stream [role=status]')).toBe(status);
   if (GXSC_INSTALLED) {
-    expect([...document.querySelectorAll('.sort-tabs button')].map(el => el.textContent)).toEqual(['热门', '最新']);
-    expect(get('.sort-tabs [aria-selected=true]').textContent).toBe('热门');
+    expect([...document.querySelectorAll('.sort-tabs button')].map(el => el.textContent)).toEqual(['最新', '热门']);
+    expect(get('.sort-tabs [aria-selected=true]').textContent).toBe('最新');
   } else {
     expect(get('.sort-tabs')).toBeNull();
   }

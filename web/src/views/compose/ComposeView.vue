@@ -26,6 +26,7 @@ import { formatShanghaiTime } from '@web/utils/format';
 import { useFieldError } from '@web/composables/useFieldError';
 import { useUnsavedChanges } from '@web/composables/useUnsavedChanges';
 import { confirmAction } from '@web/composables/useConfirm';
+import { campusBoard, campusTopic, type CampusTopic } from '@web/utils/campus-topics';
 import IconSvg from '@web/components/IconSvg.vue';
 
 interface UploadedImageEntry {
@@ -166,6 +167,11 @@ const postableBlocks = computed(() =>
 
 // A draft or an existing post takes precedence over the board we arrived from.
 const requestedBlock = typeof route.query.block === 'string' ? route.query.block.trim() : '';
+const requestedTopic = route.query.topic;
+const activeTopic = ref<CampusTopic>();
+const unavailableTopic = ref('');
+const preserveDraft = ref(false);
+let starterSnapshot = '';
 function defaultBlockId() {
   const list = postableBlocks.value;
   const requested = !blog.value && !isEditMode && requestedBlock
@@ -179,7 +185,7 @@ const selectedBlock = computed(
 );
 
 const noLocalDraft = computed(() =>
-  isAnonymous.value || visibility.value !== 'public' || Boolean(selectedBlock.value?.isPrivate)
+  preserveDraft.value || isAnonymous.value || visibility.value !== 'public' || Boolean(selectedBlock.value?.isPrivate)
 );
 
 const requiredMediaVisibility = computed<MediaVisibility>(() =>
@@ -224,6 +230,31 @@ function loadDraftForCurrentUser() {
   const uid = auth.currentUid;
   if (!uid) return;
   const saved = prefs.readComposeDraft(uid);
+  const topic = campusTopic(requestedTopic, !blog.value && site.config.campusTopicsEnabled,
+    site.config.allowAnonymous, pollsAvailable.value);
+  if (topic) {
+    // Keep a separate unfinished draft intact, including on publish, discard or account switch.
+    preserveDraft.value = Boolean(saved);
+    activeTopic.value = topic;
+    blockId.value = campusBoard(postableBlocks.value, topic)?.id ?? '';
+    title.value = topic.title;
+    content.value = topic.body ?? '';
+    tagsText.value = topic.tag;
+    isAnonymous.value = Boolean(topic.anonymous);
+    if (topic.options) {
+      pollEnabled.value = true;
+      pollOptions.value = [...topic.options];
+      pollExpireHours.value = '72';
+    }
+    starterSnapshot = JSON.stringify(draftFields());
+    return;
+  }
+  if (requestedTopic === 'anonymous' || requestedTopic === 'poll') {
+    // A bookmark can outlive a site setting. Never substitute an ordinary signed post.
+    preserveDraft.value = Boolean(saved);
+    unavailableTopic.value = requestedTopic === 'anonymous' ? '匿名投稿未开启' : '投票未开启';
+    return;
+  }
   if (!saved) return;
 
   if (saved.blockId) {
@@ -257,6 +288,7 @@ function cancelDraftSave() {
 }
 
 function hasDraftContent(): boolean {
+  if (starterSnapshot && starterSnapshot === JSON.stringify(draftFields())) return false;
   return Boolean(
     title.value.trim() ||
       content.value.trim() ||
@@ -269,7 +301,7 @@ function hasDraftContent(): boolean {
 
 function saveDraftNow() {
   cancelDraftSave();
-  if (submitted.value || isEditMode) return;
+  if (submitted.value || isEditMode || preserveDraft.value) return;
   const ownerUid = auth.currentUid ?? (auth.sessionExpired ? auth.lastKnownUid : null);
   if (!ownerUid) return;
   if (!hasDraftContent() || noLocalDraft.value) {
@@ -293,7 +325,7 @@ function scheduleDraftSave() {
   cancelDraftSave();
   if (submitted.value) return;
   if (noLocalDraft.value || !hasDraftContent()) {
-    prefs.clearComposeDraft(auth.currentUid);
+    if (!preserveDraft.value) prefs.clearComposeDraft(auth.currentUid);
     return;
   }
   draftTimer = window.setTimeout(() => saveDraftNow(), 500);
@@ -301,6 +333,9 @@ function scheduleDraftSave() {
 
 function resetComposeFields() {
   cancelDraftSave();
+  starterSnapshot = '';
+  activeTopic.value = undefined;
+  unavailableTopic.value = '';
   for (const img of images.value) {
     if (img.previewUrl.startsWith('blob:')) {
       URL.revokeObjectURL(img.previewUrl);
@@ -331,6 +366,12 @@ function resetComposeFields() {
   draftSavedAt.value = null;
 }
 
+function clearCurrentDraft() {
+  resetComposeFields();
+  // Clearing text must not silently switch an anonymous submission to a signed one.
+  if (requestedTopic === 'anonymous') loadDraftForCurrentUser();
+}
+
 async function discardDraft() {
   const session = editorSession.value;
   const ok = await confirmAction({
@@ -340,10 +381,10 @@ async function discardDraft() {
     danger: true,
   });
   if (!ok || isUnmounted || session !== editorSession.value) return;
-  prefs.clearComposeDraft(auth.currentUid ?? auth.lastKnownUid);
+  if (!preserveDraft.value) prefs.clearComposeDraft(auth.currentUid ?? auth.lastKnownUid);
   restoring = true;
   try {
-    resetComposeFields();
+    clearCurrentDraft();
     submitted.value = false;
     saveFailed.value = false;
     pendingSubmittedWithCare.value = false;
@@ -644,6 +685,14 @@ async function submitPost(submitAsDraft = false) {
 
   const trimmedTitle = title.value.trim();
   const trimmedContent = content.value.trim();
+  if (!isEditMode && isAnonymous.value && (!site.config.allowAnonymous || blog.value)) {
+    submitError.value = '匿名发布已关闭，帖子未发布';
+    return;
+  }
+  if (activeTopic.value?.options && pollEnabled.value && !pollsAvailable.value) {
+    submitError.value = '投票已关闭，帖子未发布';
+    return;
+  }
   if (!trimmedTitle) {
     fail('compose-title', blog.value ? '请填写文章标题' : '请填写帖子标题');
     return;
@@ -788,7 +837,7 @@ async function submitPost(submitAsDraft = false) {
     if (!isCurrent()) return;
     submitted.value = true;
     cancelDraftSave();
-    prefs.clearComposeDraft(owner);
+    if (!preserveDraft.value) prefs.clearComposeDraft(owner);
     if (site.isPluginEnabled('levels') && res.expAwarded && auth.user) {
       auth.updateLocalExpLevel({ exp: (auth.user.exp ?? 0) + res.expAwarded });
     }
@@ -804,7 +853,7 @@ async function submitPost(submitAsDraft = false) {
     } else if (res.status === 'pending') {
       site.notify(res.message || '帖子已提交，等待审核', 'info', 4500);
       if (res.careNotice) {
-        resetComposeFields();
+        clearCurrentDraft();
         pendingSubmittedWithCare.value = true;
       } else {
         void router.replace('/me');
@@ -847,6 +896,7 @@ watch(
     cancelDraftSave();
     restoring = true;
     try {
+      preserveDraft.value = false;
       submitted.value = false;
       saveFailed.value = false;
       pendingSubmittedWithCare.value = false;
@@ -869,7 +919,9 @@ watch(postableBlocks, list => {
   if (isEditMode) return;
   const board = list.find(b => b.id === blockId.value || b.slug === blockId.value);
   if (board) blockId.value = board.id;
-  else if (!hasDraftContent() && !mediaCount.value) blockId.value = defaultBlockId();
+  else if (!hasDraftContent() && !mediaCount.value) {
+    blockId.value = activeTopic.value ? campusBoard(list, activeTopic.value)?.id ?? '' : defaultBlockId();
+  }
 });
 
 watch([visibility, pollEnabled, pollsAvailable], clearError);
@@ -1000,6 +1052,10 @@ onUnmounted(() => {
     <button v-else-if="!auth.initialized && !site.bootstrapped" type="button" class="ds-btn" @click="site.loadBootstrap()">重试</button>
     <button v-else type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">登录后发帖</button>
   </div>
+  <div v-else-if="unavailableTopic" class="ds-card ds-mobile-flat max-w-[800px] mx-auto p-8 text-center">
+    <p role="status" class="mb-3">{{ unavailableTopic }}</p>
+    <RouterLink to="/" class="ds-btn">返回首页</RouterLink>
+  </div>
   <div v-else class="max-w-[900px] lg:max-w-[var(--ds-workspace-width)] mx-auto">
     <div class="ds-card ds-mobile-flat px-4 pb-5 md:px-8 md:py-6 flex flex-col gap-3">
       <header class="flex flex-wrap justify-between gap-1 items-center min-h-14 border-b border-[var(--ds-color-border)] max-md:sticky max-md:top-0 max-md:z-10 max-md:-mx-4 max-md:px-4 max-md:bg-[var(--ds-color-surface)] md:pb-4">
@@ -1070,9 +1126,15 @@ onUnmounted(() => {
 
       <div v-if="isEditMode && loadingEdit" role="status">加载中…</div>
       <fieldset v-if="editReady" class="min-w-0 border-0 p-0 m-0" :disabled="submitting">
+        <div v-if="activeTopic || preserveDraft || isAnonymous" class="flex flex-wrap items-center gap-x-3 gap-y-1 pb-2 text-sm">
+          <span v-if="activeTopic" class="font-semibold text-[var(--ds-color-brand-text)]">{{ activeTopic.tag }}</span>
+          <span v-if="isAnonymous" role="status">对同学匿名，站长可查看账号昵称。请勿透露个人信息。</span>
+          <span v-if="preserveDraft" class="text-[var(--ds-color-text-3)]">原草稿已保留，本次不自动保存</span>
+        </div>
         <div class="compose-grid">
           <MarkdownEditor
             :key="editorSession" v-model="content" v-model:title="title"
+            :body-placeholder="activeTopic?.placeholder"
             :article="blog" :disabled="submitting" :can-upload="remainingMedia > 0"
             :field="field" :invalid-id="invalidId" :error="submitError"
             @invalid="fail('compose-body', $event)" @submit="submitPost(originalStatus === 'draft')"

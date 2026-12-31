@@ -11,6 +11,7 @@ import {
   char,
   check,
   customType,
+  date,
   foreignKey,
   index,
   integer,
@@ -107,6 +108,7 @@ export const users = pgTable(
     totalCheckins: integer('total_checkins').notNull().default(0),
     inviteUsedCount: integer('invite_used_count').notNull().default(0),
     invitedBy: varchar('invited_by', { length: 64 }),
+    lastReturnDate: date('last_return_date', { mode: 'string' }),
     /** @handle（username）最近一次改名时间：用于 30 天冷却 */
     usernameChangedAt: timestamp('username_changed_at', { withTimezone: true }),
     email: varchar('email', { length: 255 }),

@@ -361,6 +361,14 @@ export interface UploadCompleteResult {
 }
 
 export interface AdminOverviewData {
+  weekly?: {
+    startDate: string;
+    endDate: string;
+    newUsers: number;
+    invitedUsers: number;
+    postingUsers: number;
+    returningUsers: number;
+  };
   kpi?: {
     totalUsers?: number;
     totalPosts?: number;
@@ -628,6 +636,7 @@ const MUTATION_INVALIDATION_RULES: Array<[prefix: string, targets: string[]]> = 
 
 function invalidateCachesForMutation(url: string): void {
   const path = url.split('?')[0] || url;
+  if (path === '/api/auth/invites/check') return;
   if (path.startsWith('/api/auth/') || path.startsWith('/api/setup/')) {
     clearApiCache();
     return;
@@ -1262,6 +1271,10 @@ export const api = {
     }),
   adminNewsletterStats: () =>
     apiRequest<{ smtpConfigured: boolean; active: number; unsubscribed: number; pending: number }>('/api/admin/newsletter/stats'),
+  checkInvite: (code: string) =>
+    apiRequest<{ valid: boolean }>('/api/auth/invites/check', {
+      method: 'POST', body: { code }, silentAuth: true,
+    }),
   listInvites: () =>
     apiRequest<{
       quota: number | null;
@@ -1343,7 +1356,7 @@ export const api = {
   getPost: (idOrSlug: string, opts: Pick<RequestOptions, 'fresh'> = {}) => {
     const clean = idOrSlug.trim();
     const isNum = /^[1-9][0-9]{0,23}$/.test(clean);
-    return apiRequest<{ post: PostItem; canPin?: boolean; hasVoted?: boolean; votedIndex?: number | null; votedIndices?: number[] | null; isOwner?: boolean }>(
+    return apiRequest<{ post: PostItem; loginWall?: SiteConfig['loginWall']; canPin?: boolean; hasVoted?: boolean; votedIndex?: number | null; votedIndices?: number[] | null; isOwner?: boolean }>(
       '/api/post',
       { query: isNum ? { id: clean } : { slug: clean }, cacheTtlMs: 5_000, fresh: opts.fresh },
     );

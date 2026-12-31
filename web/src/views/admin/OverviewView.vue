@@ -35,6 +35,7 @@ type OverviewResponse = AdminOverviewData & {
 
 const loading = ref(true);
 const overview = ref<OverviewResponse | null>(null);
+const weekly = computed(() => overview.value?.weekly);
 const ipLogs = ref<IpLogRow[]>([]);
 const ipLoading = ref(false);
 
@@ -369,6 +370,29 @@ onUnmounted(() => {
           <dd>{{ overview?.kpi?.blockedRequests ?? overview?.ipSummary?.blockedRequests ?? '—' }}</dd>
         </div>
       </dl>
+      <section v-if="weekly" aria-labelledby="weekly-heading" class="weekly">
+        <h3 id="weekly-heading">近 7 日
+          <span>{{ weekly.startDate.slice(5) }} 至 {{ weekly.endDate.slice(5) }}</span>
+        </h3>
+        <dl class="metrics">
+          <div>
+            <dt>新增注册</dt>
+            <dd>{{ weekly.newUsers }}</dd>
+          </div>
+          <div v-if="site.isPluginEnabled('invites') || weekly.invitedUsers > 0">
+            <dt>受邀注册</dt>
+            <dd>{{ weekly.invitedUsers }}</dd>
+          </div>
+          <div>
+            <dt>发帖人数</dt>
+            <dd>{{ weekly.postingUsers }}</dd>
+          </div>
+          <div>
+            <dt>回访人数</dt>
+            <dd>{{ weekly.returningUsers }} <span class="metric-today">注册次日起访问</span></dd>
+          </div>
+        </dl>
+      </section>
     </t-card>
 
     <div class="overview-pair">
@@ -538,6 +562,18 @@ onUnmounted(() => {
   gap: 16px;
 }
 .overview-pair > * { min-width: 0; }
+.weekly {
+  margin-top: 18px;
+  border-top: 1px solid var(--ds-color-border);
+  padding-top: 14px;
+}
+.weekly h3 { margin: 0 0 12px; font-size: 0.875rem; font-weight: 600; }
+.weekly h3 span {
+  margin-left: 6px;
+  font-size: 0.75rem;
+  font-weight: 400;
+  color: var(--ds-color-text-2);
+}
 .metrics {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -548,6 +584,9 @@ onUnmounted(() => {
 .metrics > div + div {
   padding-inline-start: clamp(16px, 3cqi, 48px);
   border-inline-start: 1px solid var(--ds-color-border);
+}
+@container (width > 660px) {
+  .weekly .metrics:has(> :nth-child(3):last-child) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 .metrics dt, .overview-empty {
   font-size: 0.8125rem;

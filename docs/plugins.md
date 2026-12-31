@@ -4,7 +4,9 @@
 
 ## 1. 核心与扩展的组装
 
-Cardien v2.23.0、[GXSC-plugin v1.4.0](https://github.com/QiReal2134/GXSC-plugin/releases/tag/v1.4.0) 和 [Game-plugin v1.0.0](https://github.com/QiReal2134/Game-plugin/releases/tag/v1.0.0) 分仓发布。按需将仓库并排检出，纯核心可跳过插件安装。
+Cardien v2.24.0、[GXSC-plugin v1.5.0](https://github.com/QiReal2134/GXSC-plugin/releases/tag/v1.5.0) 和 [Game-plugin v1.0.0](https://github.com/QiReal2134/Game-plugin/releases/tag/v1.0.0) 分仓发布。按需将仓库并排检出，纯核心可跳过插件安装。
+
+使用预编译前端时，从 [Cardien v2.24.0 发布页](https://github.com/QiReal2134/Cardien/releases/tag/v2.24.0) 选择与已安装组件及版本完全匹配的包，校验同名 `.sha256`。装有 Game 的站点请手动部署。升级前备份数据库和配置，启动新版 API 前运行 `npm run db:migrate-runtime` 应用 `0025_user_return_date`。
 
 ```bash
 cd Cardien

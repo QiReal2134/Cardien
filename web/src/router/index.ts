@@ -50,6 +50,12 @@ const routes: RouteRecordRaw[] = [
     meta: { layout: 'app', title: '我的' },
   },
   {
+    path: '/invites',
+    name: 'invites',
+    component: () => import('@web/views/me/InviteView.vue'),
+    meta: { layout: 'app', title: '邀请同学', plugin: 'invites' },
+  },
+  {
     path: '/post/:id',
     name: 'post-detail',
     component: () => import('@web/views/post/PostDetailView.vue'),

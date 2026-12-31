@@ -19,6 +19,9 @@ const account = ref('');
 const password = ref('');
 const nickname = ref('');
 const inviteCode = ref('');
+const inviteExpanded = ref(false);
+const inviteInput = ref<HTMLInputElement>();
+const inviteStatus = ref<'idle' | 'checking' | 'valid' | 'invalid' | 'unknown'>('idle');
 const phone = ref('');
 const smsCode = ref('');
 const smsSending = ref(false);
@@ -37,8 +40,38 @@ const legalDoc = ref<LegalDocKey>('privacy');
 const errorMsg = ref('');
 const invitesEnabled = computed(() => site.isPluginEnabled('invites'));
 const inviteRequired = computed(() => invitesEnabled.value && site.config.requireInviteCode === true);
+const showInviteField = computed(() => inviteRequired.value || inviteExpanded.value || !!inviteCode.value);
+async function expandInvite() {
+  inviteExpanded.value = true;
+  await nextTick();
+  inviteInput.value?.focus();
+}
+watch(
+  () => auth.authModalOpen && auth.authModalTab === 'register' && invitesEnabled.value
+    ? inviteCode.value.trim().toUpperCase() : '',
+  (code, _, cleanup) => {
+    inviteStatus.value = 'idle';
+    if (!code) return;
+    let current = true;
+    const timer = setTimeout(async () => {
+      inviteStatus.value = 'checking';
+      try {
+        const { valid } = await api.checkInvite(code);
+        if (current) inviteStatus.value = valid ? 'valid' : 'invalid';
+      } catch {
+        // A transient error or an older plugin must not prevent registration.
+        if (current) inviteStatus.value = 'unknown';
+      }
+    }, 350);
+    cleanup(() => {
+      current = false;
+      clearTimeout(timer);
+    });
+  },
+);
 watch(invitesEnabled, enabled => {
   if (!enabled) {
+    inviteExpanded.value = false;
     inviteCode.value = '';
     auth.pendingInviteCode = '';
     if (errorMsg.value === '请输入有效邀请码') errorMsg.value = '';
@@ -97,7 +130,9 @@ watch(
       }
       if (tab === 'register' && pendingInvite) {
         inviteCode.value = invitesEnabled.value ? pendingInvite : '';
+        inviteExpanded.value = invitesEnabled.value;
         auth.pendingInviteCode = '';
+        return;
       }
       if (tab === 'reset') {
         resetChannel.value = isEmailRegistration.value ? 'email' : 'phone';
@@ -130,6 +165,7 @@ function clearSensitiveFields(clearAccount: boolean) {
   email.value = '';
   emailCode.value = '';
   inviteCode.value = '';
+  inviteExpanded.value = false;
   password.value = '';
   showPassword.value = false;
   agreed.value = false;
@@ -317,8 +353,9 @@ async function submit() {
         errorMsg.value = '请填写昵称与 8–128 位密码';
         return;
       }
-      if (inviteRequired.value && !inviteCode.value.trim()) {
+      if ((inviteRequired.value && !inviteCode.value.trim()) || inviteStatus.value === 'invalid') {
         errorMsg.value = '请输入有效邀请码';
+        inviteInput.value?.focus();
         return;
       }
       if (isSmsRegistration.value) {
@@ -633,22 +670,41 @@ async function submit() {
             </div>
           </div>
 
-          <Transition name="ds-expand">
-            <div v-if="auth.authModalTab === 'register' && invitesEnabled" class="flex flex-col gap-1.5">
+          <div v-if="auth.authModalTab === 'register' && invitesEnabled" class="flex flex-col gap-1.5">
+            <button
+              v-if="!showInviteField" type="button" class="legal-link self-start text-sm min-h-8"
+              @click="expandInvite"
+            >填写邀请码</button>
+            <template v-else>
               <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-invite">
                 邀请码 <span v-if="inviteRequired" class="font-normal text-[var(--ds-color-danger)]">*</span>
+                <span v-else class="font-normal text-[var(--ds-color-text-3)]">选填</span>
               </label>
               <input
                 id="auth-invite"
+                ref="inviteInput"
                 v-model="inviteCode"
                 type="text"
                 maxlength="128"
                 class="ds-input"
                 placeholder="邀请码"
+                autocomplete="off"
+                autocapitalize="characters"
+                :spellcheck="false"
+                :aria-invalid="inviteStatus === 'invalid'"
+                aria-describedby="invite-status"
                 :required="inviteRequired"
+                @input="errorMsg = ''"
               />
-            </div>
-          </Transition>
+              <span id="invite-status" role="status" class="text-sm empty:hidden"
+                :class="inviteStatus === 'invalid' ? 'text-[var(--ds-color-danger)]' : 'text-[var(--ds-color-text-2)]'">
+                <template v-if="inviteStatus === 'valid'">邀请码可用</template>
+                <template v-else-if="inviteStatus === 'invalid'">邀请码已失效或名额已满</template>
+                <template v-else-if="inviteStatus === 'checking'">正在验证邀请码…</template>
+                <template v-else-if="inviteStatus === 'unknown'">暂时无法验证，注册时再试</template>
+              </span>
+            </template>
+          </div>
 
           <Transition name="ds-fade">
             <div v-if="auth.authModalTab === 'login'" class="flex items-center justify-between gap-2">

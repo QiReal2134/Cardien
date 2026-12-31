@@ -3,7 +3,7 @@
    ========================================================================== */
 
 import { Hono } from 'hono';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, isNull, lt, or, sql } from 'drizzle-orm';
 import {
   DEFAULT_SITE_CONFIG,
   ERROR_CODES,
@@ -11,6 +11,7 @@ import {
   type SetupPreset,
 } from '../../shared/constants';
 import { FORUM_PLUGINS, LEGACY_PLUGINS, isPluginEnabled } from '../../shared/plugins';
+import { getShanghaiDateKey } from '../../shared/levels';
 import {
   ALL_PERMISSIONS,
   BLOCK_PERM,
@@ -53,6 +54,7 @@ import {
   invalidateBlocksCache,
   ok,
   readSafeJsonBody,
+  scheduleBackground,
   writeAudit,
   type AppDeps,
   type AppHonoEnv,
@@ -342,6 +344,17 @@ export function createSystemRoutes(deps: AppDeps) {
       let unreadNotifications = 0;
 
       if (initialized && !wallBlocked) {
+        // Count a signed-in page load from the day after registration. Concurrent
+        // tabs must not write twice, and a slower request may not roll the date back.
+        const today = getShanghaiDateKey(deps.now?.() ?? Date.now());
+        if (user && getShanghaiDateKey(Date.parse(user.createdAt)) < today) {
+          scheduleBackground(c, deps, db.update(users)
+            .set({ lastReturnDate: today })
+            .where(and(
+              eq(users.id, user.id),
+              or(isNull(users.lastReturnDate), lt(users.lastReturnDate, today)),
+            )).execute());
+        }
         const canManageAll = Boolean(user && canManageAllBlocks(user.permissions, user.role));
         const canGlobalPost = canPublishRootPost(user, config.siteMode);
         const memberPerms = new Map<string, bigint>();

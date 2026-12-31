@@ -71,10 +71,10 @@ watch(blockListRef, (el, _, cleanup) => {
       </div>
       <div v-if="recommendEnabled" ref="sortListRef" class="sort-tabs" role="tablist" aria-label="排序方式"
         @keydown.left.prevent="moveSort" @keydown.right.prevent="moveSort">
-        <button type="button" role="tab" value="hot" :aria-selected="sortBy === 'hot'"
-          :tabindex="sortBy === 'hot' ? 0 : -1" @click="selectSort('hot')">热门</button>
         <button type="button" role="tab" value="latest" :aria-selected="sortBy === 'latest'"
           :tabindex="sortBy === 'latest' ? 0 : -1" @click="selectSort('latest')">最新</button>
+        <button type="button" role="tab" value="hot" :aria-selected="sortBy === 'hot'"
+          :tabindex="sortBy === 'hot' ? 0 : -1" @click="selectSort('hot')">热门</button>
       </div>
       <p v-if="activeBlockInfo?.description && !searchQuery">{{ activeBlockInfo.description }}</p>
     </div>

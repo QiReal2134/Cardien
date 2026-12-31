@@ -9,6 +9,7 @@ import { useReadingPosition } from '@web/composables/useReadingPosition';
 import { searchFocusKey } from '@web/composables/usePostNavigation';
 import { usePostStream, type StreamFilter } from '@web/composables/usePostStream';
 import PostListRow from './PostListRow.vue';
+import CampusTopics from './CampusTopics.vue';
 import PosterCarousel from './PosterCarousel.vue';
 import BlogArticleIndex from './BlogArticleIndex.vue';
 import IconSvg from './IconSvg.vue';
@@ -74,6 +75,7 @@ const reportTargetId = ref('');
 const reportOpen = ref(false);
 const reportMounted = ref(false);
 const lightboxSrc = ref<string | null>(null);
+const lightboxImages = ref<string[]>([]);
 const lightboxMounted = ref(false);
 const profileUserId = ref<string | null>(null);
 const profileMounted = ref(false);
@@ -83,9 +85,9 @@ function openUserProfile(uid: string | null | undefined, isAnonymous?: boolean) 
   profileMounted.value = true;
   profileUserId.value = uid;
 }
-function openLightbox(url: string | null | undefined) {
-  if (!url) return;
+function openLightbox(url: string, images: string[] = []) {
   lightboxMounted.value = true;
+  lightboxImages.value = images;
   lightboxSrc.value = url;
 }
 
@@ -156,6 +158,7 @@ function openReport(postId: string) {
   </div>
   <section v-else ref="stream" class="ds-mobile-flat post-stream min-w-0">
     <slot :total="total" />
+    <CampusTopics v-if="mode === 'feed' && !query && !block" :posts="waiting || loading || error ? [] : items" />
     <p role="status" aria-atomic="true" class="sr-only">{{ searchStatus }}</p>
     <Transition name="ds-fade" mode="out-in">
       <div v-if="error" key="error" class="stream-state" role="alert">
@@ -206,7 +209,7 @@ function openReport(postId: string) {
     </Transition>
     <ReportModal v-if="reportMounted" :open="reportOpen" target-type="post" :target-id="reportTargetId"
       @close="reportOpen = false" @submitted="load()" />
-    <ImageLightbox v-if="lightboxMounted" :src="lightboxSrc" @close="lightboxSrc = null" />
+    <ImageLightbox v-if="lightboxMounted" :src="lightboxSrc" :images="lightboxImages" @close="lightboxSrc = null" />
     <UserProfileModal v-if="profileMounted" :open="Boolean(profileUserId)" :user-id="profileUserId"
       @close="profileUserId = null" />
   </section>

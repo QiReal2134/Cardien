@@ -18,11 +18,12 @@ import {
   requestNotificationPermission,
 } from '@web/utils/system-notification';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
-import { CustomTitleBadges, InviteCodesPanel } from '@web/installed';
+import { CustomTitleBadges } from '@web/installed';
 import VerifiedBadges from '@web/components/VerifiedBadges.vue';
 import IconSvg from '@web/components/IconSvg.vue';
 
 const UserProfileModal = defineAsyncComponent(() => import('@web/components/UserProfileModal.vue'));
+const InviteView = defineAsyncComponent(() => import('./InviteView.vue'));
 
 type SpaceTab = 'posts' | 'saved' | 'liked' | 'settings';
 type SortMode = 'latest' | 'likes' | 'views';
@@ -664,6 +665,13 @@ onUnmounted(() => {
 
             <!-- Right: Perspective Control -->
             <div class="flex items-center gap-2 ml-auto max-md:order-first max-md:w-full max-md:justify-end">
+              <RouterLink
+                v-if="site.bootstrapped && site.isPluginEnabled('invites')"
+                to="/invites"
+                class="me-hero-pill h-9 sm:h-8 px-3 rounded-[var(--ds-radius-md)] text-[0.8125rem] font-medium inline-flex items-center gap-1.5 border border-white/30 text-white no-underline"
+              >
+                <IconSvg name="users" :size="15" /> 邀请同学
+              </RouterLink>
               <button
                 type="button"
                 class="me-hero-pill h-9 sm:h-8 px-3 rounded-[var(--ds-radius-md)] text-[0.8125rem] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors border border-white/30 text-white"
@@ -843,7 +851,7 @@ onUnmounted(() => {
               </div>
             </section>
 
-            <InviteCodesPanel v-if="site.bootstrapped && site.isPluginEnabled('invites')" :key="String(levelsEnabled)" class="ds-mobile-flat" />
+            <InviteView v-if="site.bootstrapped && site.isPluginEnabled('invites')" embedded />
 
             <section class="ds-card ds-mobile-flat p-4 sm:p-6 flex flex-col gap-4">
               <div class="flex items-center justify-between gap-2 flex-wrap">

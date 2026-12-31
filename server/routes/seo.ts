@@ -418,6 +418,7 @@ ${entriesXml}
       CORE_APP_ROUTE.test(path) ||
       Boolean(tagMatch) ||
       Boolean(customPageObj) ||
+      (path === '/invites' && isPluginEnabled(site, 'invites')) ||
       (isPluginEnabled(site, 'chat') && CHAT_APP_ROUTE.test(path)) ||
       (isPluginEnabled(site, 'toys') && TOYS_APP_ROUTE.test(path));
     const known = Boolean(route || knownAppRoute || idOrSlug);

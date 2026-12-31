@@ -13,6 +13,7 @@ import { confirmAction } from '@web/composables/useConfirm';
 import { extractMarkdownToc, renderSafeMarkdown } from '@web/utils/markdown';
 import MarkdownBody from '@web/components/MarkdownBody.vue';
 import { setPostMetadata } from '@web/utils/seo';
+import { canOfferShare, PostShareDialog } from '@web/utils/post-share';
 import { postHeading } from '@shared/seo';
 import { formatRelativeTime, formatShanghaiFull, isValidPostId, displayAuthorName } from '@web/utils/format';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
@@ -632,6 +633,8 @@ async function saveVisibility() {
       allowedUserIds,
     });
     if (!current() || post.value?.id !== res.id) return;
+    // The previous public-board check included the old visibility. Sharing will recheck it.
+    if (post.value.visibility !== res.visibility) post.value.publiclyVisible = undefined;
     post.value.visibility = res.visibility;
     // PATCH returns a count only. Keep the accepted input for this editor;
     // the next detail load supplies the server's canonical list.
@@ -708,8 +711,7 @@ async function onAdminHide() {
   }
 }
 
-const shareCopied = ref(false);
-let shareTimer: number | null = null;
+const sharing = ref(false);
 
 function goBack() {
   if (typeof window !== 'undefined' && window.history.state?.back) {
@@ -725,21 +727,6 @@ function onCommentKeydown(e: KeyboardEvent) {
     void submitComment();
   }
 }
-
-async function copyShareLink() {
-  try {
-    await navigator.clipboard.writeText(window.location.href);
-    shareCopied.value = true;
-    if (shareTimer !== null) window.clearTimeout(shareTimer);
-    shareTimer = window.setTimeout(() => {
-      shareCopied.value = false;
-    }, 1800);
-    site.notify('帖子链接已复制到剪贴板', 'success', 2000);
-  } catch {
-    site.notify('请手动复制链接', 'info');
-  }
-}
-
 
 function onScroll() {
   if (rafPending) return;
@@ -759,6 +746,7 @@ watch(
   [postId, () => auth.currentUid, () => auth.isLoggedIn],
   ([id, uid], [previousId, previousUid]) => {
     ++actionVersion;
+    sharing.value = false;
     revisionsOpen.value = false;
     // Let a guest finish writing after sign-in. Never carry drafts across accounts.
     if (id !== previousId || (previousUid && uid !== previousUid)) {
@@ -823,7 +811,6 @@ onUnmounted(() => {
     scrollRafId = 0;
   }
   rafPending = false;
-  if (shareTimer !== null) window.clearTimeout(shareTimer);
 });
 </script>
 
@@ -841,10 +828,10 @@ onUnmounted(() => {
         <IconSvg name="back" :size="18" /> 返回
       </button>
       <div v-if="post && !loading && !errorMsg" class="flex items-center gap-2">
-        <button type="button" class="post-action" @click="copyShareLink">
-          <IconSvg :name="shareCopied ? 'check' : 'share'" :size="17" />
-          {{ shareCopied ? '已复制' : '分享' }}
+        <button v-if="canOfferShare(post)" type="button" class="post-action" @click="sharing = true">
+          <IconSvg name="share" :size="17" /> 分享
         </button>
+        <PostShareDialog v-if="sharing && canOfferShare(post)" :post-id="post.id" @close="sharing = false" />
         <PostOverflow direction="down" @report="openReport('post', post.id)">
           <RouterLink v-if="isOwner && (site.config.siteMode !== 'blog' || auth.user?.role === 'super_admin')" :to="`/compose?edit=${encodeURIComponent(post.id)}`">
             <IconSvg name="pen" :size="17" /> 编辑
@@ -1169,6 +1156,7 @@ onUnmounted(() => {
                   <input v-model="commentAnon" type="checkbox" class="size-4 accent-[var(--ds-color-brand)]" />
                   匿名评论
                 </label>
+                <span v-if="commentAnon" role="status" class="text-xs text-[var(--ds-color-text-2)]">站长可查看昵称</span>
                 <Transition name="ds-fade">
                   <span v-if="commentInput.length > 0" class="text-[0.75rem] text-[var(--ds-color-muted)] tabular-nums">
                     {{ commentInput.length }}/1000
@@ -1320,6 +1308,7 @@ onUnmounted(() => {
                       <input v-model="replyDraft.anonymous" type="checkbox" class="size-4 accent-[var(--ds-color-brand)]" />
                       匿名回复
                     </label>
+                    <span v-if="replyDraft.anonymous" role="status" class="text-xs text-[var(--ds-color-text-2)]">站长可查看昵称</span>
                     <div class="flex items-center gap-2 ml-auto">
                       <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="cancelReply">取消</button>
                       <button

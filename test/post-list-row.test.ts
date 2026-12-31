@@ -2,18 +2,21 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createApp, h, nextTick, reactive, type App } from 'vue';
 import { createMemoryHistory, createRouter } from 'vue-router';
+import { extractPlainExcerpt } from '@shared/excerpt';
 import type { PostItem } from '@web/api/client';
 import PostListRow from '@web/components/PostListRow.vue';
 
 let app: App | undefined;
 
-async function mountRow(overrides: Partial<PostItem> = {}) {
+async function mountRow(overrides: Partial<PostItem> = {}, showPoll = true) {
   const post = reactive<PostItem>({
     id: '123', title: '今天的晚霞', content: '学校操场', createdAt: new Date().toISOString(),
     authorId: '7', authorName: '小林', authorAvatarUrl: '/avatar.png', authorIsVerified: true,
     ...overrides,
   });
   const onAuthor = vi.fn();
+  const onBlock = vi.fn();
+  const onLike = vi.fn();
   const onBookmark = vi.fn(() => { post.bookmarked = !post.bookmarked; });
   const onReport = vi.fn();
   const onPreview = vi.fn();
@@ -23,7 +26,7 @@ async function mountRow(overrides: Partial<PostItem> = {}) {
   });
   await router.push('/articles');
   app = createApp({
-    render: () => h(PostListRow, { post, query: '晚霞', onAuthor, onBookmark, onReport, onPreview }),
+    render: () => h(PostListRow, { post, query: '晚霞', showPoll, onAuthor, onBlock, onLike, onBookmark, onReport, onPreview }),
   });
   app.use(router);
   app.mount(document.body.appendChild(document.createElement('div')));
@@ -34,7 +37,7 @@ async function mountRow(overrides: Partial<PostItem> = {}) {
     await nextTick();
     return Array.from(document.querySelectorAll<HTMLButtonElement>('[role="group"][aria-label^="更多操作"] button'));
   }
-  return { post, onAuthor, onBookmark, onReport, onPreview, trigger, open, router };
+  return { post, onAuthor, onBlock, onLike, onBookmark, onReport, onPreview, trigger, open, router };
 }
 
 afterEach(() => {
@@ -108,6 +111,136 @@ it('gives missing avatars a stable tone without overriding an actual image', asy
   const initial = document.querySelector('article header .av[data-tone]')!;
   expect(initial.textContent?.trim()).toBe('小');
   expect(initial.getAttribute('style')).toContain('--av-color');
+});
+
+it('puts the author and time before the message, with board and interactions after it', async () => {
+  const { post } = await mountRow({ title: '', content: '今天的晚霞', blockName: '日常' });
+  const row = document.querySelector('article')!;
+  const heading = row.querySelector('h3')!;
+  expect(heading.textContent?.trim()).toBe('今天的晚霞');
+  const link = heading.querySelector<HTMLAnchorElement>('a[href="/post/123"]')!;
+  expect(link.querySelector('mark')?.textContent).toBe('晚霞');
+  link.focus();
+  expect(document.activeElement).toBe(link);
+  for (const selector of ['header', 'time', 'button[aria-label^="更多操作"]']) {
+    expect(row.querySelector(selector)!.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  }
+  for (const selector of ['footer .post-board', 'footer button[aria-pressed]', 'footer a[href$="#comments"]']) {
+    expect(heading.compareDocumentPosition(row.querySelector(selector)!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  }
+  expect(row.querySelector('p')).toBeNull();
+  post.content = '学校操场的**晚霞**';
+  post.title = '今天的晚霞';
+  await nextTick();
+  expect(row.querySelector('p')?.textContent).toBe('学校操场的晚霞');
+  expect(row.querySelector('p mark')?.textContent).toBe('晚霞');
+});
+
+it('keeps the full interaction totals accessible when large numbers are abbreviated', async () => {
+  await mountRow({ likeCount: 25400, commentCount: 300000000 });
+  const like = document.querySelector('button[aria-pressed]')!;
+  const comments = document.querySelector('a[href$="#comments"]')!;
+  expect(like.textContent?.trim()).toBe('2.5万');
+  expect(comments.textContent?.trim()).toBe('3亿');
+  expect(like.getAttribute('aria-label')).toContain('25400 个赞');
+  expect(comments.getAttribute('aria-label')).toContain('300000000 条评论');
+});
+
+it('keeps single-photo dimensions and places the preview between text and actions', async () => {
+  const { onPreview } = await mountRow({ media: [{ id: 'pic', url: '/pic.jpg', width: 600, height: 900 }] });
+  const photo = document.querySelector<HTMLImageElement>('.post-images img')!;
+  expect([photo.width, photo.height]).toEqual([600, 900]);
+  expect(document.querySelector('article p')!.compareDocumentPosition(photo) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(photo.compareDocumentPosition(document.querySelector('article footer')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  photo.click();
+  expect(onPreview).toHaveBeenCalledExactlyOnceWith('/pic.jpg');
+});
+
+it('keeps board and like clicks separate from opening or selecting the post text', async () => {
+  const { router, onBlock, onLike } = await mountRow({ blockName: '日常' });
+  const navigate = vi.spyOn(router, 'push');
+  document.querySelector<HTMLButtonElement>('button.post-board')!.click();
+  document.querySelector<HTMLButtonElement>('button[aria-pressed]')!.click();
+  expect(onBlock).toHaveBeenCalledOnce();
+  expect(onLike).toHaveBeenCalledOnce();
+  const excerpt = document.querySelector<HTMLParagraphElement>('article p')!;
+  const selection = window.getSelection()!;
+  selection.selectAllChildren(excerpt);
+  excerpt.click();
+  selection.removeAllRanges();
+  expect(navigate).not.toHaveBeenCalled();
+  excerpt.click();
+  expect(navigate).toHaveBeenCalledExactlyOnceWith('/post/123');
+});
+
+it('renders long untitled messages once, including matches beyond the short action label', async () => {
+  const content = '刚刚下课，从教学楼一路走到操场，发现好多人都停下来抬头看天空。原来今天的云变成了粉色，晚霞好美。';
+  await mountRow({ title: '  ', content });
+  const link = document.querySelector('article h3 a')!;
+  expect(link.textContent).toBe(content);
+  expect(link.querySelector('mark')?.textContent).toBe('晚霞');
+  expect(document.querySelector('article p')).toBeNull();
+});
+
+it('keeps intentional line breaks in a message without affecting one-line excerpts', async () => {
+  const content = '西馆三号场  \r\n\r\n**七点**  还差一人\n带拍子来';
+  const summary = '西馆三号场 七点 还差一人 带拍子来';
+  expect(extractPlainExcerpt(content, 160)).toBe(summary);
+  const { post } = await mountRow({ title: '', content });
+  expect(document.querySelector('article h3 a')?.textContent).toBe('西馆三号场\n七点 还差一人\n带拍子来');
+  post.title = '今晚打球';
+  await nextTick();
+  expect(document.querySelector('article p')?.textContent).toBe(summary);
+});
+
+it('allows selection inside an untitled link without interfering with Enter or a later click', async () => {
+  const { router } = await mountRow({ title: '', content: '今天的晚霞好美' });
+  const navigate = vi.spyOn(router, 'push');
+  const link = document.querySelector<HTMLAnchorElement>('article h3 a')!;
+  const mark = link.querySelector('mark')!;
+  const selection = window.getSelection()!;
+  const pointerClick = () => mark.dispatchEvent(new MouseEvent('click', { detail: 1, bubbles: true, cancelable: true }));
+  selection.selectAllChildren(mark);
+  pointerClick();
+  expect(navigate).not.toHaveBeenCalled();
+  link.click();
+  expect(navigate).toHaveBeenCalledExactlyOnceWith('/post/123');
+  selection.removeAllRanges();
+  navigate.mockClear();
+  pointerClick();
+  expect(navigate).toHaveBeenCalledExactlyOnceWith('/post/123');
+});
+
+it('previews each visible photo independently and skips non-image attachments', async () => {
+  const { onPreview, router } = await mountRow({ media: [
+    { id: 'file', url: '/notes.pdf', mimeType: 'application/pdf' },
+    { id: 'unavailable', mediaKind: 'image', url: null },
+    ...['a', 'b', 'c', 'd'].map(id => ({ id, url: `/${id}.jpg`, mimeType: 'image/jpeg' })),
+  ] });
+  const photos = document.querySelectorAll<HTMLButtonElement>('button[aria-label^="预览"]');
+  const navigate = vi.spyOn(router, 'push');
+  expect(photos).toHaveLength(3);
+  expect(photos[1].getAttribute('aria-label')).toContain('第 2 张图片');
+  photos[1].click();
+  expect(photos[2].textContent).toContain('共 4 张');
+  expect(onPreview).toHaveBeenCalledExactlyOnceWith('/b.jpg', ['/a.jpg', '/b.jpg', '/c.jpg', '/d.jpg']);
+  expect(navigate).not.toHaveBeenCalled();
+});
+
+it('shows only available poll totals and distinguishes multiple choice', async () => {
+  const { post } = await mountRow({ poll: { multiple: true, options: [{ text: '甲' }, { text: '乙' }] } });
+  const summary = document.querySelector('.post-poll')!;
+  expect(summary.textContent).toContain('多选投票');
+  expect(summary.textContent).toContain('2 个选项');
+  expect(summary.textContent).not.toContain('0 票');
+  post.poll!.totalVotes = 0;
+  await nextTick();
+  expect(summary.textContent).toContain('0 票');
+});
+
+it('hides poll data when the plugin is disabled', async () => {
+  await mountRow({ poll: { options: [{ text: '甲' }, { text: '乙' }], totalVotes: 12 } }, false);
+  expect(document.querySelector('.post-poll')).toBeNull();
 });
 
 it('preserves author, thumbnail, highlight and comment links on the shared row', async () => {

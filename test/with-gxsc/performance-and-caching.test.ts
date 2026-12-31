@@ -151,14 +151,20 @@ afterAll(async () => {
 });
 
 describe('Bandwidth, Compression, ETag & Concurrency Optimizations', () => {
-  it('keeps older pinned posts first in latest feeds and hot or latest searches', async () => {
+  it('orders explicit latest pages by publication, retaining pins on legacy feeds and hot searches', async () => {
     const read = async (url: string) => {
       const response = await req(url, { cookie: aliceCookie });
       expect(response.status).toBe(200);
       return (await response.json()).data;
     };
-    for (const url of ['/api/post?limit=1', '/api/search?q=测试&sort=hot&limit=1', '/api/search?q=测试&sort=latest&limit=1']) {
+    for (const url of ['/api/post?limit=1', '/api/search?q=测试&sort=hot&limit=1']) {
       expect.soft((await read(url)).items[0].id, url).toBe('800000000001');
+    }
+    for (const url of ['/api/post?sort=latest&limit=1', '/api/search?q=测试&sort=latest&limit=1']) {
+      expect((await read(url)).items[0].id).toBe('800000000002');
+      const pin = (await read(url + '&offset=1')).items[0];
+      expect(pin.id).toBe('800000000001');
+      expect(pin.isPinned).toBe(true);
     }
   });
 

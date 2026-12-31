@@ -410,6 +410,7 @@ export interface SiteConfig {
   siteTheme: SiteTheme;
   loginWall: LoginWallMode;
   allowAnonymous: boolean;
+  campusTopicsEnabled: boolean;
   perPage: number;
   posterEnabled: boolean;
   posterSlides: PosterSlide[];
@@ -469,6 +470,7 @@ export const DEFAULT_SITE_CONFIG: Readonly<SiteConfig> = {
   siteTheme: 'light',
   loginWall: 'none',
   allowAnonymous: false,
+  campusTopicsEnabled: true,
   perPage: 20,
   posterEnabled: false,
   posterSlides: [],

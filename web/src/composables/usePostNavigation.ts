@@ -23,10 +23,9 @@ export function usePostNavigation() {
   const activeBlock = computed(() => !blog.value && isList.value ? text(route.query.block) : '');
   const searchQuery = computed(() => isList.value ? text(route.query.q) : '');
   const recommendEnabled = computed(() => !blog.value && isPluginEnabled(site.config, 'recommend'));
-  const sortBy = computed(() => {
-    const hot = route.query.sort === 'hot' || (route.path === '/' && route.query.sort !== 'latest');
-    return isList.value && recommendEnabled.value && hot ? 'hot' : 'latest';
-  });
+  const sortBy = computed(() =>
+    isList.value && recommendEnabled.value && route.query.sort === 'hot' ? 'hot' : 'latest'
+  );
 
   function articles(block = '', q = searchQuery.value) {
     if (blog.value) return { path: '/', query: q ? { q } : {} };

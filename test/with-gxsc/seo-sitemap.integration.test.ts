@@ -273,7 +273,8 @@ describe('SEO · public HTML and discovery endpoints', () => {
       if (path === '/privacy') expect(html).toContain('未成年人保护');
       if (path === '/guidelines') expect(html).toContain('账号处置与申诉');
     }
-    for (const path of ['/messages', '/admin/users', '/toys/transfer/ABCD', '/?q=test', '/articles?block=secret']) {
+    expect((await h.app.request('/invites')).status).toBe(200);
+    for (const path of ['/invites', '/messages', '/admin/users', '/toys/transfer/ABCD', '/?q=test', '/articles?block=secret']) {
       const res = await h.app.request(path);
       expect(res.headers.get('X-Robots-Tag')).toContain('noindex');
       expect(await res.text()).not.toMatch(/canonical|ld\+json|ABCD|secret/);

@@ -189,11 +189,10 @@ body {
 .stream-query > svg { flex-shrink: 0; }
 .stream-query:hover { color: var(--ds-color-brand-text); }
 @media (min-width: 48rem) {
-  .stream-heading { min-height: 58px; }
+  .stream-heading { min-height: 62px; }
   .post-stream, .board-directory {
     background: var(--ds-color-surface);
-    border: 1px solid var(--ds-color-border);
-    border-radius: var(--ds-radius-md);
+    border-inline: 1px solid var(--ds-color-border);
   }
 }
 

@@ -33,7 +33,7 @@ async function fetchPage(filter: StreamFilter, limit: number, cursor: string | n
     ? { saved: 1, offset, limit: 30 }
     : mode === 'blog'
       ? { ownerOnly: 1, sort: 'latest', q: query || undefined, offset, limit }
-      : { block, offset, limit });
+      : { block, sort: 'latest', offset, limit });
   return { items: res.items || res.posts || [], offset: res.hasMore ? res.nextOffset : null };
 }
 

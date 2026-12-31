@@ -34,6 +34,7 @@ import {
   clampLevel,
   computeLevelFromExp,
   computeLevelInfo,
+  getShanghaiDateKey,
   normalizeSpecialTitle,
   resolveUserTitles,
 } from '../../shared/levels';
@@ -291,6 +292,7 @@ export function createAdminRoutes(deps: AppDeps) {
         Math.floor((nowMs + SHANGHAI_OFFSET_MS) / 86400_000) * 86400_000 - SHANGHAI_OFFSET_MS;
       const todayEndMs = todayStartMs + 86400_000;
       const todayStart = new Date(todayStartMs);
+      const weekStart = new Date(todayStartMs - 6 * 86400_000);
       const monthAgo = new Date(todayStartMs - 29 * 86400_000);
 
       const [, viewableBlocks] = await Promise.all([
@@ -300,6 +302,9 @@ export function createAdminRoutes(deps: AppDeps) {
       const scopeConds = buildAdminPostScopeConditions(canManageBlocks, viewableBlocks);
 
       const baseRootPostConds = [isNull(posts.parentId), eq(posts.isDeleted, false), ...scopeConds];
+      const registeredThisWeek = and(gte(users.createdAt, weekStart), lte(users.createdAt, now));
+      const weeklyStartDate = getShanghaiDateKey(weekStart.getTime());
+      const weeklyEndDate = getShanghaiDateKey(nowMs);
 
       const [
         postStatRows,
@@ -314,6 +319,11 @@ export function createAdminRoutes(deps: AppDeps) {
         db
           .select({
             todayPosts: sql<number>`COALESCE(SUM(CASE WHEN ${posts.createdAt} >= ${todayStart.toISOString()}::timestamptz THEN 1 ELSE 0 END), 0)::int`,
+            weeklyAuthors: sql<number>`COUNT(DISTINCT ${posts.authorId}) FILTER (
+              WHERE ${posts.status} = 'published' AND NOT ${posts.isArchived}
+                AND COALESCE(${posts.publishedAt}, ${posts.createdAt})
+                  BETWEEN ${weekStart.toISOString()}::timestamptz AND ${now.toISOString()}::timestamptz
+            )::int`,
             totalPosts: sql<number>`COUNT(*)::int`,
             pendingPosts: sql<number>`COALESCE(SUM(CASE WHEN ${posts.isArchived} = false AND ${posts.status} IN ('pending', 'folded') THEN 1 ELSE 0 END), 0)::int`,
           })
@@ -323,6 +333,9 @@ export function createAdminRoutes(deps: AppDeps) {
         db
           .select({
             newUsers: sql<number>`COALESCE(SUM(CASE WHEN ${users.createdAt} >= ${todayStart.toISOString()}::timestamptz THEN 1 ELSE 0 END), 0)::int`,
+            weeklyNew: sql<number>`COUNT(*) FILTER (WHERE ${registeredThisWeek})::int`,
+            weeklyInvited: sql<number>`COUNT(*) FILTER (WHERE ${registeredThisWeek} AND ${users.invitedBy} IS NOT NULL)::int`,
+            weeklyReturning: sql<number>`COUNT(*) FILTER (WHERE ${users.lastReturnDate} BETWEEN ${weeklyStartDate} AND ${weeklyEndDate})::int`,
             totalUsers: sql<number>`COUNT(*)::int`,
           })
           .from(users),
@@ -471,6 +484,14 @@ export function createAdminRoutes(deps: AppDeps) {
           pendingReviews: kpis.pendingPosts,
           blockedRequests: ipData.stats.totalBlocked,
           activeBlocks: Number(activeBlockRows[0]?.c ?? 0),
+        },
+        weekly: {
+          startDate: weeklyStartDate,
+          endDate: weeklyEndDate,
+          newUsers: Number(userStatRows[0]?.weeklyNew ?? 0),
+          invitedUsers: Number(userStatRows[0]?.weeklyInvited ?? 0),
+          postingUsers: Number(postStatRows[0]?.weeklyAuthors ?? 0),
+          returningUsers: Number(userStatRows[0]?.weeklyReturning ?? 0),
         },
         trends: { '7d': trend.map(day => day.count), '30d': trend30d },
         trend,

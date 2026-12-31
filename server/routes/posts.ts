@@ -641,7 +641,8 @@ export function createPostRoutes(deps: AppDeps) {
         }
 
         let liked = false;
-        const showPoll = Boolean(row.pollJson) && await pollsEnabled();
+        const { config } = await getCachedSiteConfigRow(db, kv);
+        const showPoll = Boolean(row.pollJson) && isPluginEnabled(config, 'polls');
         let bookmarked = false;
         let hasVoted = false;
         let votedIndex: number | null = null;
@@ -780,6 +781,7 @@ export function createPostRoutes(deps: AppDeps) {
 
         return ok(c, {
           id: postDto.id,
+          loginWall: config.loginWall,
           post: { ...postPayload, publiclyVisible: row.publiclyVisible === true },
           ...(allowedUserIds ? { allowedUserIds } : {}),
           canPin,
@@ -906,7 +908,9 @@ export function createPostRoutes(deps: AppDeps) {
           .leftJoin(users, eq(users.id, posts.authorId))
           .leftJoin(blocks, eq(blocks.id, posts.blockId))
           .where(and(...conds))
-          .orderBy(...(mineOnly && personalOrder ? personalOrder : [desc(posts.isPinned), ...chronological]))
+          // Explicit latest is chronological across pages. Legacy callers without a sort retain pins.
+          .orderBy(...(mineOnly && personalOrder ? personalOrder
+            : sort === 'latest' ? chronological : [desc(posts.isPinned), ...chronological]))
           .limit(limit + 1)
           .offset(offset);
       }
@@ -1024,6 +1028,9 @@ export function createPostRoutes(deps: AppDeps) {
 
       /* 提前计算匿名状态，防止匿名帖拦截审计泄露作者身份 */
       const wantAnon = typeof body.isAnonymous === 'boolean' ? body.isAnonymous : block?.isAnonymous;
+      if (body.isAnonymous === true && !config.allowAnonymous) {
+        return fail(c, ERROR_CODES.FORBIDDEN, '匿名发布已关闭，帖子未发布', 403);
+      }
       const isAnon = Boolean(config.allowAnonymous && wantAnon);
       const auditActor = isAnon
         ? { id: null, name: '匿名用户' }
@@ -2531,7 +2538,10 @@ export function createPostRoutes(deps: AppDeps) {
         }
       }
 
-      const isAnon = Boolean(config.allowAnonymous && parsed.data.isAnonymous === true);
+      if (parsed.data.isAnonymous === true && !config.allowAnonymous) {
+        return fail(c, ERROR_CODES.FORBIDDEN, '匿名回复已关闭，回复未发布', 403);
+      }
+      const isAnon = parsed.data.isAnonymous === true;
       const cmtAuditActor = isAnon
         ? { id: null, name: '匿名用户' }
         : { id: user.id, name: user.name };
@@ -3105,7 +3115,7 @@ export function createPostRoutes(deps: AppDeps) {
           .orderBy(
             ...(parsed.data.sort === 'hot'
               ? [desc(posts.isPinned), desc(sql`${posts.likeCount} * 2 + ${posts.commentCount}`)]
-              : parsed.data.sort === 'latest' ? [desc(posts.isPinned)] : [desc(scoreExpr)]),
+              : parsed.data.sort === 'latest' ? [] : [desc(scoreExpr)]),
             desc(publicationTime), asc(posts.id)
           )
           .limit(limit + 1)

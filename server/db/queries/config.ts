@@ -291,6 +291,7 @@ export function normalizeConfig(raw: unknown): SiteConfig {
     siteTheme,
     loginWall,
     allowAnonymous: src.allowAnonymous !== false,
+    campusTopicsEnabled: src.campusTopicsEnabled !== false,
     perPage,
     posterEnabled: src.posterEnabled !== false,
     posterSlides,

@@ -178,18 +178,23 @@ watch(
 );
 
 watch(
-  () => [route.query.invite, site.bootstrapped, auth.isLoggedIn] as const,
-  ([rawInvite, bootstrapped, loggedIn]) => {
-    if (!bootstrapped) return;
-    const code = typeof rawInvite === 'string' ? rawInvite.trim() : '';
-    if (!code) return;
+  () => [route.hash, route.query.invite, site.bootstrapped, auth.isLoggedIn] as const,
+  ([hash, legacyInvite, bootstrapped, loggedIn]) => {
+    // New links keep the code out of HTTP requests. Accept existing query links too.
+    const fromHash = hash.startsWith('#invite=');
+    if (!bootstrapped || (!fromHash && legacyInvite === undefined)) return;
+    const raw = fromHash ? hash.slice('#invite='.length) : legacyInvite;
+    const code = typeof raw === 'string' ? raw.trim() : '';
     const nextQuery = { ...route.query };
     delete nextQuery.invite;
-    void router.replace({ path: route.path, query: nextQuery, hash: route.hash });
-    if (!loggedIn && site.isPluginEnabled('invites')) {
-      auth.pendingInviteCode = code;
-      auth.openAuthModal('register');
+    void router.replace({ path: route.path, query: nextQuery, hash: fromHash ? '' : hash });
+    if (loggedIn || !site.isPluginEnabled('invites')) return;
+    if (!/^[a-z0-9_-]{1,128}$/i.test(code)) {
+      site.notify('邀请链接无效', 'warning');
+      return;
     }
+    auth.pendingInviteCode = code.toUpperCase();
+    auth.openAuthModal('register');
   },
   { immediate: true }
 );
@@ -507,7 +512,7 @@ onUnmounted(() => {
     <a :href="skipTarget" class="skip-link" @click.prevent="skipToContent">跳到正文</a>
     <header v-if="!ownHeader" class="site-header sticky top-0 z-40 h-14 flex items-center justify-between gap-3 border-b border-[var(--ds-color-border)] bg-[var(--ds-color-surface)]">
       <div class="flex items-center gap-3 lg:gap-5 min-w-0" :inert="isMobile && searchOpen">
-        <RouterLink to="/" :aria-label="site.config.siteName" class="flex items-center gap-2 min-w-0 no-underline text-[var(--ds-color-text)]">
+        <RouterLink to="/" :aria-label="site.config.siteName" class="site-identity flex items-center gap-2 min-w-0 no-underline text-[var(--ds-color-text)]">
           <img src="/logo.svg" alt="" width="28" height="28" class="rounded-[7px] shrink-0" />
           <span class="text-[1rem] font-semibold tracking-[-0.015em] truncate max-w-[116px] sm:max-w-none max-[340px]:hidden">
             {{ site.config.siteName }}
@@ -953,13 +958,18 @@ onUnmounted(() => {
 .skip-link:focus { transform: none; }
 #main-content:focus { outline: 2px solid var(--ds-color-focus); outline-offset: -2px; }
 .community-shell {
-  --reading-width: 832px;
+  --reading-width: 812px;
   --aside-width: clamp(240px, 22vw, 268px);
-  --workspace-gap: clamp(16px, 1.8vw, 28px);
+  --workspace-gap: clamp(20px, 2.35vw, 36px);
 }
 .blog-shell { background: var(--ds-color-surface); }
+.community-shell:not(.blog-shell) .site-identity span {
+  color: var(--ds-color-brand-text);
+  font-weight: 700;
+  letter-spacing: -.025em;
+}
 .workspace {
-  --nav-width: clamp(196px, 16vw, 224px);
+  --nav-width: clamp(184px, 14.5vw, 204px);
   --shell-width: calc(var(--nav-width) + var(--workspace-gap) + var(--reading-width));
   --page-inset: max(24px, (100% - var(--shell-width)) / 2);
 }
@@ -972,18 +982,17 @@ onUnmounted(() => {
   gap: var(--workspace-gap);
   padding-inline: var(--page-inset);
 }
-.workspace .site-header > div:first-child { padding-inline: 12px; }
-.workspace .site-header > div:first-child > a { gap: 10px; }
-.workspace .site-header > div:first-child span { font-size: 1.125rem; }
+.workspace .site-identity { gap: 10px; padding-inline-start: 10px; }
+.workspace .site-identity span { font-size: 1.1875rem; }
 .workspace .header-search {
   position: static;
-  width: min(48%, 352px);
+  width: min(50%, 416px);
   height: 36px;
   margin-right: auto;
   padding-inline: 12px 8px;
   background: var(--ds-color-surface-soft);
-  border-color: var(--ds-color-border);
-  border-radius: var(--ds-radius-md);
+  border-color: transparent;
+  border-radius: var(--ds-radius-sm);
   box-shadow: none;
 }
 .workspace .header-search:focus-within { background: var(--ds-color-surface); }
@@ -1009,8 +1018,9 @@ onUnmounted(() => {
   border-radius: 4px;
 }
 .workspace .app-page > main {
-  padding: var(--workspace-gap) var(--page-inset);
+  padding-inline: var(--page-inset);
 }
+.community-shell:not(.blog-shell) .app-page > main:has(.post-stream, .board-directory) { padding-top: 0; }
 
 .site-header {
   padding-inline: max(12px, (100% - var(--ds-workspace-width)) / 2);

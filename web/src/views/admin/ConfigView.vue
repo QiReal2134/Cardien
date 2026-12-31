@@ -457,6 +457,7 @@ async function saveConfig() {
       loginWall: form.value.loginWall,
       registrationMode: form.value.registrationMode,
       allowAnonymous: form.value.allowAnonymous,
+      campusTopicsEnabled: form.value.campusTopicsEnabled,
       perPage: form.value.perPage,
       posterEnabled: form.value.posterEnabled,
       posterSlides: cleanedSlides,
@@ -596,6 +597,10 @@ onUnmounted(() => {
           </section>
         </div>
         <div class="switches">
+          <div v-if="form.siteMode === 'forum'">
+            <span>首页校园话题</span>
+            <AdminSwitch v-model="form.campusTopicsEnabled" aria-label="首页校园话题" />
+          </div>
           <div>
             <span>允许匿名</span>
             <AdminSwitch v-model="form.allowAnonymous" aria-label="允许匿名" />

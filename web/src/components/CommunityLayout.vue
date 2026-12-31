@@ -66,17 +66,17 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
   <div v-if="site.config.siteMode === 'blog'" class="blog-reading"><slot /></div>
   <div v-else class="community" :class="{ 'community--with-aside': desktop && showAside }">
     <div v-if="wide" class="community-nav">
-      <nav aria-label="主要导航">
-        <RouterLink to="/" class="entry"><IconSvg name="home" :size="18" /> 首页</RouterLink>
+      <nav aria-label="主要导航" class="primary-nav">
+        <RouterLink to="/" class="entry"><IconSvg name="home" :size="20" /> 首页</RouterLink>
         <RouterLink to="/messages" class="entry">
-          <IconSvg name="mail" :size="18" /> 私信
+          <IconSvg name="mail" :size="20" /> 私信
           <span v-if="site.unreadMessages" class="ml-auto text-xs tabular-nums text-[var(--ds-color-danger)]">
             {{ site.unreadMessages > 99 ? '99+' : site.unreadMessages }}
           </span>
         </RouterLink>
-        <RouterLink to="/saved" class="entry"><IconSvg name="bookmark" :size="18" /> 收藏</RouterLink>
+        <RouterLink to="/saved" class="entry"><IconSvg name="bookmark" :size="20" /> 收藏</RouterLink>
         <RouterLink to="/boards" class="entry section-link">
-          <IconSvg name="grid" :size="18" /> 板块 <IconSvg name="chevron-right" :size="15" class="ml-auto" />
+          <IconSvg name="grid" :size="20" /> 板块 <IconSvg name="chevron-right" :size="15" class="ml-auto" />
         </RouterLink>
       </nav>
       <nav v-if="!directory" aria-label="板块">
@@ -87,7 +87,6 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
         <RouterLink v-for="board in site.blocks" :key="board.id" :to="articles(board.slug)"
           :aria-current="activeBlock === board.slug ? 'page' : 'false'" class="entry board">
           <IconSvg v-if="board.isPrivate" name="lock" :size="16" />
-          <span v-else aria-hidden="true" class="hash" />
           <span class="truncate">{{ board.name }}</span>
           <span v-if="board.postCount != null" class="ml-auto text-xs tabular-nums text-[var(--ds-color-text-3)]">{{ board.postCount }}<span class="sr-only"> 帖</span></span>
         </RouterLink>
@@ -111,7 +110,7 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
     <aside v-if="showAside" class="side flex flex-col gap-4">
       <PosterCarousel v-if="showPoster" :slides="posters" />
       <CheckinHeroWidget v-if="checkinEnabled" class="checkin-strip" />
-      <nav v-if="showTools" :aria-label="toolsLabel" class="tools ds-card">
+      <nav v-if="showTools" :aria-label="toolsLabel" class="tools">
         <RouterLink v-if="toysEnabled" to="/toys" class="entry font-semibold">
           {{ toolsLabel }} <IconSvg name="chevron-right" :size="15" class="ml-auto" />
         </RouterLink>
@@ -120,8 +119,8 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
           {{ item.label }}
         </RouterLink>
       </nav>
-      <section v-for="w in sidebarWidgets" :key="w.id" class="ds-card p-4 flex flex-col gap-2">
-        <h3 class="text-sm font-semibold">{{ w.title }}</h3>
+      <section v-for="w in sidebarWidgets" :key="w.id" class="sidebar-widget flex flex-col gap-2">
+        <h3 class="text-base font-semibold">{{ w.title }}</h3>
         <MarkdownBody :source="w.content" />
       </section>
     </aside>
@@ -141,7 +140,7 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
 }
 .community-nav {
   position: sticky;
-  top: calc(var(--ds-topbar) + var(--workspace-gap));
+  top: calc(var(--ds-topbar) + 16px);
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -155,7 +154,7 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
   position: relative;
   align-items: center;
   gap: 12px;
-  padding-inline: 14px;
+  padding-inline: 10px;
   min-height: 44px;
   font-size: var(--ds-text-base);
   color: var(--ds-color-text-2);
@@ -166,32 +165,37 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
 .entry > svg { flex: none; }
 .entry:hover { background: var(--ds-color-surface); color: var(--ds-color-brand-text); }
 .entry:focus-visible { outline-offset: -2px; }
+.primary-nav .entry {
+  color: var(--ds-color-text);
+  font-size: var(--ds-text-md);
+  min-height: 46px;
+}
+.primary-nav .entry > svg { stroke-width: 1.8; }
 .entry[aria-current="page"] {
-  background: var(--ds-color-brand-soft);
   color: var(--ds-color-brand-strong);
   font-weight: 600;
 }
-.entry[aria-current="page"]::before {
-  content: '';
-  position: absolute;
-  inset-inline-start: 0;
-  width: 3px;
-  height: 18px;
-  border-radius: 2px;
-  background: var(--ds-color-brand);
+.section-link { margin-top: 18px; }
+.section-link > svg:last-child { color: var(--ds-color-muted); }
+.board {
+  min-height: 38px;
+  padding-inline-start: 42px;
+  font-size: var(--ds-text-sm);
 }
-.section-link { margin-top: 16px; }
-.board { min-height: 40px; font-size: var(--ds-text-sm); }
-.hash::before { content: '#'; }
-.hash { flex: 0 0 18px; color: var(--ds-color-muted); text-align: center; font: 500 16px var(--ds-mono); }
-.board[aria-current="page"] .hash { color: inherit; }
-.nav-shortcuts, .nav-legal { margin-top: 16px; border-top: 1px solid var(--ds-color-border); }
-.nav-shortcuts { padding-top: 12px; }
+.board > svg { position: absolute; inset-inline-start: 12px; color: var(--ds-color-muted); }
+.nav-shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  margin-top: 16px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ds-color-border);
+}
+.nav-shortcuts .entry { gap: 6px; font-size: var(--ds-text-sm); }
 .nav-legal {
   display: flex;
   flex-wrap: wrap;
   gap: 0 16px;
-  padding: 8px 14px;
+  padding: 4px 10px;
   font-size: var(--ds-text-xs);
   color: var(--ds-color-muted);
 }
@@ -199,17 +203,19 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
 .nav-legal a:hover { color: var(--ds-color-brand-text); }
 .side { min-width: 0; }
 .side > * { flex-shrink: 0; }
-.tools { padding: 8px; }
-.tools .entry:hover { background: var(--ds-color-surface-soft); }
-.tools .entry:first-child { font-size: var(--ds-text-sm); }
+.tools { margin-inline: -6px; }
+.sidebar-widget { overflow-wrap: anywhere; }
+.side > * + :is(.sidebar-widget, .tools) {
+  border-top: 1px solid var(--ds-color-border);
+  padding-top: 16px;
+}
 @media (min-width: 48rem) {
-  .reading-pane, .side .checkin-strip {
+  .reading-pane {
     background: var(--ds-color-surface);
-    border: 1px solid var(--ds-color-border);
-    border-radius: var(--ds-radius-md);
+    border-inline: 1px solid var(--ds-color-border);
+    padding: 4px var(--stream-gutter) 12px;
   }
-  .reading-pane { padding: 4px var(--stream-gutter) 12px; }
-  .side .checkin-strip { padding: 8px 16px; }
+  .side .checkin-strip { border: 0; padding: 0; }
 }
 @media (min-width: 1024px) {
   .community--with-aside {
@@ -218,7 +224,7 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
   }
   .community--with-aside .side {
     position: sticky;
-    top: calc(var(--ds-topbar) + var(--workspace-gap));
+    top: calc(var(--ds-topbar) + 22px);
     max-height: calc(100dvh - var(--ds-topbar) - 2 * var(--workspace-gap));
     overflow-y: auto;
     scrollbar-width: thin;

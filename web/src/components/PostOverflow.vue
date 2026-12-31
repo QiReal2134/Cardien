@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { nextTick, ref, watch } from 'vue';
+import type { PostItem } from '@web/api/client';
+import { canOfferShare, PostShareDialog } from '@web/utils/post-share';
 import IconSvg from './IconSvg.vue';
 
 const props = withDefaults(defineProps<{
   label?: string;
+  post?: PostItem;
   bookmarked?: boolean;
   onBookmark?: () => void;
   canReport?: boolean;
@@ -12,6 +15,7 @@ const props = withDefaults(defineProps<{
 defineEmits<{ report: [] }>();
 
 const open = ref(false);
+const sharing = ref(false);
 const trigger = ref<HTMLButtonElement>();
 const panel = ref<HTMLDivElement>();
 
@@ -99,6 +103,10 @@ function onTab(event: KeyboardEvent) {
         <IconSvg :name="bookmarked ? 'bookmark-filled' : 'bookmark'" :size="17" />
         {{ bookmarked ? '取消收藏' : '收藏' }}
       </button>
+      <button v-if="post && canOfferShare(post)" type="button" @click="sharing = true">
+        <IconSvg name="share" :size="17" />
+        分享
+      </button>
       <slot />
       <button v-if="canReport" type="button" @click="$emit('report')">
         <IconSvg name="flag" :size="17" />
@@ -106,6 +114,7 @@ function onTab(event: KeyboardEvent) {
       </button>
     </div>
   </Teleport>
+  <PostShareDialog v-if="sharing && post && canOfferShare(post)" :post-id="post.id" @close="sharing = false" />
 </template>
 
 <style scoped>
