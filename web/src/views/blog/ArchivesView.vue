@@ -54,7 +54,7 @@ onMounted(load);
           <li v-for="item in group.items" :key="item.id">
             <time>{{ item.createdAt.slice(5, 10) }}</time>
             <RouterLink :to="`/post/${item.slug || item.id}`">{{ item.title }}</RouterLink>
-            <span v-if="item.seriesName" class="ds-badge">{{ item.seriesName }}</span>
+            <span v-if="item.seriesName" class="archive-series">{{ item.seriesName }}</span>
           </li>
         </ul>
       </section>
@@ -63,7 +63,7 @@ onMounted(load);
       <span v-if="loading" role="status">加载中…</span>
       <template v-else>
         <span v-if="error" role="alert" class="text-[var(--ds-color-danger)]">{{ error }}</span>
-        <button type="button" class="ds-btn" @click="load">{{ error ? '重试' : '加载更多' }}</button>
+        <button type="button" class="ds-btn ds-btn--soft" @click="load">{{ error ? '重试' : '加载更多' }}</button>
       </template>
     </div>
   </div>
@@ -76,9 +76,17 @@ onMounted(load);
 .state-msg { padding: 40px 12px; text-align: center; color: var(--ds-color-text-3); font-size: var(--ds-text-sm); }
 .archive-groups { display: flex; flex-direction: column; gap: 24px; }
 .archive-group h2 { font-size: var(--ds-text-md); font-weight: 600; margin-bottom: 10px; }
-.archive-group ul { display: flex; flex-direction: column; gap: 8px; padding-left: 8px; border-left: 2px solid var(--ds-color-border); }
-.archive-group li { display: flex; align-items: center; gap: 12px; padding-left: 12px; font-size: var(--ds-text-sm); }
-.archive-group time { font-family: var(--ds-mono); font-size: var(--ds-text-xs); color: var(--ds-color-muted); flex: none; }
-.archive-group a { color: var(--ds-color-text); text-decoration: none; font-weight: 500; }
+.archive-group li {
+  display: grid;
+  grid-template-columns: 3.25rem minmax(0, 1fr);
+  align-items: baseline;
+  gap: 2px 12px;
+  padding-block: 10px;
+  overflow-wrap: anywhere;
+}
+.archive-group li + li { border-top: 1px solid var(--ds-color-border); }
+.archive-group time, .archive-series { font-size: var(--ds-text-xs); color: var(--ds-color-muted); }
+.archive-series { grid-column: 2; }
+.archive-group a { color: var(--ds-color-text); text-decoration: none; font-weight: var(--td-font-weight-medium); }
 .archive-group a:hover { color: var(--ds-color-brand-text); }
 </style>

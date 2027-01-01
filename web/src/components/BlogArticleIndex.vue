@@ -35,7 +35,7 @@ const date = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateS
         <p>{{ extractPlainExcerpt(post.content, 150) }}</p>
       </article>
       <p v-if="moreError" role="alert">{{ moreError }} <button class="ds-btn ds-btn--sm" @click="$emit('more')">重试</button></p>
-      <button v-else-if="hasMore" class="ds-btn" :disabled="loadingMore" @click="$emit('more')">{{ loadingMore ? '加载中…' : '更多文章' }}</button>
+      <button v-else-if="hasMore" class="ds-btn ds-btn--soft" :disabled="loadingMore" @click="$emit('more')">{{ loadingMore ? '加载中…' : '更多文章' }}</button>
     </template>
   </section>
 </template>
@@ -43,9 +43,9 @@ const date = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateS
 .blog-index { width: min(100%, 44rem); margin: 0 auto; padding: 0 1rem 2rem; overflow-wrap: anywhere; }
 header { padding: clamp(2.5rem, 7vw, 5rem) 0 2rem; }
 .eyebrow,.section-label,time,.empty { color: var(--ds-color-muted); font-size: .8125rem; }
-h1,h3 { font-family: ui-serif, 'Songti SC', 'SimSun', serif; color: var(--ds-color-text); }
-h1 { font-size: clamp(2.2rem, 7vw, 4rem); font-weight: 650; line-height: 1.2; margin: .6rem 0; }
-.intro,article p { color: var(--ds-color-text-2); line-height: 1.8; }
+h1,h3 { font-family: var(--ds-reading-font); color: var(--ds-color-text); font-weight: var(--td-font-weight-semibold); }
+h1 { font-size: clamp(2rem, 5vw, 3rem); line-height: 1.3; margin: .6rem 0; }
+.intro,article p { color: var(--ds-color-text-2); line-height: var(--ds-leading-reading); }
 header a { margin-top: 1rem; }
 .eyebrow { display: flex; align-items: center; gap: 10px; color: var(--ds-color-brand-text); }
 .eyebrow::before { content: ''; width: 24px; height: 2px; background: var(--ds-color-indicator); }
@@ -59,7 +59,7 @@ header a { margin-top: 1rem; }
 @media (max-width: 767px) { .blog-index { padding-inline: 4px; } }
 article,.empty { padding-block: 1.65rem; }
 article { border-bottom: 1px solid var(--ds-color-border); }
-h3 { font-size: clamp(1.25rem, 4vw, 1.6rem); font-weight: 650; margin-block: .45rem; }
+h3 { font-size: clamp(1.25rem, 4vw, 1.5rem); margin-block: .45rem; }
 h3 a:hover { color: var(--ds-color-brand-text); text-decoration: underline; text-underline-offset: .2em; }
 .blog-index > button { margin-top: 1rem; }
 </style>

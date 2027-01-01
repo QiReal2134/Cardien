@@ -12,6 +12,7 @@
 }
 
 html {
+  font-family: var(--ds-font);
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
   -webkit-tap-highlight-color: transparent;
@@ -40,12 +41,24 @@ body {
   font-family: var(--ds-font);
   font-size: var(--ds-text-base);
   font-weight: var(--td-font-weight-regular);
-  line-height: 1.6;
+  line-height: var(--ds-leading-body);
   font-optical-sizing: auto;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
 }
+
+:where(button, input, optgroup, select, textarea) {
+  font-family: inherit;
+  letter-spacing: inherit;
+}
+@layer base {
+  :where(h1, h2, h3, h4) {
+    line-height: var(--ds-leading-heading);
+    text-wrap: pretty;
+  }
+}
+:where(time, output, input[type="number"]) { font-variant-numeric: tabular-nums; }
 
 ::-webkit-scrollbar {
   width: 8px;
@@ -65,6 +78,19 @@ body {
   outline: 2px solid var(--ds-color-focus);
   outline-offset: 2px;
 }
+
+.skip-link {
+  position: fixed;
+  top: 8px;
+  left: 12px;
+  z-index: 60;
+  background: var(--ds-color-surface);
+  color: var(--ds-color-brand-text);
+  padding: 8px 12px;
+  border-radius: var(--ds-radius-sm);
+  transform: translateY(-150%);
+}
+.skip-link:focus { transform: none; }
 
 /* ---------- Liquid Glass (Functional Layer Only, Apple HIG liquid-glass.md) ---------- */
 .ds-topbar-glass {
@@ -117,7 +143,8 @@ body {
   justify-content: center;
   height: var(--ds-topbar);
   padding: 0 14px;
-  font-size: var(--ds-text-base);
+  font-size: var(--ds-text-sm);
+  font-weight: var(--td-font-weight-medium);
   color: var(--ds-color-text-2);
   text-decoration: none;
   white-space: nowrap;
@@ -163,9 +190,9 @@ body {
   border-bottom: 1px solid var(--ds-color-border);
 }
 .stream-heading :is(h1, h2) {
-  font-size: 1.125rem;
-  font-weight: 600;
-  line-height: 1.45;
+  font-size: var(--td-font-size-title-large);
+  font-weight: var(--td-font-weight-semibold);
+  line-height: var(--ds-leading-heading);
 }
 .stream-total {
   display: inline-block;
@@ -198,19 +225,21 @@ body {
 
 /* ---------- Buttons ---------- */
 .ds-btn {
+  --btn-size: var(--ds-control-md);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  height: 36px;
+  height: var(--btn-size);
   padding: 0 14px;
-  border-radius: var(--ds-radius-sm);
+  border-radius: var(--ds-radius-control);
   border: 1px solid var(--ds-color-border);
   background: var(--ds-color-surface);
-  color: var(--ds-color-text);
-  font-size: var(--ds-text-base);
-  font-weight: 500;
-  line-height: 1.3;
+  color: var(--ds-color-text-2);
+  font-size: var(--ds-text-sm);
+  font-weight: var(--td-font-weight-medium);
+  line-height: 1.4;
+  text-decoration: none;
   white-space: nowrap;
   cursor: pointer;
   user-select: none;
@@ -218,33 +247,42 @@ body {
   transition: background-color var(--dur-fast) var(--ds-ease),
     border-color var(--dur-fast) var(--ds-ease),
     color var(--dur-fast) var(--ds-ease),
-    box-shadow var(--dur-fast) var(--ds-ease),
     transform var(--dur-fast) var(--ease-out);
 }
+.ds-btn > svg { flex: none; }
 .ds-btn:hover:not(:disabled) {
   border-color: var(--ds-color-border-hover);
   background: var(--ds-color-surface-soft);
 }
 .ds-btn:active:not(:disabled) {
-  transform: scale(0.97);
+  transform: translateY(1px);
 }
+:root[data-motion='reduced'] .ds-btn:active { transform: none; }
 .ds-btn:disabled {
   opacity: 0.48;
   cursor: not-allowed;
 }
 
 .ds-btn--sm {
-  height: 30px;
-  padding: 0 11px;
+  --btn-size: var(--ds-control-sm);
+  padding-inline: 11px;
+  gap: 5px;
   border-radius: var(--ds-radius-sm);
   font-size: var(--ds-text-xs);
 }
 .ds-btn--lg {
-  height: 42px;
-  padding: 0 20px;
-  border-radius: var(--ds-radius-sm);
+  --btn-size: var(--ds-control-lg);
+  padding-inline: 18px;
+  font-size: var(--ds-text-base);
+  border-radius: var(--ds-radius-md);
+}
+.ds-btn--icon {
+  width: var(--btn-size);
+  padding: 0;
+  flex: none;
 }
 .ds-btn--primary {
+  font-weight: var(--td-font-weight-semibold);
   background: var(--ds-color-brand);
   border-color: transparent;
   color: var(--ds-color-on-brand);
@@ -252,6 +290,15 @@ body {
 .ds-btn--primary:hover:not(:disabled) {
   background: var(--ds-color-brand-hover);
   border-color: transparent;
+}
+.ds-btn--soft {
+  background: var(--ds-color-brand-soft);
+  border-color: transparent;
+  color: var(--ds-color-brand-strong);
+}
+.ds-btn--soft:hover:not(:disabled) {
+  background: var(--ds-color-surface-soft);
+  border-color: var(--ds-color-border);
 }
 .ds-btn--accent {
   background: var(--ds-color-accent);
@@ -265,7 +312,7 @@ body {
 .ds-btn--ghost {
   background: transparent;
   border-color: transparent;
-  color: var(--ds-color-text-3);
+  color: var(--ds-color-text-2);
 }
 .ds-btn--ghost:hover:not(:disabled) {
   background: var(--ds-color-surface-soft);
@@ -286,15 +333,66 @@ body {
   color: var(--ds-color-on-danger);
 }
 
+/* Group related choices on one surface. Only the active option gets an edge. */
+.ds-segment {
+  display: inline-flex;
+  align-items: stretch;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-color-surface-soft);
+}
+.ds-segment > :is(button, a) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: var(--ds-control-sm);
+  padding: 4px 12px;
+  border-radius: var(--ds-radius-control);
+  font-size: var(--ds-text-sm);
+  line-height: 1.4;
+  font-weight: var(--td-font-weight-medium);
+  color: var(--ds-color-text-2);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  transition: color var(--dur-fast) var(--ds-ease), background-color var(--dur-fast) var(--ds-ease);
+}
+.ds-segment > :disabled { opacity: .48; cursor: not-allowed; }
+.ds-segment > :focus-visible { outline-offset: 0; }
+@media (hover: hover) {
+  .ds-segment > :is(button, a):where(:not(:disabled):hover) {
+    background: var(--ds-color-surface-sink);
+    color: var(--ds-color-text);
+  }
+}
+.ds-segment > :is([aria-pressed="true"], [aria-selected="true"], [aria-current="page"]) {
+  color: var(--ds-color-brand-strong);
+  background: var(--ds-color-surface);
+  box-shadow: inset 0 0 0 1px var(--ds-color-border);
+  font-weight: var(--td-font-weight-semibold);
+}
+@media (forced-colors: active) {
+  .ds-segment > :is([aria-pressed="true"], [aria-selected="true"], [aria-current="page"]) {
+    text-decoration: underline;
+  }
+}
+
 /* ---------- Inputs ---------- */
+.ds-label {
+  font-size: var(--ds-text-xs);
+  font-weight: var(--td-font-weight-medium);
+  color: var(--ds-color-text-2);
+}
 .ds-input,
 .ds-textarea,
 .ds-select {
   width: 100%;
-  background: var(--td-bg-color-specialcomponent);
+  background: var(--ds-color-surface);
   color: var(--ds-color-text);
   border: 1px solid var(--ds-color-border-hover);
-  border-radius: var(--ds-radius-sm);
+  border-radius: var(--ds-radius-control);
   font-family: inherit;
   font-size: var(--ds-text-base);
   line-height: var(--td-line-height-body-medium);
@@ -303,7 +401,7 @@ body {
 }
 .ds-input,
 .ds-select {
-  height: 38px;
+  height: var(--ds-control-md);
   padding: 0 12px;
 }
 .ds-textarea {
@@ -314,7 +412,7 @@ body {
 .ds-textarea:focus,
 .ds-select:focus {
   border-color: var(--ds-color-focus);
-  box-shadow: 0 0 0 3px var(--ds-color-focus-ring);
+  box-shadow: 0 0 0 3px var(--ds-color-brand-soft);
   outline: 2px solid transparent;
 }
 .ds-input::placeholder,
@@ -531,28 +629,29 @@ body {
 
 /* Comfortable touch targets on phones */
 @media (width < 48rem) {
-  .ds-btn--lg { min-height: 44px; }
-  .ds-btn--sm {
-    min-height: 44px;
-    height: auto;
-    padding: 6px 12px;
+  .ds-btn, .ds-segment > :is(button, a) {
+    min-width: var(--ds-control-touch);
+    min-height: var(--ds-control-touch);
   }
+  .ds-btn--sm { border-radius: var(--ds-radius-control); }
+  .ds-btn--sm:not(.ds-btn--icon) { height: auto; padding: 6px 12px; }
   .ds-input,
   .ds-select {
-    height: 42px;
+    height: var(--ds-control-touch);
   }
   /* Prevent iOS auto-zoom on focus (inputs below 16px trigger page zoom) */
   .ds-input,
   .ds-textarea,
   .ds-select {
-    font-size: 16px;
+    font-size: max(16px, var(--ds-text-md));
   }
 }
 
 /* ---------- Sanitized Markdown Prose ---------- */
 .md-prose {
+  font-family: var(--ds-reading-font);
   font-size: var(--ds-text-md);
-  line-height: 1.75;
+  line-height: var(--ds-leading-reading);
   color: var(--ds-color-text-2);
   word-break: break-word;
   overflow-wrap: anywhere;
@@ -566,8 +665,8 @@ body {
 .md-prose h4 {
   color: var(--ds-color-text);
   font-weight: 600;
-  line-height: 1.4;
-  margin: 1.1em 0 0.5em;
+  line-height: var(--ds-leading-heading);
+  margin: 1.4em 0 0.55em;
 }
 .md-prose h1 { font-size: 1.35em; }
 .md-prose h2 { font-size: 1.2em; }
@@ -665,9 +764,10 @@ mark.search-hl {
 }
 .ds-modal {
   width: 100%;
-  max-width: 440px;
+  max-width: var(--ds-modal-width, 440px);
   max-height: calc(100dvh - 32px);
   overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--ds-color-surface-elevated);
   border: 1px solid var(--ds-glass-border);
   border-radius: var(--ds-radius-xl);
@@ -691,6 +791,20 @@ mark.search-hl {
     max-height: 90dvh;
     border-radius: var(--ds-radius-xl) var(--ds-radius-xl) 0 0;
     padding: 20px 16px calc(20px + env(safe-area-inset-bottom));
+  }
+  /* Keep the form actions in view while long field groups scroll. */
+  .ds-modal--form {
+    display: flex;
+    flex-direction: column;
+  }
+  .ds-modal--form > form { min-height: 0; }
+  .ds-modal-fields {
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    /* Leave space for keyboard focus rings inside the scroll area. */
+    padding: 4px;
+    margin: -4px;
   }
   .ds-modal-enter-from .ds-modal {
     transform: translateY(28px);

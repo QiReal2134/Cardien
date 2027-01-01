@@ -33,7 +33,7 @@ useModalA11y(toRef(props, 'open'), dialogRef, {
       >
         <div ref="dialogRef" tabindex="-1" class="ds-modal legal-modal outline-none">
           <LegalReader :doc="doc" compact>
-            <button type="button" class="close-legal" aria-label="关闭" @click="emit('close')">
+            <button type="button" class="ds-btn ds-btn--ghost ds-btn--icon" aria-label="关闭" @click="emit('close')">
               <IconSvg name="x" :size="20" />
             </button>
           </LegalReader>
@@ -45,18 +45,8 @@ useModalA11y(toRef(props, 'open'), dialogRef, {
 
 <style scoped>
 .ds-modal.legal-modal {
-  max-width: 760px;
+  --ds-modal-width: 760px;
   max-height: min(90dvh, 900px);
   padding: 0;
-  overscroll-behavior: contain;
 }
-.close-legal {
-  display: grid;
-  place-items: center;
-  width: 44px;
-  height: 44px;
-  cursor: pointer;
-  color: var(--ds-color-text-2);
-}
-.close-legal:hover { color: var(--ds-color-brand-text); }
 </style>

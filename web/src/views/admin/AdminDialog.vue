@@ -16,6 +16,7 @@ useModalA11y(toRef(props, 'visible'), dialog, { initialFocus });
 
 <template>
   <t-dialog placement="center" dialog-class-name="admin-edit-dialog" :visible="visible" :header="header" :lazy="false" role="dialog"
+    :cancel-btn="{ variant: 'text' }"
     :aria-modal="visible || undefined" :aria-label="header"
     @update:visible="emit('update:visible', $event)">
     <div ref="body" tabindex="-1" :aria-label="header" role="group" class="admin-dialog-body">
@@ -34,8 +35,23 @@ useModalA11y(toRef(props, 'visible'), dialog, { initialFocus });
 </style>
 
 <style>
+.admin-edit-dialog.t-dialog { border-radius: var(--ds-radius-lg); }
+.admin-edit-dialog .t-dialog__header-content {
+  font-size: var(--ds-text-lg);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.admin-edit-dialog .admin-field-label {
+  margin-bottom: 6px;
+  color: var(--ds-color-text-2);
+  font-size: var(--ds-text-xs);
+  font-weight: var(--td-font-weight-medium);
+}
+.admin-edit-dialog .t-dialog__footer {
+  border-top: 1px solid var(--ds-color-border);
+  padding-top: 16px;
+}
 @media (max-width: 767px) {
   .admin-edit-dialog.t-dialog { max-width: calc(100% - 24px); padding: 16px; }
-  .admin-edit-dialog .t-dialog__footer .t-button { min-height: 44px; }
 }
 </style>

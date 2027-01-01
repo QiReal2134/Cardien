@@ -26,7 +26,7 @@ useModalA11y(isOpen, dialogRef, {
         aria-describedby="confirm-modal-desc"
         @click.self="resolveConfirm(false)"
       >
-      <div ref="dialogRef" tabindex="-1" class="ds-modal !max-w-[400px] outline-none">
+      <div ref="dialogRef" tabindex="-1" class="ds-modal [--ds-modal-width:400px] outline-none">
         <div class="flex items-start gap-3">
           <div
             class="w-9 h-9 rounded-full flex items-center justify-center shrink-0 mt-0.5"
@@ -47,11 +47,11 @@ useModalA11y(isOpen, dialogRef, {
           </div>
         </div>
 
-        <div class="mt-5 flex items-center justify-end gap-2">
+        <div class="mt-5 flex flex-wrap items-center justify-end gap-2">
           <button
             ref="cancelBtnRef"
             type="button"
-            class="ds-btn"
+            class="ds-btn ds-btn--ghost"
             @click="resolveConfirm(false)"
           >
             {{ confirmState.cancelText }}

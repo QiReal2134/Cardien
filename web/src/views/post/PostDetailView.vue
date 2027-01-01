@@ -1058,25 +1058,24 @@ onUnmounted(() => {
             {{ postHeading(post) }}
           </h1>
 
-          <div v-if="post.seriesName || (post.tags && post.tags.length)" class="flex flex-wrap items-center gap-2 text-xs">
-            <RouterLink v-if="post.seriesName" to="/series" class="ds-badge ds-badge--accent no-underline">
+          <div v-if="post.seriesName || (post.tags && post.tags.length)" class="post-topics">
+            <RouterLink v-if="post.seriesName" to="/series" class="series-link">
               专题：{{ post.seriesName }}
             </RouterLink>
             <RouterLink
               v-for="tag in post.tags || []"
               :key="tag.id"
               :to="`/tags/${encodeURIComponent(tag.slug)}`"
-              class="ds-badge no-underline"
             >
               #{{ tag.name }}
             </RouterLink>
           </div>
 
-          <nav v-if="tocItems.length >= 2" aria-label="文章目录" class="p-3 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] bg-[var(--ds-color-surface-soft)]">
-            <div class="text-xs font-semibold text-[var(--ds-color-text-3)] mb-1.5">目录</div>
-            <ul class="flex flex-col gap-1 text-sm">
+          <nav v-if="tocItems.length >= 2" aria-label="文章目录" class="post-toc">
+            <div class="ds-label mb-1">目录</div>
+            <ul class="text-sm">
               <li v-for="item in tocItems" :key="item.id" :style="{ paddingLeft: `${(item.level - 1) * 12}px` }">
-                <button type="button" class="text-left text-[var(--ds-color-text-2)] hover:text-[var(--ds-color-brand-text)] cursor-pointer" @click="scrollToHeading(item.id)">
+                <button type="button" @click="scrollToHeading(item.id)">
                   {{ item.text }}
                 </button>
               </li>
@@ -1148,7 +1147,7 @@ onUnmounted(() => {
 
           <PollPanel v-if="pollsEnabled && post.poll?.options?.length && detail" :key="post.id" :detail="detail" />
 
-          <div class="flex items-center flex-wrap gap-x-3 max-[420px]:justify-between text-[var(--ds-color-text-3)]">
+          <div class="post-tools">
             <span v-if="post.viewCount != null" class="mr-auto text-[0.8125rem] tabular-nums max-[420px]:hidden">{{ post.viewCount }} 次浏览</span>
             <button type="button" class="post-action" @click="commentEditor?.focus()">
               <IconSvg name="comment" /> 评论
@@ -1374,7 +1373,7 @@ onUnmounted(() => {
             <div v-if="commentsHasMore" class="flex justify-center pt-1">
               <button
                 type="button"
-                class="ds-btn ds-btn--sm"
+                class="ds-btn ds-btn--soft ds-btn--sm"
                 :disabled="loadingMoreComments"
                 @click="loadMoreComments"
               >
@@ -1414,7 +1413,7 @@ onUnmounted(() => {
         aria-label="编辑历史"
         @click.self="revisionsOpen = false"
       >
-        <div ref="revisionsDialog" tabindex="-1" class="ds-modal max-w-[560px]">
+        <div ref="revisionsDialog" tabindex="-1" class="ds-modal [--ds-modal-width:560px]">
           <div class="flex items-center justify-between mb-3">
             <h2 class="text-base font-semibold">编辑历史</h2>
             <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="revisionsOpen = false">关闭</button>
@@ -1449,7 +1448,57 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.blog-article h1 { font-family: ui-serif, 'Songti SC', 'SimSun', serif; font-size: clamp(1.75rem, 5vw, 2.5rem); }
+.blog-article h1 { font-family: var(--ds-reading-font); font-size: clamp(1.625rem, 4vw, 2.25rem); }
+.post-topics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 16px;
+  font-size: var(--ds-text-xs);
+  margin-block: -6px;
+}
+.post-topics a, .post-toc button {
+  display: flex;
+  align-items: center;
+  min-height: var(--ds-control-sm);
+  color: var(--ds-color-text-2);
+  overflow-wrap: anywhere;
+}
+.post-topics .series-link {
+  width: 100%;
+  text-wrap: balance;
+  color: var(--ds-color-brand-strong);
+  font-weight: var(--td-font-weight-medium);
+}
+.post-toc {
+  background: var(--ds-color-surface-soft);
+  padding: 12px 16px;
+  border-radius: var(--ds-radius-md);
+}
+.post-toc button { width: 100%; text-align: left; cursor: pointer; }
+.post-topics a:hover, .post-toc button:hover {
+  color: var(--ds-color-brand-strong);
+  text-decoration: underline;
+  text-underline-offset: .2em;
+}
+@media (width < 48rem) {
+  .post-toc button, .post-topics a { min-height: var(--ds-control-touch); }
+}
+.post-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  color: var(--ds-color-text-3);
+  background: var(--ds-color-surface-soft);
+  padding: 4px;
+  border-radius: var(--ds-radius-md);
+}
+.post-tools > span { padding-inline: 8px; }
+.post-tools .post-action { padding-inline: 10px; }
+.post-tools [aria-pressed="true"] { background: var(--ds-color-surface); }
+@media (max-width: 420px) {
+  .post-tools .post-action { flex: auto; padding-inline: 4px; }
+}
 .post-action {
   display: inline-flex;
   align-items: center;
@@ -1458,11 +1507,12 @@ onUnmounted(() => {
   min-height: 44px;
   min-width: 44px;
   padding: 0 4px;
-  font-size: 0.875rem;
+  border-radius: var(--ds-radius-control);
+  font-size: var(--ds-text-sm);
   color: var(--ds-color-text-2);
   cursor: pointer;
 }
-.post-action:hover { color: var(--ds-color-brand-text); }
+.post-action:hover { color: var(--ds-color-brand-strong); background: var(--ds-color-brand-soft); }
 .comment-actions {
   display: flex;
   align-items: center;

@@ -326,20 +326,20 @@ onUnmounted(() => {
       <div class="flex flex-col gap-3">
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
-            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">分类</div>
+            <div class="admin-field-label">分类</div>
             <t-select v-model="newCategory">
               <t-option v-for="c in FORBIDDEN_WORD_CATEGORIES" :key="c" :value="c" :label="CATEGORY_LABELS[c]" />
             </t-select>
           </div>
           <div>
-            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">策略</div>
+            <div class="admin-field-label">策略</div>
             <t-select v-model="newAction">
               <t-option v-for="a in FORBIDDEN_WORD_ACTIONS" :key="a" :value="a" :label="ACTION_LABELS[a].label" />
             </t-select>
           </div>
         </div>
         <div>
-          <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">词条</div>
+          <div class="admin-field-label">词条</div>
           <t-textarea
             v-model="batchInput"
             :autosize="{ minRows: 5, maxRows: 10 }"

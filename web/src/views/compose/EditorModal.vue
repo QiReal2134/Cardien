@@ -16,8 +16,8 @@ useModalA11y(ref(true), dialog, { onClose: () => emit('close'), initialFocus });
       <section ref="dialog" class="ds-modal editor-modal" tabindex="-1" role="dialog"
         aria-modal="true" :aria-label="title" @keydown.stop>
         <header class="flex items-center justify-between mb-3">
-          <h2 class="text-[1.0625rem] font-semibold">{{ title }}</h2>
-          <button type="button" aria-label="关闭" class="editor-close" @click="emit('close')">
+          <h2 class="text-base font-semibold">{{ title }}</h2>
+          <button type="button" aria-label="关闭" class="editor-close ds-btn ds-btn--ghost ds-btn--icon" @click="emit('close')">
             <IconSvg name="x" :size="20" />
           </button>
         </header>
@@ -28,22 +28,6 @@ useModalA11y(ref(true), dialog, { onClose: () => emit('close'), initialFocus });
 </template>
 
 <style scoped>
-.editor-modal { max-width: 500px; outline: none; }
-.editor-close {
-  display: grid;
-  place-items: center;
-  width: 44px;
-  height: 44px;
-  margin: -8px -8px -8px 0;
-  cursor: pointer;
-  color: var(--ds-color-text-3);
-  border-radius: var(--ds-radius-sm);
-}
-@media (hover: hover) {
-  .editor-close:hover { color: var(--ds-color-text); background: var(--ds-color-surface-soft); }
-}
-.editor-close:active { background: var(--ds-color-surface-sink); }
-@media (max-width: 767px) {
-  .editor-modal { max-width: none; }
-}
+.editor-modal { --ds-modal-width: 500px; outline: none; }
+.editor-close { margin: -4px -6px -4px 0; }
 </style>

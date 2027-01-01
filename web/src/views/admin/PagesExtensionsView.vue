@@ -277,10 +277,10 @@ onUnmounted(() => {
   <div class="flex flex-col gap-4">
     <t-card title="独立页面" :bordered="true" :loading="loading.pages">
       <template #actions>
-        <t-button size="small" theme="primary" @click="openNewPage">新建页面</t-button>
+        <t-button size="small" theme="primary" :variant="editingPage ? 'text' : 'base'" @click="openNewPage">新建页面</t-button>
       </template>
 
-      <div v-if="editingPage" class="mb-4 p-4 border border-[var(--ds-color-border)] rounded-md flex flex-col gap-3">
+      <div v-if="editingPage" class="mb-4 pb-4 border-b border-[var(--ds-color-border)] flex flex-col gap-3">
         <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
           <t-input v-model="editingPage.title" aria-label="页面标题" :maxlength="120" placeholder="页面标题" />
           <t-input v-model="editingPage.slug" aria-label="路径 slug" :maxlength="64" placeholder="路径 slug" />
@@ -292,7 +292,7 @@ onUnmounted(() => {
           <label class="flex items-center gap-2 text-sm"><span>公开展示</span><AdminSwitch v-model="editingPage.isPublished" /></label>
           <label class="flex items-center gap-2 text-sm"><span>显示在导航</span><AdminSwitch v-model="editingPage.showInNav" /></label>
           <div class="ml-auto flex gap-2">
-            <t-button size="small" variant="outline" @click="cancelEditPage">取消</t-button>
+            <t-button size="small" variant="text" @click="cancelEditPage">取消</t-button>
             <t-button size="small" theme="primary" :disabled="!!deleting" :loading="savingPage" @click="savePage">保存</t-button>
           </div>
         </div>
@@ -304,13 +304,13 @@ onUnmounted(() => {
       </div>
       <div v-else-if="!pages.length" class="text-sm text-[var(--ds-color-text-3)]">暂无独立页面</div>
       <div v-else class="flex flex-col divide-y divide-[var(--ds-color-border)]">
-        <div v-for="p in pages" :key="p.id" class="py-3 flex items-center justify-between gap-3">
-          <div class="min-w-0">
+        <div v-for="p in pages" :key="p.id" class="py-3 flex flex-wrap items-center gap-3">
+          <div class="min-w-0 grow basis-64 wrap-anywhere">
             <div class="font-medium">{{ p.title }} <code class="text-xs text-[var(--ds-color-text-3)]">/page/{{ p.slug }}</code></div>
             <div class="text-xs text-[var(--ds-color-text-3)]">{{ p.isPublished ? '已发布' : '未发布' }} · {{ p.showInNav ? '导航可见' : '隐藏导航' }}</div>
           </div>
-          <div class="flex gap-2 shrink-0">
-            <t-button size="small" variant="outline" @click="editPage(p)">编辑</t-button>
+          <div class="ml-auto flex flex-wrap gap-1">
+            <t-button size="small" variant="text" theme="primary" @click="editPage(p)">编辑</t-button>
             <t-button size="small" variant="text" theme="danger" :disabled="!!deleting || savingPage || savingExt" @click="removeItem('pages', p.id, p.title)">删除</t-button>
           </div>
         </div>
@@ -319,20 +319,20 @@ onUnmounted(() => {
 
     <t-card title="动态扩展" :bordered="true" :loading="loading.extensions">
       <template #actions>
-        <div class="flex gap-2">
-          <t-button size="small" variant="outline" @click="openNewExt('widget')">新增挂件</t-button>
-          <t-button size="small" theme="primary" @click="openNewExt('webhook')">新增 Webhook</t-button>
+        <div class="flex flex-wrap gap-1">
+          <t-button size="small" variant="text" theme="primary" @click="openNewExt('widget')">新增挂件</t-button>
+          <t-button size="small" variant="text" theme="primary" @click="openNewExt('webhook')">新增 Webhook</t-button>
         </div>
       </template>
 
-      <div v-if="editingExt" class="mb-4 p-4 border border-[var(--ds-color-border)] rounded-md flex flex-col gap-3">
+      <div v-if="editingExt" class="mb-4 pb-4 border-b border-[var(--ds-color-border)] flex flex-col gap-3">
         <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
           <t-input v-model="editingExt.name" aria-label="扩展名称" :maxlength="80" placeholder="扩展名称" />
           <label class="flex items-center gap-2 text-sm"><span>启用</span><AdminSwitch v-model="editingExt.enabled" /></label>
         </div>
         <template v-if="editingExt.kind === 'webhook'">
           <t-input v-model="editingExt.url" aria-label="Webhook URL" :maxlength="500" placeholder="Webhook URL" />
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
             <t-input v-model="editingExt.secret" type="password" autocomplete="new-password" aria-label="HMAC-SHA256 密钥" :maxlength="256" placeholder="HMAC-SHA256 密钥" />
             <t-input v-model="editingExt.events" aria-label="事件列表" :maxlength="240" placeholder="事件列表" />
           </div>
@@ -342,7 +342,7 @@ onUnmounted(() => {
           <t-textarea v-model="editingExt.content" aria-label="挂件 Markdown 内容" :maxlength="10000" :autosize="{ minRows: 3, maxRows: 8 }" placeholder="挂件 Markdown 内容" />
         </template>
         <div class="flex justify-end gap-2">
-          <t-button size="small" variant="outline" @click="cancelEditExt">取消</t-button>
+          <t-button size="small" variant="text" @click="cancelEditExt">取消</t-button>
           <t-button size="small" theme="primary" :disabled="!!deleting" :loading="savingExt" @click="saveExt">保存</t-button>
         </div>
       </div>
@@ -353,27 +353,27 @@ onUnmounted(() => {
       </div>
       <div v-else-if="!extensions.length" class="text-sm text-[var(--ds-color-text-3)]">暂无运行时扩展</div>
       <div v-else class="flex flex-col divide-y divide-[var(--ds-color-border)]">
-        <div v-for="ext in extensions" :key="ext.id" class="py-3 flex items-center justify-between gap-3">
-          <div class="min-w-0">
+        <div v-for="ext in extensions" :key="ext.id" class="py-3 flex flex-wrap items-center gap-3">
+          <div class="min-w-0 grow basis-64 wrap-anywhere">
             <div class="font-medium">{{ ext.name }} <t-tag size="small">{{ ext.kind }}</t-tag></div>
             <div class="text-xs text-[var(--ds-color-text-3)]">
               {{ ext.enabled ? '已启用' : '已停用' }}
               <span v-if="ext.lastStatus"> · 最近状态：{{ ext.lastStatus }}</span>
             </div>
-            <div v-if="ext.lastError" role="alert" class="mt-1 text-xs text-[var(--ds-color-danger)] wrap-anywhere">
+            <div v-if="ext.lastError" role="alert" class="mt-1 text-xs text-[var(--ds-color-danger)]">
               最近错误：{{ ext.lastError }}
             </div>
           </div>
-          <div class="flex gap-2 shrink-0">
+          <div class="ml-auto flex flex-wrap gap-1">
             <t-button
               v-if="ext.kind === 'webhook'"
               size="small"
-              variant="outline"
+              variant="text"
               :loading="testingIds.has(ext.id)"
               :disabled="testingIds.has(ext.id) || !!deleting || savingExt"
               @click="testWebhook(ext.id)"
             >测试</t-button>
-            <t-button size="small" variant="outline" @click="editExt(ext)">编辑</t-button>
+            <t-button size="small" variant="text" theme="primary" @click="editExt(ext)">编辑</t-button>
             <t-button size="small" variant="text" theme="danger" :disabled="!!deleting || savingPage || savingExt" @click="removeItem('extensions', ext.id, ext.name)">删除</t-button>
           </div>
         </div>

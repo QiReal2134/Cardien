@@ -27,7 +27,7 @@ function open(item: DmPopupItem) {
         :key="p.id"
         role="status"
         aria-live="polite"
-        class="ds-popover pointer-events-auto rounded-[var(--ds-radius-lg)] flex items-center pr-1"
+        class="ds-popover pointer-events-auto rounded-[var(--ds-radius-lg)] flex items-center gap-1 pr-1 md:gap-2 md:pr-2"
         @mouseenter="dm.hold(p.id)"
         @mouseleave="dm.release(p.id)"
         @focusin="dm.hold(p.id)"
@@ -56,11 +56,11 @@ function open(item: DmPopupItem) {
         </button>
         <button
           type="button"
-          class="w-11 h-11 rounded-full inline-flex items-center justify-center text-[var(--ds-color-text-3)] hover:bg-[var(--ds-color-surface-soft)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors shrink-0"
+          class="ds-btn ds-btn--ghost ds-btn--icon shrink-0"
           aria-label="关闭"
           @click="dm.dismiss(p.id)"
         >
-          <IconSvg name="x" :size="16" />
+          <IconSvg name="x" :size="18" />
         </button>
       </div>
     </TransitionGroup>

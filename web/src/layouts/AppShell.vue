@@ -72,6 +72,9 @@ watch(feedbackOpen, (open) => {
 });
 
 function openFeedback() {
+  // The menu item disappears. Let either dialog restore focus to the persistent button.
+  closeMore();
+  moreBtnRef.value?.focus({ preventScroll: true });
   if (!auth.isLoggedIn) {
     auth.openAuthModal('login');
     return;
@@ -329,6 +332,27 @@ const moreLinks = computed<NavItem[]>(() => {
 const externalNavLinks = computed(() =>
   customNavLinks.value.filter((n) => !n.url.startsWith('/') || n.newTab)
 );
+const headerNavLinks = computed(() => blog.value ? customNavLinks.value : externalNavLinks.value);
+const customNav = ref<HTMLElement | null>(null);
+
+// Keep the unshown links measurable when fonts, search or the available width change.
+// All custom destinations remain available in the More menu.
+watch([customNav, headerNavLinks], ([nav], _, cleanup) => {
+  if (!nav || typeof ResizeObserver === 'undefined') return;
+  const links = Array.from(nav.querySelectorAll('a'));
+  const observer = new ResizeObserver(() => {
+    const edge = nav.getBoundingClientRect().right;
+    const firstHidden = links.findIndex(link => link.getBoundingClientRect().right > edge);
+    links.forEach((link, index) => {
+      const fits = firstHidden < 0 || index < firstHidden;
+      if (!fits && link === document.activeElement) moreBtnRef.value?.focus({ preventScroll: true });
+      link.toggleAttribute('data-fits', fits);
+    });
+  });
+  observer.observe(nav);
+  links.forEach(link => observer.observe(link));
+  cleanup(() => observer.disconnect());
+}, { flush: 'post' });
 
 const moreOpen = ref(false);
 const moreRef = ref<HTMLElement | null>(null);
@@ -583,25 +607,27 @@ onUnmounted(() => {
             <RouterLink to="/archives" class="ds-toptab play-tab" :aria-current="route.path === '/archives' ? 'page' : undefined">归档</RouterLink>
             <RouterLink to="/series" class="ds-toptab play-tab" :aria-current="route.path === '/series' ? 'page' : undefined">专题</RouterLink>
           </template>
-          <template v-for="nav in customNavLinks" :key="nav.id">
-            <a
-              v-if="!nav.url.startsWith('/') || nav.newTab"
-              :href="nav.url"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="ds-toptab play-tab"
-            >
-              {{ nav.label }}
-            </a>
-            <RouterLink
-              v-else-if="blog"
-              :to="nav.url"
-              class="ds-toptab play-tab"
-              :aria-current="route.path === nav.url ? 'page' : undefined"
-            >
-              {{ nav.label }}
-            </RouterLink>
-          </template>
+          <div v-if="headerNavLinks.length" ref="customNav" class="custom-nav">
+            <template v-for="nav in headerNavLinks" :key="nav.id">
+              <a
+                v-if="!nav.url.startsWith('/') || nav.newTab"
+                :href="nav.url"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="ds-toptab play-tab"
+              >
+                {{ nav.label }}
+              </a>
+              <RouterLink
+                v-else
+                :to="nav.url"
+                class="ds-toptab play-tab"
+                :aria-current="route.path === nav.url ? 'page' : undefined"
+              >
+                {{ nav.label }}
+              </RouterLink>
+            </template>
+          </div>
         </nav>
       </div>
 
@@ -639,7 +665,7 @@ onUnmounted(() => {
           v-else
           ref="searchTrigger"
           type="button"
-          class="ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0"
+          class="ds-btn ds-btn--ghost ds-btn--icon"
           aria-keyshortcuts="Control+K Meta+K"
           title="搜索"
           aria-label="搜索"
@@ -652,7 +678,7 @@ onUnmounted(() => {
           <button
             ref="notifBtnRef"
             type="button"
-            class="relative ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0"
+            class="relative ds-btn ds-btn--ghost ds-btn--icon"
             :title="unreadNotifications > 0 ? `通知（${unreadNotifications} 条未读）` : '通知'"
             :aria-label="unreadNotifications > 0 ? `通知（${unreadNotifications} 条未读）` : '通知'"
             :aria-expanded="notifOpen"
@@ -742,7 +768,7 @@ onUnmounted(() => {
           <button
             ref="moreBtnRef"
             type="button"
-            class="ds-btn ds-btn--ghost !rounded-full !w-9 !h-9 !p-0"
+            class="ds-btn ds-btn--ghost ds-btn--icon"
             title="更多"
             aria-label="更多"
             :aria-expanded="moreOpen"
@@ -807,7 +833,7 @@ onUnmounted(() => {
                 type="button"
                 role="menuitem"
                 class="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-[0.875rem] border-0 bg-transparent text-left text-[var(--ds-color-text)] hover:bg-[var(--ds-color-surface-soft)] cursor-pointer transition-colors"
-                @click="closeMore(); openFeedback()"
+                @click="openFeedback"
               >
                 <IconSvg name="bug" :size="18" class="text-[var(--ds-color-text-3)]" />
                 <span>反馈问题</span>
@@ -968,18 +994,6 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.skip-link {
-  position: fixed;
-  top: 8px;
-  left: 12px;
-  z-index: 60;
-  background: var(--ds-color-surface);
-  color: var(--ds-color-brand-text);
-  padding: 8px 12px;
-  border-radius: var(--ds-radius-sm);
-  transform: translateY(-150%);
-}
-.skip-link:focus { transform: none; }
 #main-content:focus { outline: 2px solid var(--ds-color-focus); outline-offset: -2px; }
 .community-shell {
   --reading-width: 812px;
@@ -989,8 +1003,8 @@ onUnmounted(() => {
 .blog-shell { background: var(--ds-color-surface); }
 .community-shell:not(.blog-shell) .site-identity span {
   color: var(--ds-color-brand-text);
-  font-weight: 700;
-  letter-spacing: -.025em;
+  font-weight: var(--td-font-weight-semibold);
+  letter-spacing: 0;
 }
 .workspace {
   --nav-width: clamp(184px, 14.5vw, 204px);
@@ -1007,16 +1021,16 @@ onUnmounted(() => {
   padding-inline: var(--page-inset);
 }
 .workspace .site-identity { gap: 10px; padding-inline-start: 10px; }
-.workspace .site-identity span { font-size: 1.1875rem; }
+.workspace .site-identity span { font-size: var(--td-font-size-title-large); }
 .workspace .header-search {
   position: static;
   width: min(50%, 416px);
-  height: 36px;
+  height: var(--ds-control-md);
   margin-right: auto;
   padding-inline: 12px 8px;
   background: var(--ds-color-surface-soft);
   border-color: transparent;
-  border-radius: var(--ds-radius-sm);
+  border-radius: var(--ds-radius-control);
   box-shadow: none;
 }
 .workspace .header-search:focus-within { background: var(--ds-color-surface); }
@@ -1057,6 +1071,20 @@ onUnmounted(() => {
 .back-top {
   bottom: 28px;
 }
+.site-header:has(.ds-toptab-group) .site-identity {
+  flex: none;
+  max-width: min(18vw, 18rem);
+}
+.ds-toptab-group { min-width: 0; }
+.custom-nav {
+  display: flex;
+  min-width: 0;
+  gap: inherit;
+  overflow: clip;
+}
+.custom-nav a { flex: none; }
+.custom-nav a:not([data-fits]) { visibility: hidden; }
+.custom-nav a:focus-visible { outline-offset: -3px; }
 .play-divider {
   height: 16px;
   margin-inline: 6px;
@@ -1073,14 +1101,19 @@ onUnmounted(() => {
   max-height: calc(100dvh - 76px - env(safe-area-inset-bottom));
   overflow-y: auto;
 }
+.more-menu [role="menuitem"] > svg { flex: none; }
+.more-menu [role="menuitem"] > span { overflow-wrap: anywhere; }
 .more-menu [aria-current="page"] {
-  color: var(--ds-color-brand-text);
+  color: var(--ds-color-brand-strong);
   background: var(--ds-color-brand-soft);
 }
+.site-actions .ds-btn--icon[aria-expanded="true"] {
+  background: var(--ds-color-brand-soft);
+  color: var(--ds-color-brand-strong);
+}
 @media (min-width: 48rem) {
-  .compose-link { order: 1; margin-inline: 6px 2px; height: 34px; font-size: 14px; }
+  .compose-link { order: 1; margin-inline: 6px 2px; }
   .site-actions > :last-child { order: 2; }
-  .workspace .compose-link { border-radius: var(--ds-radius-sm); padding-inline: 15px; }
   .site-actions > :last-child:is(button) { font-size: var(--ds-text-sm); color: var(--ds-color-text); }
   .site-actions > :last-child:is(.ds-btn--primary) { color: var(--ds-color-on-brand); }
 }

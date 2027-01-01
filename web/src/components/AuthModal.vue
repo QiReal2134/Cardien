@@ -445,7 +445,7 @@ async function submit() {
           </div>
           <button
             type="button"
-            class="ds-btn ds-btn--ghost !rounded-full !w-11 !h-11 md:!w-9 md:!h-9 !p-0"
+            class="ds-btn ds-btn--ghost ds-btn--icon shrink-0"
             aria-label="关闭弹窗"
             @click="auth.closeAuthModal()"
           >
@@ -468,26 +468,15 @@ async function submit() {
           v-if="auth.authModalTab !== 'reset'"
           role="tablist"
           aria-label="登录或注册"
-          class="relative grid grid-cols-2 gap-1 p-1 rounded-[var(--ds-radius-md)] mb-4"
-          style="background: var(--ds-color-surface-sink)"
+          class="ds-segment w-full mb-4"
           @keydown="onAuthTabKeydown"
         >
-          <div
-            aria-hidden="true"
-            class="auth-tab-indicator"
-            :style="{
-              transform: auth.authModalTab === 'register' ? 'translate3d(calc(100% + 4px), 0, 0)' : 'translate3d(0, 0, 0)',
-            }"
-          />
           <button
             type="button"
             role="tab"
             :aria-selected="auth.authModalTab === 'login'"
             :tabindex="auth.authModalTab === 'login' ? 0 : -1"
-            class="relative z-10 h-11 md:h-10 rounded-[6px] text-[0.9375rem] font-medium border-0 bg-transparent cursor-pointer transition-colors"
-            :style="{
-              color: auth.authModalTab === 'login' ? 'var(--ds-color-text)' : 'var(--ds-color-text-3)',
-            }"
+            class="flex-1"
             @click="auth.authModalTab = 'login'; errorMsg = ''"
           >
             登录
@@ -497,10 +486,7 @@ async function submit() {
             role="tab"
             :aria-selected="auth.authModalTab === 'register'"
             :tabindex="auth.authModalTab === 'register' ? 0 : -1"
-            class="relative z-10 h-11 md:h-10 rounded-[6px] text-[0.9375rem] font-medium border-0 bg-transparent cursor-pointer transition-colors"
-            :style="{
-              color: auth.authModalTab === 'register' ? 'var(--ds-color-text)' : 'var(--ds-color-text-3)',
-            }"
+            class="flex-1"
             @click="auth.authModalTab = 'register'; errorMsg = ''"
           >
             注册
@@ -508,19 +494,19 @@ async function submit() {
         </div>
 
         <form class="flex flex-col gap-3.5" @submit.prevent="submit">
-          <div v-if="auth.authModalTab === 'reset'" class="grid grid-cols-2 gap-1 p-1 rounded-[var(--ds-radius-md)]" style="background: var(--ds-color-surface-sink)">
+          <div v-if="auth.authModalTab === 'reset'" class="ds-segment w-full">
             <button
               type="button"
-              class="h-9 rounded-[6px] text-sm font-medium border-0 cursor-pointer"
-              :style="{ background: resetChannel === 'phone' ? 'var(--ds-color-surface)' : 'transparent', color: resetChannel === 'phone' ? 'var(--ds-color-text)' : 'var(--ds-color-text-3)' }"
+              class="flex-1"
+              :aria-pressed="resetChannel === 'phone'"
               @click="resetChannel = 'phone'; errorMsg = ''"
             >
               手机验证
             </button>
             <button
               type="button"
-              class="h-9 rounded-[6px] text-sm font-medium border-0 cursor-pointer"
-              :style="{ background: resetChannel === 'email' ? 'var(--ds-color-surface)' : 'transparent', color: resetChannel === 'email' ? 'var(--ds-color-text)' : 'var(--ds-color-text-3)' }"
+              class="flex-1"
+              :aria-pressed="resetChannel === 'email'"
               @click="resetChannel = 'email'; errorMsg = ''"
             >
               邮箱验证
@@ -529,7 +515,7 @@ async function submit() {
 
           <Transition name="ds-expand">
             <div v-if="auth.authModalTab === 'register'" class="flex flex-col gap-1.5">
-              <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-nickname">昵称</label>
+              <label class="ds-label" for="auth-nickname">昵称</label>
               <input
                 id="auth-nickname"
                 ref="nicknameInputEl"
@@ -546,7 +532,7 @@ async function submit() {
 
           <Transition name="ds-expand">
             <div v-if="auth.authModalTab === 'login'" class="flex flex-col gap-1.5">
-              <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-account">
+              <label class="ds-label" for="auth-account">
                 {{ loginAccountLabel }}
               </label>
               <input
@@ -565,7 +551,7 @@ async function submit() {
 
           <Transition name="ds-expand">
             <div v-if="showPhoneFields" class="flex flex-col gap-1.5">
-              <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-phone">手机号</label>
+              <label class="ds-label" for="auth-phone">手机号</label>
               <input
                 id="auth-phone" ref="phoneInputEl"
                 v-model="phone"
@@ -582,7 +568,7 @@ async function submit() {
 
           <Transition name="ds-expand">
             <div v-if="showPhoneFields" class="flex flex-col gap-1.5">
-              <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-sms-code">短信验证码</label>
+              <label class="ds-label" for="auth-sms-code">短信验证码</label>
               <div class="flex items-center gap-2">
                 <input
                   id="auth-sms-code"
@@ -597,7 +583,7 @@ async function submit() {
                 />
                 <button
                   type="button"
-                  class="ds-btn ds-btn--sm shrink-0"
+                  class="ds-btn ds-btn--soft shrink-0 w-28 tabular-nums"
                   :disabled="smsSending || smsCooldown > 0"
                   @click="sendSmsCode"
                 >
@@ -609,7 +595,7 @@ async function submit() {
 
           <Transition name="ds-expand">
             <div v-if="showEmailFields" class="flex flex-col gap-1.5">
-              <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-email">邮箱</label>
+              <label class="ds-label" for="auth-email">邮箱</label>
               <input
                 id="auth-email"
                 v-model="email"
@@ -625,7 +611,7 @@ async function submit() {
 
           <Transition name="ds-expand">
             <div v-if="showEmailFields" class="flex flex-col gap-1.5">
-              <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-email-code">邮箱验证码</label>
+              <label class="ds-label" for="auth-email-code">邮箱验证码</label>
               <div class="flex items-center gap-2">
                 <input
                   id="auth-email-code"
@@ -640,7 +626,7 @@ async function submit() {
                 />
                 <button
                   type="button"
-                  class="ds-btn ds-btn--sm shrink-0"
+                  class="ds-btn ds-btn--soft shrink-0 w-28 tabular-nums"
                   :disabled="emailSending || emailCooldown > 0"
                   @click="sendEmailCode"
                 >
@@ -651,7 +637,7 @@ async function submit() {
           </Transition>
 
           <div class="flex flex-col gap-1.5">
-            <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-password">
+            <label class="ds-label" for="auth-password">
               {{ auth.authModalTab === 'reset' ? '新密码' : '密码' }}
             </label>
             <div class="relative flex items-center">
@@ -661,18 +647,18 @@ async function submit() {
                 :type="showPassword ? 'text' : 'password'"
                 :maxlength="128"
                 :autocomplete="auth.authModalTab === 'login' ? 'current-password' : 'new-password'"
-                class="ds-input !pr-10"
+                class="ds-input !pr-12"
                 :placeholder="auth.authModalTab === 'login' ? '登录密码' : '8–128 位密码'"
                 required
               />
               <button
                 type="button"
-                class="absolute right-1.5 w-8 h-8 rounded-full inline-flex items-center justify-center border-0 bg-transparent text-[var(--ds-color-text-3)] hover:text-[var(--ds-color-text)] cursor-pointer transition-colors"
+                class="ds-btn ds-btn--ghost ds-btn--icon absolute right-0 md:right-0.5"
                 :aria-label="showPassword ? '隐藏密码' : '显示密码'"
                 @click="showPassword = !showPassword"
               >
                 <Transition name="ds-icon-swap" mode="out-in">
-                  <IconSvg :key="showPassword ? 'eye-off' : 'eye'" :name="showPassword ? 'eye-off' : 'eye'" :size="16" />
+                  <IconSvg :key="showPassword ? 'eye-off' : 'eye'" :name="showPassword ? 'eye-off' : 'eye'" :size="18" />
                 </Transition>
               </button>
             </div>
@@ -680,11 +666,11 @@ async function submit() {
 
           <div v-if="auth.authModalTab === 'register' && invitesEnabled" class="flex flex-col gap-1.5">
             <button
-              v-if="!showInviteField" type="button" class="legal-link self-start text-sm min-h-8"
+              v-if="!showInviteField" type="button" class="legal-link self-start text-sm min-h-11 md:min-h-8"
               @click="expandInvite"
             >填写邀请码</button>
             <template v-else>
-              <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-invite">
+              <label class="ds-label" for="auth-invite">
                 邀请码 <span v-if="inviteRequired" class="font-normal text-[var(--ds-color-danger)]">*</span>
                 <span v-else class="font-normal text-[var(--ds-color-text-3)]">选填</span>
               </label>
@@ -716,13 +702,13 @@ async function submit() {
 
           <Transition name="ds-fade">
             <div v-if="auth.authModalTab === 'login'" class="flex items-center justify-between gap-2">
-              <label class="inline-flex items-center gap-2 text-[0.8125rem] text-[var(--ds-color-text-3)] cursor-pointer select-none">
-                <input v-model="remember" type="checkbox" class="accent-[var(--ds-color-brand)]" />
+              <label class="inline-flex items-center gap-2 text-[0.8125rem] text-[var(--ds-color-text-2)] cursor-pointer select-none min-h-11 md:min-h-8">
+                <input v-model="remember" type="checkbox" class="size-4 accent-[var(--ds-color-brand)]" />
                 保持登录
               </label>
               <button
                 type="button"
-                class="legal-link text-[0.8125rem]"
+                class="legal-link text-[0.8125rem] min-h-11 md:min-h-8"
                 @click="auth.authModalTab = 'reset'; errorMsg = ''; password = ''; smsCode = ''; emailCode = ''"
               >
                 忘记密码
@@ -781,18 +767,16 @@ async function submit() {
             返回登录
           </button>
 
-          <div v-if="auth.authModalTab !== 'reset' && oauthProviders.length" class="pt-3 border-t border-[var(--ds-color-border)] flex flex-col gap-2">
-            <div class="flex flex-wrap gap-2">
-              <button
-                v-for="p in oauthProviders"
-                :key="p.id"
-                type="button"
-                class="ds-btn ds-btn--sm flex-1"
-                @click="startOAuthLogin(p.id)"
-              >
-                {{ p.label }}
-              </button>
-            </div>
+          <div v-if="auth.authModalTab !== 'reset' && oauthProviders.length" class="pt-4 border-t border-[var(--ds-color-border)] flex flex-wrap gap-2">
+            <button
+              v-for="p in oauthProviders"
+              :key="p.id"
+              type="button"
+              class="ds-btn flex-auto min-w-0"
+              @click="startOAuthLogin(p.id)"
+            >
+              <span class="truncate">{{ p.label }}</span>
+            </button>
           </div>
         </form>
       </div>
@@ -809,26 +793,13 @@ async function submit() {
   padding: 0;
   border: 0;
   background: transparent;
-  font: inherit;
+  font-family: inherit;
+  font-weight: 500;
   color: var(--ds-color-brand-text);
   cursor: pointer;
 }
 
 .legal-link:hover {
   text-decoration: underline;
-}
-
-.auth-tab-indicator {
-  position: absolute;
-  top: 4px;
-  bottom: 4px;
-  left: 4px;
-  width: calc(50% - 6px);
-  border-radius: 8px;
-  background: var(--ds-color-surface);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
-  pointer-events: none;
-  transition: transform 240ms var(--ds-ease);
-  will-change: transform;
 }
 </style>

@@ -745,6 +745,28 @@ describe('FC-13: extractMarkdownToc stays 100% synced with renderSafeMarkdown md
 });
 
 describe('FC-14: MeView slug links & postsFilter preserve useReadingPosition state', () => {
+  it('distinguishes an empty drafts filter from a failed search and an empty timeline', async () => {
+    useAuthStore().applySessionUser(baseUser);
+    vi.spyOn(api, 'getUserProfile').mockResolvedValue({ user: baseUser, stats: { posts: 1, likes: 0 } });
+    vi.spyOn(api, 'listPosts').mockResolvedValue({ items: [], hasMore: false, nextOffset: null });
+    const { host } = await mountWithRouter(MeView, '/me');
+    expect(host.textContent).toContain('暂无帖子');
+
+    const filter = host.querySelector<HTMLSelectElement>('select[aria-label="状态筛选"]')!;
+    filter.value = 'drafts';
+    filter.dispatchEvent(new Event('change', { bubbles: true }));
+    await flush();
+    expect(host.textContent).toContain('暂无草稿或定时发布');
+    expect(host.textContent).not.toContain('暂无帖子');
+
+    setInput(host.querySelector<HTMLInputElement>('input[aria-label="搜索当前列表"]')!, '关键词');
+    await nextTick();
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    expect(host.textContent).toContain('未找到帖子');
+    expect(host.textContent).not.toContain('暂无草稿或定时发布');
+  });
+
   it('matches slugged post links via data-article-slug and restores postsFilter on back', async () => {
     useAuthStore().applySessionUser(baseUser);
     vi.spyOn(api, 'getUserProfile').mockResolvedValue({ user: baseUser, stats: { posts: 1, likes: 0 } });

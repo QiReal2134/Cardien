@@ -112,7 +112,7 @@ function navigate(event: KeyboardEvent) {
   padding: 4px 6px;
   background: var(--ds-color-surface-soft);
   border-radius: var(--ds-radius-md);
-  font-size: 0.875rem;
+  font-size: var(--ds-text-sm);
 }
 button {
   color: var(--ds-color-text-2);
@@ -120,11 +120,11 @@ button {
   white-space: nowrap;
   border-radius: var(--ds-radius-sm);
   justify-content: center;
-  height: 36px;
+  height: var(--ds-control-md);
 }
 button:disabled { opacity: .45; cursor: not-allowed; }
 .editor-tools { flex-wrap: wrap; }
-.editor-tools button { width: 36px; position: relative; }
+.editor-tools button { width: var(--ds-control-md); position: relative; }
 .editor-tools svg, .tool-grid svg {
   width: 19px;
   height: 19px;
@@ -139,7 +139,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .mode-switch { gap: 2px; }
 .mode-switch button { min-width: 48px; padding-inline: 8px; font-weight: 500; }
 .mode-switch [aria-pressed="true"] {
-  color: var(--ds-color-brand-text);
+  color: var(--ds-color-brand-strong);
   background: var(--ds-color-surface);
   box-shadow: inset 0 0 0 1px var(--ds-color-border);
   font-weight: 600;
@@ -170,7 +170,11 @@ button:enabled:active { background: var(--ds-color-surface-sink); }
 }
 @media (max-width: 767px) {
   .editor-bar { padding: 2px 0; }
-  .editor-tools button, .mode-switch button { width: 44px; min-width: 44px; height: 44px; }
+  .editor-tools button, .mode-switch button {
+    width: var(--ds-control-touch);
+    min-width: var(--ds-control-touch);
+    height: var(--ds-control-touch);
+  }
   .mode-switch { gap: 0; margin-left: auto; }
   .mode-switch button { width: auto; }
   .editor-tools { justify-content: space-between; }

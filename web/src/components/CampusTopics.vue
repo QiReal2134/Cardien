@@ -117,9 +117,10 @@ button, a {
   color: var(--ds-color-text-2);
 }
 h2, .invite, .question span, button:hover, a:hover { color: var(--ds-color-brand-text); }
-h2 { font-size: var(--ds-text-sm); font-weight: 650; }
-.shuffle { margin-left: 8px; color: var(--ds-color-text-3); font-size: var(--ds-text-xs); }
-.invite { margin-left: auto; }
+h2 { font-size: var(--ds-text-sm); font-weight: var(--td-font-weight-semibold); }
+.shuffle { margin-left: 4px; padding-inline: 6px; border-radius: var(--ds-radius-sm); color: var(--ds-color-text-3); font-size: var(--ds-text-xs); }
+.shuffle:hover { background: var(--ds-color-surface-soft); color: var(--ds-color-text); }
+.invite { margin-left: auto; font-size: var(--ds-text-xs); }
 .question {
   text-align: left;
   width: 100%;
@@ -131,13 +132,37 @@ h2 { font-size: var(--ds-text-sm); font-weight: 650; }
   padding-block: 4px;
 }
 .question span { flex: none; font-size: var(--ds-text-sm); font-weight: 500; }
-.starters { flex-wrap: wrap; gap: 0 22px; }
-.starters button { white-space: nowrap; }
-@container (max-width: 400px) {
-  .starters { justify-content: space-between; gap: 0 4px; }
-  .starters button { font-size: .8125rem; }
+.starters {
+  width: fit-content;
+  max-width: 100%;
+  margin-block: 6px 10px;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-color-surface-soft);
 }
-@media (pointer: coarse) {
-  button, a { min-height: 44px; }
+.starters button {
+  flex: auto;
+  justify-content: center;
+  min-height: var(--ds-control-sm);
+  padding-inline: 12px;
+  white-space: nowrap;
+  border-radius: var(--ds-radius-control);
+  font-size: var(--ds-text-xs);
+}
+.starters button:is(:hover, :focus-visible) {
+  background: var(--ds-color-surface);
+  box-shadow: inset 0 0 0 1px var(--ds-color-border);
+  color: var(--ds-color-brand-strong);
+}
+@container (max-width: 400px) {
+  .starters { width: 100%; }
+  .starters button { padding-inline: 6px; }
+  .starters:has(> :nth-child(5)) button { padding-inline: clamp(1px, 10cqi - 27px, 6px); }
+  .campus-bar { flex-wrap: wrap; }
+}
+@media (max-width: 767px), (pointer: coarse) {
+  button, a, .starters button { min-height: var(--ds-control-touch); }
 }
 </style>

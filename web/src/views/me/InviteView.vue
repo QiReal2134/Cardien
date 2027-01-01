@@ -25,7 +25,7 @@ function qrSource(link: string) {
 
 <template>
   <div :class="embedded ? '' : 'max-w-[760px] mx-auto'">
-    <RouterLink v-if="!embedded" to="/me" class="inline-flex items-center gap-1 mb-3 text-sm text-[var(--ds-color-text-2)]">
+    <RouterLink v-if="!embedded" to="/me" class="ds-btn ds-btn--ghost mb-3 no-underline">
       <IconSvg name="chevron-left" :size="16" /> 我的
     </RouterLink>
     <p v-if="!site.bootstrapped" role="status">加载中…</p>

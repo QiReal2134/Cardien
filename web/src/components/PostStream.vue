@@ -200,7 +200,7 @@ function openReport(postId: string) {
         </TransitionGroup>
         <div ref="loadSentinel" class="stream-footer">
           <span v-if="moreError" role="alert" class="text-[var(--ds-color-danger)]">{{ moreError }}</span>
-          <button v-if="hasMore" type="button" class="ds-btn ds-btn--sm" :disabled="loadingMore" @click="loadMore">
+          <button v-if="hasMore" type="button" class="ds-btn ds-btn--soft ds-btn--sm" :disabled="loadingMore" @click="loadMore">
             {{ loadingMore ? '加载中…' : moreError ? '重试' : '加载更多' }}
           </button>
           <span v-else>已显示全部</span>

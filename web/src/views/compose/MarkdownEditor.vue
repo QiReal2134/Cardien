@@ -519,7 +519,7 @@ function drop(e: DragEvent) {
   min-height: 48px;
   flex: 1;
   font-weight: 600;
-  font-size: 1.5rem;
+  font-size: var(--ds-text-2xl);
 }
 .compose-title::placeholder, .compose-body::placeholder { color: var(--ds-color-muted); }
 .compose-title:focus:not([aria-invalid]), .compose-body:focus:not([aria-invalid]) {
@@ -540,8 +540,8 @@ function drop(e: DragEvent) {
 .compose-body, .compose-preview {
   width: 100%;
   height: 100%;
-  font-size: 1rem;
-  line-height: 1.8;
+  font-size: var(--ds-text-md);
+  line-height: var(--ds-leading-reading);
   padding: 16px 2px;
   overflow: auto;
   scrollbar-width: thin;
@@ -590,7 +590,7 @@ function drop(e: DragEvent) {
 }
 @media (max-width: 767px) {
   .title-row { margin-bottom: 4px; }
-  .compose-title { font-size: 1.25rem; }
+  .compose-title { font-size: var(--ds-text-xl); }
   .editor-pages { height: clamp(220px, 42dvh, 460px); min-height: 180px; resize: none; }
   .editor-status button { min-height: 44px; }
 }

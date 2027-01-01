@@ -442,7 +442,7 @@ onUnmounted(() => {
           <t-button v-if="results[component]?.hasUpdate && results[component]?.assetUrl && results[component]?.latestVersion"
             size="small" theme="primary" :disabled="updateInProgress || !updateConfigured || updateChecking[component]"
             @click="applyUpdate(component)">更新 {{ labels[component] }}</t-button>
-          <t-button v-else size="small" variant="outline" :loading="updateChecking[component]"
+          <t-button v-else size="small" variant="text" theme="primary" :loading="updateChecking[component]"
             :disabled="updateInProgress" @click="checkUpdate(component)">检查 {{ labels[component] }} 更新</t-button>
         </div>
         <t-tag v-if="updateConfigured === false" theme="warning" variant="light" size="small">自动更新未部署</t-tag>
@@ -481,7 +481,7 @@ onUnmounted(() => {
       <!-- 数据备份（站长专属） -->
       <t-card title="部分数据导出" :bordered="true">
         <template #actions>
-          <t-button v-if="backupController" size="small" variant="outline" @click="backupController.abort()">
+          <t-button v-if="backupController" size="small" variant="text" @click="backupController.abort()">
             取消
           </t-button>
           <t-button v-else size="small" variant="outline" @click="downloadBackup">
@@ -518,7 +518,7 @@ onUnmounted(() => {
     <!-- IP Access Logs Table (Strictly Gated by canAdmin('ipLogs')) -->
     <t-card v-if="canViewIpLogs" title="IP 访问日志" :bordered="true">
       <template #actions>
-        <t-button size="small" variant="outline" :loading="ipLoading" @click="refreshIpLogs">刷新</t-button>
+        <t-button size="small" variant="text" :loading="ipLoading" @click="refreshIpLogs">刷新</t-button>
       </template>
 
       <Transition name="ds-expand">

@@ -106,7 +106,7 @@ onUnmounted(() => {
     <header class="page-head">
       <div class="flex items-center justify-between gap-3">
         <h1>{{ activeSlug ? `#${tags.find(t => t.slug === activeSlug)?.name || activeSlug}` : '标签' }}</h1>
-        <RouterLink v-if="activeSlug" to="/tags" class="ds-btn ds-btn--sm">全部标签</RouterLink>
+        <RouterLink v-if="activeSlug" to="/tags" class="ds-btn ds-btn--ghost ds-btn--sm">全部标签</RouterLink>
       </div>
     </header>
 
@@ -148,7 +148,7 @@ onUnmounted(() => {
         </RouterLink>
         <div v-if="hasMore" class="py-4 text-center flex flex-col items-center gap-2">
           <p v-if="moreError" role="alert" class="text-sm text-[var(--ds-color-danger)]">{{ moreError }}</p>
-          <button type="button" class="ds-btn ds-btn--sm" :disabled="loadingMore" @click="loadMore">
+          <button type="button" class="ds-btn ds-btn--soft ds-btn--sm" :disabled="loadingMore" @click="loadMore">
             {{ loadingMore ? '加载中…' : moreError ? '重试' : '加载更多' }}
           </button>
         </div>
@@ -165,11 +165,12 @@ onUnmounted(() => {
 .tag-cloud { display: flex; flex-wrap: wrap; gap: 10px; }
 .tag-chip {
   display: inline-flex; align-items: center; gap: 8px;
-  padding: 8px 14px; border-radius: var(--ds-radius-pill);
-  border: 1px solid var(--ds-color-border); background: var(--ds-color-surface);
+  padding: 6px 12px; border-radius: var(--ds-radius-control);
+  min-height: var(--ds-control-md); background: var(--ds-color-surface-soft); overflow-wrap: anywhere;
   font-size: var(--ds-text-sm); text-decoration: none; color: var(--ds-color-text);
 }
-.tag-chip:hover { border-color: var(--ds-color-brand); color: var(--ds-color-brand-text); }
+.tag-chip:hover { background: var(--ds-color-brand-soft); color: var(--ds-color-brand-strong); }
+@media (width < 48rem) { .tag-chip { min-height: var(--ds-control-touch); } }
 .tag-dot { width: 8px; height: 8px; border-radius: 50%; }
 .tag-count { font-size: var(--ds-text-xs); color: var(--ds-color-text-3); font-variant-numeric: tabular-nums; }
 .post-list { display: flex; flex-direction: column; }

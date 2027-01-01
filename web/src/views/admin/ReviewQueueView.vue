@@ -309,7 +309,7 @@ onUnmounted(() => {
         <t-radio-button value="folded">已折叠</t-radio-button>
         <t-radio-button value="rejected">已驳回</t-radio-button>
       </t-radio-group>
-      <t-button variant="outline" :loading="loading" :disabled="acting" @click="loadQueue(true)">刷新</t-button>
+      <t-button variant="text" :loading="loading" :disabled="acting" @click="loadQueue(true)">刷新</t-button>
     </div>
 
     <Transition name="ds-fade" mode="out-in">
@@ -561,9 +561,8 @@ onUnmounted(() => {
   background: var(--ds-color-surface-soft);
 }
 .review-row[aria-current] {
-  color: var(--ds-color-brand-text);
+  color: var(--ds-color-brand-strong);
   background: var(--ds-color-brand-soft);
-  box-shadow: inset 3px 0 var(--ds-color-brand);
 }
 kbd {
   display: none;

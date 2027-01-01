@@ -65,6 +65,13 @@ const banMinutes = ref(0);
 const banSeconds = ref(0);
 const banPermanent = ref(false);
 const banSaving = ref(false);
+const banPresets = [
+  { label: '10分钟', days: 0, hours: 0, minutes: 10 },
+  { label: '1小时', days: 0, hours: 1, minutes: 0 },
+  { label: '1天', days: 1, hours: 0, minutes: 0 },
+  { label: '7天', days: 7, hours: 0, minutes: 0 },
+  { label: '30天', days: 30, hours: 0, minutes: 0 },
+];
 
 const banTotalSeconds = computed(() => {
   const d = Math.max(0, Math.floor(Number(banDays.value) || 0));
@@ -642,11 +649,11 @@ watch(canManageTitles, loadTitleLibrary, { immediate: true });
         class="mt-3 pt-3 border-t border-[var(--ds-color-border)] flex items-center justify-between gap-2 flex-wrap text-[0.8125rem] text-[var(--ds-color-text-3)]"
       >
         <span class="tabular-nums">第 {{ currentPage }} / {{ totalPages }} 页</span>
-        <div class="flex items-center gap-2">
-          <t-button size="small" variant="outline" :disabled="offset <= 0 || loading" @click="goPrevPage">
+        <div class="flex items-center gap-1">
+          <t-button size="small" variant="text" :disabled="offset <= 0 || loading" @click="goPrevPage">
             上一页
           </t-button>
-          <t-button size="small" variant="outline" :disabled="!hasMore || loading" @click="goNextPage">
+          <t-button size="small" variant="text" :disabled="!hasMore || loading" @click="goNextPage">
             下一页
           </t-button>
         </div>
@@ -664,7 +671,7 @@ watch(canManageTitles, loadTitleLibrary, { immediate: true });
     >
       <div class="flex flex-col gap-4">
         <div>
-          <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">昵称</div>
+          <div class="admin-field-label">昵称</div>
           <t-input v-model="editName" maxlength="24" />
         </div>
 
@@ -674,7 +681,7 @@ watch(canManageTitles, loadTitleLibrary, { immediate: true });
         </div>
 
         <div v-if="invitesEnabled">
-          <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">邀请人</div>
+          <div class="admin-field-label">邀请人</div>
           <div class="text-[0.8125rem]">
             <template v-if="editingUser?.inviter">
               {{ editingUser.inviter.name }}
@@ -690,18 +697,18 @@ watch(canManageTitles, loadTitleLibrary, { immediate: true });
 
         <div v-if="levelsEnabled" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
-            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">等级（1–6）</div>
+            <div class="admin-field-label">等级（1–6）</div>
             <t-input-number v-model="editLevel" :min="1" :max="6" style="width: 100%" />
           </div>
           <div>
-            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">经验值</div>
+            <div class="admin-field-label">经验值</div>
             <t-input-number v-model="editExp" :min="0" :max="10000000" style="width: 100%" />
           </div>
         </div>
 
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
-            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">角色</div>
+            <div class="admin-field-label">角色</div>
             <t-select v-model="editRole" :disabled="!canManageIdentity" @change="onEditRoleChange">
               <t-option value="user" label="普通用户" />
               <t-option value="admin" label="管理员" />
@@ -709,7 +716,7 @@ watch(canManageTitles, loadTitleLibrary, { immediate: true });
             </t-select>
           </div>
           <div v-if="levelsEnabled">
-            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">特殊称号</div>
+            <div class="admin-field-label">特殊称号</div>
             <t-select v-model="editSpecialTitle" :disabled="!canManageIdentity" clearable placeholder="无特殊称号">
               <t-option v-for="t in SPECIAL_TITLE_VALUES" :key="t" :value="t" :label="t" />
             </t-select>
@@ -717,7 +724,7 @@ watch(canManageTitles, loadTitleLibrary, { immediate: true });
         </div>
 
         <div>
-          <div class="text-[0.75rem] mb-2 text-[var(--ds-color-text-3)]">权限</div>
+          <div class="admin-field-label">权限</div>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <label
               v-for="p in visiblePerms"
@@ -738,7 +745,7 @@ watch(canManageTitles, loadTitleLibrary, { immediate: true });
         </div>
 
         <div v-if="canManageTitles" class="pt-3 border-t border-[var(--ds-color-border)]">
-          <div class="text-[0.75rem] mb-2 text-[var(--ds-color-text-3)]">
+          <div class="admin-field-label">
             自定义称号（{{ (editingUser?.customTitles?.length ?? 0) }}/{{ MAX_CUSTOM_TITLES_PER_USER }}）
           </div>
           <div v-if="editingUser?.customTitles?.length" class="flex flex-wrap gap-1.5 mb-2">
@@ -769,6 +776,7 @@ watch(canManageTitles, loadTitleLibrary, { immediate: true });
             <t-button
               size="small"
               theme="primary"
+              variant="outline"
               :loading="granting"
               :disabled="!selectedTitleId || editingUser?.canGrantTitle === false"
               @click="grantTitle"
@@ -793,37 +801,36 @@ watch(canManageTitles, loadTitleLibrary, { immediate: true });
       @confirm="confirmBanWithDuration"
     >
       <div class="flex flex-col gap-4">
-        <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
-          <t-button size="small" variant="outline" @click="setBanPreset(0, 0, 10, 0)">10分钟</t-button>
-          <t-button size="small" variant="outline" @click="setBanPreset(0, 1, 0, 0)">1小时</t-button>
-          <t-button size="small" variant="outline" @click="setBanPreset(1, 0, 0, 0)">1天</t-button>
-          <t-button size="small" variant="outline" @click="setBanPreset(7, 0, 0, 0)">7天</t-button>
-          <t-button size="small" variant="outline" @click="setBanPreset(30, 0, 0, 0)">30天</t-button>
-          <t-button
-            size="small"
-            :theme="banPermanent ? 'danger' : 'default'"
-            :variant="banPermanent ? 'base' : 'outline'"
+        <div class="ds-segment ban-presets" role="group" aria-label="封禁时长">
+          <button v-for="preset in banPresets" :key="preset.label" type="button"
+            :aria-pressed="!banPermanent && banTotalSeconds === preset.days * 86400 + preset.hours * 3600 + preset.minutes * 60"
+            @click="setBanPreset(preset.days, preset.hours, preset.minutes, 0)"
+          >{{ preset.label }}</button>
+          <button
+            type="button"
+            :aria-pressed="banPermanent"
+            class="ban-permanent"
             @click="banPermanent = !banPermanent"
           >
             永久封禁
-          </t-button>
+          </button>
         </div>
 
-        <div v-if="!banPermanent" class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <div v-if="!banPermanent" class="ban-fields">
           <div>
-            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">天</div>
+            <div class="admin-field-label">天</div>
             <t-input-number v-model="banDays" :min="0" :max="3650" style="width: 100%" />
           </div>
           <div>
-            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">时</div>
+            <div class="admin-field-label">时</div>
             <t-input-number v-model="banHours" :min="0" :max="23" style="width: 100%" />
           </div>
           <div>
-            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">分</div>
+            <div class="admin-field-label">分</div>
             <t-input-number v-model="banMinutes" :min="0" :max="59" style="width: 100%" />
           </div>
           <div>
-            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">秒</div>
+            <div class="admin-field-label">秒</div>
             <t-input-number v-model="banSeconds" :min="0" :max="59" style="width: 100%" />
           </div>
         </div>
@@ -835,3 +842,26 @@ watch(canManageTitles, loadTitleLibrary, { immediate: true });
     </AdminDialog>
   </div>
 </template>
+
+<style scoped>
+.ban-presets {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 110px), 1fr));
+}
+.ban-presets button.ban-permanent[aria-pressed="true"] {
+  background: var(--ds-color-danger-soft);
+  color: var(--ds-color-danger);
+}
+.ban-fields {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+}
+.ban-fields > div {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+}
+.ban-fields .admin-field-label { margin-bottom: 0; }
+</style>

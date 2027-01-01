@@ -106,8 +106,8 @@ async function submit() {
 </script>
 
 <template>
-  <div class="max-w-[520px] mx-auto my-6">
-    <div class="ds-card p-6 flex flex-col gap-4">
+  <div class="max-w-[560px] mx-auto my-6">
+    <div class="ds-card p-4 sm:p-6 flex flex-col gap-5">
       <div class="flex items-center gap-3">
         <img src="/logo.svg" alt="" width="36" height="36" class="rounded-[10px]" />
         <h1 class="text-[1.25rem] font-semibold">站点初始化</h1>
@@ -120,7 +120,7 @@ async function submit() {
 
         <div v-else-if="statusError" key="status-error" class="py-6 text-center flex flex-col items-center gap-3">
           <p class="text-[0.875rem] text-[var(--ds-color-danger)]">{{ statusError }}</p>
-          <button type="button" class="ds-btn ds-btn--sm" @click="loadSetupStatus">重试</button>
+          <button type="button" class="ds-btn ds-btn--soft" @click="loadSetupStatus">重试</button>
         </div>
 
         <div v-else key="ready" class="flex flex-col gap-4">
@@ -135,10 +135,10 @@ async function submit() {
             </div>
           </Transition>
 
-          <form class="flex flex-col gap-3.5" @submit.prevent="submit">
+          <form class="flex flex-col gap-5" @submit.prevent="submit">
             <Transition name="ds-expand">
-              <div v-if="setupTokenRequired" class="flex flex-col gap-1">
-                <label class="text-[0.8125rem] font-semibold" for="setup-token">初始化令牌</label>
+              <div v-if="setupTokenRequired" class="flex flex-col gap-1.5">
+                <label for="setup-token">初始化令牌</label>
                 <input
                   id="setup-token"
                   v-model="setupToken"
@@ -149,47 +149,60 @@ async function submit() {
               </div>
             </Transition>
 
-            <div class="flex flex-col gap-1">
-              <label class="text-[0.8125rem] font-semibold" for="setup-site-name">站点名称</label>
-              <input id="setup-site-name" v-model="siteName" type="text" maxlength="40" class="ds-input" required />
-            </div>
-            <div class="flex flex-col gap-1">
-              <label class="text-[0.8125rem] font-semibold" for="setup-mode">站点模式</label>
-              <select id="setup-mode" v-model="siteMode" class="ds-select">
-                <option value="forum">社区论坛</option><option value="blog">个人博客</option>
-              </select>
-            </div>
-            <div class="flex flex-col gap-1">
-              <label class="text-[0.8125rem] font-semibold" for="setup-intro">站点简介</label>
-              <input id="setup-intro" v-model="siteIntro" type="text" maxlength="160" class="ds-input" />
-            </div>
+            <fieldset>
+              <legend>站点信息</legend>
+              <div class="setup-fields">
+                <div>
+                  <label for="setup-site-name">站点名称</label>
+                  <input id="setup-site-name" v-model="siteName" type="text" maxlength="40" class="ds-input" required />
+                </div>
+                <div>
+                  <label for="setup-mode">站点模式</label>
+                  <select id="setup-mode" v-model="siteMode" class="ds-select">
+                    <option value="forum">社区论坛</option><option value="blog">个人博客</option>
+                  </select>
+                </div>
+                <div class="col-span-full">
+                  <label for="setup-intro">站点简介</label>
+                  <input id="setup-intro" v-model="siteIntro" type="text" maxlength="160" class="ds-input" />
+                </div>
+              </div>
+            </fieldset>
 
-            <div class="flex flex-col gap-1">
-              <label class="text-[0.8125rem] font-semibold" for="setup-admin-id">站长用户名</label>
-              <input id="setup-admin-id" v-model="adminUsername" type="text" maxlength="32" class="ds-input" required />
-            </div>
+            <fieldset>
+              <legend>站长账号</legend>
+              <div class="setup-fields">
+                <div>
+                  <label for="setup-admin-id">站长用户名</label>
+                  <input id="setup-admin-id" v-model="adminUsername" type="text" maxlength="32" class="ds-input" required />
+                </div>
+                <div>
+                  <label for="setup-admin-pwd">站长密码（8–128 位）</label>
+                  <input id="setup-admin-pwd" v-model="adminPassword" type="password" minlength="8" maxlength="128" class="ds-input" required />
+                </div>
+              </div>
+            </fieldset>
 
-            <div class="flex flex-col gap-1">
-              <label class="text-[0.8125rem] font-semibold" for="setup-admin-pwd">站长密码（8–128 位）</label>
-              <input id="setup-admin-pwd" v-model="adminPassword" type="password" minlength="8" maxlength="128" class="ds-input" required />
-            </div>
-
-            <div class="flex flex-col gap-1">
-              <label class="text-[0.8125rem] font-semibold" for="setup-preset">初始预设</label>
-              <select id="setup-preset" v-model="preset" class="ds-select" @change="onPresetChange">
-                <option value="forum">通用论坛</option>
-                <option value="legacy">兼容旧版</option>
-              </select>
-            </div>
-
-            <div class="flex flex-col gap-1">
-              <label class="text-[0.8125rem] font-semibold" for="setup-wall">登录墙</label>
-              <select id="setup-wall" v-model="loginWall" class="ds-select" @change="loginWallTouched = true">
-                <option value="none">开放浏览</option>
-                <option value="soft">软登录墙</option>
-                <option value="hard">硬登录墙</option>
-              </select>
-            </div>
+            <fieldset>
+              <legend>访问设置</legend>
+              <div class="setup-fields">
+                <div>
+                  <label for="setup-preset">初始预设</label>
+                  <select id="setup-preset" v-model="preset" class="ds-select" @change="onPresetChange">
+                    <option value="forum">通用论坛</option>
+                    <option value="legacy">兼容旧版</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="setup-wall">登录墙</label>
+                  <select id="setup-wall" v-model="loginWall" class="ds-select" @change="loginWallTouched = true">
+                    <option value="none">开放浏览</option>
+                    <option value="soft">软登录墙</option>
+                    <option value="hard">硬登录墙</option>
+                  </select>
+                </div>
+              </div>
+            </fieldset>
 
             <Transition name="ds-expand">
               <p
@@ -214,3 +227,30 @@ async function submit() {
     </div>
   </div>
 </template>
+
+<style scoped>
+fieldset { min-width: 0; }
+legend {
+  width: 100%;
+  border-top: 1px solid var(--ds-color-border);
+  padding: 16px 0 12px;
+  font-size: var(--ds-text-md);
+  font-weight: 600;
+}
+.setup-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  gap: 14px 16px;
+}
+.setup-fields > div {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 6px;
+}
+label {
+  font-size: var(--ds-text-sm);
+  font-weight: 500;
+  color: var(--ds-color-text-2);
+}
+</style>

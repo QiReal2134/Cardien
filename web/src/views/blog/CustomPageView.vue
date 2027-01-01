@@ -70,6 +70,6 @@ onUnmounted(() => {
 <style scoped>
 .blog-page { padding: 20px var(--stream-gutter); max-width: 820px; margin-inline: auto; }
 .page-head { margin-bottom: 20px; border-bottom: 1px solid var(--ds-color-border); padding-bottom: 12px; }
-.page-head h1 { font-size: var(--ds-text-2xl); font-weight: 700; }
+.page-head h1 { font-family: var(--ds-reading-font); font-size: var(--ds-text-2xl); font-weight: var(--td-font-weight-semibold); }
 .state-msg { padding: 48px 12px; text-align: center; color: var(--ds-color-text-3); font-size: var(--ds-text-sm); }
 </style>

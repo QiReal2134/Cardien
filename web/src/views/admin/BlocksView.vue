@@ -193,7 +193,7 @@ onUnmounted(() => {
           {{ loading ? '加载中…' : `共 ${blocks.length} 个板块` }}
         </span>
         <div class="flex items-center gap-2">
-          <t-button variant="outline" :loading="loading" @click="loadBlocks(true)">刷新</t-button>
+          <t-button variant="text" :loading="loading" @click="loadBlocks(true)">刷新</t-button>
           <t-button theme="primary" @click="openCreate">新建板块</t-button>
         </div>
       </div>
@@ -253,20 +253,20 @@ onUnmounted(() => {
     >
       <div class="flex flex-col gap-3">
         <div>
-          <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">板块标识</div>
+          <div class="admin-field-label">板块标识</div>
           <t-input v-model="newSlug" :maxlength="32" placeholder="2–32 位小写字母、数字、- 或 _" />
         </div>
         <div>
-          <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">板块名称</div>
+          <div class="admin-field-label">板块名称</div>
           <t-input v-model="newName" :maxlength="24" />
         </div>
         <div>
-          <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">简介</div>
+          <div class="admin-field-label">简介</div>
           <t-textarea v-model="newDescription" :maxlength="120" :autosize="{ minRows: 2, maxRows: 4 }" />
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
-            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">排序</div>
+            <div class="admin-field-label">排序</div>
             <t-input-number v-model="newSortOrder" :min="0" :max="9999" style="width: 100%" />
           </div>
           <div class="flex flex-col justify-center gap-2">
@@ -293,16 +293,16 @@ onUnmounted(() => {
     >
       <div class="flex flex-col gap-3">
         <div>
-          <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">板块名称</div>
+          <div class="admin-field-label">板块名称</div>
           <t-input v-model="editName" :maxlength="24" />
         </div>
         <div>
-          <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">简介</div>
+          <div class="admin-field-label">简介</div>
           <t-textarea v-model="editDescription" :maxlength="120" :autosize="{ minRows: 2, maxRows: 4 }" />
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
-            <div class="text-[0.75rem] mb-1 text-[var(--ds-color-text-3)]">排序</div>
+            <div class="admin-field-label">排序</div>
             <t-input-number v-model="editSortOrder" :min="0" :max="9999" style="width: 100%" />
           </div>
           <div class="flex flex-col justify-center gap-2">

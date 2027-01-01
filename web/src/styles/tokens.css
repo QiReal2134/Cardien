@@ -18,13 +18,12 @@
   --td-radius-round: 999px;
   --td-radius-circle: 50%;
 
-  /* Apple 风格无衬线字体栈（优先 PingFang / SF Pro / HarmonyOS / Noto，避免 Windows 假粗体生硬感） */
-  --td-font-family: 'SF Pro Text', 'SF Pro Display', -apple-system, BlinkMacSystemFont,
-    'PingFang SC', 'HarmonyOS Sans SC', 'MiSans', 'Noto Sans SC', 'Source Han Sans SC',
-    'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif,
-    'Apple Color Emoji', 'Segoe UI Emoji', 'Segoe UI Symbol';
+  /* Keep controls, Chinese copy and Latin numerals on the same local UI faces. */
+  --td-font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI',
+    'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', 'HarmonyOS Sans SC',
+    'Noto Sans CJK SC', 'Noto Sans SC', 'Source Han Sans SC', system-ui, sans-serif;
   --td-font-family-medium: var(--td-font-family);
-  --td-font-weight-regular: 400;
+  --td-font-weight-regular: 425;
   --td-font-weight-medium: 500;
   --td-font-weight-semibold: 600;
   --td-font-size-body-small: 0.75rem;
@@ -79,15 +78,22 @@
   --td-anim-duration-moderate: 240ms;
   --td-anim-duration-slow: 300ms;
 
-  /* 布局与排版便捷令牌（Apple 清晰字阶，支持系统字号缩放至 200%） */
+  /* Rem-based type scale. Captions, controls, body and reading text. */
   --ds-text-xs: 0.8125rem;
-  --ds-text-sm: 0.875rem;
+  --ds-text-sm: var(--td-font-size-body-medium);
   --ds-text-base: 0.9375rem;
-  --ds-text-md: 1rem;
+  --ds-text-md: var(--td-font-size-body-large);
   --ds-text-lg: 1.0625rem;
-  --ds-text-xl: 1.25rem;
-  --ds-text-2xl: 1.5rem;
+  --ds-text-xl: var(--td-font-size-title-extraLarge);
+  --ds-text-2xl: var(--td-font-size-headline-small);
   --ds-text-3xl: 1.875rem;
+  --ds-leading-heading: 1.4;
+  --ds-leading-body: 1.65;
+  --ds-leading-reading: 1.8;
+  --ds-control-sm: 32px;
+  --ds-control-md: 36px;
+  --ds-control-lg: 42px;
+  --ds-control-touch: 44px;
 
   --ds-space-1: 4px;
   --ds-space-2: 8px;
@@ -99,6 +105,7 @@
   --ds-space-10: 40px;
 
   --ds-radius-sm: var(--td-radius-default);
+  --ds-radius-control: 8px;
   --ds-radius-md: var(--td-radius-medium);
   --ds-radius-lg: var(--td-radius-large);
   --ds-radius-xl: var(--td-radius-extraLarge);
@@ -117,7 +124,13 @@
   --ease-out: var(--td-anim-time-fn-ease-out);
   --ease-in: var(--td-anim-time-fn-ease-in);
   --ds-font: var(--td-font-family);
+  --ds-reading-font: var(--ds-font);
   --ds-mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
+  --font-sans: var(--ds-font);
+  --font-mono: var(--ds-mono);
+  --font-weight-normal: var(--td-font-weight-regular);
+  --font-weight-medium: var(--td-font-weight-medium);
+  --font-weight-semibold: var(--td-font-weight-semibold);
 }
 
 /* ---------- Light Theme Tokens ---------- */
@@ -296,6 +309,12 @@
   --ds-color-text-2: var(--td-gray-color-10);
   --ds-color-text-3: var(--td-text-color-secondary);
   --ds-color-muted: var(--td-gray-color-8);
+  --ds-code-keyword: #cf222e;
+  --ds-code-string: #087447;
+  --ds-code-number: #8e5b00;
+  --ds-profile-scrim: linear-gradient(
+    to top, rgba(10, 18, 32, 0.72), rgba(10, 18, 32, 0.34) 48%, rgba(10, 18, 32, 0.06)
+  );
 
   --ds-color-success: var(--td-success-color-6);
   --ds-color-success-soft: var(--td-success-color-1);
@@ -486,6 +505,12 @@
   --ds-color-text-2: var(--td-gray-color-4);
   --ds-color-text-3: var(--td-text-color-secondary);
   --ds-color-muted: #a2afbf;
+  --ds-code-keyword: #ff7b72;
+  --ds-code-string: #7ee787;
+  --ds-code-number: #ffa657;
+  --ds-profile-scrim: linear-gradient(
+    to top, rgba(8, 12, 22, 0.8), rgba(8, 12, 22, 0.42) 52%, rgba(8, 12, 22, 0.16)
+  );
 
   --ds-color-success: var(--td-success-color-7);
   --ds-color-success-soft: var(--td-success-color-1);
@@ -534,7 +559,7 @@
 /* ---------- Theme Presets (themePreset) ---------- */
 :root[data-theme-preset='editorial'] {
   --ds-color-brand-strong: var(--ds-color-brand-hover);
-  --td-font-family: 'Noto Serif SC', 'Source Han Serif SC', Georgia, 'Songti SC', serif;
+  --ds-reading-font: 'Noto Serif SC', 'Source Han Serif SC', 'Songti SC', Georgia, serif;
   --ds-color-bg: #faf7f2;
   --ds-color-surface: #fffdf9;
   --ds-color-surface-soft: #f3ede2;

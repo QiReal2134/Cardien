@@ -86,15 +86,15 @@ async function share() {
         class="ds-modal post-share outline-none">
         <div class="flex items-center justify-between">
           <h2 class="text-base font-semibold">分享帖子</h2>
-          <button type="button" class="ds-btn ds-btn--ghost" aria-label="关闭" @click="emit('close')">
+          <button type="button" class="ds-btn ds-btn--ghost ds-btn--icon" aria-label="关闭" @click="emit('close')">
             <IconSvg name="x" :size="18" />
           </button>
         </div>
         <img v-if="preview" :src="preview" alt="帖子分享卡片，包含原帖二维码" class="share-card" />
         <p v-if="message" role="status" class="text-sm py-4 text-[var(--ds-color-text-2)]">{{ message }}</p>
         <input v-if="manual" ref="input" class="ds-input" readonly :value="link" aria-label="帖子链接" />
-        <div v-if="link" class="flex gap-2 flex-wrap">
-          <button type="button" class="ds-btn" @click="copyLink">复制链接</button>
+        <div v-if="link" class="share-actions flex gap-2 flex-wrap">
+          <button type="button" class="ds-btn" :class="canShare || preview ? 'ds-btn--ghost' : 'ds-btn--primary'" @click="copyLink">复制链接</button>
           <a v-if="preview" class="ds-btn no-underline" :class="{ 'ds-btn--primary': !canShare }"
             :href="preview" :download="`post-${postId}.png`">保存图片</a>
           <button v-if="canShare" type="button" class="ds-btn ds-btn--primary" @click="share">分享</button>
@@ -106,20 +106,21 @@ async function share() {
 
 <style scoped>
 .post-share {
+  --ds-modal-width: 396px;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 12px;
-  padding: 12px 16px 16px;
-  max-width: 396px;
+}
+@media (min-width: 48rem) {
+  .post-share { padding: 12px 16px 16px; }
 }
 .share-card {
   display: block;
-  width: min(100%, 56dvh);
+  width: min(100%, 362px, 56dvh);
   margin: auto;
   border-radius: var(--ds-radius-sm);
   border: 1px solid var(--ds-color-border);
 }
-.post-share .ds-btn { height: 44px; padding-inline: 10px; }
-.post-share .ds-btn--ghost { min-width: 44px; margin-right: -8px; }
-.post-share .ds-btn:not(.ds-btn--ghost) { flex: 1; }
+.post-share .ds-btn--icon { margin-right: -6px; }
+.share-actions .ds-btn { padding-inline: 10px; flex: 1; }
 </style>

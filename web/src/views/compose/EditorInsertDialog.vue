@@ -99,7 +99,7 @@ function addTable() {
       <div class="actions">
         <button v-if="link" type="button" class="ds-btn ds-btn--ghost mr-auto"
           @click="emit('insert', replaceRange(link.range, link.label))">移除链接</button>
-        <button type="button" class="ds-btn" @click="emit('close')">取消</button>
+        <button type="button" class="ds-btn ds-btn--ghost" @click="emit('close')">取消</button>
         <button type="submit" class="ds-btn ds-btn--primary">{{ link ? '更新' : '插入' }}</button>
       </div>
     </form>
@@ -133,7 +133,7 @@ function addTable() {
       </div>
       <p v-if="error" role="alert" class="ds-field-error">{{ error }}</p>
       <div class="actions mt-4">
-        <button type="button" class="ds-btn" @click="emit('close')">取消</button>
+        <button type="button" class="ds-btn ds-btn--ghost" @click="emit('close')">取消</button>
         <button type="button" class="ds-btn ds-btn--primary" :disabled="!!error" @click="addTable">{{ table ? '更新' : '插入' }}</button>
       </div>
     </div>
@@ -142,7 +142,7 @@ function addTable() {
 
 <style scoped>
 label { display: grid; gap: 5px; color: var(--ds-color-text-2); font-size: .875rem; }
-.actions, .dimensions { display: flex; align-items: center; gap: 8px; justify-content: end; }
+.actions, .dimensions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: end; }
 .actions button { min-width: 76px; }
 .dimensions select { width: 76px; }
 .table-grid {

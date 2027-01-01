@@ -30,7 +30,15 @@ const auth = useAuthStore();
 const prefs = usePrefsStore();
 const site = useSiteStore();
 
+const mainContent = ref<HTMLElement | null>(null);
 const mobileMenuOpen = ref(false);
+
+function skipToContent() {
+  mobileMenuOpen.value = false;
+  mainContent.value?.focus({ preventScroll: true });
+  mainContent.value?.scrollIntoView({ block: 'start' });
+}
+
 function toggleMenu() {
   mobileMenuOpen.value = !mobileMenuOpen.value;
   if (mobileMenuOpen.value) {
@@ -115,6 +123,7 @@ watch(
 
 <template>
   <div class="min-h-dvh flex admin-shell" style="background: var(--ds-color-bg); color: var(--ds-color-text)">
+    <a class="skip-link" href="#admin-content" @click.prevent="skipToContent">跳到正文</a>
     <aside class="hidden md:flex w-[204px] xl:w-[224px] shrink-0 flex-col border-r border-[var(--ds-color-border)] bg-[var(--ds-color-surface)] p-4 gap-4 sticky top-0 h-dvh overflow-y-auto">
       <RouterLink to="/" class="flex items-center gap-2.5 px-2 py-1 no-underline text-[var(--ds-color-text)]">
         <img src="/logo.svg" alt="" width="30" height="30" class="rounded-[6px]" />
@@ -153,7 +162,7 @@ watch(
             </button>
             <h1 class="text-lg font-semibold truncate">{{ currentTab?.label || '管理后台' }}</h1>
           </div>
-          <div class="flex items-center gap-3 shrink-0">
+          <div class="flex items-center gap-1 shrink-0">
             <button type="button" class="admin-action inline-flex" @click="prefs.cycleTheme($event)"
               :aria-label="prefs.resolvedTheme === 'dark' ? '切换浅色' : '切换深色'">
               <IconSvg :name="prefs.resolvedTheme === 'dark' ? 'sun' : 'moon'" :size="19" />
@@ -183,7 +192,7 @@ watch(
       </div>
 
       <!-- Access Denied Guard Fallback -->
-      <main class="admin-content w-full flex-1 min-w-0">
+      <main id="admin-content" ref="mainContent" tabindex="-1" class="admin-content w-full flex-1 min-w-0">
         <Transition name="ds-fade" mode="out-in">
           <t-alert
             v-if="!auth.isLoggedIn"
@@ -219,11 +228,13 @@ watch(
             </template>
           </t-alert>
 
-          <RouterView v-else key="admin-view" v-slot="{ Component }">
-            <Transition name="ds-page" mode="out-in" :css="!prefs.motionReduced">
-              <component :is="Component" :key="route.path" />
-            </Transition>
-          </RouterView>
+          <div v-else key="admin-view">
+            <RouterView v-slot="{ Component }">
+              <Transition name="ds-page" mode="out-in" :css="!prefs.motionReduced">
+                <component :is="Component" :key="route.path" />
+              </Transition>
+            </RouterView>
+          </div>
         </Transition>
       </main>
     </div>
@@ -237,75 +248,185 @@ watch(
 @import "tdesign-vue-next/es/style/index.css" layer(tdesign);
 
 /* Keep text and solid-button palettes distinct, including on dark surfaces. */
-.admin-shell {
+:is(.admin-shell, .admin-edit-dialog) {
   --td-text-color-placeholder: #646872;
   --td-text-color-disabled: #686c75;
   --td-success-color: #136644;
   --td-warning-color: #914100;
   --td-error-color: #b02d2c;
   --admin-gutter: clamp(16px, 2vw, 36px);
+  --admin-header-height: 60px;
   --td-brand-color: var(--ds-color-brand-text);
   --td-brand-color-hover: var(--ds-color-brand-text);
   --td-brand-color-light: var(--ds-color-brand-soft);
+  --td-comp-size-m: var(--ds-control-md);
+  --td-comp-size-xl: var(--ds-control-lg);
+  --td-font-body-medium: var(--td-font-weight-regular) var(--ds-text-sm)/var(--td-line-height-body-medium) var(--ds-font);
+  font-family: var(--ds-font);
 }
-:root[data-theme="dark"] .admin-shell {
+:root[data-theme="dark"] :is(.admin-shell, .admin-edit-dialog) {
   --td-text-color-placeholder: #bcbec8;
   --td-text-color-disabled: #adafbb;
   --td-success-color: #75dfb0;
   --td-warning-color: #ffc079;
   --td-error-color: #ff9e98;
 }
-.admin-shell .t-button--variant-base:not(.t-button--theme-default):not(:disabled) {
+/* Dialogs are teleported outside the admin shell. Keep the same button scale there. */
+:is(.admin-shell, .admin-edit-dialog) .t-button {
+  min-height: var(--ds-control-md);
+  padding-inline: 14px;
+  border-radius: var(--ds-radius-control);
+  font: var(--td-font-weight-medium) var(--ds-text-sm)/1.4 var(--ds-font);
+  transition: background-color var(--dur-fast) var(--ds-ease), color var(--dur-fast) var(--ds-ease),
+              border-color var(--dur-fast) var(--ds-ease);
+}
+:is(.admin-shell, .admin-edit-dialog) .t-button.t-size-s {
+  min-height: var(--ds-control-sm);
+  padding-inline: 11px;
+  border-radius: var(--ds-radius-sm);
+  font-size: var(--ds-text-xs);
+}
+:is(.admin-shell, .admin-edit-dialog) .t-button.t-size-l {
+  min-height: var(--ds-control-lg);
+  padding-inline: 18px;
+  border-radius: var(--ds-radius-md);
+  font-size: var(--ds-text-base);
+}
+:is(.admin-shell, .admin-edit-dialog) .t-button.t-button--variant-text {
+  padding-inline: 8px;
+}
+:is(.admin-shell, .admin-edit-dialog) .t-button:is(.t-button--shape-square, .t-button--shape-circle) {
+  padding-inline: 0;
+}
+:is(.admin-shell, .admin-edit-dialog) .t-button.t-button--variant-text.t-is-disabled {
+  color: var(--td-text-color-disabled);
+  background: transparent;
+  opacity: .75;
+}
+:is(.admin-shell, .admin-edit-dialog) .t-button--variant-outline.t-button--theme-default:not(:disabled) {
+  color: var(--ds-color-text-2);
+  border-color: var(--ds-color-border);
+  background: var(--ds-color-surface);
+}
+:is(.admin-shell, .admin-edit-dialog) .t-button--variant-base:not(.t-button--theme-default):not(:disabled) {
   color: var(--action-fg, #fff);
   background: var(--action-bg);
   border-color: var(--action-bg);
+  font-weight: var(--td-font-weight-semibold);
 }
-.admin-shell .t-button--theme-primary {
+:is(.admin-shell, .admin-edit-dialog) .t-button--theme-primary {
   --action-bg: var(--ds-color-brand);
   --action-fg: var(--ds-color-on-brand);
 }
-.admin-shell .t-button--theme-success { --action-bg: #10714c; }
-.admin-shell .t-button--theme-danger { --action-bg: #b72d33; }
-.admin-shell .t-button--theme-warning { --action-bg: #964308; }
-.admin-shell .t-button--variant-base:not(.t-button--theme-default):hover:not(:disabled) {
-  filter: brightness(.9);
+:is(.admin-shell, .admin-edit-dialog) .t-button--theme-success { --action-bg: #10714c; }
+:is(.admin-shell, .admin-edit-dialog) .t-button--theme-danger { --action-bg: var(--ds-color-danger-solid); }
+:is(.admin-shell, .admin-edit-dialog) .t-button--theme-warning { --action-bg: #964308; }
+:is(.admin-shell, .admin-edit-dialog) .t-button:focus-visible {
+  outline: 2px solid var(--ds-color-focus);
+  outline-offset: 2px;
 }
-.admin-shell :is(.t-button--variant-outline, .t-button--variant-text):hover:not(:disabled) {
-  color: var(--ds-color-text);
+@media (hover: hover) {
+  :is(.admin-shell, .admin-edit-dialog) .t-button--theme-primary:hover:not(:disabled) {
+    --action-bg: var(--ds-color-brand-hover);
+  }
+  :is(.admin-shell, .admin-edit-dialog) :is(.t-button--variant-outline, .t-button--variant-text):hover:not(:disabled) {
+    background: var(--ds-color-surface-soft);
+    color: var(--ds-color-text);
+  }
+  :is(.admin-shell, .admin-edit-dialog) .t-button--theme-danger:is(.t-button--variant-outline, .t-button--variant-text):hover:not(:disabled) {
+    color: var(--ds-color-danger);
+    background: var(--ds-color-danger-soft);
+  }
+}
+/* Use the button itself to show selection, including when radio options wrap. */
+.admin-shell .t-radio-group.t-radio-group--filled {
+  padding: 3px;
+  gap: 2px;
+  border-radius: var(--ds-radius-md);
   background: var(--ds-color-surface-soft);
 }
-.admin-shell :is(.t-table th, .t-textarea__limit) { color: var(--td-text-color-placeholder); }
+.admin-shell .t-radio-group--filled .t-radio-group__bg-block,
+.admin-shell .t-radio-group--filled .t-radio-button::before { display: none; }
+.admin-shell .t-radio-group.t-radio-group--filled .t-radio-button {
+  min-height: var(--ds-control-sm);
+  padding-inline: 8px;
+  border-radius: var(--ds-radius-control);
+  color: var(--ds-color-text-2);
+  font: var(--td-font-weight-medium) var(--ds-text-sm)/1.4 var(--ds-font);
+  cursor: pointer;
+}
+.admin-shell .t-radio-group--filled .t-radio-button.t-is-disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+.admin-shell .t-radio-group--filled .t-radio-button:hover:not(.t-is-disabled) {
+  color: var(--ds-color-brand-strong);
+}
+.admin-shell .t-radio-group--filled .t-radio-button:has(:focus-visible) {
+  outline: 2px solid var(--ds-color-focus);
+  outline-offset: -2px;
+}
+.admin-shell .t-radio-group.t-radio-group--filled .t-radio-button.t-is-checked {
+  color: var(--ds-color-brand-strong);
+  background: var(--ds-color-surface);
+  box-shadow: inset 0 0 0 1px var(--ds-color-border);
+  font-weight: var(--td-font-weight-semibold);
+}
+@media (forced-colors: active) {
+  .admin-shell .t-radio-group--filled .t-radio-button.t-is-checked { text-decoration: underline; }
+}
+@media (max-width: 767px) {
+  :is(.admin-shell, .admin-edit-dialog) { --td-comp-size-m: var(--ds-control-touch); }
+  :is(.admin-shell, .admin-edit-dialog) .t-button,
+  :is(.admin-shell, .admin-edit-dialog) .t-button:is(.t-size-s, .t-size-l),
+  .admin-shell .t-radio-group.t-radio-group--filled .t-radio-button {
+    min-width: var(--ds-control-touch);
+    min-height: var(--ds-control-touch);
+  }
+  :is(.admin-shell, .admin-edit-dialog) :is(.t-input__inner, .t-textarea__inner) { font-size: 1rem; }
+  .admin-edit-dialog .t-input { padding-inline: 6px; }
+}
+.admin-shell .t-textarea__limit { color: var(--td-text-color-placeholder); }
 </style>
 
 <style scoped>
 @media (max-width: 767px) {
   .admin-shell { --admin-gutter: 12px; }
-  .admin-content :deep(.t-button) { min-height: 44px; min-width: 44px; }
 }
 .admin-header {
   background: var(--ds-color-surface);
   border-bottom: 1px solid var(--ds-color-border);
-  min-height: 60px;
+  min-height: var(--admin-header-height);
   padding-inline: var(--admin-gutter);
 }
-.admin-content { padding: var(--admin-gutter); }
+.admin-content {
+  padding: var(--admin-gutter);
+  scroll-margin-top: var(--admin-header-height);
+}
+.admin-content:focus-visible { outline-offset: -2px; }
 .admin-action {
-  min-width: 44px;
-  min-height: 44px;
+  min-width: var(--ds-control-touch);
+  min-height: var(--ds-control-touch);
+  padding-inline: 8px;
+  border-radius: var(--ds-radius-control);
   align-items: center;
   justify-content: center;
   cursor: pointer;
   color: var(--ds-color-text-2);
 }
-.admin-action:hover { color: var(--ds-color-brand-text); }
+.admin-action:hover, .admin-action[aria-expanded="true"] {
+  color: var(--ds-color-brand-strong);
+  background: var(--ds-color-surface-soft);
+}
 .admin-link {
   display: flex;
   align-items: center;
   min-height: 44px;
-  gap: 12px;
-  padding-inline: 14px;
-  font-size: .9375rem;
-  border-radius: var(--ds-radius-sm);
+  gap: 10px;
+  padding-inline: 12px;
+  font-size: var(--ds-text-sm);
+  font-weight: 500;
+  border-radius: var(--ds-radius-control);
   color: var(--ds-color-text-2);
   cursor: pointer;
 }
@@ -321,8 +442,13 @@ watch(
   box-shadow: none;
   border-radius: var(--ds-radius-md);
 }
-.admin-content :deep(.t-card__title) { font-size: 1rem; font-weight: 600; }
-.admin-content :deep(.t-table th) { background: var(--ds-color-surface-soft); font-weight: 500; }
+.admin-content :deep(.t-card__title) { font-size: var(--ds-text-md); font-weight: 600; }
+.admin-content :deep(.t-table th) {
+  background: var(--ds-color-surface-soft);
+  color: var(--ds-color-text-2);
+  font-size: var(--ds-text-xs);
+  font-weight: 600;
+}
 .admin-content :deep(.t-table :is(td, th)) { padding-block: 12px; border-color: var(--ds-color-border); }
 @media (max-width: 767px) {
   .admin-content :deep(.t-card__header) {
@@ -334,4 +460,5 @@ watch(
   .admin-content :deep(.t-card__actions) { max-width: 100%; margin-left: 0; }
   .admin-content :deep(.t-card__body) { padding: 16px; }
 }
+.admin-content :deep(.t-card__header + .t-card__body) { padding-top: 0; }
 </style>

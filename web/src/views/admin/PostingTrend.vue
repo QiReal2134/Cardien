@@ -36,7 +36,7 @@ function previewDay(event: PointerEvent) {
   <t-card title="发帖趋势" :bordered="true" :loading="loading">
     <!-- TCard detects named slots on mount, before the overview request resolves. -->
     <template #actions>
-      <div v-if="monthly && monthly.length >= 30" role="group" aria-label="趋势周期" class="periods">
+      <div v-if="monthly && monthly.length >= 30" role="group" aria-label="趋势周期" class="periods ds-segment">
         <button v-for="n in ([7, 30] as const)" :key="n" type="button" :aria-pressed="period === n"
           @click="period = n">{{ n }} 日</button>
       </div>
@@ -67,22 +67,6 @@ function previewDay(event: PointerEvent) {
 </template>
 
 <style scoped>
-.periods { display: inline-flex; gap: 2px; }
-.periods button {
-  min-width: 48px;
-  min-height: 32px;
-  padding-inline: 8px;
-  color: var(--ds-color-text-2);
-  border-radius: var(--ds-radius-sm);
-  font-size: var(--ds-text-xs);
-  cursor: pointer;
-}
-.periods button:hover { background: var(--ds-color-surface-soft); }
-.periods [aria-pressed="true"] {
-  color: var(--ds-color-brand-strong);
-  background: var(--ds-color-brand-soft);
-  font-weight: 600;
-}
 .trend, .empty {
   font-size: var(--ds-text-xs);
   color: var(--ds-color-text-2);
@@ -143,8 +127,5 @@ function previewDay(event: PointerEvent) {
 @container (max-width: 420px) {
   .trend { height: 176px; }
   .ticks { font-size: .6875rem; }
-}
-@media (max-width: 767px) {
-  .periods button { min-height: 44px; }
 }
 </style>

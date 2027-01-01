@@ -69,7 +69,7 @@ watch(blockListRef, (el, _, cleanup) => {
           <IconSvg name="x" :size="15" />
         </button>
       </div>
-      <div v-if="recommendEnabled" ref="sortListRef" class="sort-tabs" role="tablist" aria-label="排序方式"
+      <div v-if="recommendEnabled" ref="sortListRef" class="sort-tabs ds-segment" role="tablist" aria-label="排序方式"
         @keydown.left.prevent="moveSort" @keydown.right.prevent="moveSort">
         <button type="button" role="tab" value="latest" :aria-selected="sortBy === 'latest'"
           :tabindex="sortBy === 'latest' ? 0 : -1" @click="selectSort('latest')">最新</button>
@@ -109,16 +109,16 @@ watch(blockListRef, (el, _, cleanup) => {
   .article-heading p { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 }
 .article-heading .stream-query { margin-block: 0 -7px; }
-.sort-tabs, .board-strip { display: flex; align-items: center; }
-.sort-tabs { flex: none; margin-right: -6px; gap: 4px; }
 .board-strip {
+  display: flex;
+  align-items: center;
   position: relative;
   gap: 16px;
   margin-inline: var(--stream-gutter);
   overflow-x: auto;
   border-bottom: 1px solid var(--ds-color-border);
 }
-.sort-tabs button, .board-strip button {
+.board-strip button {
   position: relative;
   display: inline-flex;
   gap: 4px;
@@ -134,12 +134,11 @@ watch(blockListRef, (el, _, cleanup) => {
 }
 .board-strip button { max-width: min(70%, 18em); }
 .board-strip button:focus-visible { outline-offset: -3px; }
-.sort-tabs button:hover, .board-strip button:hover { color: var(--ds-color-text); }
-[aria-selected="true"], [aria-pressed="true"] { font-weight: 600; }
-.sort-tabs button[aria-selected="true"], .board-strip button[aria-pressed="true"] {
+.board-strip button:hover { color: var(--ds-color-text); }
+.board-strip button[aria-pressed="true"] {
+  font-weight: var(--td-font-weight-semibold);
   color: var(--ds-color-brand-text);
 }
-.sort-tabs button[aria-selected="true"]::after,
 .board-strip button[aria-pressed="true"]::after {
   content: '';
   position: absolute;

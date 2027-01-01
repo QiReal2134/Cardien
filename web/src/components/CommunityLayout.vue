@@ -191,7 +191,7 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
   min-height: 44px;
   font-size: var(--ds-text-base);
   color: var(--ds-color-text-2);
-  border-radius: var(--ds-radius-sm);
+  border-radius: var(--ds-radius-control);
   text-decoration: none;
   transition: color var(--dur-fast) var(--ds-ease), background-color var(--dur-fast) var(--ds-ease);
 }
@@ -200,13 +200,14 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
 .entry:focus-visible { outline-offset: -2px; }
 .primary-nav .entry {
   color: var(--ds-color-text);
-  font-size: var(--ds-text-md);
-  min-height: 46px;
+  font-size: var(--ds-text-base);
+  font-weight: var(--td-font-weight-medium);
 }
 .primary-nav .entry > svg { stroke-width: 1.8; }
 .entry[aria-current="page"] {
   color: var(--ds-color-brand-strong);
-  font-weight: 600;
+  background: var(--ds-color-brand-soft);
+  font-weight: var(--td-font-weight-semibold);
 }
 .section-link { margin-top: 18px; }
 .section-link > svg:last-child { color: var(--ds-color-muted); }

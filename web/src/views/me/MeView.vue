@@ -173,6 +173,13 @@ const usernameCooldownDays = computed(() => {
 
 const myTotalViews = ref(0);
 
+const emptyListMessage = computed(() => {
+  if (searchText.value.trim()) return '未找到帖子';
+  if (activeTab.value === 'saved') return '暂无收藏';
+  if (activeTab.value === 'liked') return '暂无点赞';
+  return postsFilter.value === 'drafts' ? '暂无草稿或定时发布' : '暂无帖子';
+});
+
 const visibleItems = computed(() => {
   // Show pinned posts once, ahead of the timeline only in its default order.
   if (activeTab.value !== 'posts' || sortMode.value !== 'latest' || searchText.value.trim()) return items.value;
@@ -671,7 +678,7 @@ onUnmounted(() => {
     <!-- Guest State -->
     <div v-if="!auth.isLoggedIn || !auth.user" class="ds-card ds-mobile-flat p-10 text-center flex flex-col items-center gap-3">
       <AvatarBadge ghost size="xl" />
-      <h2 class="text-[1rem] font-semibold">未登录</h2>
+      <h1 class="text-base font-semibold">未登录</h1>
       <button type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">
         登录
       </button>
@@ -715,7 +722,7 @@ onUnmounted(() => {
 
               <div class="min-w-0 text-white me-hero-text">
                 <div class="flex items-center gap-2 flex-wrap">
-                  <h1 class="text-[1.1875rem] sm:text-[1.375rem] font-semibold tracking-[-0.02em] truncate text-white">
+                  <h1 class="text-xl sm:text-2xl font-semibold truncate text-white">
                     {{ auth.user.name }}
                   </h1>
                   <span
@@ -734,7 +741,7 @@ onUnmounted(() => {
                   <button
                     v-else
                     type="button"
-                    class="me-hero-pill border border-white/30 py-1 px-2.5 rounded-full text-[0.8125rem] text-white cursor-pointer transition-colors"
+                    class="ds-btn ds-btn--sm ds-btn--ghost me-hero-pill me-hero-action"
                     @click="selectTab('settings')"
                   >
                     编辑资料
@@ -744,22 +751,24 @@ onUnmounted(() => {
             </div>
 
             <!-- Right: Perspective Control -->
-            <div class="flex items-center gap-2 ml-auto max-md:order-first max-md:w-full max-md:justify-end">
-              <RouterLink
-                v-if="site.bootstrapped && site.isPluginEnabled('invites')"
-                to="/invites"
-                class="me-hero-pill h-9 sm:h-8 px-3 rounded-[var(--ds-radius-md)] text-[0.8125rem] font-medium inline-flex items-center gap-1.5 border border-white/30 text-white no-underline"
-              >
-                <IconSvg name="users" :size="15" /> 邀请同学
-              </RouterLink>
-              <button
-                type="button"
-                class="me-hero-pill h-9 sm:h-8 px-3 rounded-[var(--ds-radius-md)] text-[0.8125rem] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors border border-white/30 text-white"
-                @click="visitorPreview = true"
-              >
-                <IconSvg name="eye" :size="14" />
-                <span>访客视角</span>
-              </button>
+            <div class="ml-auto max-md:order-first max-md:w-full flex justify-end">
+              <div class="me-hero-pill inline-flex items-center flex-wrap p-0.5 gap-0.5 rounded-[var(--ds-radius-md)]">
+                <RouterLink
+                  v-if="site.bootstrapped && site.isPluginEnabled('invites')"
+                  to="/invites"
+                  class="ds-btn ds-btn--sm ds-btn--ghost me-hero-action no-underline"
+                >
+                  <IconSvg name="users" :size="16" /> 邀请同学
+                </RouterLink>
+                <button
+                  type="button"
+                  class="ds-btn ds-btn--sm ds-btn--ghost me-hero-action"
+                  @click="visitorPreview = true"
+                >
+                  <IconSvg name="eye" :size="16" />
+                  <span>访客视角</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -790,7 +799,7 @@ onUnmounted(() => {
               role="tab"
               :aria-selected="activeTab === tab.key"
               :tabindex="activeTab === tab.key ? 0 : -1"
-              class="relative min-w-11 min-h-12 text-[1rem] cursor-pointer"
+              class="relative min-w-11 min-h-12 text-[0.9375rem] font-medium cursor-pointer transition-colors hover:text-[var(--ds-color-brand-text)]"
               @click="selectTab(tab.key)"
             >{{ tab.label }}</button>
           </div>
@@ -810,7 +819,7 @@ onUnmounted(() => {
                 <div class="flex items-center gap-2 flex-wrap">
                   <button
                     type="button"
-                    class="ds-btn ds-btn--sm"
+                    class="ds-btn ds-btn--sm ds-btn--soft"
                     :disabled="avatarUploading"
                     @click="avatarInputRef?.click()"
                   >
@@ -819,7 +828,7 @@ onUnmounted(() => {
                   <button
                     v-if="auth.user.avatarUrl"
                     type="button"
-                    class="ds-btn ds-btn--sm"
+                    class="ds-btn ds-btn--sm ds-btn--ghost"
                     :disabled="avatarUploading"
                     @click="handleResetAvatar"
                   >
@@ -830,7 +839,7 @@ onUnmounted(() => {
 
               <form class="grid grid-cols-1 sm:grid-cols-2 gap-3" @submit.prevent="handleSaveProfile">
                 <div class="flex flex-col gap-1.5">
-                  <label for="me-profile-nickname" class="text-[0.8125rem] font-medium text-[var(--ds-color-text-2)]">昵称</label>
+                  <label for="me-profile-nickname" class="ds-label">昵称</label>
                   <input
                     id="me-profile-nickname"
                     v-model="profileNickname"
@@ -841,7 +850,7 @@ onUnmounted(() => {
                   />
                 </div>
                 <div class="flex flex-col gap-1.5">
-                  <label for="me-profile-username" class="text-[0.8125rem] font-medium text-[var(--ds-color-text-2)]">
+                  <label for="me-profile-username" class="ds-label">
                     {{ usernameCooldownDays > 0 ? `用户名（${usernameCooldownDays} 天后可改）` : '用户名' }}
                   </label>
                   <input
@@ -861,8 +870,9 @@ onUnmounted(() => {
                 >
                   {{ profileError }}
                 </p>
-                <div class="sm:col-span-2 flex justify-end pt-2 border-t border-[var(--ds-color-border)]">
-                  <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm" :disabled="profileSubmitting">
+                <div class="sm:col-span-2 flex justify-end pt-1">
+                  <button type="submit" class="ds-btn" :disabled="profileSubmitting"
+                    :class="profileSubmitting || profileNickname !== auth.user.name || profileUsername !== (auth.user.username ?? '') ? 'ds-btn--primary' : 'ds-btn--soft'">
                     {{ profileSubmitting ? '保存中…' : '保存资料' }}
                   </button>
                 </div>
@@ -873,7 +883,7 @@ onUnmounted(() => {
               <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)]">账号与安全</h2>
               <form class="grid grid-cols-1 sm:grid-cols-2 gap-3" @submit.prevent="handleChangePassword">
                 <div class="flex flex-col gap-1.5">
-                  <label for="me-current-pwd" class="text-[0.8125rem] font-medium text-[var(--ds-color-text-2)]">当前密码</label>
+                  <label for="me-current-pwd" class="ds-label">当前密码</label>
                   <input
                     id="me-current-pwd"
                     v-model="currentPassword"
@@ -884,7 +894,7 @@ onUnmounted(() => {
                   />
                 </div>
                 <div class="flex flex-col gap-1.5">
-                  <label for="me-new-pwd" class="text-[0.8125rem] font-medium text-[var(--ds-color-text-2)]">新密码</label>
+                  <label for="me-new-pwd" class="ds-label">新密码</label>
                   <input
                     id="me-new-pwd"
                     v-model="newPassword"
@@ -904,29 +914,30 @@ onUnmounted(() => {
                 >
                   {{ pwdError }}
                 </p>
-                <div class="sm:col-span-2 flex justify-end pt-2 border-t border-[var(--ds-color-border)]">
-                  <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm" :disabled="pwdSubmitting">
+                <div class="sm:col-span-2 flex justify-end pt-1">
+                  <button type="submit" class="ds-btn" :disabled="pwdSubmitting"
+                    :class="currentPassword || newPassword ? 'ds-btn--primary' : 'ds-btn--soft'">
                     {{ pwdSubmitting ? '修改中…' : '修改密码' }}
                   </button>
                 </div>
               </form>
 
               <div class="pt-4 border-t border-[var(--ds-color-border)] flex items-center justify-between gap-3 flex-wrap">
-                <div class="flex items-center gap-2 flex-wrap">
-                  <button type="button" class="ds-btn ds-btn--sm" @click="prefs.cyclePerfMode()">
+                <div class="flex items-center gap-0.5 p-1 flex-wrap rounded-[var(--ds-radius-md)] bg-[var(--ds-color-surface-soft)]">
+                  <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="prefs.cyclePerfMode()">
                     {{ perfLabel }}
                   </button>
                   <button
                     type="button"
-                    class="ds-btn ds-btn--sm"
+                    class="ds-btn ds-btn--ghost ds-btn--sm"
                     :disabled="!sysNotifSupported"
                     @click="toggleSystemNotification"
                   >
                     {{ sysNotifLabel }}
                   </button>
                 </div>
-                <button type="button" class="ds-btn ds-btn--danger ds-btn--sm" :disabled="loggingOut" @click="handleLogout">
-                  <IconSvg name="logout" :size="14" /> {{ loggingOut ? '退出中…' : '退出登录' }}
+                <button type="button" class="ds-btn ds-btn--danger ds-btn--sm ml-auto" :disabled="loggingOut" @click="handleLogout">
+                  <IconSvg name="logout" :size="16" /> {{ loggingOut ? '退出中…' : '退出登录' }}
                 </button>
               </div>
             </section>
@@ -936,36 +947,37 @@ onUnmounted(() => {
             <section class="ds-card ds-mobile-flat p-4 sm:p-6 flex flex-col gap-4">
               <div class="flex items-center justify-between gap-2 flex-wrap">
                 <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)]">邮箱与提醒</h2>
-                <span v-if="auth.user.email" class="text-xs text-[var(--ds-color-text-3)]">
+                <span v-if="auth.user.email" class="text-xs wrap-anywhere text-[var(--ds-color-text-3)]">
                   {{ auth.user.email }}{{ auth.user.emailVerified ? ' · 已验证' : '' }}
                 </span>
               </div>
-              <form class="grid grid-cols-1 sm:grid-cols-2 gap-3" @submit.prevent="handleBindEmail">
+              <form class="flex flex-wrap gap-3" @submit.prevent="handleBindEmail">
                 <input
                   v-model="bindEmailAddress"
                   type="email"
                   maxlength="255"
-                  class="ds-input"
+                  class="ds-input flex-[1_1_15rem] min-w-0"
                   placeholder="绑定邮箱"
                   aria-label="绑定邮箱"
                 />
-                <div class="flex items-center gap-2">
+                <div class="flex flex-wrap flex-[1_1_19rem] items-center gap-2">
                   <input
                     v-model="bindEmailCode"
                     type="text"
                     maxlength="6"
-                    class="ds-input min-w-0 flex-1"
+                    class="ds-input min-w-0 flex-[1_1_7rem]"
                     placeholder="6 位验证码"
                     aria-label="邮箱验证码"
                   />
-                  <button type="button" class="ds-btn ds-btn--sm shrink-0" :disabled="bindEmailSending" @click="handleSendBindEmailCode">
+                  <button type="button" class="ds-btn shrink-0" :class="bindEmailAddress && !bindEmailCode ? 'ds-btn--primary' : 'ds-btn--ghost'"
+                    :disabled="bindEmailSending" @click="handleSendBindEmailCode">
                     {{ bindEmailSending ? '发送中…' : '发验证码' }}
                   </button>
-                  <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm shrink-0" :disabled="bindEmailSaving">
+                  <button type="submit" class="ds-btn ml-auto shrink-0" :class="bindEmailCode ? 'ds-btn--primary' : 'ds-btn--soft'" :disabled="bindEmailSaving">
                     绑定
                   </button>
                 </div>
-                <p v-if="bindEmailError" class="sm:col-span-2 text-xs text-[var(--ds-color-danger)]">{{ bindEmailError }}</p>
+                <p v-if="bindEmailError" class="w-full text-xs text-[var(--ds-color-danger)]">{{ bindEmailError }}</p>
               </form>
               <label class="inline-flex items-center gap-2 text-sm cursor-pointer">
                 <input
@@ -983,10 +995,10 @@ onUnmounted(() => {
               <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)]">第三方账号</h2>
               <div v-if="oauthAccounts.length" class="flex flex-col gap-2">
                 <div v-for="acc in oauthAccounts" :key="acc.id" class="flex items-center justify-between gap-3 text-sm">
-                  <span>{{ acc.provider }} · {{ acc.providerUsername || acc.providerEmail || '已绑定' }}</span>
+                  <span class="wrap-anywhere">{{ acc.provider }} · {{ acc.providerUsername || acc.providerEmail || '已绑定' }}</span>
                   <button
                     type="button"
-                    class="ds-btn ds-btn--sm ds-btn--danger"
+                    class="ds-btn ds-btn--sm ds-btn--danger shrink-0"
                     :disabled="unbindingIds.has(acc.id)"
                     @click="handleUnbindOauth(acc.id)"
                   >
@@ -999,9 +1011,9 @@ onUnmounted(() => {
                   v-for="p in oauthProviders"
                   :key="p.id"
                   :href="`/api/auth/oauth/${encodeURIComponent(p.id)}/start?mode=bind&redirect=%2Fme`"
-                  class="ds-btn ds-btn--sm no-underline"
+                  class="ds-btn ds-btn--soft ds-btn--sm no-underline max-w-full"
                 >
-                  绑定 {{ p.label }}
+                  <span class="truncate">绑定 {{ p.label }}</span>
                 </a>
               </div>
             </section>
@@ -1009,8 +1021,8 @@ onUnmounted(() => {
 
           <template v-else>
             <section class="ds-card ds-mobile-flat overflow-hidden">
-              <div class="flex items-center gap-4 mx-4 md:mx-6 py-2 border-b border-[var(--ds-color-border)]">
-                <label class="flex items-center gap-2 flex-1 min-w-0 text-[var(--ds-color-muted)]">
+              <div class="flex flex-wrap items-center gap-x-4 mx-4 md:mx-6 py-2 border-b border-[var(--ds-color-border)]">
+                <label class="flex items-center gap-2 flex-[1_0_8rem] min-w-0 text-[var(--ds-color-muted)]">
                   <IconSvg name="search" :size="17" class="shrink-0" />
                   <input
                     v-model="searchText"
@@ -1021,15 +1033,17 @@ onUnmounted(() => {
                     class="w-full min-w-0 h-11 md:h-9 md:text-sm text-[var(--ds-color-text)] placeholder:text-[var(--ds-color-muted)]"
                   />
                 </label>
-                <select v-if="activeTab === 'posts'" v-model="postsFilter" aria-label="状态筛选" class="text-sm text-[var(--ds-color-text-2)] bg-[var(--ds-color-surface)] h-11 md:h-9 cursor-pointer">
-                  <option value="all">全部帖子</option>
-                  <option value="drafts">草稿与定时</option>
-                </select>
-                <select v-model="sortMode" aria-label="排序方式" class="text-sm text-[var(--ds-color-text-2)] bg-[var(--ds-color-surface)] h-11 md:h-9 cursor-pointer">
-                  <option value="latest">最新发布</option>
-                  <option value="likes">最多点赞</option>
-                  <option value="views">最多浏览</option>
-                </select>
+                <div class="flex flex-wrap items-center gap-x-4">
+                  <select v-if="activeTab === 'posts'" v-model="postsFilter" aria-label="状态筛选" class="text-sm text-[var(--ds-color-text-2)] bg-[var(--ds-color-surface)] h-11 md:h-9 cursor-pointer">
+                    <option value="all">全部帖子</option>
+                    <option value="drafts">草稿与定时</option>
+                  </select>
+                  <select v-model="sortMode" aria-label="排序方式" class="text-sm text-[var(--ds-color-text-2)] bg-[var(--ds-color-surface)] h-11 md:h-9 cursor-pointer">
+                    <option value="latest">最新发布</option>
+                    <option value="likes">最多点赞</option>
+                    <option value="views">最多浏览</option>
+                  </select>
+                </div>
               </div>
 
               <!-- Error / Loading / Empty / Grid -->
@@ -1054,9 +1068,9 @@ onUnmounted(() => {
 
               <div v-else-if="!visibleItems.length" class="p-10 text-center flex flex-col items-center gap-3">
                 <p class="text-[0.9375rem] text-[var(--ds-color-text-3)]">
-                  {{ searchText.trim() ? '未找到帖子' : activeTab === 'saved' ? '暂无收藏' : activeTab === 'liked' ? '暂无点赞' : '暂无帖子' }}
+                  {{ emptyListMessage }}
                 </p>
-                <button v-if="searchText.trim()" type="button" class="ds-btn ds-btn--sm" @click="searchText = ''">
+                <button v-if="searchText.trim()" type="button" class="ds-btn ds-btn--soft ds-btn--sm" @click="searchText = ''">
                   清除搜索
                 </button>
                 <RouterLink v-else-if="activeTab === 'saved'" to="/articles" class="ds-btn ds-btn--primary ds-btn--sm no-underline">
@@ -1126,7 +1140,7 @@ onUnmounted(() => {
 
               <div v-if="!loading && !errorMsg && hasMore" ref="loadSentinel" class="py-3 text-center">
                 <p v-if="moreError" class="text-sm text-[var(--ds-color-danger)] mb-2" role="alert">{{ moreError }}</p>
-                <button type="button" class="ds-btn ds-btn--sm" :disabled="loadingMore" @click="loadList(false)">
+                <button type="button" class="ds-btn ds-btn--ghost" :disabled="loadingMore" @click="loadList(false)">
                   {{ loadingMore ? '加载中…' : moreError ? '重试' : '加载更多' }}
                 </button>
               </div>
@@ -1231,34 +1245,23 @@ onUnmounted(() => {
 }
 @media (max-width: 767px) {
   .profile-aside { border-top: 1px solid var(--ds-color-border); }
-  button.me-hero-pill { min-height: 44px; }
 }
 
 .me-hero-scrim {
-  background: linear-gradient(
-    to top,
-    rgba(10, 18, 32, 0.72) 0%,
-    rgba(10, 18, 32, 0.34) 48%,
-    rgba(10, 18, 32, 0.06) 100%
-  );
-}
-:global([data-theme='dark']) .me-hero-scrim {
-  background: linear-gradient(
-    to top,
-    rgba(8, 12, 22, 0.8) 0%,
-    rgba(8, 12, 22, 0.42) 52%,
-    rgba(8, 12, 22, 0.16) 100%
-  );
+  background: var(--ds-profile-scrim);
 }
 .me-hero-text {
   text-shadow: 0 1px 4px rgba(0, 0, 0, 0.38);
 }
 .me-hero-pill {
-  background: rgba(15, 23, 42, 0.36);
+  background: rgba(15, 23, 42, 0.5);
   -webkit-backdrop-filter: blur(8px);
   backdrop-filter: blur(8px);
 }
-button.me-hero-pill:hover {
-  background: rgba(15, 23, 42, 0.54);
+.me-hero-action, .me-hero-action:hover:not(:disabled) {
+  color: white;
+}
+.me-hero-action:hover:not(:disabled), .me-hero-action:active:not(:disabled) {
+  background: rgba(15, 23, 42, 0.72);
 }
 </style>

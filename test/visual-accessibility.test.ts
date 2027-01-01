@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { createApp, h, nextTick, type App } from 'vue';
-import { parse } from 'vue/compiler-sfc';
+import { compileStyle, parse } from 'vue/compiler-sfc';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import { createPinia } from 'pinia';
 import Cardien from '@web/App.vue';
@@ -35,6 +35,12 @@ beforeAll(() => {
   const read = (path: string) => readFileSync(`web/src/${path}`, 'utf8');
   const sheets = ['components/CommunityLayout', 'views/admin/AdminLayout', 'views/admin/AdminSwitch']
     .flatMap(file => parse(read(`${file}.vue`)).descriptor.styles.map(s => s.content));
+  // Compile scoped selectors so a misplaced :global() can't silently target the theme root.
+  for (const filename of ['components/MarkdownBody.vue', 'views/me/MeView.vue']) {
+    for (const block of parse(read(filename)).descriptor.styles) {
+      sheets.push(compileStyle({ filename, source: block.content, scoped: block.scoped, id: 'data-v-audit' }).code);
+    }
+  }
   const css = document.head.appendChild(document.createElement('style'));
   // jsdom has no pointer states or pseudo-element rendering. Expose them on the fixture.
   css.textContent = [read('styles/tokens.css'), read('styles/base.css'), ...sheets].join('\n')
@@ -46,28 +52,57 @@ afterEach(() => {
   app?.unmount();
   app = undefined;
   document.body.replaceChildren();
+  document.documentElement.classList.remove('dark');
+  delete document.documentElement.dataset.theme;
+  delete document.documentElement.dataset.themePreset;
   localStorage.clear();
   vi.unstubAllGlobals();
 });
 
 it.each(['default', 'editorial', 'midnight', 'forest', 'sunset'])('keeps controls legible in both %s palettes', preset => {
   document.body.innerHTML = `
+    <div class="md-prose" data-v-audit>
+      <div class="md-code-wrap"><span class="hl-kw"></span><span class="hl-str"></span><span class="hl-num"></span></div>
+    </div>
+    <div class="me-hero-scrim" data-v-audit></div>
     <a class="entry" aria-current="page"></a>
     <div class="admin-shell" style="background:var(--ds-color-surface)">
       <a class="admin-link" aria-current="page"></a>
       <button class="t-button--variant-base t-button--theme-primary"></button>
       <button class="admin-switch" aria-checked="true"><span><i></i></span></button>
     </div>
+    <div style="background:var(--ds-color-surface)">
+      <button class="ds-btn ds-btn--primary"></button>
+      <button class="ds-btn ds-btn--primary hover"></button>
+      <button class="ds-btn ds-btn--soft"></button>
+      <button class="ds-btn ds-btn--soft hover"></button>
+      <div class="ds-segment">
+        <button aria-selected="false"></button>
+        <button aria-selected="true"></button>
+      </div>
+    </div>
     <button class="ds-btn ds-btn--danger"></button>
     <button class="ds-btn ds-btn--danger hover"></button>
     <button class="ds-btn ds-btn--danger hover active"></button>`;
+  const scrims = new Set<string>();
   for (const theme of ['light', 'dark']) {
     Object.assign(document.documentElement.dataset, { theme, themePreset: preset });
-    for (const el of document.querySelectorAll('.t-button--theme-primary, .ds-btn, .entry, .admin-link')) {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    expect(style('html').backgroundImage).toBe('none');
+    scrims.add(style('.me-hero-scrim').backgroundImage);
+    for (const el of document.querySelectorAll('.md-code-wrap span')) {
+      expect(contrast(getComputedStyle(el).color, style('.md-code-wrap').backgroundColor),
+        `${theme} ${el.className}`).toBeGreaterThanOrEqual(4.5);
+    }
+    for (const el of document.querySelectorAll('.t-button--theme-primary, .ds-btn, .ds-segment > button, .entry, .admin-link')) {
       const { color, backgroundColor } = getComputedStyle(el);
       const surface = getComputedStyle(el.parentElement!).backgroundColor;
       expect(contrast(color, backgroundColor, surface), `${theme} ${el.className}`).toBeGreaterThanOrEqual(4.5);
     }
+    const selected = style('.ds-segment [aria-selected="true"]');
+    const idle = style('.ds-segment [aria-selected="false"]');
+    expect(selected.backgroundColor).toBe(getComputedStyle(document.querySelector('.ds-segment')!.parentElement!).backgroundColor);
+    expect(Number(selected.fontWeight)).toBeGreaterThan(Number(idle.fontWeight));
     expect(contrast(style('.admin-switch i').backgroundColor, style('.admin-switch span').backgroundColor))
       .toBeGreaterThanOrEqual(3);
     if (preset !== 'default') {
@@ -76,6 +111,7 @@ it.each(['default', 'editorial', 'midnight', 'forest', 'sunset'])('keeps control
         .toBe(style('html').getPropertyValue('--ds-color-brand-hover'));
     }
   }
+  expect(scrims.size).toBe(2);
 });
 
 it('keeps the gold check legible in each badge size', () => {

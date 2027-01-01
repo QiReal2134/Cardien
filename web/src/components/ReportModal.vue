@@ -81,44 +81,41 @@ async function submit() {
         aria-label="举报不当内容"
         @click.self="emit('close')"
       >
-      <div ref="dialogRef" tabindex="-1" class="ds-modal outline-none">
+      <div ref="dialogRef" tabindex="-1" class="ds-modal ds-modal--form outline-none">
         <div class="flex items-center justify-between gap-2 mb-3">
           <div class="flex items-center gap-2">
             <IconSvg name="flag" :size="18" class="text-[var(--ds-color-danger)]" />
             <h2 class="text-[1rem] font-semibold">举报</h2>
           </div>
-          <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm !px-1.5" aria-label="关闭" @click="emit('close')">
+          <button type="button" class="ds-btn ds-btn--ghost ds-btn--icon" aria-label="关闭" @click="emit('close')">
             <IconSvg name="x" :size="18" />
           </button>
         </div>
 
         <form class="flex flex-col gap-3" @submit.prevent="submit">
-          <div class="grid grid-cols-1 gap-1.5">
-            <label
-              v-for="code in REPORT_REASON_CODES"
-              :key="code"
-              class="flex items-center gap-2.5 px-3 py-2 rounded-[var(--ds-radius-md)] border cursor-pointer text-[0.8125rem] transition-all duration-150 hover:border-[var(--ds-color-border-hover)] active:scale-[0.99]"
-              :style="
-                reasonCode === code
-                  ? { background: 'var(--ds-color-brand-soft)', borderColor: 'var(--ds-color-brand)', color: 'var(--ds-color-brand-text)' }
-                  : { background: 'var(--ds-color-surface)', borderColor: 'var(--ds-color-border)', color: 'var(--ds-color-text-2)' }
-              "
-            >
-              <input v-model="reasonCode" type="radio" :value="code" class="accent-[var(--ds-color-brand)]" />
-              <span>{{ reasonLabels[code] }}</span>
-            </label>
-          </div>
+          <div class="ds-modal-fields flex flex-col gap-3">
+            <div class="reason-list" role="group" aria-label="举报原因">
+              <label
+                v-for="code in REPORT_REASON_CODES"
+                :key="code"
+                class="flex items-center gap-2.5 max-md:min-h-11 px-3 py-2 cursor-pointer"
+              >
+                <input v-model="reasonCode" type="radio" :value="code" class="shrink-0 accent-[var(--ds-color-brand)]" />
+                <span>{{ reasonLabels[code] }}</span>
+              </label>
+            </div>
 
-          <div class="flex flex-col gap-1">
-            <label class="text-[0.75rem] text-[var(--ds-color-text-3)]" for="report-detail">补充说明</label>
-            <textarea
-              id="report-detail"
-              v-model="detail"
-              rows="3"
-              maxlength="500"
-              class="ds-textarea"
-              placeholder="补充说明"
-            />
+            <div class="flex flex-col gap-1">
+              <label class="ds-label" for="report-detail">补充说明</label>
+              <textarea
+                id="report-detail"
+                v-model="detail"
+                rows="3"
+                maxlength="500"
+                class="ds-textarea"
+                placeholder="补充说明"
+              />
+            </div>
           </div>
 
           <Transition name="ds-expand">
@@ -133,7 +130,7 @@ async function submit() {
           </Transition>
 
           <div class="flex justify-end gap-2 mt-1">
-            <button type="button" class="ds-btn" @click="emit('close')">取消</button>
+            <button type="button" class="ds-btn ds-btn--ghost" @click="emit('close')">取消</button>
             <button type="submit" class="ds-btn ds-btn--danger" :disabled="submitting">
               {{ submitting ? '提交中…' : '确认举报' }}
             </button>
@@ -144,3 +141,26 @@ async function submit() {
     </Transition>
   </Teleport>
 </template>
+
+<style scoped>
+.reason-list {
+  padding: 4px;
+  background: var(--ds-color-surface-soft);
+  border-radius: var(--ds-radius-md);
+}
+.reason-list label {
+  color: var(--ds-color-text-2);
+  border-radius: var(--ds-radius-control);
+  font-size: var(--ds-text-sm);
+  overflow-wrap: anywhere;
+}
+@media (hover: hover) {
+  .reason-list label:hover { background: var(--ds-color-surface-sink); }
+}
+.reason-list label:has(:checked) {
+  color: var(--ds-color-brand-strong);
+  background: var(--ds-color-surface);
+  box-shadow: inset 0 0 0 1px var(--ds-color-border);
+  font-weight: var(--td-font-weight-medium);
+}
+</style>

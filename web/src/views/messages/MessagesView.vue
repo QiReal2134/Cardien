@@ -529,7 +529,7 @@ onUnmounted(() => {
       <h1 class="sr-only">私信</h1>
       <div class="flex flex-1 flex-col items-center justify-center gap-4 pb-16">
         <IconSvg name="mail" :size="36" class="text-[var(--ds-color-muted)]" />
-        <button type="button" class="ds-btn" @click="auth.openAuthModal('login')">登录后查看私信</button>
+        <button type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">登录后查看私信</button>
       </div>
     </div>
 
@@ -538,11 +538,12 @@ onUnmounted(() => {
         class="md:border-r border-[var(--ds-color-border)] flex-col min-h-0 min-w-0"
         :class="hasActivePane ? 'hidden md:flex' : 'flex'"
       >
-        <div class="h-14 shrink-0 pl-4 pr-2 border-b border-[var(--ds-color-border)] flex items-center justify-between">
+        <div class="h-14 shrink-0 px-4 border-b border-[var(--ds-color-border)] flex items-center justify-between">
           <h1 class="text-lg font-semibold">私信</h1>
           <button
             type="button"
-            class="flex items-center h-11 px-2 gap-1 text-sm font-medium text-[var(--ds-color-brand-text)] cursor-pointer"
+            class="ds-btn ds-btn--sm"
+            :class="newModalOpen ? 'ds-btn--ghost' : 'ds-btn--soft'"
             ref="newMessageButton" :aria-expanded="newModalOpen"
             @click="toggleNewDm"
           >
@@ -567,19 +568,20 @@ onUnmounted(() => {
               @keydown.esc.stop="!$event.isComposing && toggleNewDm()"
             >
               <input ref="recipientEl" v-model="newPeerAccount" :disabled="sending" type="text" class="ds-input" :placeholder="recipientPrompt" :aria-label="recipientPrompt" required />
-              <div v-if="peerCandidates.length" class="flex flex-col gap-1.5">
+              <div v-if="peerCandidates.length" class="flex flex-col gap-1">
                 <span class="text-sm text-[var(--ds-color-text-3)]">选择收件人</span>
                 <button
                   v-for="candidate in peerCandidates"
                   :key="candidate.id"
                   type="button"
-                  class="ds-btn min-h-11"
+                  class="ds-btn min-h-11 min-w-0"
                   :disabled="sending"
                   :aria-pressed="selectedRecipient === candidate.id"
-                  :class="{ 'ds-btn--primary': selectedRecipient === candidate.id }"
+                  :class="selectedRecipient === candidate.id ? 'ds-btn--soft' : 'ds-btn--ghost'"
                   @click="selectedRecipient = candidate.id"
                 >
-                  <span class="truncate">{{ candidate.username ? `${candidate.name} · @${candidate.username}` : candidate.name }}</span>
+                  <span class="truncate flex-1 text-left">{{ candidate.username ? `${candidate.name} · @${candidate.username}` : candidate.name }}</span>
+                  <IconSvg v-if="selectedRecipient === candidate.id" name="check" :size="16" class="shrink-0" />
                 </button>
               </div>
               <input v-model="newMessageDraft" :disabled="sending" type="text" class="ds-input" placeholder="输入消息" aria-label="新私信内容" maxlength="2000" required />
@@ -602,7 +604,7 @@ onUnmounted(() => {
           </button>
 
           <div v-if="!auth.isLoggedIn" class="p-6 text-center">
-            <button type="button" class="ds-btn" @click="auth.openAuthModal('login')">登录后查看私信</button>
+            <button type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">登录后查看私信</button>
           </div>
           <div v-else-if="loadingList && !conversations.length" class="p-6 text-center text-sm text-[var(--ds-color-text-3)]">
             加载中…
@@ -660,7 +662,7 @@ onUnmounted(() => {
             <button
               v-if="!desktop"
               type="button"
-              class="flex items-center justify-center shrink-0 w-11 h-11 -ml-3 -mr-2 cursor-pointer"
+              class="ds-btn ds-btn--ghost ds-btn--icon shrink-0 -ml-3 -mr-2"
               aria-label="返回会话列表"
               @click="backToList"
             >
@@ -723,8 +725,8 @@ onUnmounted(() => {
           <span v-if="conversations.length || newModalOpen">{{ newModalOpen ? '新私信' : '选择会话' }}</span>
           <template v-else-if="!loadingList && !listError">
             <span>暂无私信</span>
-            <button type="button" class="ds-btn ds-btn--primary ds-btn--sm" @click="toggleNewDm">
-              <IconSvg name="pen" :size="15" /> 写私信
+            <button type="button" class="ds-btn ds-btn--primary" @click="toggleNewDm">
+              <IconSvg name="pen" :size="16" /> 写私信
             </button>
           </template>
         </div>

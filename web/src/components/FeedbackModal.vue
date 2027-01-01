@@ -117,31 +117,25 @@ async function submit() {
         aria-label="快捷问题反馈"
         @click.self="emit('close')"
       >
-        <div ref="dialogRef" tabindex="-1" class="ds-modal outline-none">
+        <div ref="dialogRef" tabindex="-1" class="ds-modal ds-modal--form outline-none">
           <div class="flex items-center justify-between gap-2 mb-3">
             <div class="flex items-center gap-2">
               <IconSvg name="bug" :size="18" class="text-[var(--ds-color-brand)]" />
               <h2 class="text-[1rem] font-semibold">快捷问题反馈</h2>
             </div>
-            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm !px-1.5" aria-label="关闭" @click="emit('close')">
+            <button type="button" class="ds-btn ds-btn--ghost ds-btn--icon" aria-label="关闭" @click="emit('close')">
               <IconSvg name="x" :size="18" />
             </button>
           </div>
 
           <form class="flex flex-col gap-3" :aria-busy="submitting" @submit.prevent="submit">
-            <fieldset class="flex flex-col gap-3 p-0 border-0 m-0 min-w-0" :disabled="submitting">
-              <div class="flex flex-wrap gap-1.5">
+            <fieldset class="ds-modal-fields flex flex-col gap-3 p-0 border-0 m-0 min-w-0" :disabled="submitting">
+              <div class="ds-segment feedback-categories" role="group" aria-label="反馈类型">
                 <button
                   v-for="cat in FEEDBACK_CATEGORIES"
                   :key="cat"
                   type="button"
                   :aria-pressed="category === cat"
-                  class="px-2.5 py-1.5 rounded-[var(--ds-radius-md)] border text-[0.75rem] font-medium cursor-pointer transition-all"
-                  :style="
-                    category === cat
-                      ? { background: 'var(--ds-color-brand-soft)', borderColor: 'var(--ds-color-brand)', color: 'var(--ds-color-brand-text)' }
-                      : { background: 'var(--ds-color-surface)', borderColor: 'var(--ds-color-border)', color: 'var(--ds-color-text-2)' }
-                  "
                   @click="category = cat"
                 >
                   {{ categoryLabels[cat] }}
@@ -149,7 +143,7 @@ async function submit() {
               </div>
 
               <div class="flex flex-col gap-1">
-                <label class="text-[0.75rem] text-[var(--ds-color-text-3)]" for="feedback-title">问题标题</label>
+                <label class="ds-label" for="feedback-title">问题标题</label>
                 <input
                   id="feedback-title"
                   v-model="title"
@@ -163,8 +157,8 @@ async function submit() {
 
               <div class="flex flex-col gap-1">
                 <div class="flex items-center justify-between">
-                  <label class="text-[0.75rem] text-[var(--ds-color-text-3)]" for="feedback-content">详细描述</label>
-                  <span class="text-[0.6875rem] text-[var(--ds-color-text-3)] tabular-nums">
+                  <label class="ds-label" for="feedback-content">详细描述</label>
+                  <span class="text-xs text-[var(--ds-color-text-3)] tabular-nums">
                     {{ content.length }}/{{ FEEDBACK_LIMITS.CONTENT_MAX }}
                   </span>
                 </div>
@@ -180,7 +174,7 @@ async function submit() {
               </div>
 
               <div class="flex flex-col gap-1">
-                <label class="text-[0.75rem] text-[var(--ds-color-text-3)]" for="feedback-contact">联系方式</label>
+                <label class="ds-label" for="feedback-contact">联系方式</label>
                 <input
                   id="feedback-contact"
                   v-model="contact"
@@ -193,7 +187,7 @@ async function submit() {
 
               <label v-if="page" class="inline-flex items-center gap-2 text-[0.75rem] text-[var(--ds-color-text-3)] cursor-pointer select-none">
                 <input v-model="includePageUrl" type="checkbox" class="accent-[var(--ds-color-brand)]" />
-                <span>附带页面来源（<code class="text-[0.6875rem]">{{ page }}</code>）</span>
+                <span class="[overflow-wrap:anywhere]">附带页面来源（<code>{{ page }}</code>）</span>
               </label>
             </fieldset>
 
@@ -209,8 +203,8 @@ async function submit() {
             </Transition>
 
             <div class="flex justify-end gap-2 pt-1">
-              <button type="button" class="ds-btn ds-btn--sm" @click="emit('close')">取消</button>
-              <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm" :disabled="submitting">
+              <button type="button" class="ds-btn ds-btn--ghost" @click="emit('close')">取消</button>
+              <button type="submit" class="ds-btn ds-btn--primary" :disabled="submitting">
                 {{ submitting ? '发送中…' : '提交反馈' }}
               </button>
             </div>
@@ -220,3 +214,11 @@ async function submit() {
     </Transition>
   </Teleport>
 </template>
+
+<style scoped>
+.feedback-categories > button {
+  flex: auto;
+  padding-inline: 8px;
+  font-size: var(--ds-text-xs);
+}
+</style>

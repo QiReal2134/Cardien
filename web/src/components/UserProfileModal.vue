@@ -159,12 +159,12 @@ watch(
         :aria-label="preview ? '访客视角' : '用户资料'"
         @click.self="emit('close')"
       >
-        <div ref="dialogRef" tabindex="-1" class="ds-modal outline-none !max-w-[460px]">
+        <div ref="dialogRef" tabindex="-1" class="ds-modal outline-none [--ds-modal-width:460px]">
           <div class="flex items-center justify-between gap-3 mb-4">
             <h2 class="text-[1rem] font-semibold text-[var(--ds-color-text)]">{{ preview ? '访客视角' : '用户资料' }}</h2>
             <button
               type="button"
-              class="ds-btn ds-btn--ghost ds-btn--sm !px-1.5"
+              class="ds-btn ds-btn--ghost ds-btn--icon shrink-0"
               aria-label="关闭弹窗"
               @click="emit('close')"
             >
@@ -223,7 +223,7 @@ watch(
               {{ profileUser.bio }}
             </p>
 
-            <div class="grid grid-cols-4 gap-2 py-2.5 px-3 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] text-center tabular-nums" style="background: var(--ds-color-surface-soft)">
+            <div class="grid grid-cols-4 gap-2 py-3 px-2 rounded-[var(--ds-radius-md)] text-center tabular-nums bg-[var(--ds-color-surface-soft)]">
               <div>
                 <div class="text-[0.9375rem] font-semibold">{{ postCount }}</div>
                 <div class="text-[0.75rem] text-[var(--ds-color-text-3)]">帖子</div>
@@ -242,10 +242,10 @@ watch(
               </div>
             </div>
 
-            <div v-if="!isSelf" class="flex items-center gap-2">
+            <div v-if="!isSelf" class="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                class="ds-btn flex-1"
+                class="ds-btn flex-1 min-w-24"
                 :class="isFollowing ? '' : 'ds-btn--primary'"
                 :disabled="followLoading"
                 @click="toggleFollow"
@@ -254,24 +254,25 @@ watch(
               </button>
               <button
                 type="button"
-                class="ds-btn flex-1"
+                class="ds-btn flex-1 min-w-24"
+                :class="isFollowing ? 'ds-btn--primary' : 'ds-btn--soft'"
                 @click="goDirectMessage"
               >
-                <IconSvg name="mail" :size="15" /> 私信
+                <IconSvg name="mail" :size="16" /> 私信
               </button>
             </div>
 
-            <div class="flex flex-col gap-2 pt-2 border-t border-[var(--ds-color-border)]">
-              <h3 class="text-[0.8125rem] font-semibold text-[var(--ds-color-text-2)]">近期帖子</h3>
+            <div class="flex flex-col gap-2 pt-4 border-t border-[var(--ds-color-border)]">
+              <h3 class="text-sm font-semibold">近期帖子</h3>
               <div v-if="!recentPosts.length" class="py-3 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
                 暂无公开帖子
               </div>
-              <div v-else class="flex flex-col gap-1.5 max-h-[220px] overflow-y-auto">
+              <div v-else class="flex flex-col -mx-2 max-h-[220px] overflow-y-auto">
                 <button
                   v-for="p in recentPosts"
                   :key="p.id"
                   type="button"
-                  class="w-full text-left px-3 py-2 rounded-[var(--ds-radius-sm)] border border-[var(--ds-color-border)] bg-[var(--ds-color-surface)] hover:border-[var(--ds-color-border-hover)] cursor-pointer transition-colors"
+                  class="w-full text-left p-2 rounded-[var(--ds-radius-sm)] hover:bg-[var(--ds-color-surface-soft)] active:bg-[var(--ds-color-surface-sink)] focus-visible:-outline-offset-2 cursor-pointer transition-colors"
                   @click="openPost(p.id)"
                 >
                   <div class="text-[0.875rem] font-medium text-[var(--ds-color-text)] truncate">

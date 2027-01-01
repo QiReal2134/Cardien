@@ -5,7 +5,6 @@ import { formatShanghaiFull } from '@web/utils/format';
 
 const ink = '#192f50';
 const blue = '#376bb3';
-const font = '"PingFang SC", "Microsoft YaHei", system-ui, sans-serif';
 
 // Measure with the same canvas and font that will be exported. Stop once the card is full.
 function lines(ctx: CanvasRenderingContext2D, text: string, width: number, max: number) {
@@ -51,6 +50,7 @@ export function renderPostCard(post: PostItem, site: string, url: string): Promi
   canvas.height = 1050;
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('无法绘制分享卡片');
+  const font = getComputedStyle(document.body).fontFamily || 'system-ui, sans-serif';
   ctx.fillStyle = '#f7fbff';
   ctx.fillRect(0, 0, 900, 1050);
   ctx.fillStyle = '#dbe9f8';

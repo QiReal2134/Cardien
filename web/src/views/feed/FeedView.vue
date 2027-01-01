@@ -122,7 +122,7 @@ watch([() => props.mode, () => site.loading], ([mode, booting]) => {
   background: var(--ds-color-brand-soft);
   color: var(--ds-color-brand-text);
   border-radius: var(--ds-radius-md);
-  font: 600 20px/1 var(--ds-mono);
+  font: var(--td-font-weight-semibold) var(--ds-text-lg)/1 var(--ds-font);
 }
 .board-description { display: block; margin-top: 3px; font-size: var(--ds-text-sm); }
 .board-count { font-size: var(--ds-text-xs); font-variant-numeric: tabular-nums; }

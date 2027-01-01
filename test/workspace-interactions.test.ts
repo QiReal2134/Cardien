@@ -119,9 +119,7 @@ it('keeps keyboard focus with the selected auth tab and never toggles consent', 
   const auth = useAuthStore();
   auth.applySessionUser(null);
   auth.openAuthModal('login');
-  app = createApp(AuthModal);
-  app.mount(root());
-  await flush();
+  await mount(AuthModal, '/');
   const loginTab = get('[role=tab][aria-selected=true]');
   const registerTab = get('[role=tab][aria-selected=false]');
   loginTab.focus();

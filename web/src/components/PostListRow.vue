@@ -97,8 +97,8 @@ function openPost(event: MouseEvent) {
     </div>
 
     <div class="post-body">
-      <h3 :class="message ? 'text-base font-normal leading-[1.65] line-clamp-4 whitespace-pre-line'
-        : 'text-[1.0625rem] font-semibold leading-[1.5]'">
+      <h3 :class="message ? 'text-base font-normal leading-[1.7] line-clamp-4 whitespace-pre-line'
+        : 'text-lg font-semibold leading-[1.5]'">
         <span v-if="post.isPinned" role="img" class="inline-flex align-middle mr-1 text-[var(--ds-color-accent-text)]" title="置顶" aria-label="置顶">
           <IconSvg name="pin" :size="15" />
         </span>
@@ -177,13 +177,13 @@ function openPost(event: MouseEvent) {
   --avatar-gap: 12px;
   padding: 10px var(--stream-gutter) 5px;
 }
-.post-author { font-size: var(--ds-text-base); }
+.post-author { font-size: var(--ds-text-sm); }
 .post-author :deep(.av) { --av-size: var(--avatar-size); }
 .post-author .truncate { margin-inline-start: calc(var(--avatar-gap) - 4px); }
 .post-body, .post-actions {
   margin-inline-start: calc(var(--avatar-size) + var(--avatar-gap));
 }
-.post-body { overflow-wrap: anywhere; }
+.post-body { margin-block-start: 4px; overflow-wrap: anywhere; }
 .post-body h3, .post-body p { text-wrap: pretty; }
 .post-images {
   display: flex;
@@ -224,6 +224,8 @@ function openPost(event: MouseEvent) {
   border-top: 1px solid var(--ds-color-border);
 }
 .post-action {
+  border-radius: var(--ds-radius-control);
+  transition: background-color var(--dur-fast) var(--ds-ease), color var(--dur-fast) var(--ds-ease);
   display: inline-flex;
   flex: none;
   align-items: center;
@@ -238,6 +240,9 @@ function openPost(event: MouseEvent) {
 .post-action:hover, .post-action:focus-visible {
   color: var(--ds-color-brand-text);
 }
+@media (hover: hover) and (min-width: 48rem) {
+  .post-action:hover { background: var(--ds-color-surface-soft); }
+}
 @container (max-width: 30rem) {
   .post-meta, .post-body, .post-actions { --avatar-size: 32px; --avatar-gap: 10px; }
   .post-meta { gap: 8px; }
@@ -246,7 +251,6 @@ function openPost(event: MouseEvent) {
 }
 @container (max-width: 22rem) {
   .post-body, .post-actions { margin-inline-start: 0; }
-  .post-body { margin-block-start: 4px; }
 }
 .post-action[aria-pressed='true'] { color: var(--ds-color-danger); }
 </style>

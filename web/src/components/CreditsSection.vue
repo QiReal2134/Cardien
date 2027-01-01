@@ -38,7 +38,7 @@ const safeEntries = computed<SafeCredit[]>(() =>
   <section v-if="safeEntries.length" class="flex flex-col gap-4">
     <header class="px-1">
       <h2
-        class="text-[1.375rem] leading-[1.2] font-semibold tracking-[-0.02em] text-[var(--ds-color-text)]"
+        class="text-xl font-semibold text-[var(--ds-color-text)] wrap-anywhere"
       >
         {{ title || '鸣谢' }}
       </h2>
@@ -53,7 +53,7 @@ const safeEntries = computed<SafeCredit[]>(() =>
         <!-- 文本块：姓名与说明共用同一条左对齐轴 -->
         <div class="min-w-0 flex-1">
           <h3
-            class="text-[1.0625rem] leading-[1.3] font-semibold tracking-[-0.01em] text-[var(--ds-color-text)]"
+            class="text-base font-semibold text-[var(--ds-color-text)] wrap-anywhere"
           >
             {{ credit.name }}
           </h3>
@@ -62,7 +62,7 @@ const safeEntries = computed<SafeCredit[]>(() =>
             <p
               v-for="(line, lineIdx) in credit.lines"
               :key="lineIdx"
-              class="text-[0.9375rem] leading-[1.6] text-[var(--ds-color-text-2)] break-words"
+              class="text-[var(--ds-color-text-2)] wrap-anywhere"
             >
               {{ line }}
             </p>

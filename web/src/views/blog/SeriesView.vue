@@ -62,7 +62,7 @@ onMounted(load);
       <span v-if="loading" role="status">加载中…</span>
       <template v-else>
         <span v-if="error" role="alert" class="text-[var(--ds-color-danger)]">{{ error }}</span>
-        <button type="button" class="ds-btn" @click="load">{{ error ? '重试' : '加载更多' }}</button>
+        <button type="button" class="ds-btn ds-btn--soft" @click="load">{{ error ? '重试' : '加载更多' }}</button>
       </template>
     </div>
   </div>
@@ -78,10 +78,10 @@ onMounted(load);
   padding: 18px; border: 1px solid var(--ds-color-border);
   border-radius: var(--ds-radius-md); background: var(--ds-color-surface);
 }
-.series-card h2 { font-size: var(--ds-text-md); font-weight: 600; }
+.series-card h2 { font-size: var(--ds-text-lg); font-weight: 600; overflow-wrap: anywhere; }
 .series-card ol { display: flex; flex-direction: column; gap: 8px; }
 .series-card li { display: flex; align-items: baseline; gap: 8px; font-size: var(--ds-text-sm); }
-.series-card .idx { font-family: var(--ds-mono); color: var(--ds-color-muted); }
-.series-card a { color: var(--ds-color-text); text-decoration: none; }
+.series-card .idx { font-variant-numeric: tabular-nums; color: var(--ds-color-muted); }
+.series-card a { color: var(--ds-color-text); text-decoration: none; overflow-wrap: anywhere; }
 .series-card a:hover { color: var(--ds-color-brand-text); }
 </style>

@@ -518,7 +518,7 @@ onUnmounted(() => {
             <div class="site-fields">
               <div class="col-span-full">
                 <span class="field-label">站点模式</span>
-                <t-radio-group v-model="form.siteMode" aria-label="站点模式">
+                <t-radio-group v-model="form.siteMode" variant="default-filled" aria-label="站点模式">
                   <t-radio-button value="forum">社区论坛</t-radio-button>
                   <t-radio-button value="blog">个人博客</t-radio-button>
                 </t-radio-group>
@@ -621,7 +621,7 @@ onUnmounted(() => {
       <t-card v-if="hasGxscPlugin" :bordered="true">
         <div class="flex items-center justify-between gap-3">
           <span class="text-sm font-medium text-[var(--ds-color-text)]">GXSC 扩展</span>
-          <RouterLink to="/admin/plugins" class="ds-btn ds-btn--sm">前往配置</RouterLink>
+          <RouterLink to="/admin/plugins" class="ds-btn ds-btn--sm ds-btn--soft">前往配置</RouterLink>
         </div>
       </t-card>
 
@@ -721,7 +721,7 @@ onUnmounted(() => {
                   添加海报
                 </t-button>
                 <label
-                  class="ds-btn ds-btn--sm cursor-pointer"
+                  class="ds-btn ds-btn--sm ds-btn--soft cursor-pointer"
                   :class="{ 'opacity-50 pointer-events-none': form.posterSlides.length >= MAX_POSTER_SLIDES }"
                 >
                   上传海报
@@ -855,7 +855,7 @@ onUnmounted(() => {
           <div
             v-for="(nav, idx) in form.customNavLinks"
             :key="nav.id"
-            class="grid grid-cols-1 md:grid-cols-[180px_1fr_auto_auto] gap-2 items-center"
+            class="nav-fields"
           >
             <t-input v-model="nav.label" :maxlength="24" placeholder="导航标题" />
             <t-input v-model="nav.url" :maxlength="500" placeholder="/page/about 或 https://..." />
@@ -899,7 +899,7 @@ onUnmounted(() => {
     </div>
     <div class="save-bar">
       <span v-if="dirty" role="status" class="text-sm text-[var(--ds-color-text-3)]">未保存</span>
-      <t-button class="ml-auto" variant="outline" :disabled="busy || !dirty" @click="resetConfig">重置</t-button>
+      <t-button class="ml-auto" variant="text" :disabled="busy || !dirty" @click="resetConfig">重置</t-button>
       <t-button theme="primary" :loading="saving" :disabled="busy || !dirty" @click="saveConfig">保存</t-button>
     </div>
   </div>
@@ -950,6 +950,17 @@ onUnmounted(() => {
 }
 .site-fields > * { min-width: 0; }
 .label-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); }
+.nav-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto auto;
+  align-items: center;
+  gap: 8px;
+}
+.nav-fields > * { min-width: 0; }
+@container (max-width: 600px) {
+  .nav-fields { grid-template-columns: minmax(0, 1fr) auto; }
+  .nav-fields > :nth-child(-n + 2) { grid-column: 1 / -1; }
+}
 .options { gap: 8px 16px; }
 .options :deep(.t-radio) { margin: 0; }
 .switches {

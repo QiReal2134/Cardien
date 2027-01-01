@@ -148,7 +148,7 @@ header {
   cursor: pointer;
 }
 .chapter-select:has(select:focus-visible) { outline: 2px solid var(--ds-color-focus); }
-.legal-body { padding: 8px var(--inset) 32px; font-size: 1rem; line-height: 1.85; }
+.legal-body { padding: 8px var(--inset) 32px; font-size: var(--ds-text-md); line-height: var(--ds-leading-reading); }
 .metadata {
   display: flex;
   flex-wrap: wrap;

@@ -208,7 +208,7 @@ watch([root, html], ([el], _, cleanup) => {
 </script>
 
 <template>
-  <div ref="root" class="md-prose !text-base !leading-[1.8]" v-html="html" />
+  <div ref="root" class="md-prose" v-html="html" />
 </template>
 
 <style scoped>
@@ -244,27 +244,31 @@ watch([root, html], ([el], _, cleanup) => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 6px 12px;
+  padding: 2px 6px 2px 12px;
+  gap: 8px;
+  overflow-wrap: anywhere;
   font: 600 .75rem/1 var(--ds-mono);
   color: var(--ds-color-text-3);
   border-bottom: 1px solid var(--ds-color-border);
   text-transform: uppercase;
 }
 .md-prose :deep(.md-code-copy) {
-  font: 500 .75rem/1 var(--ds-font);
-  color: var(--ds-color-brand-text);
+  font: var(--td-font-weight-medium) var(--ds-text-xs)/1.4 var(--ds-font);
+  color: var(--ds-color-brand-strong);
+  min-height: var(--ds-control-sm);
+  flex: none;
   cursor: pointer;
   padding: 3px 8px;
   border-radius: var(--ds-radius-sm);
 }
 .md-prose :deep(.md-code-copy:hover) { background: var(--ds-color-brand-soft); }
-.md-prose :deep(.hl-kw) { color: #cf222e; font-weight: 600; }
-.md-prose :deep(.hl-str) { color: #0a7d4f; }
-.md-prose :deep(.hl-num) { color: #9a6700; }
+@media (width < 48rem) {
+  .md-prose :deep(.md-code-copy) { min-width: var(--ds-control-touch); min-height: var(--ds-control-touch); }
+}
+.md-prose :deep(.hl-kw) { color: var(--ds-code-keyword); font-weight: 600; }
+.md-prose :deep(.hl-str) { color: var(--ds-code-string); }
+.md-prose :deep(.hl-num) { color: var(--ds-code-number); }
 .md-prose :deep(.hl-cmt) { color: var(--ds-color-muted); font-style: italic; }
-:global(.dark) .md-prose :deep(.hl-kw) { color: #ff7b72; }
-:global(.dark) .md-prose :deep(.hl-str) { color: #7ee787; }
-:global(.dark) .md-prose :deep(.hl-num) { color: #ffa657; }
 
 /* TeX Math */
 .md-prose :deep(.md-tex) { font-family: 'Cambria Math', 'Times New Roman', serif; }

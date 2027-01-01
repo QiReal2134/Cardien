@@ -75,6 +75,10 @@ const site = useSiteStore();
     margin-inline: auto;
   }
   .ds-toast-item { padding-block: 0; padding-right: 0; }
+  /* The message composer sits immediately above the phone navigation. */
+  body:has(.message-workspace) .toast-stack {
+    bottom: calc(var(--ds-tabbar) + 80px + env(safe-area-inset-bottom));
+  }
   .toast-close { width: 44px; height: 44px; }
   .ds-toast-item--success:has(~ .ds-toast-item--success) { display: none; }
 }
