@@ -15,8 +15,8 @@ describe('Local disk attachment streams', () => {
     return () => rm(rootDir, { recursive: true, force: true });
   });
 
-  async function sign(contentLength: number) {
-    const result = await storage.createPresignedUploadUrl({ key, contentType: mime, contentLength });
+  async function sign(contentLength: number, expiresInSec?: number) {
+    const result = await storage.createPresignedUploadUrl({ key, contentType: mime, contentLength, expiresInSec });
     return result.uploadUrl.split('/').at(-1)!;
   }
 
@@ -79,7 +79,9 @@ describe('Local disk attachment streams', () => {
     const token = await sign(3);
     await storage.handleSignedPut(token, Buffer.from('old'), mime);
     await expect(storage.handleSignedPut(token, Buffer.from('new'), mime)).rejects.toThrow('UPLOAD_TOKEN_ALREADY_USED');
-    const freshToken = await sign(3);
+    // Two requests can land in the same millisecond. Give the second grant a distinct expiry.
+    const freshToken = await sign(3, 61);
+    expect(freshToken).not.toBe(token);
     await expect(storage.handleSignedPut(freshToken, Buffer.from('new'), mime)).rejects.toThrow('UPLOAD_ALREADY_EXISTS');
     expect(await storage.getObjectBytes(key)).toEqual(Buffer.from('old'));
     expect(await readdir(join(storage.rootDir, 'quarantine'))).toEqual(['example.txt']);
