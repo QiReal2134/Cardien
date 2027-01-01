@@ -48,6 +48,52 @@ let revision = 0;
 let composing = false;
 let manualBreak = false;
 let writeProgress = 0;
+let wysiwygBefore: Snapshot | undefined;
+let wysiwygTimer: number | null = null;
+
+function clearWysiwygTimer() {
+  if (wysiwygTimer !== null) {
+    window.clearTimeout(wysiwygTimer);
+    wysiwygTimer = null;
+  }
+}
+
+function commitWysiwygHistory() {
+  clearWysiwygTimer();
+  if (!wysiwygBefore) return;
+  const before = wysiwygBefore;
+  wysiwygBefore = undefined;
+  const after: Snapshot = {
+    field: 'body',
+    title: title.value,
+    text: text.value,
+    start: text.value.length,
+    end: text.value.length,
+    scrollTop: body.value?.scrollTop ?? 0,
+  };
+  if (before.text !== after.text || before.title !== after.title) {
+    history.record(after, '', before);
+  }
+}
+
+function onWysiwygUpdate(next: string) {
+  if (next === text.value) return;
+  if (!wysiwygBefore) {
+    wysiwygBefore = {
+      field: 'body',
+      title: title.value,
+      text: text.value,
+      start: text.value.length,
+      end: text.value.length,
+      scrollTop: body.value?.scrollTop ?? 0,
+    };
+  }
+  revision++;
+  props.field('compose-body').onInput();
+  text.value = next;
+  clearWysiwygTimer();
+  wysiwygTimer = window.setTimeout(commitWysiwygHistory, 600);
+}
 
 function scrollProgress(el: HTMLElement) {
   const distance = el.scrollHeight - el.clientHeight;
@@ -63,8 +109,9 @@ function syncScroll() {
 }
 
 function switchMode(next: Mode) {
+  if (mode.value === 'wysiwyg') commitWysiwygHistory();
   if (next !== 'write') previewSource.value = text.value;
-  if (mode.value !== 'preview' && body.value) writeProgress = scrollProgress(body.value);
+  if (mode.value !== 'preview' && mode.value !== 'wysiwyg' && body.value) writeProgress = scrollProgress(body.value);
   mode.value = next;
   void nextTick(() => {
     if (next === 'preview') {
@@ -94,14 +141,22 @@ watch([text, mode], ([source, current], _, cleanup) => {
 watch(() => props.invalidId, id => {
   if (id === 'compose-body' && mode.value === 'preview') mode.value = 'write';
 });
-onBeforeUnmount(() => { disposed = true; });
+onBeforeUnmount(() => {
+  disposed = true;
+  clearWysiwygTimer();
+});
 
 async function jumpToSection(index: number) {
   outlineOpen.value = false;
   await nextTick();
   const section = headings.value[index];
+  if (!section) return;
+  if (mode.value === 'wysiwyg' && wysiwygRef.value) {
+    wysiwygRef.value.scrollToHeading(index);
+    return;
+  }
   const el = body.value;
-  if (!section || !el) return;
+  if (!el) return;
   if (mode.value === 'preview' && preview.value) {
     const target = preview.value.querySelectorAll('.md-prose > :is(h1,h2,h3,h4,h5,h6)')[index];
     if (target) {
@@ -131,8 +186,12 @@ async function jumpToSection(index: number) {
 function snapshot(field: Snapshot['field'] = 'body'): Snapshot {
   const el = field === 'title' ? titleEl.value! : body.value!;
   return {
-    field, title: titleEl.value!.value, text: body.value!.value,
-    start: el.selectionStart ?? 0, end: el.selectionEnd ?? 0, scrollTop: body.value!.scrollTop,
+    field,
+    title: titleEl.value?.value ?? title.value,
+    text: mode.value === 'wysiwyg' ? text.value : (body.value?.value ?? text.value),
+    start: el.selectionStart ?? 0,
+    end: el.selectionEnd ?? 0,
+    scrollTop: body.value?.scrollTop ?? 0,
   };
 }
 
@@ -143,12 +202,18 @@ function selectionChanged() {
 
 function restore(state: Snapshot) {
   revision++;
+  clearWysiwygTimer();
+  wysiwygBefore = undefined;
   if (state.title !== title.value) props.field('compose-title').onInput();
   if (state.text !== text.value) props.field('compose-body').onInput();
   title.value = state.title;
   text.value = state.text;
   if (state.field === 'body' && mode.value === 'preview') mode.value = 'write';
   void nextTick(() => {
+    if (mode.value === 'wysiwyg' && state.field === 'body') {
+      wysiwygRef.value?.focus();
+      return;
+    }
     const control = state.field === 'title' ? titleEl.value : body.value;
     if (!control || !body.value) return;
     control.focus({ preventScroll: true });
@@ -176,13 +241,14 @@ function apply(edit: Edit, before = snapshot(), nextTitle = before.title) {
 
 function run(command: Command) {
   if (props.disabled || composing) return;
-  if (mode.value === 'wysiwyg' && wysiwygRef.value) {
-    if (command === 'bold') { wysiwygRef.value.exec('bold'); return; }
-    if (command === 'italic') { wysiwygRef.value.exec('italic'); return; }
-    if (command === 'strike') { wysiwygRef.value.exec('strikeThrough'); return; }
-    if (command === 'bullet') { wysiwygRef.value.exec('insertUnorderedList'); return; }
-    if (command === 'ordered') { wysiwygRef.value.exec('insertOrderedList'); return; }
-    if (command === 'h1' || command === 'h2' || command === 'h3') { wysiwygRef.value.exec('formatBlock', command); return; }
+  if (mode.value === 'wysiwyg') {
+    if (command === 'image') { emit('upload'); return; }
+    if (!wysiwygRef.value) return;
+    if (command === 'bold') { commitWysiwygHistory(); wysiwygRef.value.exec('bold'); commitWysiwygHistory(); return; }
+    if (command === 'italic') { commitWysiwygHistory(); wysiwygRef.value.exec('italic'); commitWysiwygHistory(); return; }
+    if (command === 'strike') { commitWysiwygHistory(); wysiwygRef.value.exec('strikeThrough'); commitWysiwygHistory(); return; }
+    if (command === 'h1' || command === 'h2' || command === 'h3') { commitWysiwygHistory(); wysiwygRef.value.exec('formatBlock', command); commitWysiwygHistory(); return; }
+    return;
   }
   if (command === 'undo' || command === 'redo') {
     const state = history.step(command === 'redo');
@@ -242,6 +308,7 @@ function keydown(e: KeyboardEvent) {
   else if (key === 'y' && !e.shiftKey) action = 'redo';
   else if (inBody && !e.shiftKey) action = shortcuts[key];
   if (!action) return;
+  if (mode.value === 'wysiwyg' && (action === 'undo' || action === 'redo')) return;
   e.preventDefault();
   if (!e.repeat || action === 'undo' || action === 'redo') run(action);
 }
@@ -254,6 +321,7 @@ function beforeInput(event: Event) {
   const e = event as InputEvent;
   if (composing || e.isComposing || !e.cancelable) return;
   if (e.inputType === 'historyUndo' || e.inputType === 'historyRedo') {
+    if (mode.value === 'wysiwyg') return;
     e.preventDefault();
     run(e.inputType === 'historyUndo' ? 'undo' : 'redo');
     return;
@@ -264,6 +332,7 @@ function beforeInput(event: Event) {
     if (e.defaultPrevented) return;
   }
   manualBreak = false;
+  if (mode.value === 'wysiwyg') commitWysiwygHistory();
   history.capture(snapshot(inBody ? 'body' : 'title'));
 }
 
@@ -276,6 +345,7 @@ function onInput(event: Event) {
 
 function compositionStart(e: CompositionEvent) {
   composing = true;
+  if (mode.value === 'wysiwyg') commitWysiwygHistory();
   history.capture(snapshot(e.target === body.value ? 'body' : 'title'));
 }
 
@@ -286,6 +356,7 @@ function compositionEnd(e: CompositionEvent) {
 
 async function importFile(file: File) {
   if (importing.value || props.disabled) return;
+  if (mode.value === 'wysiwyg') commitWysiwygHistory();
   const before = snapshot();
   const initial = revision;
   const current = () => !disposed && !props.disabled && initial === revision;
@@ -379,7 +450,15 @@ function drop(e: DragEvent) {
         :maxlength="MAX_POST_CONTENT_LENGTH" class="compose-body" :aria-label="article ? '文章正文' : '帖子正文'"
         :placeholder="bodyPlaceholder || '正文…'" @keydown="keydown" @paste="paste" @scroll="syncScroll" @select="selectionChanged"
         @keyup="selectionChanged" @pointerup="selectionChanged" />
-      <WysiwygEditor v-if="mode === 'wysiwyg'" ref="wysiwygRef" v-model="text" :disabled="disabled" />
+      <WysiwygEditor
+        v-if="mode === 'wysiwyg'"
+        ref="wysiwygRef"
+        :model-value="text"
+        :disabled="disabled"
+        @update:model-value="onWysiwygUpdate"
+        @images="emit('images', $event)"
+        @invalid="emit('invalid', $event)"
+      />
       <div v-if="mode === 'preview' || mode === 'split'" ref="preview" class="compose-preview" tabindex="0" role="region" aria-label="正文预览">
         <MarkdownBody v-if="previewSource.trim()" :source="previewSource.trim()" />
         <span v-else class="text-sm text-[var(--ds-color-text-3)]">暂无预览</span>

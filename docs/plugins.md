@@ -6,7 +6,9 @@
 
 Cardien v2.24.0、[GXSC-plugin v1.5.0](https://github.com/QiReal2134/GXSC-plugin/releases/tag/v1.5.0) 和 [Game-plugin v1.0.0](https://github.com/QiReal2134/Game-plugin/releases/tag/v1.0.0) 分仓发布。按需将仓库并排检出，纯核心可跳过插件安装。
 
-使用预编译前端时，从 [Cardien v2.24.0 发布页](https://github.com/QiReal2134/Cardien/releases/tag/v2.24.0) 选择与已安装组件及版本完全匹配的包，校验同名 `.sha256`。装有 Game 的站点请手动部署。升级前备份数据库和配置，启动新版 API 前运行 `npm run db:migrate-runtime` 应用 `0025_user_return_date`。
+首次部署这组版本时，从 [Cardien v2.24.0 发布页](https://github.com/QiReal2134/Cardien/releases/tag/v2.24.0) 选择与已安装组件及版本完全匹配的包，校验同名 `.sha256`。从 v2.23.0 升级且装有 Game 的站点需手动切换整组版本。升级前备份数据库和配置，启动新版 API 前运行 `npm run db:migrate-runtime` 应用 `0025_user_return_date`。
+
+原版 v2.24.0 的发布附件不含 Game 更新按钮。要在该版本启用按钮，请按[首次升级与更新服务](../RELEASE.md#首次升级与更新服务)部署配套的核心、前端和更新脚本。
 
 ```bash
 cd Cardien
@@ -58,7 +60,7 @@ npm run build
 
 设置 `siteMode: "forum" | "blog"` 与安装 GXSC 无关。论坛保留多用户发帖、板块和评论；博客只允许站长发表根文章，原有阅读范围、评论权限和历史内容不变。在初始化向导或后台「站点配置」选择模式即可。升级没有该字段的数据库时默认仍为论坛。
 
-组件分发使用本地源码和匹配的前端构建，部署步骤见 [README](../README.md#生产部署)。安装 Game 时请手工部署匹配的源码和构建产物。未安装 Game 的站点可以在后台「系统更新」分别更新 Cardien 或 GXSC-plugin。两项更新互斥，只接受与另一组件版本匹配的预编译包。先备份数据库与环境变量，保留现有登录墙、媒体存储和迁移历史，不向生产库写入演示或测试数据。
+使用支持 Game 的后台与更新服务后，站长可在「系统更新」分别检查并更新 Cardien、GXSC-plugin 和 Game-plugin。只列出实际安装的组件，关闭游戏开关仍需保留游戏资源。每次只更新一项，目标仓库须提供与其他已安装版本匹配的前端包和校验文件。首次安装、卸载或无法逐项升级时，按 [README](../README.md#更新与回滚) 手动部署。保留现有登录墙、媒体存储和迁移历史，不向生产库写入演示或测试数据。
 
 ## 4. 尚未实现：可切换的存储后端
 

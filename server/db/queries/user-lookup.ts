@@ -10,6 +10,7 @@
 import { and, asc, eq, inArray, or, sql } from 'drizzle-orm';
 import { extractRows, type DbExecutor } from '../client.js';
 import { users } from '../schema.js';
+import { isNotEffectivelyBannedSql } from '../../routes/ban-filter.js';
 import { chunkIds } from './pinned.js';
 
 export interface LookupCandidate {
@@ -24,6 +25,7 @@ export interface UserLookupOptions {
   excludeBanned?: boolean;
   /** 默认 false：禁止普通用户通过手机号静默枚举站内账号 */
   allowPhone?: boolean;
+  now?: Date;
 }
 
 const MAX_CANDIDATES = 20;
@@ -44,6 +46,7 @@ export async function findUsersByIdentifier(
 
   const lower = key.toLowerCase();
   const allowPhone = options.allowPhone === true;
+  const now = options.now ?? new Date();
   const exactConds = [eq(users.id, key), eq(users.username, lower)];
   if (allowPhone) {
     exactConds.push(eq(users.phone, key));
@@ -61,7 +64,7 @@ export async function findUsersByIdentifier(
     .where(
       options.excludeBanned === false
         ? or(...exactConds)
-        : and(eq(users.isBanned, false), or(...exactConds))
+        : and(isNotEffectivelyBannedSql(now), or(...exactConds))
     )
     .orderBy(asc(users.createdAt), asc(users.id))
     .limit(5);
@@ -84,7 +87,7 @@ export async function findUsersByIdentifier(
     .where(
       options.excludeBanned === false
         ? eq(users.name, key)
-        : and(eq(users.isBanned, false), eq(users.name, key))
+        : and(isNotEffectivelyBannedSql(now), eq(users.name, key))
     )
     .orderBy(asc(users.createdAt), asc(users.id))
     .limit(MAX_CANDIDATES);
@@ -118,6 +121,7 @@ export async function resolveUserIdentifiers(
   if (unique.length === 0) return result;
 
   const allowPhone = options.allowPhone === true;
+  const now = options.now ?? new Date();
 
   /* 1. 先批量查询唯一标识（不受重名昵称 LIMIT 干扰），按 chunk 拆分避免超大 IN 子句 */
   const exactRows: Array<{ id: string; name: string; username: string; phone: string | null }> = [];
@@ -138,7 +142,7 @@ export async function resolveUserIdentifiers(
       .where(
         options.excludeBanned === false
           ? or(...exactConds)
-          : and(eq(users.isBanned, false), or(...exactConds))
+          : and(isNotEffectivelyBannedSql(now), or(...exactConds))
       )
       .orderBy(asc(users.createdAt), asc(users.id));
     exactRows.push(...rows);
@@ -166,7 +170,10 @@ export async function resolveUserIdentifiers(
         chunk.map((n) => sql`${n}`),
         sql`, `,
       );
-      const bannedFilter = options.excludeBanned === false ? sql`` : sql`AND is_banned = FALSE`;
+      const bannedFilter =
+        options.excludeBanned === false
+          ? sql``
+          : sql`AND (is_banned = FALSE OR (banned_until IS NOT NULL AND banned_until <= ${now.toISOString()}::timestamptz))`;
       const res = await db.execute(sql`
         SELECT id, name, username, phone
         FROM (

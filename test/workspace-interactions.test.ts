@@ -361,7 +361,7 @@ it('filters conversations by name, available username and preview without refetc
   const opener = get<HTMLButtonElement>('aside [aria-expanded]');
   opener.click();
   await flush();
-  const recipient = get('[aria-label="对方手机号或昵称"]');
+  const recipient = get('[aria-label="对方用户名或昵称"]');
   expect(document.activeElement).toBe(recipient);
   key(recipient, 'Escape', { isComposing: true });
   await flush();

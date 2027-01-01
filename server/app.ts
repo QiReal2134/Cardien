@@ -125,9 +125,20 @@ function buildDefaultModeration(env: AppEnv, kv: KvStore, fetchFn?: typeof fetch
 
 function buildDefaultStorage(env: AppEnv): StorageService {
   if (env.STORAGE_DRIVER === 'local') {
+    const secret = env.LOCAL_STORAGE_SECRET;
+    if (env.NODE_ENV === 'production' && (!secret || secret.length < 16)) {
+      throw new Error(
+        '生产环境启用 STORAGE_DRIVER=local 时必须配置长度至少 16 位的独立 LOCAL_STORAGE_SECRET（不得复用 SETUP_TOKEN 或回退临时随机密钥）'
+      );
+    }
+    if ((!secret || secret.length < 16) && env.REDIS_URL) {
+      console.warn(
+        '[storage-local] STORAGE_DRIVER=local with REDIS_URL has no valid LOCAL_STORAGE_SECRET; falling back to ephemeral secret in non-production mode.'
+      );
+    }
     return new LocalDiskStorageService({
       rootDir: env.LOCAL_STORAGE_DIR || 'data/uploads',
-      secret: env.LOCAL_STORAGE_SECRET || env.SETUP_TOKEN || undefined,
+      secret: secret && secret.length >= 16 ? secret : undefined,
     });
   }
 
@@ -265,7 +276,7 @@ export function createApp(options: CreateAppOptions) {
     .use('/api/*', createPluginGateMiddleware({ db: deps.db, kv: deps.kv }))
     /* 6.5 请求体大小限制与预读缓冲（置于限流/CSRF/登录墙之后，防止未授权大包耗尽内存） */
     .use('/api/*', createBodyLimitMiddleware())
-    /* 7. HTTP 响应压缩 (gzip/deflate，跳过敏感认证/管理/私密接口防 BREACH) + 弱 ETag & If-None-Match -> 304 */
+    /* 7. HTTP 响应压缩 (gzip/deflate，跳过敏感认证/管理/私密接口防 BREACH，并跳过本地流式附件避免实时压缩大文件) + 弱 ETag & If-None-Match -> 304 */
     .use('/api/*', async (c, next) => {
       const path = c.req.path;
       if (
@@ -273,6 +284,10 @@ export function createApp(options: CreateAppOptions) {
         path.startsWith('/api/auth/') ||
         path.startsWith('/api/admin/') ||
         path.startsWith('/api/upload/private/') ||
+        path.startsWith('/api/upload/local-private/') ||
+        path.startsWith('/api/upload/local-public/') ||
+        path === '/api/notifications' ||
+        path.startsWith('/api/notifications/') ||
         path === '/api/messages' ||
         path.startsWith('/api/messages/') ||
         path === '/api/game/match/stream'

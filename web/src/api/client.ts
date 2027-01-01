@@ -339,6 +339,11 @@ export interface BootstrapResponse {
   wallBlocked?: boolean;
 }
 
+export interface UploadPresignMultipartInfo {
+  partSize: number;
+  partCount: number;
+}
+
 export interface UploadPresignResult {
   deduplicated?: boolean;
   mediaId: string;
@@ -348,6 +353,24 @@ export interface UploadPresignResult {
   r2Key?: string;
   expiresIn?: number;
   requiredHeaders?: Record<string, string>;
+  multipart?: UploadPresignMultipartInfo;
+}
+
+export interface UploadMultipartPartUrlItem {
+  partNumber: number;
+  uploadUrl: string;
+  headers?: Record<string, string>;
+  expiresIn?: number;
+}
+
+export interface UploadMultipartPartUrlsResult {
+  mediaId: string;
+  parts: UploadMultipartPartUrlItem[];
+}
+
+export interface UploadCompletedPart {
+  partNumber: number;
+  etag: string;
 }
 
 export interface UploadCompleteResult {
@@ -631,7 +654,7 @@ const MUTATION_INVALIDATION_RULES: Array<[prefix: string, targets: string[]]> = 
   ['/api/checkin', ['/api/checkin', '/api/bootstrap', '/api/auth/get-session']],
   ['/api/admin/config', ['/api/config', '/api/bootstrap', '/api/block', '/api/post', '/api/recommend', '/api/admin/']],
   ['/api/admin/blocks', ['/api/block', '/api/bootstrap', '/api/post', '/api/recommend', '/api/admin/']],
-  ['/api/admin/', ['/api/admin/', '/api/post', '/api/recommend', '/api/user/', '/api/block', '/api/config', '/api/bootstrap']],
+  ['/api/admin/', ['/api/admin/', '/api/post', '/api/recommend', '/api/user/', '/api/block', '/api/config', '/api/bootstrap', '/api/pages', '/api/extensions/widgets']],
   ['/api/toys/', ['/api/toys/']],
 ];
 
@@ -1166,6 +1189,336 @@ export function uploadFileToPresignedUrl(
   });
 }
 
+class PartUploadError extends Error {
+  readonly status?: number;
+  readonly retryable: boolean;
+
+  constructor(message: string, opts: { status?: number; retryable: boolean }) {
+    super(message);
+    this.name = 'PartUploadError';
+    this.status = opts.status;
+    this.retryable = opts.retryable;
+  }
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Direct PUT upload for a single multipart chunk; returns the server/S3 ETag header.
+ */
+export function uploadPartToPresignedUrl(
+  uploadUrl: string,
+  blob: Blob,
+  onProgress?: (loadedBytes: number) => void,
+  extraHeaders?: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<{ etag: string }> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const xhr = new XMLHttpRequest();
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => xhr.abort();
+    const cleanup = () => {
+      clearTimeout(idleTimer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    const resetIdleTimeout = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        reject(new PartUploadError('附件分片上传超时，请重试', { retryable: true }));
+        xhr.abort();
+      }, 60_000);
+    };
+
+    xhr.open('PUT', uploadUrl, true);
+    if (extraHeaders) {
+      for (const [k, v] of Object.entries(extraHeaders)) {
+        if (k.toLowerCase() !== 'host') {
+          xhr.setRequestHeader(k, v);
+        }
+      }
+    }
+    xhr.upload.onprogress = (evt) => {
+      resetIdleTimeout();
+      if (evt.lengthComputable) {
+        onProgress?.(Math.min(blob.size, evt.loaded));
+      }
+    };
+    xhr.onload = () => {
+      cleanup();
+      if (xhr.status >= 200 && xhr.status < 300) {
+        let etag = (xhr.getResponseHeader('ETag') || xhr.getResponseHeader('etag') || '').trim();
+        if (!etag && xhr.responseText) {
+          try {
+            const parsed = JSON.parse(xhr.responseText) as { data?: { etag?: string } };
+            if (typeof parsed?.data?.etag === 'string') {
+              etag = parsed.data.etag.trim();
+            }
+          } catch {
+            /* ignore non-JSON S3 empty body */
+          }
+        }
+        if (!etag) {
+          reject(
+            new PartUploadError('附件分片响应缺少 ETag，请检查对象存储 CORS 配置', {
+              status: xhr.status,
+              retryable: false,
+            }),
+          );
+          return;
+        }
+        onProgress?.(blob.size);
+        resolve({ etag });
+      } else {
+        const retryable =
+          xhr.status === 403 ||
+          xhr.status === 408 ||
+          xhr.status === 429 ||
+          xhr.status >= 500;
+        reject(
+          new PartUploadError(`附件分片上传失败（HTTP ${xhr.status}）`, {
+            status: xhr.status,
+            retryable,
+          }),
+        );
+      }
+    };
+    xhr.onabort = () => {
+      cleanup();
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    xhr.onerror = () => {
+      cleanup();
+      reject(new PartUploadError('附件直传网络中断，请重试', { retryable: true }));
+    };
+    xhr.ontimeout = () => {
+      cleanup();
+      reject(new PartUploadError('附件分片上传超时，请重试', { retryable: true }));
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    xhr.send(blob);
+    resetIdleTimeout();
+  });
+}
+
+export interface UploadMultipartFileOptions {
+  mediaId: string;
+  blob: Blob;
+  partSize: number;
+  partCount: number;
+  onProgress?: (percent: number) => void;
+  signal?: AbortSignal;
+  concurrency?: number;
+  maxRetries?: number;
+  partBatchSize?: number;
+  requestPartUrls?: (
+    mediaId: string,
+    partNumbers: number[],
+    signal?: AbortSignal,
+  ) => Promise<UploadMultipartPartUrlsResult>;
+}
+
+/**
+ * Uploads a large attachment as concurrent presigned chunks with per-part retry and fresh URL refresh.
+ */
+export async function uploadMultipartFile(
+  options: UploadMultipartFileOptions,
+): Promise<UploadCompletedPart[]> {
+  const {
+    mediaId,
+    blob,
+    partSize,
+    partCount,
+    onProgress,
+    signal,
+    concurrency = 3,
+    maxRetries = 3,
+    partBatchSize = 6,
+    requestPartUrls = (id, partNumbers, sig) =>
+      api.presignMultipartParts({ mediaId: id, partNumbers }, { signal: sig }),
+  } = options;
+
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+  if (!Number.isSafeInteger(partCount) || partCount < 1 || !Number.isSafeInteger(partSize) || partSize < 1) {
+    throw new Error('无效的分片上传参数');
+  }
+
+  const internalController = new AbortController();
+  const onExternalAbort = () => internalController.abort();
+  if (signal) signal.addEventListener('abort', onExternalAbort, { once: true });
+
+  const totalBytes = Math.max(1, blob.size);
+  const loadedByPart = new Array<number>(partCount).fill(0);
+  const completedParts: UploadCompletedPart[] = new Array(partCount);
+  const urlCache = new Map<number, { uploadUrl: string; headers?: Record<string, string>; expiresAt: number }>();
+  let batchFetchInflight: Promise<void> | null = null;
+  let nextPartNumber = 1;
+
+  const emitProgress = () => {
+    if (!onProgress) return;
+    let sum = 0;
+    for (let i = 0; i < loadedByPart.length; i += 1) sum += loadedByPart[i] ?? 0;
+    onProgress(Math.min(100, Math.round((sum / totalBytes) * 100)));
+  };
+
+  const fetchPartUrl = async (partNumber: number, forceFresh = false): Promise<{ uploadUrl: string; headers?: Record<string, string> }> => {
+    const now = Date.now();
+    if (!forceFresh) {
+      const cached = urlCache.get(partNumber);
+      if (cached && cached.expiresAt - now > 30_000) {
+        return cached;
+      }
+    } else {
+      urlCache.delete(partNumber);
+    }
+
+    if (forceFresh) {
+      const res = await requestPartUrls(mediaId, [partNumber], internalController.signal);
+      const item = res.parts.find((p) => p.partNumber === partNumber);
+      if (!item) throw new Error(`服务端未返回第 ${partNumber} 片的上传地址`);
+      const entry = {
+        uploadUrl: item.uploadUrl,
+        headers: item.headers,
+        expiresAt: Date.now() + Math.max(30, item.expiresIn ?? 300) * 1000,
+      };
+      urlCache.set(partNumber, entry);
+      return entry;
+    }
+
+    while (true) {
+      const cached = urlCache.get(partNumber);
+      if (cached && cached.expiresAt - Date.now() > 30_000) {
+        return cached;
+      }
+      if (batchFetchInflight) {
+        await batchFetchInflight;
+        continue;
+      }
+      const batch: number[] = [];
+      for (let p = partNumber; p <= partCount && batch.length < partBatchSize; p += 1) {
+        const existing = urlCache.get(p);
+        if (!existing || existing.expiresAt - Date.now() <= 30_000) {
+          batch.push(p);
+        }
+      }
+      if (!batch.includes(partNumber)) batch.unshift(partNumber);
+
+      batchFetchInflight = (async () => {
+        const res = await requestPartUrls(mediaId, batch, internalController.signal);
+        const fetchedAt = Date.now();
+        for (const item of res.parts) {
+          urlCache.set(item.partNumber, {
+            uploadUrl: item.uploadUrl,
+            headers: item.headers,
+            expiresAt: fetchedAt + Math.max(30, item.expiresIn ?? 300) * 1000,
+          });
+        }
+      })().finally(() => {
+        batchFetchInflight = null;
+      });
+      await batchFetchInflight;
+      const populated = urlCache.get(partNumber);
+      if (!populated) {
+        throw new Error(`服务端未返回第 ${partNumber} 片的上传地址`);
+      }
+      return populated;
+    }
+  };
+
+  const uploadSinglePart = async (partNumber: number): Promise<void> => {
+    const start = (partNumber - 1) * partSize;
+    const end = Math.min(blob.size, start + partSize);
+    const chunk = blob.slice(start, end);
+    const partIdx = partNumber - 1;
+
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      if (internalController.signal.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      try {
+        const target = await fetchPartUrl(partNumber, attempt > 0);
+        const { etag } = await uploadPartToPresignedUrl(
+          target.uploadUrl,
+          chunk,
+          (loaded) => {
+            loadedByPart[partIdx] = loaded;
+            emitProgress();
+          },
+          target.headers,
+          internalController.signal,
+        );
+        loadedByPart[partIdx] = chunk.size;
+        emitProgress();
+        completedParts[partIdx] = { partNumber, etag };
+        return;
+      } catch (err) {
+        lastError = err;
+        loadedByPart[partIdx] = 0;
+        emitProgress();
+        urlCache.delete(partNumber);
+        if (internalController.signal.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        const retryable =
+          err instanceof PartUploadError
+            ? err.retryable
+            : err instanceof ApiError
+              ? err.status === 408 || err.status === 429 || err.status >= 500
+              : false;
+        if (!retryable || attempt >= maxRetries) {
+          throw err;
+        }
+        await sleepWithAbort(1000 * 2 ** attempt, internalController.signal);
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error('附件分片上传失败，请重试');
+  };
+
+  const workerCount = Math.max(1, Math.min(concurrency, partCount));
+  try {
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (true) {
+          if (internalController.signal.aborted) return;
+          const partNumber = nextPartNumber;
+          if (partNumber > partCount) return;
+          nextPartNumber += 1;
+          await uploadSinglePart(partNumber);
+        }
+      }),
+    );
+    onProgress?.(100);
+    return completedParts;
+  } catch (err) {
+    internalController.abort();
+    throw err;
+  } finally {
+    if (signal) signal.removeEventListener('abort', onExternalAbort);
+  }
+}
+
 /* ---------- Strongly Typed API Facade ---------- */
 export const api = {
   // System & Bootstrap
@@ -1559,16 +1912,38 @@ export const api = {
       followerCount: number;
     }>('/api/follows', { query: userId ? { userId } : undefined }),
 
-  // Upload (R2/S3/Local presign + complete + private read)
-  presignUpload: (payload: {
-    sha256: string;
-    sizeBytes: number;
-    mimeType: string;
-    visibility: MediaVisibility;
-    purpose?: 'post' | 'poster' | 'attachment';
-    filename?: string;
-  }) => apiRequest<UploadPresignResult>('/api/upload/presign', { method: 'POST', body: payload }),
-  completeUpload: (payload: { mediaId: string }, options: Pick<RequestOptions, 'timeoutMs' | 'signal'> = {}) =>
+  // Upload (R2/S3/Local presign + multipart + complete + private read)
+  presignUpload: (
+    payload: {
+      sha256: string;
+      sizeBytes: number;
+      mimeType: string;
+      visibility: MediaVisibility;
+      purpose?: 'post' | 'poster' | 'attachment';
+      filename?: string;
+      allowMultipart?: boolean;
+    },
+    options: Pick<RequestOptions, 'signal'> = {}
+  ) => apiRequest<UploadPresignResult>('/api/upload/presign', { method: 'POST', body: payload, ...options }),
+  presignMultipartParts: (
+    payload: { mediaId: string; partNumbers: number[] },
+    options: Pick<RequestOptions, 'signal'> = {}
+  ) =>
+    apiRequest<UploadMultipartPartUrlsResult>('/api/upload/multipart/part-url', {
+      method: 'POST',
+      body: payload,
+      ...options,
+    }),
+  abortMultipartUpload: (payload: { mediaId: string }) =>
+    apiRequest<{ aborted: boolean }>('/api/upload/multipart/abort', {
+      method: 'POST',
+      body: payload,
+      timeoutMs: 10_000,
+    }),
+  completeUpload: (
+    payload: { mediaId: string; parts?: UploadCompletedPart[] },
+    options: Pick<RequestOptions, 'timeoutMs' | 'signal'> = {}
+  ) =>
     apiRequest<UploadCompleteResult>('/api/upload/complete', { method: 'POST', body: payload, ...options }),
   getPrivateMediaUrl: (mediaId: string) =>
     apiRequest<{ url: string; expiresIn?: number }>(`/api/upload/private/${encodeURIComponent(mediaId)}`),
@@ -1679,7 +2054,12 @@ export const api = {
     reason?: string;
     banAuthor?: boolean;
   }) =>
-    apiRequest<{ updated: boolean; status?: PostStatus; bannedAuthor?: boolean }>('/api/admin/post-status', {
+    apiRequest<{
+      updated: boolean;
+      status?: PostStatus;
+      bannedAuthor?: boolean;
+      pendingMediaCount?: number;
+    }>('/api/admin/post-status', {
       method: 'POST',
       timeoutMs: payload.action === 'approve' ? ATTACHMENT_VERIFY_TIMEOUT_MS : undefined,
       body: {

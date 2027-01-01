@@ -88,7 +88,10 @@ const newMessageButton = ref<HTMLButtonElement | null>(null);
 const recipientEl = ref<HTMLInputElement | null>(null);
 const newPeerAccount = ref('');
 const selectedRecipient = ref('');
-const peerCandidates = ref<Array<{ id: string; name: string; username: string }>>([]);
+const peerCandidates = ref<Array<{ id: string; name: string; username?: string | null }>>([]);
+const recipientPrompt = computed(() =>
+  auth.user?.role === 'super_admin' ? '对方手机号、用户名或昵称' : '对方用户名或昵称'
+);
 const newModalOpen = ref(false);
 const threadEl = ref<HTMLElement | null>(null);
 const msgInputEl = ref<HTMLInputElement | null>(null);
@@ -308,7 +311,7 @@ async function sendNewMessage() {
   } catch (err) {
     if (isUnmounted || !auth.isLoggedIn || auth.currentUid !== owner) return;
     if (err instanceof ApiError && err.status === 409) {
-      const details = err.details as { candidates?: Array<{ id: string; name: string; username: string }> } | undefined;
+      const details = err.details as { candidates?: Array<{ id: string; name: string; username?: string | null }> } | undefined;
       if (details?.candidates?.length) {
         peerCandidates.value = details.candidates;
         return;
@@ -563,7 +566,7 @@ onUnmounted(() => {
               @submit.prevent="sendNewMessage()"
               @keydown.esc.stop="!$event.isComposing && toggleNewDm()"
             >
-              <input ref="recipientEl" v-model="newPeerAccount" :disabled="sending" type="text" class="ds-input" placeholder="对方手机号或昵称" aria-label="对方手机号或昵称" required />
+              <input ref="recipientEl" v-model="newPeerAccount" :disabled="sending" type="text" class="ds-input" :placeholder="recipientPrompt" :aria-label="recipientPrompt" required />
               <div v-if="peerCandidates.length" class="flex flex-col gap-1.5">
                 <span class="text-sm text-[var(--ds-color-text-3)]">选择收件人</span>
                 <button
@@ -576,7 +579,7 @@ onUnmounted(() => {
                   :class="{ 'ds-btn--primary': selectedRecipient === candidate.id }"
                   @click="selectedRecipient = candidate.id"
                 >
-                  <span class="truncate">{{ candidate.name }} · @{{ candidate.username }}</span>
+                  <span class="truncate">{{ candidate.username ? `${candidate.name} · @${candidate.username}` : candidate.name }}</span>
                 </button>
               </div>
               <input v-model="newMessageDraft" :disabled="sending" type="text" class="ds-input" placeholder="输入消息" aria-label="新私信内容" maxlength="2000" required />

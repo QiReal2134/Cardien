@@ -68,6 +68,18 @@ export function publicPages(site: SeoSite, wall: LoginWallMode) {
   return pages;
 }
 
+export function sanitizeCanonicalUrl(raw?: string | null): string | null {
+  const s = String(raw ?? '').trim();
+  if (!s || s.length > 500 || /[\x00-\x1f\x7f\s\\]/.test(s)) return null;
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return parsed.href;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export function postHeading(post: Pick<PublicPost, 'title' | 'content'>) {
   return post.title?.trim() || extractPlainExcerpt(post.content, 42) || '无标题';
 }
@@ -104,10 +116,10 @@ export function pageMetadata(
     : topic ? topic.description || `${site.siteName}「${topic.name}」板块的最新帖子。`
     : entry?.description || siteDescription(site);
   const origin = url.origin;
+  const safeCustomCanonical = sanitizeCanonicalUrl(detail?.customSeo?.canonicalUrl);
   const canonical =
-    detail?.customSeo?.canonicalUrl?.trim()
-      ? detail.customSeo.canonicalUrl.trim()
-      : origin + (topic ? boardPath(topic.slug) : detail ? `/post/${detail.slug || detail.id}` : path);
+    safeCustomCanonical ??
+    origin + (topic ? boardPath(topic.slug) : detail ? `/post/${detail.slug || detail.id}` : path);
   const image = origin + '/icon-512.png';
   const tags: string[] = [];
   function meta(key: string, value: string) {

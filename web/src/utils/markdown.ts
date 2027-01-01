@@ -166,26 +166,52 @@ export interface TocHeadingItem {
   text: string;
 }
 
+function decodeBasicEntities(text: string): string {
+  return text
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
 export function extractMarkdownToc(markdown: string): TocHeadingItem[] {
-  const lines = String(markdown || '').replace(/\r\n?/g, '\n').split('\n');
-  const items: TocHeadingItem[] = [];
-  let fence = '';
-  let idx = 0;
-  for (const line of lines) {
-    const fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-    if (fenceMatch) {
-      const marker = fenceMatch[1]![0]!;
-      if (!fence) fence = marker;
-      else if (fence === marker) fence = '';
-      continue;
-    }
-    if (fence) continue;
-    const hMatch = /^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
-    if (hMatch) {
-      const text = hMatch[2]!.replace(/[*_`~[\]()]/g, '').trim();
-      if (text) {
-        items.push({ id: `md-h-${idx++}`, level: hMatch[1]!.length, text });
+  const src = String(markdown || '');
+  if (!src.trim()) return [];
+
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    const html = renderSafeMarkdown(src);
+    if (!html) return [];
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html;
+    const items: TocHeadingItem[] = [];
+    let fallbackIdx = 0;
+    for (const el of tpl.content.querySelectorAll('h1, h2, h3, h4, h5, h6')) {
+      const id = el.getAttribute('id') || `md-h-${fallbackIdx}`;
+      fallbackIdx += 1;
+      const level = Number(el.tagName.slice(1));
+      const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (text && /^md-h-\d+$/.test(id) && level >= 1 && level <= 6) {
+        items.push({ id, level, text });
       }
+    }
+    return items;
+  }
+
+  const rawHtml = (marked.parse(src, { async: false }) as string)
+    .replace(/<(script|style|iframe|svg|math|object|embed|form)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
+  const items: TocHeadingItem[] = [];
+  let idx = 0;
+  const headingRe = /<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = headingRe.exec(rawHtml)) !== null) {
+    const id = `md-h-${idx++}`;
+    const level = Number(match[1]);
+    const text = decodeBasicEntities(match[2]!.replace(/<[^>]+>/g, ''))
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (text && level >= 1 && level <= 6) {
+      items.push({ id, level, text });
     }
   }
   return items;

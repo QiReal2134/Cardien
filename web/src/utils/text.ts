@@ -9,14 +9,31 @@ export { extractPlainExcerpt, escapeHtml } from '@shared/excerpt';
 
 const UNSAFE_URL_CHARS = /[\\\x00-\x20\x7F<>"'`]/;
 const SENTINEL_ORIGIN = 'https://cardien.invalid';
+const SAFE_LOCAL_PUBLIC_MEDIA_RE = /^\/api\/upload\/local-public\/approved\/public\/[a-zA-Z0-9/_.-]+$/;
+const SAFE_LOCAL_PRIVATE_MEDIA_RE = /^\/api\/upload\/local-private\/[a-zA-Z0-9_.-]+$/;
 
-function isSafeRelativePath(url: string, blockApi: boolean): boolean {
+function isSafeLocalMediaPath(rawUrl: string, parsed: URL): boolean {
+  if (parsed.search || parsed.hash) return false;
+  if (rawUrl !== parsed.pathname) return false;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(parsed.pathname);
+  } catch {
+    return false;
+  }
+  if (decoded !== parsed.pathname) return false;
+  if (decoded.includes('..') || decoded.includes('//') || decoded.endsWith('/')) return false;
+  return SAFE_LOCAL_PUBLIC_MEDIA_RE.test(decoded) || SAFE_LOCAL_PRIVATE_MEDIA_RE.test(decoded);
+}
+
+function isSafeRelativePath(url: string, blockApi: boolean, allowLocalMedia = false): boolean {
   if (!url.startsWith('/') || url.startsWith('//')) return false;
   if (url.includes('\\')) return false;
   try {
     const parsed = new URL(url, SENTINEL_ORIGIN);
     if (parsed.origin !== SENTINEL_ORIGIN) return false;
     if (blockApi) {
+      if (allowLocalMedia && isSafeLocalMediaPath(url, parsed)) return true;
       const lower = parsed.pathname.toLowerCase();
       if (lower === '/api' || lower.startsWith('/api/')) return false;
       const decoded = decodeURIComponent(lower);
@@ -34,7 +51,7 @@ export function sanitizeUrl(raw: string, forImage = false): string {
 
   if (forImage) {
     if (/^https:\/\//i.test(trimmed)) return trimmed;
-    if (isSafeRelativePath(trimmed, true)) return trimmed;
+    if (isSafeRelativePath(trimmed, true, true)) return trimmed;
     return '';
   }
 

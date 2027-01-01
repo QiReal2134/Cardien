@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
-import { and, asc, desc, eq, isNotNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, isNotNull, isNull, lte, or, sql } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
 import { Hono } from 'hono';
-import { marked } from 'marked';
+import { Marked, marked, type Tokens } from 'marked';
 import { isValidPostId, type SiteConfig } from '../../shared/constants';
 import { escapeHtml as esc, extractPlainExcerpt } from '../../shared/excerpt';
 import { isPluginEnabled, type PluginFlags } from '../../shared/plugins';
@@ -33,7 +34,7 @@ function siteOrigin(configured?: string, requestUrl?: string) {
   return parseHttpOrigin(configured) ?? parseHttpOrigin(requestUrl) ?? 'http://localhost';
 }
 
-function sanitizeServerUrl(raw: string, isMedia = false): string | null {
+function sanitizeServerUrl(raw: string, _isMedia = false): string | null {
   const s = String(raw || '').trim();
   if (!s) return null;
   if (/[\x00-\x1f\x7f\s\\]/.test(s)) return null;
@@ -44,47 +45,82 @@ function sanitizeServerUrl(raw: string, isMedia = false): string | null {
   } catch {
     return null;
   }
-  return isMedia ? null : null;
+  return null;
 }
 
+const SAFE_CODE_LANG_RE = /^[a-zA-Z0-9_+-]{1,32}$/;
+
+const safeServerMarked = new Marked({
+  async: false,
+  breaks: true,
+  gfm: true,
+  renderer: {
+    // Zero raw HTML passthrough: every raw HTML block or inline tag is escaped as literal text.
+    html(token: Tokens.HTML | Tokens.Tag) {
+      return esc(token.raw ?? token.text ?? '');
+    },
+    code({ text, lang }: Tokens.Code) {
+      const safeLang = (lang || '').trim().split(/\s+/)[0] || '';
+      const cls = SAFE_CODE_LANG_RE.test(safeLang) ? ` class="language-${safeLang}"` : '';
+      const body = text.replace(/\n$/, '');
+      return `<pre><code${cls}>${esc(body)}\n</code></pre>\n`;
+    },
+    link({ href, title, tokens }: Tokens.Link) {
+      const label = this.parser.parseInline(tokens);
+      const safeHref = sanitizeServerUrl(href, false);
+      if (!safeHref) return label;
+      const titleAttr = title ? ` title="${esc(title)}"` : '';
+      const ext = /^https?:\/\//i.test(safeHref) ? ' target="_blank" rel="noopener noreferrer"' : '';
+      return `<a href="${esc(safeHref)}"${titleAttr}${ext}>${label}</a>`;
+    },
+    image({ href, title, text }: Tokens.Image) {
+      const safeSrc = sanitizeServerUrl(href, true);
+      if (!safeSrc) return '';
+      const titleAttr = title ? ` title="${esc(title)}"` : '';
+      return `<img src="${esc(safeSrc)}" alt="${esc(text || '')}"${titleAttr} loading="lazy" decoding="async" referrerpolicy="no-referrer">`;
+    },
+  },
+});
+
 /**
- * Server-side safe Markdown -> HTML renderer for full SSR without jsdom overhead.
- * Strips script/iframe/svg/math/style/form/event-handlers and unsafe URLs.
+ * Server-side safe Markdown -> HTML renderer for full SSR / RSS / Atom without jsdom overhead.
+ * Uses an AST/renderer allowlist with zero raw HTML passthrough and strict http(s)/relative URL validation.
  */
 export function renderServerSafeMarkdown(markdown: string): string {
   const src = String(markdown || '');
   if (!src.trim()) return '';
-  let html = marked.parse(src, { async: false, breaks: true, gfm: true }) as string;
+  return safeServerMarked.parse(src, { async: false }) as string;
+}
 
-  // Strip dangerous container tags with their bodies
-  html = html.replace(/<(script|style|iframe|object|embed|svg|math|form|textarea|button)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
-  // Strip any remaining opening/closing forbidden tags
-  html = html.replace(/<\/?(?:script|style|iframe|object|embed|svg|math|form|meta|link|base|textarea|button)\b[^>]*\/?>/gi, '');
-  // Strip inline event handlers (on*)
-  html = html.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-  // Strip style attributes
-  html = html.replace(/\s+style\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-  // Neutralize img tags unless src is strictly http(s):// or /relative
-  html = html.replace(/<img\b([^>]*)>/gi, (_m, attrs: string) => {
-    const srcMatch = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
-    const rawSrc = srcMatch ? (srcMatch[1] || srcMatch[2] || srcMatch[3] || '') : '';
-    const safeSrc = sanitizeServerUrl(rawSrc, true);
-    if (!safeSrc) return '';
-    const altMatch = /\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
-    const alt = altMatch ? esc(altMatch[1] || altMatch[2] || '') : '';
-    return `<img src="${esc(safeSrc)}" alt="${alt}" loading="lazy" decoding="async" referrerpolicy="no-referrer">`;
-  });
-  // Sanitize anchor hrefs
-  html = html.replace(/<a\b([^>]*)>/gi, (m, attrs: string) => {
-    const hrefMatch = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
-    if (!hrefMatch) return m;
-    const rawHref = hrefMatch[1] || hrefMatch[2] || hrefMatch[3] || '';
-    const safeHref = sanitizeServerUrl(rawHref, false);
-    if (!safeHref) return '<a>';
-    const ext = /^https?:\/\//i.test(safeHref) ? ' target="_blank" rel="noopener noreferrer"' : '';
-    return `<a href="${esc(safeHref)}"${ext}>`;
-  });
-  return html;
+function buildSsrCsp(env: AppDeps['env']): string {
+  const mediaOrigins = new Set<string>();
+  const connectOrigins = new Set<string>();
+  for (const raw of [env.S3_PUBLIC_ORIGIN, env.IMG_CDN_ORIGIN, env.S3_ENDPOINT, env.R2_ENDPOINT]) {
+    const o = parseHttpOrigin(raw);
+    if (o) {
+      mediaOrigins.add(o);
+      connectOrigins.add(o);
+    }
+  }
+  const supaOrigin = parseHttpOrigin(env.SUPABASE_URL);
+  if (supaOrigin) {
+    connectOrigins.add(supaOrigin);
+    connectOrigins.add(supaOrigin.replace(/^http/, 'ws'));
+  }
+  const mediaExtra = mediaOrigins.size ? ` ${[...mediaOrigins].join(' ')}` : '';
+  const connectExtra = connectOrigins.size ? ` ${[...connectOrigins].join(' ')}` : '';
+  return [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    `img-src 'self'${mediaExtra} blob: data:`,
+    `media-src 'self'${mediaExtra} blob:`,
+    `connect-src 'self'${connectExtra}`,
+    "object-src 'none'",
+    "base-uri 'self'",
+    "frame-ancestors 'none'",
+    "form-action 'self'",
+  ].join('; ');
 }
 
 export { publicPostCondition };
@@ -122,6 +158,8 @@ async function readPublicPost(deps: AppDeps, idOrSlug: string): Promise<PublicPo
 
 async function readPublicCommentsForSsr(deps: AppDeps, postId: string) {
   const now = new Date(deps.now?.() ?? Date.now());
+  const rootComments = alias(posts, 'root_comments');
+  const rootAuthors = alias(users, 'root_authors');
   return deps.db.select({
     id: posts.id,
     content: posts.content,
@@ -129,12 +167,28 @@ async function readPublicCommentsForSsr(deps: AppDeps, postId: string) {
     createdAt: posts.createdAt,
   }).from(posts)
     .innerJoin(users, eq(users.id, posts.authorId))
+    .leftJoin(rootComments, eq(rootComments.id, posts.rootCommentId))
+    .leftJoin(rootAuthors, eq(rootAuthors.id, rootComments.authorId))
     .where(and(
       eq(posts.parentId, postId),
       eq(posts.isDeleted, false),
       eq(posts.isArchived, false),
       eq(posts.status, 'published'),
       isNotEffectivelyBannedSql(now),
+      or(
+        isNull(posts.rootCommentId),
+        and(
+          isNotNull(rootComments.id),
+          eq(rootComments.parentId, postId),
+          eq(rootComments.isDeleted, false),
+          eq(rootComments.isArchived, false),
+          eq(rootComments.status, 'published'),
+          or(
+            eq(rootAuthors.isBanned, false),
+            and(isNotNull(rootAuthors.bannedUntil), lte(rootAuthors.bannedUntil, now)),
+          ),
+        ),
+      ),
     ))
     .orderBy(asc(posts.createdAt), asc(posts.id))
     .limit(50);
@@ -157,7 +211,10 @@ async function listHtml(deps: AppDeps, path: string, slug?: string, blog = false
   }
   if (path === '/tags') {
     const rows = await deps.db.select({ slug: tags.slug, name: tags.name, postCount: tags.postCount })
-      .from(tags).orderBy(desc(tags.postCount), asc(tags.name)).limit(100);
+      .from(tags)
+      .where(gt(tags.postCount, 0))
+      .orderBy(desc(tags.postCount), asc(tags.name))
+      .limit(100);
     return rows.length
       ? `<ul>${rows.map(t => `<li><a href="/tags/${esc(encodeURIComponent(t.slug))}">#${esc(t.name)}</a> (${t.postCount})</li>`).join('')}</ul>`
       : '';
@@ -210,7 +267,11 @@ const SITEMAP_CACHE_TTL_MS = 60_000;
 export function createSeoRoutes(deps: AppDeps, template?: string) {
   const { db, kv } = deps;
   const configuredOrigin = parseHttpOrigin(deps.env.SITE_ORIGIN) ?? undefined;
-  const discoveryHeaders = { 'Cache-Control': 'public, max-age=3600' };
+  const discoveryHeaders = {
+    'Cache-Control': 'public, max-age=3600',
+    'X-Content-Type-Options': 'nosniff',
+  };
+  const ssrCsp = buildSsrCsp(deps.env);
   const sitemapCache = new Map<string, { xml: string; expiresAt: number }>();
 
   async function loadFeedPosts(config: SiteConfig, nowMs: number) {
@@ -282,7 +343,11 @@ export function createSeoRoutes(deps: AppDeps, template?: string) {
 ${itemsXml}
 </channel>
 </rss>\n`;
-      return c.body(xml, 200, { 'Cache-Control': 'public, max-age=1800', 'Content-Type': 'application/rss+xml; charset=utf-8' });
+      return c.body(xml, 200, {
+        'Cache-Control': 'public, max-age=1800',
+        'Content-Type': 'application/rss+xml; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+      });
     })
     .get('/feed.xml', c => c.redirect('/rss.xml', 301))
     .get('/atom.xml', async c => {
@@ -318,7 +383,11 @@ ${itemsXml}
 <updated>${new Date(nowMs).toISOString()}</updated>
 ${entriesXml}
 </feed>\n`;
-      return c.body(xml, 200, { 'Cache-Control': 'public, max-age=1800', 'Content-Type': 'application/atom+xml; charset=utf-8' });
+      return c.body(xml, 200, {
+        'Cache-Control': 'public, max-age=1800',
+        'Content-Type': 'application/atom+xml; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+      });
     })
     .get('/sitemap.xml', async c => {
       const origin = siteOrigin(configuredOrigin, c.req.url);
@@ -393,9 +462,24 @@ ${entriesXml}
     const post = open && idOrSlug ? await readPublicPost(deps, idOrSlug) : undefined;
 
     const tagMatch = path.match(/^\/tags\/([^/]+)$/);
-    const tagSlugParam = tagMatch ? decodeURIComponent(tagMatch[1]!).toLowerCase() : undefined;
+    let tagSlugParam: string | undefined;
+    if (tagMatch) {
+      try {
+        tagSlugParam = decodeURIComponent(tagMatch[1]!).toLowerCase();
+      } catch {
+        c.header('Cache-Control', 'private, no-store');
+        c.header('Content-Security-Policy', ssrCsp);
+        c.header('X-Content-Type-Options', 'nosniff');
+        c.header('X-Frame-Options', 'DENY');
+        c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+        return c.text('Invalid URL encoding', 400);
+      }
+    }
     const tagObj = open && tagSlugParam
-      ? (await db.select({ slug: tags.slug, name: tags.name, description: tags.description }).from(tags).where(eq(tags.slug, tagSlugParam)).limit(1))[0]
+      ? (await db.select({ slug: tags.slug, name: tags.name, description: tags.description })
+          .from(tags)
+          .where(and(eq(tags.slug, tagSlugParam), gt(tags.postCount, 0)))
+          .limit(1))[0]
       : undefined;
 
     const pageMatch = path.match(/^\/page\/([a-z0-9-]+)$/i);
@@ -416,7 +500,8 @@ ${entriesXml}
     const legal = path === '/privacy' || path === '/guidelines';
     const knownAppRoute =
       CORE_APP_ROUTE.test(path) ||
-      Boolean(tagMatch) ||
+      Boolean(tagObj) ||
+      (!open && Boolean(tagMatch)) ||
       Boolean(customPageObj) ||
       (path === '/invites' && isPluginEnabled(site, 'invites')) ||
       (isPluginEnabled(site, 'chat') && CHAT_APP_ROUTE.test(path)) ||
@@ -437,7 +522,8 @@ ${entriesXml}
       const commentsHtml = ssrComments.length
         ? `<section aria-label="评论列表"><h2>评论 (${ssrComments.length})</h2><ul>${ssrComments.map(cm => `<li><strong>${esc(cm.authorName)}</strong>: ${renderServerSafeMarkdown(cm.content)}</li>`).join('')}</ul></section>`
         : '';
-      body = `<article><h1>${esc(meta.heading)}</h1><p>${esc(publicAuthor(post))} · <time datetime="${post.publishedAt ?? post.createdAt}">${(post.publishedAt ?? post.createdAt).slice(0, 10)}</time></p>${tagLinks}<div class="ssr-prose">${renderedContent}</div>${commentsHtml}</article>`;
+      const postTime = post.publishedAt ?? post.createdAt;
+      body = `<article><h1>${esc(meta.heading)}</h1><p>${esc(publicAuthor(post))} · <time datetime="${esc(postTime)}">${esc(postTime.slice(0, 10))}</time></p>${tagLinks}<div class="ssr-prose">${renderedContent}</div>${commentsHtml}</article>`;
     } else if (tagObj) {
       const tagPostRows = await db.select({ id: posts.id, slug: posts.slug, title: posts.title, content: sql<string>`left(${posts.content}, 120)` })
         .from(posts)
@@ -458,13 +544,17 @@ ${entriesXml}
       const navigation = site.loginWall === 'hard'
         ? routes.filter(p => ['/', '/privacy', '/guidelines'].includes(p.path)) : meta.pages;
       const links = navigation.filter(p => p.path !== path)
-        .map(p => `<a href="${p.path}">${esc(p.title)}</a>`);
+        .map(p => `<a href="${esc(p.path)}">${esc(p.title)}</a>`);
       if (links.length) body += `<nav>${links.join(' · ')}</nav>`;
     }
     const head = `<title>${esc(meta.title)}</title><meta name="site-origin" content="${esc(origin)}">${meta.tags}`;
     const html = template.replace(/<!--seo-(head|body)-->[\s\S]*?<!--\/seo-\1-->/g,
       (_, slot) => slot === 'head' ? head : body);
     c.header('Cache-Control', 'private, no-store');
+    c.header('Content-Security-Policy', ssrCsp);
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('X-Frame-Options', 'DENY');
+    c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
     if (!meta.indexable) c.header('X-Robots-Tag', 'noindex, nofollow');
     return c.html(html, known ? 200 : 404);
   });

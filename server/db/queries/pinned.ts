@@ -5,18 +5,22 @@
    ========================================================================== */
 
 import { and, desc, eq, gt, inArray, isNull, ne, or, sql } from 'drizzle-orm';
+import { isEffectivelyBanned } from '@shared/ban';
 import { resolveUserTitles, type CustomTitleBadge } from '@shared/levels';
 import { BLOCK_PERM, PERM, canManageAllBlocks, hasBlockPerm, hasPerm, type PermInput } from '@shared/permissions';
 import type { DbExecutor } from '../client.js';
 import { publicationTime } from './public-post.js';
 import { loadCustomTitlesForUsers } from './custom-titles.js';
+import { isNotEffectivelyBannedOrNullSql } from '../../routes/ban-filter.js';
 import {
   blockMembers,
   blocks,
   pinnedItems,
   postLikes,
+  postTags,
   postVisibilityAllow,
   posts,
+  tags,
   users,
   votes,
   type PostCustomSeo,
@@ -75,6 +79,7 @@ export interface FeedPostQueryRow extends PostVisibilityRow {
   authorSpecialTitle: string | null;
   authorIsVerified?: boolean | null;
   authorIsBanned: boolean | null;
+  authorBannedUntil?: Date | string | null;
   blockName: string | null;
   blockSlug: string | null;
 }
@@ -179,6 +184,8 @@ export interface SerializePostOptions {
   customTitleMap?: ReadonlyMap<string, CustomTitleBadge[]>;
   /** 站长（super_admin）为 true 时，在匿名作者上附带真实昵称 */
   revealAnonymousAuthor?: boolean;
+  /** 可选时钟，用于统一定时封禁过期与置顶有效期判断 */
+  now?: Date;
 }
 
 export function chunkIds(ids: readonly string[], size: number = IN_CHUNK): string[][] {
@@ -239,6 +246,7 @@ export function formatPostAuthor(
     authorSpecialTitle?: string | null;
     authorIsVerified?: boolean | null;
     authorIsBanned?: boolean | null;
+    authorBannedUntil?: Date | string | null;
   },
   customTitles: readonly CustomTitleBadge[] = [],
   revealAnonymous = false,
@@ -260,10 +268,14 @@ export function formatPostAuthor(
       realName: revealAnonymous ? (row.authorName || null) : null,
     };
   }
+  const effectiveBanned =
+    row.authorBannedUntil !== undefined
+      ? isEffectivelyBanned(Boolean(row.authorIsBanned), row.authorBannedUntil)
+      : Boolean(row.authorIsBanned);
   const titleInfo = resolveUserTitles({
     level: row.authorLevel ?? 1,
     role: row.authorRole ?? 'user',
-    isBanned: row.authorIsBanned ?? false,
+    isBanned: effectiveBanned,
     specialTitle: row.authorSpecialTitle ?? null,
     badge: row.authorBadge ?? null,
   });
@@ -479,6 +491,33 @@ export async function preloadUserPollVotes(
   return votedMap;
 }
 
+async function loadTagsForPinnedPosts(
+  db: DbExecutor,
+  postIds: readonly string[],
+): Promise<Map<string, SerializedPostTag[]>> {
+  const map = new Map<string, SerializedPostTag[]>();
+  if (postIds.length === 0) return map;
+  for (const chunk of chunkIds(postIds)) {
+    const rows = await db
+      .select({
+        postId: postTags.postId,
+        id: tags.id,
+        slug: tags.slug,
+        name: tags.name,
+        color: tags.color,
+      })
+      .from(postTags)
+      .innerJoin(tags, eq(tags.id, postTags.tagId))
+      .where(inArray(postTags.postId, chunk));
+    for (const r of rows) {
+      const list = map.get(r.postId) ?? [];
+      list.push({ id: r.id, slug: r.slug, name: r.name, color: r.color });
+      map.set(r.postId, list);
+    }
+  }
+  return map;
+}
+
 /**
  * Lists active pinned items for the home feed first page (merged `posts.is_pinned`
  * and unexpired `pinned_items`, filtered by post/block visibility and excluding banned authors).
@@ -489,7 +528,8 @@ export async function listActivePinned(
   preloadedMemberBlocks: ReadonlySet<string> | null = null,
   opts: SerializePostOptions = {},
 ): Promise<PinnedFeedItem[]> {
-  const now = new Date();
+  const now = opts.now ?? new Date();
+  const nowMs = now.getTime();
   const seen = new Set<string>();
   const postOut: SerializedPostItem[] = [];
   const voteOut: SerializedPinnedVoteItem[] = [];
@@ -502,6 +542,11 @@ export async function listActivePinned(
         blockId: posts.blockId,
         parentId: posts.parentId,
         title: posts.title,
+        slug: posts.slug,
+        seriesName: posts.seriesName,
+        tocEnabled: posts.tocEnabled,
+        customSeo: posts.customSeo,
+        scheduledAt: posts.scheduledAt,
         content: sql<string>`SUBSTRING(${posts.content} FROM 1 FOR 601)`,
         mediaIds: posts.mediaIds,
         pollJson: posts.pollJson,
@@ -528,6 +573,7 @@ export async function listActivePinned(
         authorSpecialTitle: users.specialTitle,
         authorIsVerified: users.isVerified,
         authorIsBanned: users.isBanned,
+        authorBannedUntil: users.bannedUntil,
         blockName: blocks.name,
         blockSlug: blocks.slug,
         blockIsPrivate: blocks.isPrivate,
@@ -543,7 +589,7 @@ export async function listActivePinned(
           eq(posts.isArchived, false),
           eq(posts.status, 'published'),
           ne(posts.visibility, 'private'),
-          or(isNull(users.isBanned), eq(users.isBanned, false)),
+          isNotEffectivelyBannedOrNullSql(now),
         ),
       )
       .orderBy(desc(publicationTime))
@@ -563,9 +609,15 @@ export async function listActivePinned(
     excerptLimit: opts.excerptLimit ?? 600,
   };
 
-  const votedMap = opts.pollsEnabled === false ? new Map<string, number>() : await preloadUserPollVotes(db, postRows, user?.id);
-  const customTitleMap =
-    effectiveOpts.customTitleMap ?? (await loadCustomTitlesForUsers(db, postRows.map((r) => r.authorId)));
+  const [votedMap, customTitleMap, tagsMap] = await Promise.all([
+    opts.pollsEnabled === false
+      ? Promise.resolve(new Map<string, number>())
+      : preloadUserPollVotes(db, postRows, user?.id),
+    effectiveOpts.customTitleMap
+      ? Promise.resolve(effectiveOpts.customTitleMap)
+      : loadCustomTitlesForUsers(db, postRows.map((r) => r.authorId)),
+    loadTagsForPinnedPosts(db, postRows.map((r) => r.id)),
+  ]);
   const optsWithTitles: SerializePostOptions = { ...effectiveOpts, customTitleMap };
 
   for (const row of postRows) {
@@ -574,7 +626,20 @@ export async function listActivePinned(
     const key = `post:${row.id}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    postOut.push(serializePostItem(row, { votedIndex: votedMap.get(row.id) ?? null }, optsWithTitles));
+    const normalizedRow: FeedPostQueryRow = {
+      ...row,
+      authorIsBanned: isEffectivelyBanned(Boolean(row.authorIsBanned), row.authorBannedUntil, nowMs),
+    };
+    postOut.push(
+      serializePostItem(
+        normalizedRow,
+        {
+          votedIndex: votedMap.get(row.id) ?? null,
+          tags: tagsMap.get(row.id) ?? [],
+        },
+        optsWithTitles,
+      ),
+    );
     if (postOut.length >= MAX_PINNED_ITEMS) break;
   }
 
@@ -610,7 +675,7 @@ export async function listActivePinned(
             eq(votes.isDeleted, false),
             eq(votes.isArchived, false),
             or(isNull(votes.expiresAt), gt(votes.expiresAt, now)),
-            or(isNull(users.isBanned), eq(users.isBanned, false)),
+            isNotEffectivelyBannedOrNullSql(now),
           ),
         );
       for (const r of voteRows) {
@@ -623,7 +688,10 @@ export async function listActivePinned(
   const linkedPostIds = [...voteMap.values()]
     .map((v) => v.postId)
     .filter((id): id is string => Boolean(id));
-  const linkedPostMap = new Map<string, PostVisibilityRow & { authorIsBanned: boolean | null }>();
+  const linkedPostMap = new Map<
+    string,
+    PostVisibilityRow & { authorIsBanned: boolean | null; authorBannedUntil: Date | null }
+  >();
   if (linkedPostIds.length > 0) {
     for (const chunk of chunkIds(linkedPostIds)) {
       const lpRows = await db
@@ -637,6 +705,7 @@ export async function listActivePinned(
           isArchived: posts.isArchived,
           blockIsPrivate: blocks.isPrivate,
           authorIsBanned: users.isBanned,
+          authorBannedUntil: users.bannedUntil,
         })
         .from(posts)
         .leftJoin(users, eq(users.id, posts.authorId))
@@ -665,7 +734,7 @@ export async function listActivePinned(
         const linkedPost = linkedPostMap.get(vt.postId);
         if (
           !linkedPost ||
-          linkedPost.authorIsBanned ||
+          isEffectivelyBanned(Boolean(linkedPost.authorIsBanned), linkedPost.authorBannedUntil, nowMs) ||
           linkedPost.status !== 'published' ||
           linkedPost.visibility === 'private' ||
           !(await canUserSeePost(db, linkedPost, user, linkedPostVisCtx))

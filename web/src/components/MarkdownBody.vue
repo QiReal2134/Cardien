@@ -13,6 +13,32 @@ const root = ref<HTMLElement>();
 
 const linkPreviewCache = new Map<string, { title: string; description: string; image: string; hostname: string }>();
 
+async function copyCodeText(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall back to execCommand when clipboard API is denied or unavailable
+    }
+  }
+  if (typeof document === 'undefined' || typeof document.execCommand !== 'function') return false;
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.select();
+  try {
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    textarea.remove();
+  }
+}
+
 async function hydrateLinkCard(anchor: HTMLAnchorElement, url: string) {
   let info = linkPreviewCache.get(url);
   if (!info) {
@@ -108,10 +134,13 @@ watch([root, html], ([el], _, cleanup) => {
     copyBtn.type = 'button';
     copyBtn.className = 'md-code-copy';
     copyBtn.textContent = '复制';
+    let resetTimer = 0;
     copyBtn.addEventListener('click', () => {
-      void navigator.clipboard?.writeText(rawCode).then(() => {
-        copyBtn.textContent = '已复制';
-        window.setTimeout(() => {
+      void copyCodeText(rawCode).then((ok) => {
+        if (!copyBtn.isConnected) return;
+        copyBtn.textContent = ok ? '已复制' : '复制失败';
+        window.clearTimeout(resetTimer);
+        resetTimer = window.setTimeout(() => {
           if (copyBtn.isConnected) copyBtn.textContent = '复制';
         }, 1600);
       });

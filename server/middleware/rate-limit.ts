@@ -8,7 +8,7 @@ import { ERROR_CODES } from '../../shared/constants';
 import type { AppEnv } from '../env';
 import type { DbClient } from '../db/client';
 import { authLockout, ipAccessLogs } from '../db/schema';
-import type { KvStore } from '../services/cache-kv';
+import { MemoryKvStore, type KvStore } from '../services/cache-kv';
 import { sha256Hex } from '../services/password';
 import { redactLocalMediaPath, sanitizeTextInput } from './security';
 
@@ -53,8 +53,13 @@ function parseKvCounter(raw: string | null): number {
   return Number.isFinite(num) && num > 0 ? num : 0;
 }
 
+const fallbackRateLimitStore = new MemoryKvStore({ maxEntries: 5000 });
+const KV_FALLBACK_WARN_INTERVAL_MS = 60_000;
+let lastKvFallbackWarnAt = 0;
+
 /**
  * KV 滑动窗口限流器：合并当前窗口与上一窗口按剩余时间加权的计数。
+ * 当远端 KV（如 Redis）短暂异常时自动降级到本地内存限流器并节流告警，避免全站 500。
  */
 export async function checkSlidingWindowLimit(
   kv: KvStore,
@@ -76,10 +81,33 @@ export async function checkSlidingWindowLimit(
   const curKey = `rl:${keyBase}:${bucket}`;
   const prevKey = `rl:${keyBase}:${bucket - 1}`;
 
-  const [curCount, prevRaw] = await Promise.all([
-    kv.incrWithTtl(curKey, ttlSec, 1),
-    prevWeight >= 0.01 ? kv.get(prevKey) : Promise.resolve(null),
-  ]);
+  let curCount: number;
+  let prevRaw: string | null;
+  try {
+    [curCount, prevRaw] = await Promise.all([
+      kv.incrWithTtl(curKey, ttlSec, 1),
+      prevWeight >= 0.01 ? kv.get(prevKey) : Promise.resolve(null),
+    ]);
+  } catch (err) {
+    if (
+      nowMs - lastKvFallbackWarnAt >= KV_FALLBACK_WARN_INTERVAL_MS ||
+      nowMs < lastKvFallbackWarnAt
+    ) {
+      lastKvFallbackWarnAt = nowMs;
+      console.warn(
+        '[rate-limit] KV unavailable, falling back to local memory limiter:',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+    try {
+      [curCount, prevRaw] = await Promise.all([
+        fallbackRateLimitStore.incrWithTtl(curKey, ttlSec, 1),
+        prevWeight >= 0.01 ? fallbackRateLimitStore.get(prevKey) : Promise.resolve(null),
+      ]);
+    } catch {
+      return { allowed: true, count: 0, limit, retryAfterSec: 0 };
+    }
+  }
 
   const prevCount = parseKvCounter(prevRaw);
   const effectiveCount = prevCount * prevWeight + curCount;

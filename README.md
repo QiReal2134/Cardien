@@ -10,7 +10,7 @@
 | GXSC-plugin | 否 | 安装到兼容的 Cardien，提供小工具、聊天室、签到、等级称号、邀请码、投票与推荐 |
 | Game-plugin | 否 | 可独立安装到 Cardien，提供游戏、云存档、排行榜、好友房、随机匹配与 P2P 联机 |
 
-核心分发包不带扩展。Cardien v2.24.0 配套 [GXSC-plugin v1.5.0](https://github.com/QiReal2134/GXSC-plugin/releases/tag/v1.5.0) 和 [Game-plugin v1.0.0](https://github.com/QiReal2134/Game-plugin/releases/tag/v1.0.0)。按需检出到同级目录，在核心目录执行以下命令。安装插件不会修改数据库。
+核心分发包不带扩展。Cardien v2.26.0 配套 [GXSC-plugin v1.5.1](https://github.com/QiReal2134/GXSC-plugin/releases/tag/v1.5.1) 和 [Game-plugin v1.0.1](https://github.com/QiReal2134/Game-plugin/releases/tag/v1.0.1)。按需检出到同级目录，在核心目录执行以下命令。安装插件不会修改数据库。
 
 ```bash
 cd Cardien
@@ -109,7 +109,7 @@ sudo mkdir -p /var/www/cardien /etc/cardien
 
 ### 2. 部署代码与依赖
 
-从本仓库对应的 Release 标签检出独立核心；如需扩展，先在构建机按上面的命令安装。用 Node.js 22.22.2+（22.x）或 24.15.0+（24.x）运行 `npm ci && npm run build`，将**同一构建目录的源码、锁文件、部署脚本和 web/dist** 一起放到服务器 `/var/www/cardien`。不要复制开发机的 `.env`、`.pglite-data` 或 `node_modules`。在部署目录安装运行依赖：
+从本仓库对应的 Release 标签检出独立核心；如需扩展，先在构建机按上面的命令安装。用 Node.js 22.22.2+（22.x）或 24.15.0+（24.x）运行 `npm ci && npm run build`，将**同一构建目录的源码、锁文件、部署脚本和 web/dist** 一起放到服务器 `/var/www/cardien`。不要复制开发机的 `.env`、`.pglite-data`、`.workbuddy`（手工 `rsync` / `tar` 同步时务必显式加上 `--exclude=.workbuddy` 等排除参数，避免将本地秘钥与工作区记录带入生产）或 `node_modules`。在部署目录安装运行依赖：
 
 ```bash
 cd /var/www/cardien
@@ -192,9 +192,9 @@ sudo nginx -t && sudo systemctl reload nginx
 
 ## 更新与回滚
 
-### 双仓验证
+### 多仓验证
 
-核心和两个插件分开维护。核心 CI 验证纯核心和 GXSC 组合，Game CI 验证游戏单装和双插件组合。默认取对方 main。发版时用仓库变量 `GXSC_PLUGIN_REF`、`CARDIEN_CORE_REF` 或手动工作流指定已核对的提交。构建记录需包含各仓提交号。版本字符串和 cardienApi 相同不代表内容相同。
+核心和两个插件分开维护。核心 CI 验证纯核心、GXSC、游戏单装和双插件组合，Game CI 同样验证游戏单装和双插件组合。默认取对方 main。发版时用仓库变量 `GXSC_PLUGIN_REF`、`GAME_PLUGIN_REF`、`CARDIEN_CORE_REF` 或手动工作流指定已核对的提交。构建记录需包含各仓提交号。版本字符串和 cardienApi 相同不代表内容相同。
 
 本地安装会接管三个 `installed.ts`。修改插件源码后，在核心目录执行 `node scripts/components.mjs replace ../GXSC-plugin` 更新已安装副本，执行 `npm run gxsc:status` 复核。提交纯核心前先卸载扩展，确保三个入口与 `scripts/cardien-stubs` 的模板一致。需要同时保留组合工作区和纯核心交付物时可运行 `npm run components:pack`。若入口或摘要不符，先保存目录和回执，再从干净核心安装经核对的插件。安装器在回滚不完整时会打印保留的暂存目录。
 
@@ -204,11 +204,17 @@ sudo nginx -t && sudo systemctl reload nginx
 
 后台 JSON 仅供业务数据导出。它包含独立页、历史修订、标签、游戏记录和订阅等内容，媒体仅含元数据。密码、会话、验证码、第三方账号绑定、访客标识、订阅令牌、Webhook 地址及密钥、临时快传、访问日志和待发任务不随导出恢复。存放导出文件时请保护其中的个人信息。灾难恢复应使用完整数据库与文件备份。
 
-使用 systemd 后台更新的环境需要先通过 `deploy/install-update-units.sh` 同步安装支持健康确认的 runner。更新脚本在健康检查成功前保留上一版本，失败时恢复程序、依赖及前端。数据库迁移不会自动降级。插件回滚后尝试重启旧服务。核心回滚后默认由管理员核对迁移兼容性再重启，已验证兼容时可在更新单元中设置 `RESTART_PREVIOUS_CORE=1`。
+### 后台更新
+
+站长在「系统更新」可分别检查 Cardien 和已安装的 GXSC-plugin、Game-plugin。一次只更新一项。目标组件的 Release 须提供与其余已安装组件版本完全匹配的前端包和同名 `.sha256`。更新成功后重新检查下一项。旧版后台提示「Game 需手动更新组合包」或没有可用的中间组合时，按下节首次手动升级。
+
+后台更新需要保留核心的 Git 检出和 `origin`，插件由安装器管理并保留回执。运维人员须审阅并同步支持 Game 的 `deploy/update.sh`、独立 runner 和 systemd 单元。仅替换站点源码不会更新已安装的 runner。详见[发布与首次升级](RELEASE.md#首次升级与更新服务)。
+
+更新脚本在健康检查成功前保留上一版本，失败时恢复程序、依赖及前端。数据库迁移不会自动降级。插件回滚后尝试重启旧服务。核心回滚后默认由管理员核对迁移兼容性再重启，已验证兼容时可在更新单元中设置 `RESTART_PREVIOUS_CORE=1`。
 
 ### 手动组件交付
 
-组件分发不使用上游 Release 自动更新或后台「立即更新」。先备份 PostgreSQL、环境变量和当前部署目录，再以新交付的同版本核心与可选扩展组装，构建前端，测试后切换部署目录。沿用原数据库、R2 和 `/etc/cardien/api.env`；执行 `npm run db:migrate-runtime -- --env-file /etc/cardien/api.env`，重启 API。保留上一套程序与迁移前备份，分别用于代码回滚与数据恢复。
+无 `.git` 的分发目录、首次安装或卸载插件、缺少升级路径的旧版站点均需手动部署。先备份 PostgreSQL、环境变量和当前部署目录，在独立目录组装目标核心与插件。使用经校验的对应前端包，或在构建机用同一组源码构建并测试。沿用原数据库、媒体存储和 `/etc/cardien/api.env`。切换时暂停写入，执行 `npm run db:migrate-runtime -- --env-file /etc/cardien/api.env`，重启 API 并核验健康状态。保留上一套程序与迁移前备份，分别用于代码回滚与数据恢复。
 
 测试使用临时内存 PGlite。**不要在生产数据库执行 seed、reset 或用测试快照覆盖数据**。旧站保留强制邀请码时，卸载扩展不会自动放开注册；如需普通注册，须由管理员显式关闭强制邀请码。
 

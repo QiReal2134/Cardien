@@ -7,6 +7,7 @@ import { InviteConsumeError } from '../extension-contract';
 import { randomInt } from 'node:crypto';
 import { Hono } from 'hono';
 import { and, desc, eq, gt, isNull, lt, lte, sql } from 'drizzle-orm';
+import { z } from 'zod';
 import {
   ERROR_CODES,
   MAX_SESSIONS_PER_USER,
@@ -36,8 +37,12 @@ import {
 import { isPgUniqueViolation, type DbTransaction } from '../db/client';
 import { getCachedSiteConfigRow, getSiteConfigRow } from '../db/queries/config';
 import { loadCustomTitlesForUser } from '../db/queries/custom-titles';
-import { emailVerificationCodes, mediaAssets, phoneVerificationCodes, sessions, userCheckins, users } from '../db/schema';
-import { verifyAndClaimEmailCodeAttempt } from './mail';
+import { mediaAssets, phoneVerificationCodes, sessions, userCheckins, users } from '../db/schema';
+import {
+  consumeEmailVerificationCode,
+  EmailVerificationError,
+  verifyAndClaimEmailCodeAttempt,
+} from './mail';
 import { dispatchRuntimeWebhooks } from '../services/extensions';
 import {
   buildSessionCookie,
@@ -84,6 +89,11 @@ import {
 
 const DUMMY_PASSWORD_HASH =
   'scrypt$16384$8$1$000102030405060708090a0b0c0d0e0f$000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f';
+
+/* 支持邮箱登录最长 255 位（与 emailAddressSchema / AuthModal maxlength="255" 对齐） */
+const loginWithEmailSchema = loginSchema.extend({
+  account: z.string().trim().min(1, '请输入用户名、手机号或邮箱').max(255, '账号长度不能超过 255 位'),
+});
 
 function resolveRegistrationMode(config: { registrationMode?: RegistrationMode }): RegistrationMode {
   if (config.registrationMode === 'account' || config.registrationMode === 'email') {
@@ -259,11 +269,12 @@ export function createAuthRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.RATE_LIMITED, '登录尝试过于频繁，请稍后再试', 429);
       }
 
-      const parsed = await parseJsonBody(c, loginSchema);
+      const parsed = await parseJsonBody(c, loginWithEmailSchema);
       if (!parsed.ok) return parsed.response;
       const { account: rawAcc, password, remember } = parsed.data;
 
-      const strippedHandle = rawAcc.startsWith('@') ? rawAcc.slice(1).trim() : '';
+      const strippedHandle =
+        rawAcc.startsWith('@') && !rawAcc.slice(1).includes('@') ? rawAcc.slice(1).trim() : '';
       const normalized =
         strippedHandle && !/^1[3-9]\d{9}$/.test(strippedHandle)
           ? normalizeAccount(strippedHandle)
@@ -279,7 +290,9 @@ export function createAuthRoutes(deps: AppDeps) {
         : normalized.valid
           ? normalized.isPhone
             ? normalized.phone
-            : normalized.username
+            : normalized.isEmail
+              ? normalized.email
+              : normalized.username
           : rawAcc.toLowerCase();
 
       const lockState = await getAuthLockoutState(db, kv, 'login', lockAccount, clientIp, nowMs);
@@ -300,14 +313,15 @@ export function createAuthRoutes(deps: AppDeps) {
 
       let row: typeof users.$inferSelect | undefined;
       if (normalized.valid) {
+        const whereCond = normalized.isPhone
+          ? eq(users.phone, normalized.phone)
+          : normalized.isEmail
+            ? and(eq(users.email, normalized.email), eq(users.emailVerified, true))
+            : eq(users.username, normalized.username);
         const found = await db
           .select()
           .from(users)
-          .where(
-            normalized.isPhone
-              ? eq(users.phone, normalized.phone)
-              : eq(users.username, normalized.username)
-          )
+          .where(whereCond)
           .limit(1);
         row = found[0];
       }
@@ -320,30 +334,20 @@ export function createAuthRoutes(deps: AppDeps) {
         row = found[0];
       }
 
-      /* 同步关联用户实体锁定键（uid:<id>），防止双标识（用户名 + 手机号）账号单 IP 失败阈值翻倍 */
+      /* 同步关联用户实体锁定键（uid:<id>），防止双标识（用户名 + 手机号/邮箱）账号单 IP 失败阈值翻倍；
+         当当前标识未锁定但实体已锁定时，执行虚拟校验并统一返回 401，消除 @username <-> 手机号/邮箱 关联预言机 */
       const entityLockAccount = row ? `uid:${row.id}` : null;
       const entityLockState = entityLockAccount
         ? await getAuthLockoutState(db, kv, 'login', entityLockAccount, clientIp, nowMs)
         : null;
-      const isEffectivelyLocked = Boolean(lockState.locked || entityLockState?.locked);
-      const effectiveRetryAfterSec = Math.max(
-        lockState.retryAfterSec,
-        entityLockState?.retryAfterSec ?? 0
-      );
 
-      if (isEffectivelyLocked && !lockState.locked && entityLockAccount) {
-        const entityBurst = await checkRouteRateLimit(
-          kv,
-          'auth_login_locked',
-          buildAuthLockKey('login', entityLockAccount, clientIp),
-          1,
-          60_000,
-          nowMs,
-        );
-        if (!entityBurst.allowed) {
-          c.header('Retry-After', String(Math.max(effectiveRetryAfterSec, entityBurst.retryAfterSec)));
-          return fail(c, ERROR_CODES.RATE_LIMITED, '该账号登录失败次数过多，请稍后再试', 429);
+      if (!lockState.locked && entityLockState?.locked) {
+        await verifyPassword(password, DUMMY_PASSWORD_HASH);
+        await recordAuthFailure(db, kv, 'login', lockAccount, clientIp, nowMs);
+        if (entityLockAccount) {
+          await recordAuthFailure(db, kv, 'login', entityLockAccount, clientIp, nowMs);
         }
+        return fail(c, ERROR_CODES.INVALID_CREDENTIALS, '账号或密码不正确，请核对后重试', 401);
       }
 
       /* 锁定期内依然校验口令：密码正确则立刻清锁放行（P1-4）；错误则返回 429 且不区分账号是否存在 */
@@ -356,20 +360,13 @@ export function createAuthRoutes(deps: AppDeps) {
 
       if (!row || !pwdOk) {
         const nextLock = await recordAuthFailure(db, kv, 'login', lockAccount, clientIp, nowMs);
-        const nextEntityLock = entityLockAccount
-          ? await recordAuthFailure(db, kv, 'login', entityLockAccount, clientIp, nowMs)
-          : null;
-        if (isEffectivelyLocked) {
+        if (entityLockAccount) {
+          await recordAuthFailure(db, kv, 'login', entityLockAccount, clientIp, nowMs);
+        }
+        if (lockState.locked) {
           c.header(
             'Retry-After',
-            String(
-              Math.max(
-                1,
-                nextLock.retryAfterSec,
-                nextEntityLock?.retryAfterSec ?? 0,
-                effectiveRetryAfterSec
-              )
-            )
+            String(Math.max(1, nextLock.retryAfterSec, lockState.retryAfterSec))
           );
           return fail(c, ERROR_CODES.RATE_LIMITED, '该账号登录失败次数过多，请稍后再试', 429);
         }
@@ -701,6 +698,21 @@ export function createAuthRoutes(deps: AppDeps) {
         }
       }
 
+      if (body.email) {
+        const emailRl = await checkRouteRateLimit(
+          kv,
+          'auth_register_email',
+          sha256Hex(body.email.trim().toLowerCase()),
+          10,
+          15 * 60_000,
+          nowMs,
+        );
+        if (!emailRl.allowed) {
+          c.header('Retry-After', String(emailRl.retryAfterSec));
+          return fail(c, ERROR_CODES.RATE_LIMITED, '该邮箱注册尝试过于频繁，请稍后再试', 429);
+        }
+      }
+
       const rules = await loadEnabledForbiddenWords(db, kv);
       const nameCheck = validateNicknameWithRules(body.nickname || body.name || '', rules);
       if (!nameCheck.ok) {
@@ -791,9 +803,18 @@ export function createAuthRoutes(deps: AppDeps) {
           return fail(c, ERROR_CODES.ACCOUNT_EXISTS, '该邮箱已注册，请直接登录', 409);
         }
         try {
-          verifiedEmailCodeHash = await verifyAndClaimEmailCodeAttempt(db, email, body.emailCode!, nowMs);
+          verifiedEmailCodeHash = await verifyAndClaimEmailCodeAttempt(
+            db,
+            email,
+            body.emailCode!,
+            nowMs,
+            'register',
+          );
           verifiedEmail = email;
-        } catch {
+        } catch (err) {
+          if (err instanceof EmailVerificationError) {
+            return fail(c, err.code, err.message, err.status);
+          }
           return fail(c, ERROR_CODES.INVALID_PHONE_CODE, '邮箱验证码无效或已过期', 400);
         }
       }
@@ -825,15 +846,7 @@ export function createAuthRoutes(deps: AppDeps) {
           }
 
           if (verifiedEmail && verifiedEmailCodeHash) {
-            await tx
-              .update(emailVerificationCodes)
-              .set({ consumedAt: now, updatedAt: now })
-              .where(
-                and(
-                  eq(emailVerificationCodes.email, verifiedEmail),
-                  eq(emailVerificationCodes.codeHash, verifiedEmailCodeHash),
-                ),
-              );
+            await consumeEmailVerificationCode(tx, verifiedEmail, 'register', verifiedEmailCodeHash, nowMs);
           }
 
           await tx.insert(users).values({
@@ -889,6 +902,9 @@ export function createAuthRoutes(deps: AppDeps) {
           return fail(c, err.code, err.message, err.status);
         }
         if (err instanceof PhoneVerificationError) {
+          return fail(c, err.code, err.message, err.status);
+        }
+        if (err instanceof EmailVerificationError) {
           return fail(c, err.code, err.message, err.status);
         }
         if (isPgUniqueViolation(err)) {
@@ -983,6 +999,7 @@ export function createAuthRoutes(deps: AppDeps) {
             .select({
               id: mediaAssets.id,
               r2Key: mediaAssets.r2Key,
+              mediaKind: mediaAssets.mediaKind,
               status: mediaAssets.status,
               visibility: mediaAssets.visibility,
             })
@@ -992,6 +1009,9 @@ export function createAuthRoutes(deps: AppDeps) {
 
           if (!asset) {
             return fail(c, ERROR_CODES.MEDIA_NOT_READY, '未找到该头像图片，请重新上传', 400);
+          }
+          if (asset.mediaKind !== 'image') {
+            return fail(c, ERROR_CODES.VALIDATION_ERROR, '头像仅支持图片格式', 400);
           }
           if (asset.status === 'blocked') {
             return fail(c, ERROR_CODES.CONTENT_BLOCKED, '头像图片未通过内容安全审核', 400);

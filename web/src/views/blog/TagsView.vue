@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRoute } from 'vue-router';
 import { api, ApiError, type PostItem, type TagItem } from '@web/api/client';
-import { formatRelativeTime } from '@web/utils/format';
+import { displayAuthorName, formatRelativeTime } from '@web/utils/format';
 import { extractPlainExcerpt } from '@web/utils/text';
+
+const PAGE_LIMIT = 50;
 
 const route = useRoute();
 const activeSlug = computed(() => (typeof route.params.slug === 'string' ? route.params.slug.trim().toLowerCase() : ''));
@@ -11,29 +13,92 @@ const activeSlug = computed(() => (typeof route.params.slug === 'string' ? route
 const tags = ref<TagItem[]>([]);
 const posts = ref<PostItem[]>([]);
 const loading = ref(true);
+const loadingMore = ref(false);
+const hasMore = ref(false);
+const nextOffset = ref<number | null>(null);
 const error = ref('');
+const moreError = ref('');
+
+let loadSeq = 0;
+let isUnmounted = false;
+
+function appendUniquePosts(prev: PostItem[], incoming: PostItem[]): PostItem[] {
+  const seen = new Set(prev.map((p) => p.id));
+  const next = [...prev];
+  for (const p of incoming) {
+    if (!seen.has(p.id)) {
+      seen.add(p.id);
+      next.push(p);
+    }
+  }
+  return next;
+}
 
 async function load() {
+  const slug = activeSlug.value;
+  const seq = ++loadSeq;
   loading.value = true;
+  loadingMore.value = false;
   error.value = '';
+  moreError.value = '';
+  hasMore.value = false;
+  nextOffset.value = null;
   try {
-    const tagRes = await api.listTags();
+    const [tagRes, postRes] = await Promise.all([
+      api.listTags(),
+      slug ? api.listPosts({ tag: slug, limit: PAGE_LIMIT, offset: 0 }) : Promise.resolve(null),
+    ]);
+    if (isUnmounted || seq !== loadSeq) return;
     tags.value = tagRes.tags || [];
-    if (activeSlug.value) {
-      const postRes = await api.listPosts({ tag: activeSlug.value, limit: 50 });
-      posts.value = postRes.items || [];
+    if (postRes) {
+      const fetched = postRes.items || postRes.posts || [];
+      posts.value = fetched;
+      nextOffset.value = postRes.nextOffset ?? null;
+      hasMore.value = Boolean(postRes.hasMore && postRes.nextOffset != null && fetched.length > 0);
     } else {
       posts.value = [];
     }
   } catch (err) {
+    if (isUnmounted || seq !== loadSeq) return;
     error.value = err instanceof ApiError ? err.message : '加载失败';
   } finally {
-    loading.value = false;
+    if (!isUnmounted && seq === loadSeq) {
+      loading.value = false;
+    }
   }
 }
 
-onMounted(load);
-watch(activeSlug, load);
+async function loadMore() {
+  const slug = activeSlug.value;
+  if (!slug || loading.value || loadingMore.value || !hasMore.value) return;
+  const seq = loadSeq;
+  loadingMore.value = true;
+  moreError.value = '';
+  try {
+    const offset = nextOffset.value ?? posts.value.length;
+    const postRes = await api.listPosts({ tag: slug, limit: PAGE_LIMIT, offset });
+    if (isUnmounted || seq !== loadSeq) return;
+    const fetched = postRes.items || postRes.posts || [];
+    const merged = appendUniquePosts(posts.value, fetched);
+    const added = merged.length - posts.value.length;
+    posts.value = merged;
+    nextOffset.value = postRes.nextOffset ?? null;
+    hasMore.value = Boolean(postRes.hasMore && postRes.nextOffset != null && fetched.length > 0 && added > 0);
+  } catch (err) {
+    if (isUnmounted || seq !== loadSeq) return;
+    moreError.value = err instanceof ApiError ? err.message : '加载失败';
+  } finally {
+    if (!isUnmounted && seq === loadSeq) {
+      loadingMore.value = false;
+    }
+  }
+}
+
+watch(activeSlug, () => { void load(); }, { immediate: true });
+onUnmounted(() => {
+  isUnmounted = true;
+  ++loadSeq;
+});
 </script>
 
 <template>
@@ -46,7 +111,10 @@ watch(activeSlug, load);
     </header>
 
     <p v-if="loading" class="state-msg">加载中…</p>
-    <p v-else-if="error" class="state-msg text-[var(--ds-color-danger)]">{{ error }}</p>
+    <div v-else-if="error" class="state-msg flex flex-col items-center gap-3">
+      <p role="alert" class="text-[var(--ds-color-danger)]">{{ error }}</p>
+      <button type="button" class="ds-btn ds-btn--sm" @click="load">重试</button>
+    </div>
 
     <template v-else>
       <div v-if="!activeSlug" class="tag-cloud">
@@ -74,10 +142,16 @@ watch(activeSlug, load);
           <div class="post-title">{{ p.title || '无标题' }}</div>
           <p class="post-excerpt">{{ extractPlainExcerpt(p.content, 120) }}</p>
           <div class="post-meta">
-            <span>{{ p.authorName || '匿名用户' }}</span>
+            <span>{{ displayAuthorName(p) }}</span>
             <span>{{ formatRelativeTime(p.publishedAt || p.createdAt) }}</span>
           </div>
         </RouterLink>
+        <div v-if="hasMore" class="py-4 text-center flex flex-col items-center gap-2">
+          <p v-if="moreError" role="alert" class="text-sm text-[var(--ds-color-danger)]">{{ moreError }}</p>
+          <button type="button" class="ds-btn ds-btn--sm" :disabled="loadingMore" @click="loadMore">
+            {{ loadingMore ? '加载中…' : moreError ? '重试' : '加载更多' }}
+          </button>
+        </div>
       </div>
     </template>
   </div>

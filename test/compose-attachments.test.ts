@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { createApp, nextTick, type App } from 'vue';
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router';
 import { createPinia, setActivePinia } from 'pinia';
-import { api, uploadFileToPresignedUrl } from '@web/api/client';
+import { api, uploadFileToPresignedUrl, uploadMultipartFile } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { computeAttachmentSha256 } from '@web/utils/attachment-hash';
@@ -182,4 +182,151 @@ it('lets a progressing attachment PUT continue past 30 seconds and aborts a stal
   vi.advanceTimersByTime(15_000);
   await expect(put).rejects.toThrow('附件直传超时');
   expect(abort).toHaveBeenCalledOnce();
+});
+
+it('uploads large attachments via multipart chunks, retries transient part errors with fresh URLs, and submits ETags', async () => {
+  await mount();
+  const partRequests: number[][] = [];
+  const uploadedUrls: string[] = [];
+  let part2Failures = 1;
+
+  vi.spyOn(api, 'presignUpload').mockResolvedValue({
+    mediaId: 'med_big',
+    status: 'quarantine',
+    multipart: { partSize: 4, partCount: 3 },
+  });
+  vi.spyOn(api, 'presignMultipartParts').mockImplementation(async ({ partNumbers }) => {
+    partRequests.push([...partNumbers]);
+    return {
+      mediaId: 'med_big',
+      parts: partNumbers.map((n) => ({
+        partNumber: n,
+        uploadUrl: `https://img.example.test/part-${n}-attempt-${partRequests.length}`,
+        expiresIn: 300,
+      })),
+    };
+  });
+  const complete = vi.spyOn(api, 'completeUpload').mockResolvedValue({
+    mediaId: 'med_big',
+    status: 'approved',
+  });
+
+  vi.stubGlobal('XMLHttpRequest', class MockMultipartXhr {
+    status = 200;
+    responseText = '';
+    upload: { onprogress: ((e: ProgressEvent) => void) | null } = { onprogress: null };
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    onabort: (() => void) | null = null;
+    ontimeout: (() => void) | null = null;
+    private url = '';
+    private etag = '';
+    open(_method: string, url: string) { this.url = url; }
+    setRequestHeader() {}
+    getResponseHeader(name: string) { return name.toLowerCase() === 'etag' ? this.etag : null; }
+    abort() { this.onabort?.(); }
+    send(body: Blob) {
+      uploadedUrls.push(this.url);
+      const match = /part-(\d+)-/.exec(this.url);
+      const partNo = Number(match?.[1] ?? 0);
+      queueMicrotask(() => {
+        if (partNo === 2 && part2Failures > 0) {
+          part2Failures -= 1;
+          this.onerror?.();
+          return;
+        }
+        this.upload.onprogress?.(new ProgressEvent('progress', { lengthComputable: true, loaded: body.size, total: body.size }));
+        this.etag = `"etag-p${partNo}"`;
+        this.status = 200;
+        this.onload?.();
+      });
+    }
+  });
+
+  const file = new File(['0123456789'], 'big.mp4', { type: 'video/mp4' });
+  choose(file);
+
+  await vi.waitFor(() => expect(complete).toHaveBeenCalledTimes(1), { timeout: 5000 });
+  expect(complete).toHaveBeenCalledWith(
+    {
+      mediaId: 'med_big',
+      parts: [
+        { partNumber: 1, etag: '"etag-p1"' },
+        { partNumber: 2, etag: '"etag-p2"' },
+        { partNumber: 3, etag: '"etag-p3"' },
+      ],
+    },
+    { timeoutMs: 300_000, signal: expect.any(AbortSignal) },
+  );
+  // First batch fetched [1, 2, 3], retry of part 2 fetched fresh URL for [2].
+  expect(partRequests[0]).toEqual([1, 2, 3]);
+  expect(partRequests.some((batch) => batch.length === 1 && batch[0] === 2)).toBe(true);
+  expect(uploadedUrls.length).toBe(4);
+});
+
+it('aborts an active multipart upload on the server when the user removes the attachment mid-transfer', async () => {
+  await mount();
+  vi.spyOn(api, 'presignUpload').mockResolvedValue({
+    mediaId: 'med_cancel',
+    status: 'quarantine',
+    multipart: { partSize: 4, partCount: 2 },
+  });
+  vi.spyOn(api, 'presignMultipartParts').mockResolvedValue({
+    mediaId: 'med_cancel',
+    parts: [
+      { partNumber: 1, uploadUrl: 'https://img.example.test/p1', expiresIn: 300 },
+      { partNumber: 2, uploadUrl: 'https://img.example.test/p2', expiresIn: 300 },
+    ],
+  });
+  const abortApi = vi.spyOn(api, 'abortMultipartUpload').mockResolvedValue({ aborted: true });
+
+  let startedParts = 0;
+  vi.stubGlobal('XMLHttpRequest', class StalledXhr {
+    status = 0;
+    upload: { onprogress: ((e: ProgressEvent) => void) | null } = { onprogress: null };
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    onabort: (() => void) | null = null;
+    ontimeout: (() => void) | null = null;
+    open() {}
+    setRequestHeader() {}
+    getResponseHeader() { return null; }
+    abort() { this.onabort?.(); }
+    send() { startedParts += 1; }
+  });
+
+  choose(new File(['abcdefgh'], 'cancel.mp4', { type: 'video/mp4' }));
+  await vi.waitFor(() => expect(startedParts).toBeGreaterThanOrEqual(1));
+  document.querySelector<HTMLButtonElement>('[aria-label="移除附件 cancel.mp4"]')!.click();
+  await vi.waitFor(() => expect(abortApi).toHaveBeenCalledWith({ mediaId: 'med_cancel' }));
+});
+
+it('reports a clear error if a multipart PUT response does not expose ETag', async () => {
+  vi.stubGlobal('XMLHttpRequest', class MissingEtagXhr {
+    status = 200;
+    responseText = '';
+    upload: { onprogress: ((e: ProgressEvent) => void) | null } = { onprogress: null };
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    onabort: (() => void) | null = null;
+    ontimeout: (() => void) | null = null;
+    open() {}
+    setRequestHeader() {}
+    getResponseHeader() { return null; }
+    abort() { this.onabort?.(); }
+    send() { queueMicrotask(() => this.onload?.()); }
+  });
+
+  await expect(
+    uploadMultipartFile({
+      mediaId: 'med_no_etag',
+      blob: new Blob(['12345678']),
+      partSize: 4,
+      partCount: 2,
+      requestPartUrls: async (_id, nums) => ({
+        mediaId: 'med_no_etag',
+        parts: nums.map((n) => ({ partNumber: n, uploadUrl: `https://img.example.test/p${n}`, expiresIn: 300 })),
+      }),
+    }),
+  ).rejects.toThrow('缺少 ETag');
 });

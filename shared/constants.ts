@@ -351,6 +351,12 @@ export const UPLOAD_MIME_TO_EXT: Readonly<Record<AllowedUploadMimeType, string>>
 
 /** 存储与传输的硬上限。用户实际可上传的音视频和附件大小由 getAttachmentSizeLimit 决定。 */
 export const MAX_ATTACHMENT_SIZE_BYTES = 1024 ** 3;
+/** 大于该阈值且客户端声明支持分片时，自动切换为分片直传，绕开 CDN/ESA/Nginx 单请求体上限（如 100–500 MB）。 */
+export const MULTIPART_UPLOAD_THRESHOLD_BYTES = 20 * 1024 * 1024;
+/** 单分片大小（16 MiB，满足 S3 >= 5 MiB 规范；1 GiB 共 64 片）。 */
+export const MULTIPART_PART_SIZE_BYTES = 16 * 1024 * 1024;
+export const MULTIPART_MAX_PARTS = 200;
+export const PRESIGN_MULTIPART_PART_EXPIRES_SEC = 300;
 /** 签名只限制开始上传的时间。大文件的传输与完成校验分别计时。 */
 export const ATTACHMENT_UPLOAD_TIMEOUT_MS = 60 * 60_000;
 export const ATTACHMENT_VERIFY_TIMEOUT_MS = 5 * 60_000;

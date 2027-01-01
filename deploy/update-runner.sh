@@ -25,14 +25,15 @@ RUN_AS="${RUN_AS:-cardien}"
 REQUEST_FILE="$STATE_DIR/request.json"
 STATUS_FILE="$STATE_DIR/status.json"
 LOG_FILE="$STATE_DIR/update.log"
-LOCK_DIR="$RUNTIME_DIR/update.lock"
+LOCK_FILE="$RUNTIME_DIR/update.lock"
+LOCK_MODE=""
 
-# ---- 0. 降权执行工具（必须在触碰 STATE_DIR 之前定义）------------------------
+# ---- 0. 降权执行工具（必须在触碰 STATE_DIR 之前定义；显式关闭锁 fd 9 防句柄泄漏）----
 run_as_cardien() {
   if command -v runuser >/dev/null 2>&1; then
-    runuser -u "$RUN_AS" -- "$@"
+    runuser -u "$RUN_AS" -- "$@" 9>&-
   elif command -v sudo >/dev/null 2>&1; then
-    sudo -u "$RUN_AS" -- "$@"
+    sudo -u "$RUN_AS" -- "$@" 9>&-
   else
     echo "[runner][FATAL] 缺少 runuser 与 sudo，无法切换到 $RUN_AS 身份" >&2
     return 127
@@ -44,32 +45,70 @@ if [ ! -d "$RUNTIME_DIR" ]; then
   install -d -o root -g root -m 0700 "$RUNTIME_DIR"
 fi
 
-# ---- 1. root 独占互斥锁：任何时刻只允许一个更新进程 -------------------------
+# ---- 1. root 独占互斥锁：使用内核 flock -n 消除空 PID TOCTOU -----------------
 acquire_lock() {
-  if mkdir "$LOCK_DIR" 2>/dev/null; then
-    printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
+  if [ -L "$LOCK_FILE" ]; then
+    echo "[runner][FATAL] 锁路径不得为符号链接：$LOCK_FILE" >&2
+    return 1
+  fi
+  if command -v flock >/dev/null 2>&1; then
+    # 兼容从旧版目录锁升级：若残留无活进程的历史锁目录则清理
+    if [ -d "$LOCK_FILE" ]; then
+      local old_holder=""
+      old_holder="$(cat "$LOCK_FILE/pid" 2>/dev/null || true)"
+      if [ -n "$old_holder" ] && kill -0 "$old_holder" 2>/dev/null; then
+        return 1
+      fi
+      rm -rf "$LOCK_FILE" 2>/dev/null || return 1
+    fi
+    exec 9<>"$LOCK_FILE" || return 1
+    if flock -n 9; then
+      LOCK_MODE="flock"
+      printf '%s\n' "$$" > "$LOCK_FILE" 2>/dev/null || true
+      return 0
+    fi
+    exec 9>&- 2>/dev/null || true
+    return 1
+  fi
+
+  # 兜底：无 flock 环境采用 noclobber 原子创建文件锁 + 60s 空 PID 保护窗口
+  if ( set -o noclobber; printf '%s\n' "$$" > "$LOCK_FILE" ) 2>/dev/null; then
+    LOCK_MODE="file"
     return 0
   fi
   local holder=""
-  holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+  holder="$(cat "$LOCK_FILE" 2>/dev/null || true)"
   if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
     return 1
   fi
+  if [ -z "$holder" ]; then
+    local mtime now
+    mtime="$(stat -c '%Y' "$LOCK_FILE" 2>/dev/null || echo 0)"
+    now="$(date +%s)"
+    if [ "$((now - mtime))" -lt 60 ]; then
+      return 1
+    fi
+  fi
   echo "[runner][WARN] 检测到僵死锁（pid=${holder:-未知}），强制接管" >&2
-  rm -rf "$LOCK_DIR" 2>/dev/null || true
-  if mkdir "$LOCK_DIR" 2>/dev/null; then
-    printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
+  rm -f "$LOCK_FILE" 2>/dev/null || true
+  if ( set -o noclobber; printf '%s\n' "$$" > "$LOCK_FILE" ) 2>/dev/null; then
+    LOCK_MODE="file"
     return 0
   fi
   return 1
 }
 
 release_lock() {
-  rm -rf "$LOCK_DIR" 2>/dev/null || true
+  if [ "$LOCK_MODE" = "flock" ]; then
+    flock -u 9 2>/dev/null || true
+    exec 9>&- 2>/dev/null || true
+  elif [ "$LOCK_MODE" = "file" ]; then
+    rm -f "$LOCK_FILE" 2>/dev/null || true
+  fi
 }
 
 if ! acquire_lock; then
-  echo "[runner][FATAL] 已有更新进程正在执行（锁目录 $LOCK_DIR 存在），本次触发被忽略" >&2
+  echo "[runner][FATAL] 已有更新进程正在执行（锁文件 $LOCK_FILE 已被占用），本次触发被忽略" >&2
   exit 0
 fi
 trap release_lock EXIT
@@ -143,7 +182,7 @@ read_request() {
     const data = JSON.parse(fs.readFileSync(file, "utf8"));
     const { id, targetTag, component = "core" } = data;
     if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) process.exit(1);
-    if (component !== "core" && component !== "gxsc") process.exit(1);
+    if (component !== "core" && component !== "gxsc" && component !== "game") process.exit(1);
     if (targetTag != null && (typeof targetTag !== "string" || !/^[a-zA-Z0-9.-]+$/.test(targetTag))) process.exit(1);
     console.log([id, component, targetTag || ""].join(" "));
   '
@@ -151,7 +190,10 @@ read_request() {
 
 read_version() {
   local manifest=package.json
-  if [ "$COMPONENT" = gxsc ]; then manifest=GXSC-plugin/manifest.json; fi
+  case "$COMPONENT" in
+    gxsc) manifest=GXSC-plugin/manifest.json ;;
+    game) manifest=Game-plugin/manifest.json ;;
+  esac
   run_as_cardien env PKG_FILE="$APP_DIR/$manifest" node -e '
     const fs = require("fs");
     try {
@@ -221,15 +263,40 @@ restart_healthy() {
 }
 
 start_update() {
+local env_args=(
+  "APP_DIR=$APP_DIR"
+  "SERVICE=$SERVICE"
+  "UPDATE_STATE_DIR=${STATE_DIR:-}"
+  "UPDATE_COMPONENT=$COMPONENT"
+  "RELEASE_TAG=$TARGET_TAG"
+  "UPDATE_STATUS_FILE=$STATUS_FILE"
+  "SKIP_RESTART=1"
+  "RESTART_PROTOCOL=1"
+  "FORCE_UPDATE=1"
+)
+local var
+for var in \
+  ENV_FILE \
+  REPO \
+  UPDATE_CHECK_REPO \
+  VERIFY_GIT_TAG \
+  ASSET_SIG_PUBKEY \
+  ALLOW_UNSIGNED_ASSET \
+  UPDATE_STEPS_FILE \
+  UPDATE_STEPS_STATE_FILE \
+  UPDATE_STEPS_FORCE \
+  HTTP_PROXY \
+  HTTPS_PROXY \
+  NO_PROXY \
+  http_proxy \
+  https_proxy \
+  no_proxy; do
+  if [ -n "${!var:-}" ]; then
+    env_args+=("${var}=${!var}")
+  fi
+done
 run_as_cardien env \
-  APP_DIR="$APP_DIR" \
-  SERVICE="$SERVICE" \
-  UPDATE_COMPONENT="$COMPONENT" \
-  RELEASE_TAG="$TARGET_TAG" \
-  UPDATE_STATUS_FILE="$STATUS_FILE" \
-  SKIP_RESTART=1 \
-  RESTART_PROTOCOL=1 \
-  FORCE_UPDATE=1 \
+  "${env_args[@]}" \
   node -e '
     const fs = require("fs");
     const { spawnSync } = require("child_process");
@@ -291,7 +358,7 @@ if [ "$UPDATE_EXIT" -ne 0 ]; then
   message="更新失败（退出码 $UPDATE_EXIT），请查看更新日志"
   if [ "$restored" = restored ]; then
     message="健康检查失败，程序已回滚，请核对数据库和服务"
-    if [ "$COMPONENT" = gxsc ] || [ "${RESTART_PREVIOUS_CORE:-0}" = 1 ]; then
+    if [ "$COMPONENT" != core ] || [ "${RESTART_PREVIOUS_CORE:-0}" = 1 ]; then
       if restart_healthy; then message="健康检查失败，已恢复旧版本服务"; fi
     fi
   fi

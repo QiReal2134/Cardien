@@ -42,7 +42,10 @@ export function useReadingPosition({ count, busy, hasMore, moreError, loadMore, 
   onBeforeRouteLeave((to, from) => {
     if (to.name !== 'post-detail' || !listEl.value) return;
     const rows = Array.from(listEl.value.querySelectorAll<HTMLElement>('[data-article]'));
-    const row = rows.find(el => el.dataset.article === String(to.params.id));
+    const targetParam = String(to.params.id ?? '');
+    const row = rows.find(
+      el => el.dataset.article === targetParam || (Boolean(el.dataset.articleSlug) && el.dataset.articleSlug === targetParam)
+    );
     if (!row?.dataset.article) return;
     const links = Array.from(row.querySelectorAll('a'));
     saved = {
@@ -67,7 +70,7 @@ export function useReadingPosition({ count, busy, hasMore, moreError, loadMore, 
     if (!target || !listEl.value || busy.value) return;
     if (route.fullPath !== target.path || auth.currentUid !== target.uid) return cancel();
     const row = Array.from(listEl.value.querySelectorAll<HTMLElement>('[data-article]'))
-      .find(el => el.dataset.article === target.id);
+      .find(el => el.dataset.article === target.id || (Boolean(el.dataset.articleSlug) && el.dataset.articleSlug === target.id));
     if (!row && hasMore.value && !moreError.value && count.value < target.count) {
       loadMore();
       return;

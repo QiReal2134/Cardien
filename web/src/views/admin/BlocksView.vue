@@ -14,6 +14,7 @@ const loading = ref(false);
 const loadError = ref('');
 const saving = ref(false);
 const deletingIds = ref<Set<string>>(new Set());
+let loadSeq = 0;
 let isUnmounted = false;
 
 // Create form
@@ -44,20 +45,21 @@ const columns = [
   { colKey: 'ops', title: '操作', width: 130 },
 ];
 
-async function loadBlocks() {
+async function loadBlocks(fresh = false) {
+  const seq = ++loadSeq;
   loading.value = true;
   loadError.value = '';
   try {
-    const res = await api.listBlocks();
-    if (isUnmounted) return;
+    const res = await api.listBlocks(fresh ? { fresh: true } : undefined);
+    if (isUnmounted || seq !== loadSeq) return;
     blocks.value = res.blocks || [];
   } catch (err) {
-    if (isUnmounted) return;
+    if (isUnmounted || seq !== loadSeq) return;
     const msg = err instanceof ApiError ? err.message : '加载板块失败';
     loadError.value = msg;
     site.notify(msg, 'error');
   } finally {
-    if (!isUnmounted) loading.value = false;
+    if (!isUnmounted && seq === loadSeq) loading.value = false;
   }
 }
 
@@ -89,14 +91,16 @@ async function submitCreate() {
       isPrivate: newIsPrivate.value,
       sortOrder: newSortOrder.value,
     });
+    if (isUnmounted) return;
     site.notify('板块已创建', 'success');
     createOpen.value = false;
-    await loadBlocks();
+    await loadBlocks(true);
+    if (isUnmounted) return;
     await site.refreshBlocks(true);
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '创建板块失败', 'error');
+    if (!isUnmounted) site.notify(err instanceof ApiError ? err.message : '创建板块失败', 'error');
   } finally {
-    saving.value = false;
+    if (!isUnmounted) saving.value = false;
   }
 }
 
@@ -128,14 +132,16 @@ async function submitEdit() {
       isPrivate: editIsPrivate.value,
       sortOrder: editSortOrder.value,
     });
+    if (isUnmounted) return;
     site.notify('板块已更新', 'success');
     editOpen.value = false;
-    await loadBlocks();
+    await loadBlocks(true);
+    if (isUnmounted) return;
     await site.refreshBlocks(true);
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '更新板块失败', 'error');
+    if (!isUnmounted) site.notify(err instanceof ApiError ? err.message : '更新板块失败', 'error');
   } finally {
-    saving.value = false;
+    if (!isUnmounted) saving.value = false;
   }
 }
 
@@ -151,24 +157,31 @@ async function removeBlock(row: BlockItem) {
       confirmText: '删除',
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || isUnmounted) return;
 
     await api.adminDeleteBlock(row.id);
+    if (isUnmounted) return;
     site.notify('板块已删除', 'success');
-    await loadBlocks();
+    await loadBlocks(true);
+    if (isUnmounted) return;
     await site.refreshBlocks(true);
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '删除板块失败', 'error');
+    if (!isUnmounted) site.notify(err instanceof ApiError ? err.message : '删除板块失败', 'error');
   } finally {
-    const afterSet = new Set(deletingIds.value);
-    afterSet.delete(row.id);
-    deletingIds.value = afterSet;
+    if (!isUnmounted) {
+      const afterSet = new Set(deletingIds.value);
+      afterSet.delete(row.id);
+      deletingIds.value = afterSet;
+    }
   }
 }
 
-onMounted(loadBlocks);
+onMounted(() => {
+  void loadBlocks();
+});
 onUnmounted(() => {
   isUnmounted = true;
+  ++loadSeq;
 });
 </script>
 
@@ -180,7 +193,7 @@ onUnmounted(() => {
           {{ loading ? '加载中…' : `共 ${blocks.length} 个板块` }}
         </span>
         <div class="flex items-center gap-2">
-          <t-button variant="outline" :loading="loading" @click="loadBlocks">刷新</t-button>
+          <t-button variant="outline" :loading="loading" @click="loadBlocks(true)">刷新</t-button>
           <t-button theme="primary" @click="openCreate">新建板块</t-button>
         </div>
       </div>
@@ -188,7 +201,7 @@ onUnmounted(() => {
       <Transition name="ds-expand">
         <t-alert v-if="loadError" theme="error" :message="loadError" class="mb-3">
           <template #operation>
-            <t-button size="small" variant="outline" @click="loadBlocks">重试</t-button>
+            <t-button size="small" variant="outline" @click="loadBlocks(true)">重试</t-button>
           </template>
         </t-alert>
       </Transition>

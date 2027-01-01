@@ -48,6 +48,7 @@ import { invalidateLoginWallCache } from '../middleware/login-wall';
 import { checkRouteRateLimit } from '../middleware/rate-limit';
 import { isLoopbackIp, sanitizeTextInput } from '../middleware/security';
 import { hashPassword, randomId, safeTokenEqual } from '../services/password';
+import { isNotEffectivelyBannedSql } from './ban-filter';
 import {
   fail,
   loadBlocksWithPostCounts,
@@ -346,7 +347,9 @@ export function createSystemRoutes(deps: AppDeps) {
       if (initialized && !wallBlocked) {
         // Count a signed-in page load from the day after registration. Concurrent
         // tabs must not write twice, and a slower request may not roll the date back.
-        const today = getShanghaiDateKey(deps.now?.() ?? Date.now());
+        const nowMs = deps.now?.() ?? Date.now();
+        const nowDate = new Date(nowMs);
+        const today = getShanghaiDateKey(nowMs);
         if (user && getShanghaiDateKey(Date.parse(user.createdAt)) < today) {
           scheduleBackground(c, deps, db.update(users)
             .set({ lastReturnDate: today })
@@ -387,6 +390,7 @@ export function createSystemRoutes(deps: AppDeps) {
                 excerptLimit: 600,
                 revealAnonymousAuthor: Boolean(user && isSiteOwner(user.role)),
                 pollsEnabled: isPluginEnabled(config, 'polls'),
+                now: nowDate,
               }
             )
           ),
@@ -394,7 +398,14 @@ export function createSystemRoutes(deps: AppDeps) {
             ? db
                 .select({ count: sql<number>`count(*)::int` })
                 .from(directMessages)
-                .where(and(eq(directMessages.recipientId, user.id), eq(directMessages.isRead, false)))
+                .innerJoin(users, eq(users.id, directMessages.senderId))
+                .where(
+                  and(
+                    eq(directMessages.recipientId, user.id),
+                    eq(directMessages.isRead, false),
+                    isNotEffectivelyBannedSql(nowDate),
+                  ),
+                )
             : Promise.resolve([]),
           user
             ? db

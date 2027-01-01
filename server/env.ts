@@ -336,6 +336,25 @@ export function validateStartupEnv(
         }
       }
     }
+    if (env.STORAGE_DRIVER === 'local') {
+      if (!env.LOCAL_STORAGE_SECRET || env.LOCAL_STORAGE_SECRET.length < 16) {
+        errors.push(
+          '生产环境启用 STORAGE_DRIVER=local 时必须配置独立的 LOCAL_STORAGE_SECRET（长度至少 16 位，例如 `openssl rand -hex 24`），防止重启或 Redis 多实例部署时本地上传/私有读取签名令牌失效。'
+        );
+      } else if (env.SETUP_TOKEN && env.LOCAL_STORAGE_SECRET === env.SETUP_TOKEN) {
+        warnings.push(
+          'LOCAL_STORAGE_SECRET 与 SETUP_TOKEN 相同，建议为本地存储签名配置独立高熵密钥，以便初始化后安全移除 SETUP_TOKEN。'
+        );
+      }
+    }
+  } else if (
+    env.STORAGE_DRIVER === 'local' &&
+    env.REDIS_URL &&
+    (!env.LOCAL_STORAGE_SECRET || env.LOCAL_STORAGE_SECRET.length < 16)
+  ) {
+    warnings.push(
+      '启用 STORAGE_DRIVER=local 且配置了 REDIS_URL 时建议配置长度至少 16 位的 LOCAL_STORAGE_SECRET，避免多实例签名令牌互认失败。'
+    );
   }
 
   const result: StartupValidationResult = {

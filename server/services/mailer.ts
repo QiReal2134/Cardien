@@ -62,19 +62,30 @@ export interface SmtpConfig {
   pass?: string;
   from: string;
   fromName?: string;
+  timeoutMs?: number;
+}
+
+const DEFAULT_SMTP_TIMEOUT_MS = 10_000;
+
+function isLoopbackHost(host: string): boolean {
+  const norm = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return norm === '127.0.0.1' || norm === '::1' || norm === 'localhost';
 }
 
 function sanitizeHeaderVal(s: string): string {
   return String(s || '').replace(/[\r\n]+/g, ' ').trim();
 }
 
-function readSmtpResponse(sock: net.Socket | tls.TLSSocket): Promise<{ code: number; text: string }> {
+function readSmtpResponse(
+  sock: net.Socket | tls.TLSSocket,
+  timeoutMs: number = DEFAULT_SMTP_TIMEOUT_MS,
+): Promise<{ code: number; text: string }> {
   return new Promise((resolve, reject) => {
     let buf = '';
     const timer = setTimeout(() => {
       cleanup();
       reject(new MailDeliveryError('SMTP 响应超时'));
-    }, 10_000);
+    }, timeoutMs);
 
     const onData = (chunk: Buffer) => {
       buf += chunk.toString('utf8');
@@ -112,8 +123,9 @@ async function smtpCommand(
   sock: net.Socket | tls.TLSSocket,
   cmd: string,
   expectedCodes: number[],
+  timeoutMs: number = DEFAULT_SMTP_TIMEOUT_MS,
 ): Promise<string> {
-  const waiter = readSmtpResponse(sock);
+  const waiter = readSmtpResponse(sock, timeoutMs);
   sock.write(`${cmd}\r\n`);
   const res = await waiter;
   if (!expectedCodes.includes(res.code)) {
@@ -137,43 +149,97 @@ export class SmtpMailSender implements MailSender {
     const subject = sanitizeHeaderVal(msg.subject);
     if (!to || !from) throw new MailDeliveryError('收件人或发件人邮箱不能为空');
 
+    const timeoutMs = this.cfg.timeoutMs ?? DEFAULT_SMTP_TIMEOUT_MS;
     let sock: net.Socket | tls.TLSSocket = await new Promise((resolve, reject) => {
+      let settled = false;
       const s = this.cfg.secure
-        ? tls.connect({ host: this.cfg.host, port: this.cfg.port, servername: this.cfg.host })
+        ? tls.connect({
+            host: this.cfg.host,
+            port: this.cfg.port,
+            ...(net.isIP(this.cfg.host) ? {} : { servername: this.cfg.host }),
+          })
         : net.createConnection({ host: this.cfg.host, port: this.cfg.port });
-      const onErr = (err: Error) => reject(err);
-      s.once('error', onErr);
-      s.once(this.cfg.secure ? 'secureConnect' : 'connect', () => {
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        s.destroy();
+        reject(new MailDeliveryError('SMTP 连接超时'));
+      }, timeoutMs);
+      const onErr = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        s.destroy();
+        reject(err);
+      };
+      const onReady = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         s.off('error', onErr);
         resolve(s);
-      });
+      };
+      s.once('error', onErr);
+      s.once(this.cfg.secure ? 'secureConnect' : 'connect', onReady);
     });
 
     try {
-      const greeting = await readSmtpResponse(sock);
+      const greeting = await readSmtpResponse(sock, timeoutMs);
       if (greeting.code !== 220) throw new MailDeliveryError(`SMTP 握手失败: ${greeting.text}`);
 
       const ehloDomain = from.split('@')[1] || 'localhost';
-      const ehloResp = await smtpCommand(sock, `EHLO ${ehloDomain}`, [250]);
+      const ehloResp = await smtpCommand(sock, `EHLO ${ehloDomain}`, [250], timeoutMs);
 
+      let isEncrypted = Boolean(this.cfg.secure);
       if (!this.cfg.secure && /STARTTLS/i.test(ehloResp)) {
-        await smtpCommand(sock, 'STARTTLS', [220]);
+        await smtpCommand(sock, 'STARTTLS', [220], timeoutMs);
+        const plainSock = sock;
         sock = await new Promise<tls.TLSSocket>((resolve, reject) => {
-          const tlsSock = tls.connect({ socket: sock, servername: this.cfg.host });
-          tlsSock.once('error', reject);
-          tlsSock.once('secureConnect', () => resolve(tlsSock));
+          let settled = false;
+          const tlsSock = tls.connect({
+            socket: plainSock,
+            ...(net.isIP(this.cfg.host) ? {} : { servername: this.cfg.host }),
+          });
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            tlsSock.destroy();
+            plainSock.destroy();
+            reject(new MailDeliveryError('SMTP STARTTLS 握手超时'));
+          }, timeoutMs);
+          const onErr = (err: Error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            tlsSock.destroy();
+            plainSock.destroy();
+            reject(err);
+          };
+          const onSecure = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            tlsSock.off('error', onErr);
+            resolve(tlsSock);
+          };
+          tlsSock.once('error', onErr);
+          tlsSock.once('secureConnect', onSecure);
         });
-        await smtpCommand(sock, `EHLO ${ehloDomain}`, [250]);
+        isEncrypted = true;
+        await smtpCommand(sock, `EHLO ${ehloDomain}`, [250], timeoutMs);
       }
 
       if (this.cfg.user && this.cfg.pass) {
+        if (!isEncrypted && !isLoopbackHost(this.cfg.host)) {
+          throw new MailDeliveryError('拒绝在未加密的非回环 SMTP 连接上发送明文认证凭据（请启用 SMTPS 或 STARTTLS）');
+        }
         const plainToken = Buffer.from(`\0${this.cfg.user}\0${this.cfg.pass}`, 'utf8').toString('base64');
-        await smtpCommand(sock, `AUTH PLAIN ${plainToken}`, [235]);
+        await smtpCommand(sock, `AUTH PLAIN ${plainToken}`, [235], timeoutMs);
       }
 
-      await smtpCommand(sock, `MAIL FROM:<${from}>`, [250]);
-      await smtpCommand(sock, `RCPT TO:<${to}>`, [250, 251]);
-      await smtpCommand(sock, 'DATA', [354]);
+      await smtpCommand(sock, `MAIL FROM:<${from}>`, [250], timeoutMs);
+      await smtpCommand(sock, `RCPT TO:<${to}>`, [250, 251], timeoutMs);
+      await smtpCommand(sock, 'DATA', [354], timeoutMs);
 
       const boundary = `cardien_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
       const encodedSubject = `=?UTF-8?B?${Buffer.from(subject, 'utf8').toString('base64')}?=`;
@@ -214,8 +280,8 @@ export class SmtpMailSender implements MailSender {
         .map((line) => (line.startsWith('.') ? `.${line}` : line))
         .join('\r\n');
 
-      const dataResp = await smtpCommand(sock, `${rawData}\r\n.`, [250]);
-      await smtpCommand(sock, 'QUIT', [221, 250]).catch(() => '');
+      const dataResp = await smtpCommand(sock, `${rawData}\r\n.`, [250], timeoutMs);
+      await smtpCommand(sock, 'QUIT', [221, 250], timeoutMs).catch(() => '');
       return {
         accepted: true,
         provider: 'smtp',

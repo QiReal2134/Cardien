@@ -15,7 +15,9 @@ import {
   posts,
   postTags,
   tags,
+  users,
 } from '../db/schema';
+import { isNotEffectivelyBannedSql } from '../routes/ban-filter';
 import { randomId } from './password';
 
 export function slugifyTag(raw: string): string {
@@ -87,13 +89,18 @@ export async function syncPostTags(
   return resolvedTags;
 }
 
-export async function refreshPostTagCounts(tx: DbExecutor, postId: string, affectedIds?: string[]) {
+export async function refreshPostTagCounts(
+  tx: DbExecutor,
+  postId: string,
+  affectedIds?: string[],
+  now: Date = new Date(),
+) {
   const ids = affectedIds ?? (await tx.select({ id: postTags.tagId }).from(postTags)
     .where(eq(postTags.postId, postId))).map(t => t.id);
-  await refreshTagCounts(tx, ids);
+  await refreshTagCounts(tx, ids, now);
 }
 
-export async function refreshTagCounts(tx: DbExecutor, affected: string[]) {
+export async function refreshTagCounts(tx: DbExecutor, affected: string[], now: Date = new Date()) {
   // A board may have many tags. Keep SQL parameters bounded and take locks in
   // the same order across batches, including when two boards share tags.
   const unique = [...new Set(affected)].sort();
@@ -109,6 +116,7 @@ export async function refreshTagCounts(tx: DbExecutor, affected: string[]) {
       })
       .from(postTags)
       .innerJoin(posts, eq(posts.id, postTags.postId))
+      .innerJoin(users, eq(users.id, posts.authorId))
       .leftJoin(blocks, eq(blocks.id, posts.blockId))
       .where(
         and(
@@ -119,6 +127,7 @@ export async function refreshTagCounts(tx: DbExecutor, affected: string[]) {
           eq(posts.status, 'published'),
           eq(posts.visibility, 'public'),
           or(isNull(posts.blockId), eq(blocks.isPrivate, false)),
+          isNotEffectivelyBannedSql(now),
         ),
       )
       .groupBy(postTags.tagId);
@@ -217,7 +226,7 @@ export async function publishDueScheduledPosts(db: DbClient, opts: PublicationOp
         .set({ status: 'published', scheduledAt: null, updatedAt: now })
         .where(and(eq(posts.id, id), due)).returning({ id: posts.id });
       if (!row) return false;
-      await refreshPostTagCounts(tx, row.id);
+      await refreshPostTagCounts(tx, row.id, undefined, now);
       await recordFirstPublication(tx, row.id, now);
       return true;
     });

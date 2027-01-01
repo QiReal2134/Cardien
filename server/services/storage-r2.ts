@@ -13,13 +13,17 @@
  * Provides `MemoryStorageService` implementing `StorageService` for hermetic testing without live R2 creds.
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
+  AbortMultipartUploadCommand,
+  CompleteMultipartUploadCommand,
   CopyObjectCommand,
+  CreateMultipartUploadCommand,
   DeleteObjectCommand,
   GetObjectCommand,
   PutObjectCommand,
   S3Client,
+  UploadPartCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
@@ -52,9 +56,59 @@ const ALLOWED_EXTS = new Set([
 ]);
 
 export const MIN_UPLOAD_BYTES = 1;
+export const MAGIC_BYTES_INSPECT_BYTES = 4096;
 export const DEFAULT_MAX_UPLOAD_BYTES = MAX_ATTACHMENT_SIZE_BYTES; // 1 GiB storage ceiling
 export const DEFAULT_UPLOAD_EXPIRES_SEC = 60;
 export const DEFAULT_READ_EXPIRES_SEC = 300;
+
+export class UploadPreconditionError extends Error {
+  constructor(message = 'Quarantine object changed during verification') {
+    super(message);
+    this.name = 'UploadPreconditionError';
+  }
+}
+
+export function isPreconditionFailedError(err: unknown): boolean {
+  if (err instanceof UploadPreconditionError) return true;
+  const e = err as { name?: string; Code?: string; message?: string; $metadata?: { httpStatusCode?: number } };
+  const name = String(e?.name ?? e?.Code ?? '');
+  const message = String(e?.message ?? '');
+  return (
+    name === 'PreconditionFailed' ||
+    name === 'UploadPreconditionError' ||
+    e?.$metadata?.httpStatusCode === 412 ||
+    /precondition\s*failed|at least one of the pre-conditions/i.test(message)
+  );
+}
+
+export function isInlineMediaMime(mime: string | null | undefined): boolean {
+  if (!mime) return false;
+  const m = mime.trim().toLowerCase();
+  return m.startsWith('image/') || m.startsWith('audio/') || m.startsWith('video/');
+}
+
+export function buildAttachmentContentDisposition(filename?: string | null): string {
+  const raw =
+    String(filename || 'download')
+      .replace(/[\r\n\x00-\x1f\x7f]/g, '')
+      .replace(/[/\\]/g, '_')
+      .trim()
+      .slice(0, 180) || 'download';
+  const asciiFallback =
+    raw
+      .replace(/[^\x20-\x7e]/g, '_')
+      .replace(/["\\;]/g, '_')
+      .trim() || 'download';
+  const encodedUtf8 = encodeURIComponent(raw).replace(/['()*]/g, (ch) =>
+    `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`;
+}
+
+function basenameFromStorageKey(key: string): string {
+  const idx = key.lastIndexOf('/');
+  return idx >= 0 ? key.slice(idx + 1) : key;
+}
 
 export interface R2StorageConfig {
   endpoint: string;
@@ -90,6 +144,62 @@ export interface PresignedUploadResult {
   expiresInSec: number;
 }
 
+export interface MultipartUploadPart {
+  partNumber: number;
+  etag: string;
+}
+
+export interface CreateMultipartUploadParams {
+  key?: string;
+  contentType: string;
+  contentLength: number;
+}
+
+export interface CreateMultipartUploadResult {
+  key: string;
+  uploadId: string;
+}
+
+export interface PresignedUploadPartParams {
+  key: string;
+  uploadId: string;
+  partNumber: number;
+  contentLength: number;
+  expiresInSec?: number;
+}
+
+export interface PresignedUploadPartResult {
+  uploadUrl: string;
+  method: 'PUT';
+  headers: Record<string, string>;
+  expiresInSec: number;
+}
+
+export function isMultipartNotFoundError(err: unknown): boolean {
+  const e = err as { name?: string; Code?: string; message?: string; $metadata?: { httpStatusCode?: number } };
+  const name = String(e?.name ?? e?.Code ?? '');
+  const message = String(e?.message ?? '');
+  return (
+    name === 'NoSuchUpload' ||
+    name === 'NoSuchKey' ||
+    name === 'NotFound' ||
+    e?.$metadata?.httpStatusCode === 404 ||
+    /nosuchupload|no such upload|upload does not exist/i.test(message)
+  );
+}
+
+export function isInvalidPartError(err: unknown): boolean {
+  const e = err as { name?: string; Code?: string; message?: string; $metadata?: { httpStatusCode?: number } };
+  const name = String(e?.name ?? e?.Code ?? '');
+  const message = String(e?.message ?? '');
+  return (
+    name === 'InvalidPart' ||
+    name === 'InvalidPartOrder' ||
+    name === 'EntityTooSmall' ||
+    /invalid\s*part|entity\s*too\s*small|etag/i.test(message)
+  );
+}
+
 export interface MagicBytesResult {
   valid: boolean;
   detectedMime: string | null;
@@ -112,21 +222,55 @@ export interface PromoteResult {
   publicUrl: string | null;
 }
 
+export interface PromoteOptions {
+  deferDelete?: boolean;
+  /** R2/S3 ETag captured during inspection; passed as CopySourceIfMatch to block TOCTOU overwrites. */
+  expectedEtag?: string;
+  /** LocalDisk stat fingerprint captured during inspection. */
+  expectedFingerprint?: string;
+  /** Verified SHA-256 hex digest captured during inspection. */
+  expectedSha256?: string;
+  /** Already-verified in-memory bytes (for small images <= 5 MiB). */
+  verifiedBytes?: Uint8Array;
+  /** Original filename for Content-Disposition: attachment on non-inline attachments. */
+  filename?: string | null;
+}
+
+export interface ObjectStreamWithMeta {
+  stream: ReadableStream<Uint8Array>;
+  etag?: string;
+  sizeBytes?: number;
+  fingerprint?: string;
+}
+
+export interface ObjectBytesWithMeta {
+  bytes: Uint8Array;
+  etag?: string;
+  sizeBytes?: number;
+  fingerprint?: string;
+}
+
 export interface StorageService {
   createPresignedUploadUrl(params: PresignedUploadParams): Promise<PresignedUploadResult>;
+  createMultipartUpload?(params: CreateMultipartUploadParams): Promise<CreateMultipartUploadResult>;
+  createPresignedUploadPartUrl?(params: PresignedUploadPartParams): Promise<PresignedUploadPartResult>;
+  completeMultipartUpload?(key: string, uploadId: string, parts: MultipartUploadPart[]): Promise<void>;
+  abortMultipartUpload?(key: string, uploadId: string): Promise<void>;
   inspectObjectMagicBytes(key: string, expectedMime?: string): Promise<MagicBytesResult>;
   /** Stream attachment data without allocating a buffer the size of the object. */
   openObjectStream(key: string): Promise<ReadableStream<Uint8Array> | null>;
+  openObjectStreamWithMeta?(key: string): Promise<ObjectStreamWithMeta | null>;
   promoteFromQuarantine(
     quarantineKey: string,
     visibility: MediaVisibility,
     contentType?: string,
-    options?: { deferDelete?: boolean },
+    options?: PromoteOptions,
   ): Promise<PromoteResult>;
   deleteObject(key: string): Promise<void>;
   createPresignedReadUrl(key: string, expiresInSec?: number): Promise<string>;
   getPublicUrl(key: string): string | null;
   getObjectBytes(key: string, maxBytes?: number): Promise<Uint8Array | null>;
+  getObjectBytesWithMeta?(key: string, maxBytes?: number): Promise<ObjectBytesWithMeta | null>;
   /** Server-side import path used by migrations; keys must be quarantine keys. */
   putObjectBytes?(key: string, bytes: Uint8Array, contentType: string): Promise<void>;
   /**
@@ -268,12 +412,18 @@ export function detectImageMagicBytes(bytes: Uint8Array): MagicBytesResult {
   }
 
   // Explicitly diagnose dangerous text-based disguises (SVG/XML/HTML/JS)
-  // Strip optional UTF-8 BOM (EF BB BF) and leading whitespace
+  // Strip optional UTF-8 BOM (EF BB BF) and leading whitespace across up to 512 bytes
+  const inspectTextBytes = bytes.subarray(0, 512);
   let offset = 0;
-  if (slice.length >= 3 && slice[0] === 0xef && slice[1] === 0xbb && slice[2] === 0xbf) {
+  if (
+    inspectTextBytes.length >= 3 &&
+    inspectTextBytes[0] === 0xef &&
+    inspectTextBytes[1] === 0xbb &&
+    inspectTextBytes[2] === 0xbf
+  ) {
     offset = 3;
   }
-  const asciiPrefix = Buffer.from(slice.subarray(offset)).toString('utf8').trimStart().toLowerCase();
+  const asciiPrefix = Buffer.from(inspectTextBytes.subarray(offset)).toString('utf8').trimStart().toLowerCase();
 
   if (asciiPrefix.startsWith('<svg') || asciiPrefix.startsWith('<?xml')) {
     return {
@@ -394,10 +544,54 @@ export function detectUploadMagicBytes(bytes: Uint8Array, expectedMime?: string)
     return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Invalid WebM signature', headerHex };
   }
   if (mime === 'text/plain' || mime === 'text/markdown') {
-    for (let i = 0; i < Math.min(slice.length, 32); i++) {
-      if (slice[i] === 0x00) {
+    const textSlice = bytes.subarray(0, MAGIC_BYTES_INSPECT_BYTES);
+    for (let i = 0; i < textSlice.length; i++) {
+      if (textSlice[i] === 0x00) {
         return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Binary NUL bytes not allowed in text attachment', headerHex };
       }
+    }
+    let textOffset = 0;
+    if (
+      textSlice.length >= 3 &&
+      textSlice[0] === 0xef &&
+      textSlice[1] === 0xbb &&
+      textSlice[2] === 0xbf
+    ) {
+      textOffset = 3;
+    }
+    const decoded = Buffer.from(textSlice.subarray(textOffset)).toString('utf8');
+    const trimmedLower = decoded.trimStart().toLowerCase();
+    if (trimmedLower.startsWith('<svg') || trimmedLower.startsWith('<?xml')) {
+      return {
+        valid: false,
+        detectedMime: null,
+        failureKind: 'content',
+        reason: 'SVG/XML files are strictly prohibited',
+        headerHex,
+      };
+    }
+    if (
+      trimmedLower.startsWith('<!doc') ||
+      trimmedLower.startsWith('<html') ||
+      trimmedLower.startsWith('<scr') ||
+      trimmedLower.startsWith('<body') ||
+      trimmedLower.startsWith('<head') ||
+      trimmedLower.startsWith('<ifr') ||
+      trimmedLower.startsWith('<object') ||
+      trimmedLower.startsWith('<embed') ||
+      /<(?:script|iframe|object|embed|svg)\b/i.test(trimmedLower) ||
+      /<!doctype\s+html\b/i.test(trimmedLower) ||
+      /<(?:html|head|body)\b/i.test(trimmedLower) ||
+      /<meta\b[^>]{0,200}http-equiv\s*=/i.test(trimmedLower) ||
+      /<[a-z][a-z0-9-]{0,31}(?:[\s/][^>]{0,200})?\bon[a-z]+\s*=/i.test(trimmedLower)
+    ) {
+      return {
+        valid: false,
+        detectedMime: null,
+        failureKind: 'content',
+        reason: 'HTML/SVG/script content is strictly prohibited',
+        headerHex,
+      };
     }
     return { valid: true, detectedMime: mime, headerHex };
   }
@@ -644,6 +838,101 @@ export class R2StorageService implements StorageService {
     };
   }
 
+  async createMultipartUpload(params: CreateMultipartUploadParams): Promise<CreateMultipartUploadResult> {
+    const validated = validateUploadParams(params, this.maxUploadBytes);
+    const res = await this.client.send(
+      new CreateMultipartUploadCommand({
+        Bucket: this.bucket,
+        Key: validated.key,
+        ContentType: validated.contentType,
+      }),
+    );
+    const uploadId = typeof res.UploadId === 'string' ? res.UploadId.trim() : '';
+    if (!uploadId) {
+      throw new Error('Object storage did not return a multipart UploadId');
+    }
+    return { key: validated.key, uploadId };
+  }
+
+  async createPresignedUploadPartUrl(params: PresignedUploadPartParams): Promise<PresignedUploadPartResult> {
+    const key = params.key.trim();
+    if (!isSafeStorageKey(key) || !key.startsWith('quarantine/')) {
+      throw new Error('Multipart part key must reside safely under quarantine/');
+    }
+    const uploadId = String(params.uploadId || '').trim();
+    if (!uploadId || uploadId.length > 512) {
+      throw new Error('Invalid multipart uploadId');
+    }
+    const partNumber = Math.floor(Number(params.partNumber));
+    if (!Number.isSafeInteger(partNumber) || partNumber < 1 || partNumber > 10_000) {
+      throw new Error(`Invalid multipart partNumber ${params.partNumber}`);
+    }
+    const contentLength = Math.floor(Number(params.contentLength));
+    if (!Number.isFinite(contentLength) || contentLength < 1 || contentLength > this.maxUploadBytes) {
+      throw new Error(`Invalid multipart part contentLength ${params.contentLength}`);
+    }
+    const expiresInSec = Math.max(10, Math.min(3600, Math.floor(params.expiresInSec ?? DEFAULT_READ_EXPIRES_SEC)));
+
+    const cmd = new UploadPartCommand({
+      Bucket: this.bucket,
+      Key: key,
+      UploadId: uploadId,
+      PartNumber: partNumber,
+      ContentLength: contentLength,
+    });
+    const uploadUrl = await getSignedUrl(this.presignClient, cmd, {
+      expiresIn: expiresInSec,
+      signableHeaders: new Set(['content-length', 'host']),
+    });
+    return {
+      uploadUrl,
+      method: 'PUT',
+      headers: {},
+      expiresInSec,
+    };
+  }
+
+  async completeMultipartUpload(key: string, uploadId: string, parts: MultipartUploadPart[]): Promise<void> {
+    const cleanKey = key.trim();
+    if (!isSafeStorageKey(cleanKey) || !cleanKey.startsWith('quarantine/')) {
+      throw new Error('Invalid multipart key');
+    }
+    const cleanUploadId = String(uploadId || '').trim();
+    if (!cleanUploadId || !parts.length) {
+      throw new Error('Invalid multipart completion parameters');
+    }
+    const sorted = [...parts]
+      .sort((a, b) => a.partNumber - b.partNumber)
+      .map((p) => ({ PartNumber: p.partNumber, ETag: p.etag }));
+
+    await this.client.send(
+      new CompleteMultipartUploadCommand({
+        Bucket: this.bucket,
+        Key: cleanKey,
+        UploadId: cleanUploadId,
+        MultipartUpload: { Parts: sorted },
+      }),
+    );
+  }
+
+  async abortMultipartUpload(key: string, uploadId: string): Promise<void> {
+    const cleanKey = key.trim();
+    const cleanUploadId = String(uploadId || '').trim();
+    if (!isSafeStorageKey(cleanKey) || !cleanUploadId) return;
+    try {
+      await this.client.send(
+        new AbortMultipartUploadCommand({
+          Bucket: this.bucket,
+          Key: cleanKey,
+          UploadId: cleanUploadId,
+        }),
+      );
+    } catch (err) {
+      if (isMultipartNotFoundError(err)) return;
+      throw err;
+    }
+  }
+
   async inspectObjectMagicBytes(key: string, expectedMime?: string): Promise<MagicBytesResult> {
     if (!isSafeStorageKey(key)) {
       return {
@@ -655,6 +944,10 @@ export class R2StorageService implements StorageService {
       };
     }
 
+    const inspectLimit =
+      expectedMime === 'text/plain' || expectedMime === 'text/markdown'
+        ? MAGIC_BYTES_INSPECT_BYTES
+        : 64;
     let lastError = 'Failed to read object header';
     for (let attempt = 0; attempt < MAGIC_READ_ATTEMPTS; attempt++) {
       if (attempt > 0) await sleep(MAGIC_READ_BACKOFF_MS[attempt - 1] ?? 300);
@@ -663,14 +956,14 @@ export class R2StorageService implements StorageService {
           new GetObjectCommand({
             Bucket: this.bucket,
             Key: key,
-            Range: 'bytes=0-31',
+            Range: `bytes=0-${inspectLimit - 1}`,
           }),
         );
-        const bytes = await bodyToUint8Array(res.Body, 32);
+        const bytes = await bodyToUint8Array(res.Body, inspectLimit);
         if (bytes.byteLength >= 4) return detectUploadMagicBytes(bytes, expectedMime);
         if (bytes.byteLength > 0) {
           /* 非空但不足 4 字节：用兜底整对象限长读取确认真实长度，避免 1-3 字节伪造文件绕过 Magic Bytes 拦截 */
-          const fullHead = await this.getObjectBytes(key, 32);
+          const fullHead = await this.getObjectBytes(key, inspectLimit);
           if (fullHead && fullHead.byteLength > 0) {
             return detectUploadMagicBytes(fullHead, expectedMime);
           }
@@ -689,7 +982,7 @@ export class R2StorageService implements StorageService {
     }
 
     /* 兜底：部分 S3 兼容存储不支持 Range 或代理层吞掉 Range，退回限长整对象读取 */
-    const fallback = await this.getObjectBytes(key, 32);
+    const fallback = await this.getObjectBytes(key, inspectLimit);
     if (fallback && fallback.byteLength > 0) return detectUploadMagicBytes(fallback, expectedMime);
 
     return {
@@ -705,27 +998,53 @@ export class R2StorageService implements StorageService {
     quarantineKey: string,
     visibility: MediaVisibility,
     contentType?: string,
-    options?: { deferDelete?: boolean },
+    options?: PromoteOptions,
   ): Promise<PromoteResult> {
     const destKey = buildApprovedKey(quarantineKey, visibility);
     const verifiedMime =
       contentType && ALLOWED_UPLOAD_MIMES.has(contentType)
         ? contentType
         : 'application/octet-stream';
+    const cacheControl =
+      visibility === 'public'
+        ? 'public, max-age=31536000, immutable'
+        : 'private, no-store';
+    const contentDisposition = isInlineMediaMime(verifiedMime)
+      ? undefined
+      : buildAttachmentContentDisposition(options?.filename || basenameFromStorageKey(destKey));
 
-    await this.client.send(
-      new CopyObjectCommand({
-        Bucket: this.bucket,
-        CopySource: encodeCopySource(this.bucket, quarantineKey),
-        Key: destKey,
-        MetadataDirective: 'REPLACE',
-        ContentType: verifiedMime,
-        CacheControl:
-          visibility === 'public'
-            ? 'public, max-age=31536000, immutable'
-            : 'private, no-store',
-      }),
-    );
+    if (!options?.expectedEtag && options?.verifiedBytes && options.verifiedBytes.byteLength > 0) {
+      await this.client.send(
+        new PutObjectCommand({
+          Bucket: this.bucket,
+          Key: destKey,
+          Body: options.verifiedBytes,
+          ContentType: verifiedMime,
+          CacheControl: cacheControl,
+          ...(contentDisposition ? { ContentDisposition: contentDisposition } : {}),
+        }),
+      );
+    } else {
+      try {
+        await this.client.send(
+          new CopyObjectCommand({
+            Bucket: this.bucket,
+            CopySource: encodeCopySource(this.bucket, quarantineKey),
+            ...(options?.expectedEtag ? { CopySourceIfMatch: options.expectedEtag } : {}),
+            Key: destKey,
+            MetadataDirective: 'REPLACE',
+            ContentType: verifiedMime,
+            CacheControl: cacheControl,
+            ...(contentDisposition ? { ContentDisposition: contentDisposition } : {}),
+          }),
+        );
+      } catch (err) {
+        if (isPreconditionFailedError(err)) {
+          throw new UploadPreconditionError('Quarantine object ETag mismatch during promotion');
+        }
+        throw err;
+      }
+    }
 
     if (!options?.deferDelete) {
       try {
@@ -778,6 +1097,9 @@ export class R2StorageService implements StorageService {
       contentType && ALLOWED_UPLOAD_MIMES.has(contentType)
         ? contentType
         : 'application/octet-stream';
+    const contentDisposition = isInlineMediaMime(verifiedMime)
+      ? undefined
+      : buildAttachmentContentDisposition(basenameFromStorageKey(destKey));
 
     await this.client.send(
       new CopyObjectCommand({
@@ -790,6 +1112,7 @@ export class R2StorageService implements StorageService {
           visibility === 'public'
             ? 'public, max-age=31536000, immutable'
             : 'private, no-store',
+        ...(contentDisposition ? { ContentDisposition: contentDisposition } : {}),
       }),
     );
 
@@ -833,7 +1156,7 @@ export class R2StorageService implements StorageService {
     return getSignedUrl(this.presignClient, cmd, { expiresIn: safeExpires });
   }
 
-  async openObjectStream(key: string): Promise<ReadableStream<Uint8Array> | null> {
+  async openObjectStreamWithMeta(key: string): Promise<ObjectStreamWithMeta | null> {
     if (!isSafeStorageKey(key)) return null;
     try {
       const res = await this.client.send(new GetObjectCommand({
@@ -844,10 +1167,11 @@ export class R2StorageService implements StorageService {
         transformToWebStream?: () => ReadableStream<Uint8Array>;
         [Symbol.asyncIterator]?: () => AsyncIterator<Uint8Array>;
       } | undefined;
+      let stream: ReadableStream<Uint8Array> | null = null;
       if (typeof body?.[Symbol.asyncIterator] === 'function') {
         const iterable = body as AsyncIterable<Uint8Array>;
         const iterator = iterable[Symbol.asyncIterator]();
-        return new ReadableStream<Uint8Array>({
+        stream = new ReadableStream<Uint8Array>({
           async pull(controller) {
             const next = await iterator.next();
             if (next.done) controller.close();
@@ -857,11 +1181,22 @@ export class R2StorageService implements StorageService {
             await iterator.return?.();
           },
         });
+      } else {
+        stream = body?.transformToWebStream?.() ?? null;
       }
-      return body?.transformToWebStream?.() ?? null;
+      if (!stream) return null;
+      return {
+        stream,
+        ...(typeof res.ETag === 'string' && res.ETag ? { etag: res.ETag } : {}),
+        ...(typeof res.ContentLength === 'number' ? { sizeBytes: res.ContentLength } : {}),
+      };
     } catch {
       return null;
     }
+  }
+
+  async openObjectStream(key: string): Promise<ReadableStream<Uint8Array> | null> {
+    return (await this.openObjectStreamWithMeta(key))?.stream ?? null;
   }
 
   async putObjectBytes(key: string, bytes: Uint8Array, contentType: string): Promise<void> {
@@ -874,7 +1209,7 @@ export class R2StorageService implements StorageService {
     await this.client.send(new PutObjectCommand({ Bucket: this.bucket, Key: key, Body: bytes, ContentType: contentType }));
   }
 
-  async getObjectBytes(key: string, maxBytes?: number): Promise<Uint8Array | null> {
+  async getObjectBytesWithMeta(key: string, maxBytes?: number): Promise<ObjectBytesWithMeta | null> {
     if (!isSafeStorageKey(key)) return null;
     try {
       const res = await this.client.send(
@@ -887,16 +1222,34 @@ export class R2StorageService implements StorageService {
               : undefined,
         }),
       );
-      return await bodyToUint8Array(res.Body, maxBytes);
+      const bytes = await bodyToUint8Array(res.Body, maxBytes);
+      return {
+        bytes,
+        ...(typeof res.ETag === 'string' && res.ETag ? { etag: res.ETag } : {}),
+        ...(typeof res.ContentLength === 'number' ? { sizeBytes: res.ContentLength } : {}),
+      };
     } catch {
       return null;
     }
+  }
+
+  async getObjectBytes(key: string, maxBytes?: number): Promise<Uint8Array | null> {
+    return (await this.getObjectBytesWithMeta(key, maxBytes))?.bytes ?? null;
   }
 }
 
 interface StoredMemoryObject {
   bytes: Uint8Array;
   contentType: string;
+  etag: string;
+  contentDisposition?: string;
+}
+
+interface StoredMemoryMultipart {
+  key: string;
+  contentType: string;
+  contentLength: number;
+  parts: Map<number, { bytes: Uint8Array; etag: string }>;
 }
 
 /**
@@ -905,18 +1258,36 @@ interface StoredMemoryObject {
  */
 export class MemoryStorageService implements StorageService {
   private readonly objects = new Map<string, StoredMemoryObject>();
+  private readonly multipartUploads = new Map<string, StoredMemoryMultipart>();
   private readonly publicCdnOrigin: string;
   private readonly maxUploadBytes: number;
+  private versionSeq = 0;
 
   constructor(options: { publicCdnOrigin?: string; maxUploadBytes?: number } = {}) {
     this.publicCdnOrigin = (options.publicCdnOrigin ?? 'https://img.local.test').replace(/\/+$/, '');
     this.maxUploadBytes = options.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
   }
 
+  private nextEtag(): string {
+    this.versionSeq += 1;
+    return `"mem-${this.versionSeq}-${randomUUID()}"`;
+  }
+
   /** Test helper: simulate a client completing a PUT upload directly into the mock bucket. */
   putTestObject(key: string, bytes: Uint8Array | Buffer | string, contentType = 'image/webp'): void {
     const data = typeof bytes === 'string' ? Buffer.from(bytes, 'utf8') : new Uint8Array(bytes);
-    this.objects.set(key, { bytes: data, contentType });
+    this.objects.set(key, { bytes: data, contentType, etag: this.nextEtag() });
+  }
+
+  /** Test helper: inspect metadata stored for a key. */
+  getObjectMeta(key: string): { contentType: string; etag: string; contentDisposition?: string } | null {
+    const obj = this.objects.get(key);
+    if (!obj) return null;
+    return {
+      contentType: obj.contentType,
+      etag: obj.etag,
+      contentDisposition: obj.contentDisposition,
+    };
   }
 
   /** Test helper: check whether a key currently exists in the mock bucket. */
@@ -931,6 +1302,40 @@ export class MemoryStorageService implements StorageService {
 
   clear(): void {
     this.objects.clear();
+    this.multipartUploads.clear();
+  }
+
+  /** Test helper: inspect whether an active multipart upload exists. */
+  hasMultipartUpload(uploadId: string): boolean {
+    return this.multipartUploads.has(uploadId);
+  }
+
+  /** Test helper: list active multipart upload IDs. */
+  listMultipartUploadIds(): string[] {
+    return [...this.multipartUploads.keys()];
+  }
+
+  /** Test helper: upload a part into an active mock multipart session and return its ETag. */
+  putTestPart(uploadId: string, partNumber: number, bytes: Uint8Array | Buffer | string): string {
+    const session = this.multipartUploads.get(uploadId);
+    if (!session) throw new Error(`NoSuchUpload: ${uploadId}`);
+    const data = typeof bytes === 'string' ? Buffer.from(bytes, 'utf8') : new Uint8Array(bytes);
+    const etag = `"${createHash('md5').update(data).digest('hex')}"`;
+    session.parts.set(partNumber, { bytes: data, etag });
+    return etag;
+  }
+
+  /** Test helper: upload a part using the presigned mock part URL returned by createPresignedUploadPartUrl. */
+  putTestPartByUrl(uploadUrl: string, bytes: Uint8Array | Buffer | string): string {
+    const u = new URL(uploadUrl);
+    const uploadId = u.searchParams.get('uploadId') ?? '';
+    const partNumber = Number(u.searchParams.get('partNumber') ?? '0');
+    const expectedLength = Number(u.searchParams.get('contentLength') ?? '0');
+    const data = typeof bytes === 'string' ? Buffer.from(bytes, 'utf8') : new Uint8Array(bytes);
+    if (expectedLength > 0 && data.byteLength !== expectedLength) {
+      throw new Error(`Part contentLength mismatch: expected ${expectedLength}, got ${data.byteLength}`);
+    }
+    return this.putTestPart(uploadId, partNumber, data);
   }
 
   getPublicUrl(key: string): string | null {
@@ -950,6 +1355,81 @@ export class MemoryStorageService implements StorageService {
       },
       expiresInSec: validated.expiresInSec,
     };
+  }
+
+  async createMultipartUpload(params: CreateMultipartUploadParams): Promise<CreateMultipartUploadResult> {
+    const validated = validateUploadParams(params, this.maxUploadBytes);
+    const uploadId = `mpu_${randomUUID().replace(/-/g, '')}`;
+    this.multipartUploads.set(uploadId, {
+      key: validated.key,
+      contentType: validated.contentType,
+      contentLength: validated.contentLength,
+      parts: new Map(),
+    });
+    return { key: validated.key, uploadId };
+  }
+
+  async createPresignedUploadPartUrl(params: PresignedUploadPartParams): Promise<PresignedUploadPartResult> {
+    const key = params.key.trim();
+    if (!isSafeStorageKey(key) || !key.startsWith('quarantine/')) {
+      throw new Error('Multipart part key must reside safely under quarantine/');
+    }
+    const session = this.multipartUploads.get(params.uploadId);
+    if (!session || session.key !== key) {
+      throw new Error(`NoSuchUpload: ${params.uploadId}`);
+    }
+    const partNumber = Math.floor(Number(params.partNumber));
+    if (!Number.isSafeInteger(partNumber) || partNumber < 1 || partNumber > 10_000) {
+      throw new Error(`Invalid multipart partNumber ${params.partNumber}`);
+    }
+    const contentLength = Math.floor(Number(params.contentLength));
+    if (!Number.isFinite(contentLength) || contentLength < 1 || contentLength > this.maxUploadBytes) {
+      throw new Error(`Invalid multipart part contentLength ${params.contentLength}`);
+    }
+    const expiresInSec = Math.max(10, Math.min(3600, Math.floor(params.expiresInSec ?? DEFAULT_READ_EXPIRES_SEC)));
+    return {
+      uploadUrl:
+        `https://r2-mock.local.test/upload-part?key=${encodeURIComponent(key)}` +
+        `&uploadId=${encodeURIComponent(params.uploadId)}&partNumber=${partNumber}` +
+        `&contentLength=${contentLength}&expires=${expiresInSec}`,
+      method: 'PUT',
+      headers: {},
+      expiresInSec,
+    };
+  }
+
+  async completeMultipartUpload(key: string, uploadId: string, parts: MultipartUploadPart[]): Promise<void> {
+    const session = this.multipartUploads.get(uploadId);
+    if (!session || session.key !== key) {
+      const err = new Error(`NoSuchUpload: ${uploadId}`);
+      err.name = 'NoSuchUpload';
+      throw err;
+    }
+    const sorted = [...parts].sort((a, b) => a.partNumber - b.partNumber);
+    const chunks: Uint8Array[] = [];
+    for (const part of sorted) {
+      const stored = session.parts.get(part.partNumber);
+      if (!stored || stored.etag.replace(/^"+|"+$/g, '') !== part.etag.replace(/^"+|"+$/g, '')) {
+        const err = new Error(`InvalidPart: part ${part.partNumber} missing or ETag mismatch`);
+        err.name = 'InvalidPart';
+        throw err;
+      }
+      chunks.push(stored.bytes);
+    }
+    const merged = Buffer.concat(chunks);
+    this.objects.set(key, {
+      bytes: new Uint8Array(merged),
+      contentType: session.contentType,
+      etag: `"${createHash('md5').update(merged).digest('hex')}-${sorted.length}"`,
+    });
+    this.multipartUploads.delete(uploadId);
+  }
+
+  async abortMultipartUpload(key: string, uploadId: string): Promise<void> {
+    const session = this.multipartUploads.get(uploadId);
+    if (session && session.key === key) {
+      this.multipartUploads.delete(uploadId);
+    }
   }
 
   async inspectObjectMagicBytes(key: string, expectedMime?: string): Promise<MagicBytesResult> {
@@ -972,27 +1452,39 @@ export class MemoryStorageService implements StorageService {
         headerHex: '',
       };
     }
-    return detectUploadMagicBytes(obj.bytes.subarray(0, 32), expectedMime);
+    return detectUploadMagicBytes(obj.bytes.subarray(0, MAGIC_BYTES_INSPECT_BYTES), expectedMime);
   }
 
   async promoteFromQuarantine(
     quarantineKey: string,
     visibility: MediaVisibility,
     contentType?: string,
-    options?: { deferDelete?: boolean },
+    options?: PromoteOptions,
   ): Promise<PromoteResult> {
     const destKey = buildApprovedKey(quarantineKey, visibility);
     const existing = this.objects.get(quarantineKey);
     if (!existing) {
       throw new Error(`Quarantine object not found: ${quarantineKey}`);
     }
+    if (options?.expectedEtag && existing.etag !== options.expectedEtag) {
+      throw new UploadPreconditionError('Quarantine object ETag mismatch during promotion');
+    }
     const verifiedMime =
       contentType && ALLOWED_UPLOAD_MIMES.has(contentType)
         ? contentType
         : 'application/octet-stream';
+    const contentDisposition = isInlineMediaMime(verifiedMime)
+      ? undefined
+      : buildAttachmentContentDisposition(options?.filename || basenameFromStorageKey(destKey));
+    const sourceBytes =
+      !options?.expectedEtag && options?.verifiedBytes && options.verifiedBytes.byteLength > 0
+        ? new Uint8Array(options.verifiedBytes)
+        : new Uint8Array(existing.bytes);
     this.objects.set(destKey, {
-      bytes: new Uint8Array(existing.bytes),
+      bytes: sourceBytes,
       contentType: verifiedMime,
+      etag: this.nextEtag(),
+      contentDisposition,
     });
     if (!options?.deferDelete) {
       this.objects.delete(quarantineKey);
@@ -1031,9 +1523,14 @@ export class MemoryStorageService implements StorageService {
       contentType && ALLOWED_UPLOAD_MIMES.has(contentType)
         ? contentType
         : 'application/octet-stream';
+    const contentDisposition = isInlineMediaMime(verifiedMime)
+      ? undefined
+      : buildAttachmentContentDisposition(basenameFromStorageKey(destKey));
     this.objects.set(destKey, {
       bytes: new Uint8Array(existing.bytes),
       contentType: verifiedMime,
+      etag: this.nextEtag(),
+      contentDisposition,
     });
     this.objects.delete(key);
 
@@ -1062,7 +1559,18 @@ export class MemoryStorageService implements StorageService {
         `Invalid object size ${bytes.byteLength}: must be between 1 and ${this.maxUploadBytes} bytes`,
       );
     }
-    this.objects.set(key, { bytes: new Uint8Array(bytes), contentType });
+    this.objects.set(key, { bytes: new Uint8Array(bytes), contentType, etag: this.nextEtag() });
+  }
+
+  async getObjectBytesWithMeta(key: string, maxBytes?: number): Promise<ObjectBytesWithMeta | null> {
+    if (!isSafeStorageKey(key)) return null;
+    const etag = this.objects.get(key)?.etag;
+    const bytes = await this.getObjectBytes(key, maxBytes);
+    if (!bytes) return null;
+    return {
+      bytes,
+      ...(etag ? { etag } : {}),
+    };
   }
 
   async getObjectBytes(key: string, maxBytes?: number): Promise<Uint8Array | null> {
@@ -1073,6 +1581,17 @@ export class MemoryStorageService implements StorageService {
       return obj.bytes.subarray(0, Math.floor(maxBytes));
     }
     return new Uint8Array(obj.bytes);
+  }
+
+  async openObjectStreamWithMeta(key: string): Promise<ObjectStreamWithMeta | null> {
+    if (!isSafeStorageKey(key)) return null;
+    const etag = this.objects.get(key)?.etag;
+    const stream = await this.openObjectStream(key);
+    if (!stream) return null;
+    return {
+      stream,
+      ...(etag ? { etag } : {}),
+    };
   }
 
   async openObjectStream(key: string): Promise<ReadableStream<Uint8Array> | null> {

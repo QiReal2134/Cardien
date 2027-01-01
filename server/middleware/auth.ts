@@ -21,6 +21,7 @@ import {
 } from '../../shared/levels';
 import { isEffectivelyBanned } from '../../shared/ban';
 import type { UserRole } from '../../shared/permissions';
+import { emailAddressSchema } from '../../shared/schemas/blog';
 import type { DbClient } from '../db/client';
 import { loadCustomTitlesForUser } from '../db/queries/custom-titles';
 import { sessions, userCheckins, users } from '../db/schema';
@@ -139,7 +140,9 @@ export function clearSessionCookie(isSecure = false): string {
 export interface NormalizedAccount {
   username: string;
   phone: string;
+  email: string;
   isPhone: boolean;
+  isEmail: boolean;
   valid: boolean;
 }
 
@@ -156,16 +159,38 @@ export function isValidUsername(raw: string): boolean {
 }
 
 /**
- * 登录标识归一：手机号 或 用户名（统一小写）。
- * 学号 / 校园邮箱已从系统移除。
+ * 登录标识归一：手机号、已验证电子邮箱 或 用户名（统一小写）。
  */
 export function normalizeAccount(account: string): NormalizedAccount {
   const clean = String(account || '').normalize('NFKC').trim().toLowerCase();
-  if (!clean) return { username: '', phone: '', isPhone: false, valid: false };
-  if (PHONE_RE.test(clean)) {
-    return { username: '', phone: clean, isPhone: true, valid: true };
+  if (!clean) {
+    return { username: '', phone: '', email: '', isPhone: false, isEmail: false, valid: false };
   }
-  return { username: clean, phone: '', isPhone: false, valid: USERNAME_RE.test(clean) };
+  if (PHONE_RE.test(clean)) {
+    return { username: '', phone: clean, email: '', isPhone: true, isEmail: false, valid: true };
+  }
+  if (clean.includes('@')) {
+    const emailParsed = emailAddressSchema.safeParse(clean);
+    if (emailParsed.success) {
+      return {
+        username: '',
+        phone: '',
+        email: emailParsed.data,
+        isPhone: false,
+        isEmail: true,
+        valid: true,
+      };
+    }
+    return { username: '', phone: '', email: '', isPhone: false, isEmail: false, valid: false };
+  }
+  return {
+    username: clean,
+    phone: '',
+    email: '',
+    isPhone: false,
+    isEmail: false,
+    valid: USERNAME_RE.test(clean),
+  };
 }
 export interface AuthUserSourceRow {
   id: string;

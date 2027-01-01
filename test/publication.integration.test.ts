@@ -201,7 +201,7 @@ it('uses publication time for latest and keeps colliding tags independent across
   for (const isPrivate of [true, false]) {
     await request('admin/blocks', { id: post.blockId, isPrivate }, 'PATCH');
     const counts = (await request('tags')).tags.map((tag: { postCount: number }) => tag.postCount);
-    expect(counts).toEqual(isPrivate ? [0, 0] : [1, 1]);
+    expect(counts).toEqual(isPrivate ? [] : [1, 1]);
   }
 });
 

@@ -86,7 +86,7 @@ import { canAdminCap, canManageAllBlocks } from '../../shared/permissions';
 import { sanitizeTextInput } from '../middleware/security';
 import { preparePoll } from '../installed';
 import { randomId, randomNumericId } from '../services/password';
-import type { AllowedImageMime, StorageService } from '../services/storage-r2';
+import { ALLOWED_UPLOAD_MIMES, type AllowedUploadMime, type StorageService } from '../services/storage-r2';
 import {
   loadPostTagsMap,
   publishDueScheduledPosts,
@@ -99,12 +99,14 @@ import { deliverPublication, recordFirstPublication } from '../services/publicat
 import {
   fail,
   hasExecutionCtx,
+  hasLiveRootCommentSql,
   hydrateApprovedMediaMap,
   invalidateBlocksCache,
   loadEnabledForbiddenWords,
   ok,
   parseJsonBody,
   parseQuery,
+  reclaimOrphanPostMedia,
   resolveAdminUrl,
   resolveOwnSiteHostname,
   scheduleBackground,
@@ -860,7 +862,7 @@ export function createPostRoutes(deps: AppDeps) {
       const { q, sort } = parsed.data;
       if (q && parsed.data.ownerOnly === '1') {
         conds.push(or(ilikeEscaped(posts.title, q), ilikeEscaped(posts.content, q))!);
-      } else if (q && (mineOnly || savedOnly || likedOnly)) {
+      } else if (q && (mineOnly || draftsOnly || savedOnly || likedOnly)) {
         conds.push(or(ilikeEscaped(posts.title, q), ilikeEscaped(posts.content, q), ilikeEscaped(blocks.name, q))!);
       }
       const chronological = [desc(draftsOnly ? posts.createdAt : publicationTime), asc(posts.id)];
@@ -1590,10 +1592,12 @@ export function createPostRoutes(deps: AppDeps) {
       }
 
       const existingMediaIds = Array.isArray(row.mediaIds) ? row.mediaIds.filter(Boolean) : [];
+      const existingMediaSet = new Set(existingMediaIds);
       const nextMediaIds =
         parsed.data.mediaIds !== undefined
           ? [...new Set(parsed.data.mediaIds.filter(Boolean))]
           : existingMediaIds;
+      const isPrivatizing = row.visibility === 'public' && nextVisibility !== 'public' && !row.blockIsPrivate;
 
       let hasReviewMedia = false;
       if (
@@ -1604,6 +1608,7 @@ export function createPostRoutes(deps: AppDeps) {
           .select({
             id: mediaAssets.id,
             uploaderId: mediaAssets.uploaderId,
+            r2Key: mediaAssets.r2Key,
             visibility: mediaAssets.visibility,
             status: mediaAssets.status,
           })
@@ -1621,11 +1626,17 @@ export function createPostRoutes(deps: AppDeps) {
           if (m.status === 'quarantine') {
             return fail(c, ERROR_CODES.MEDIA_NOT_READY, '图片尚未完成上传校验，请稍候重试', 400);
           }
-          if (requirePrivateMedia && m.visibility !== 'private') {
-            return fail(c, ERROR_CODES.VALIDATION_ERROR, '私密帖子或私密板块仅支持附加私密图片', 400);
-          }
           if (m.uploaderId !== user.id) {
             return fail(c, ERROR_CODES.FORBIDDEN, '无权引用他人上传的图片资源', 403);
+          }
+          const eligibleForPrivateMigration =
+            isPrivatizing &&
+            existingMediaSet.has(m.id) &&
+            m.status === 'approved' &&
+            m.visibility === 'public' &&
+            m.r2Key.startsWith('approved/public/');
+          if (requirePrivateMedia && m.visibility !== 'private' && !eligibleForPrivateMigration) {
+            return fail(c, ERROR_CODES.VALIDATION_ERROR, '私密帖子或私密板块仅支持附加私密图片', 400);
           }
           if (m.status === 'review') {
             hasReviewMedia = true;
@@ -1856,7 +1867,7 @@ export function createPostRoutes(deps: AppDeps) {
         }
       }
 
-      const movedMedia: Array<{ id: string; r2Key: string; safeMime?: AllowedImageMime }> = [];
+      const movedMedia: Array<{ id: string; r2Key: string; safeMime?: AllowedUploadMime }> = [];
       const rollbackMovedMedia = async () => {
         for (let i = movedMedia.length - 1; i >= 0; i -= 1) {
           const mv = movedMedia[i]!;
@@ -1874,13 +1885,9 @@ export function createPostRoutes(deps: AppDeps) {
 
       for (const m of mediaToMove) {
         try {
-          const safeMime: AllowedImageMime | undefined =
-            m.mimeType === 'image/webp' ||
-            m.mimeType === 'image/jpeg' ||
-            m.mimeType === 'image/png' ||
-            m.mimeType === 'image/gif'
-              ? m.mimeType
-              : undefined;
+          const safeMime: AllowedUploadMime | undefined = ALLOWED_UPLOAD_MIMES.has(m.mimeType)
+            ? (m.mimeType as AllowedUploadMime)
+            : undefined;
           const moved = await storage.moveApprovedObject!(m.r2Key, 'private', safeMime);
           movedMedia.push({ id: m.id, r2Key: moved.key, safeMime });
         } catch (err) {
@@ -1898,7 +1905,7 @@ export function createPostRoutes(deps: AppDeps) {
         }
       }
 
-      const conflictedMedia: Array<{ id: string; r2Key: string; safeMime?: AllowedImageMime }> = [];
+      const conflictedMedia: Array<{ id: string; r2Key: string; safeMime?: AllowedUploadMime }> = [];
       const requirePrivateMedia = nextVisibility !== 'public' || Boolean(row.blockIsPrivate);
       const updated = await db.transaction(async (tx) => {
         if (mediaIds.length > 0 && (nextVisibility === 'public' || parsed.data.mediaIds !== undefined)) {
@@ -2170,6 +2177,7 @@ export function createPostRoutes(deps: AppDeps) {
           isAnonymous: posts.isAnonymous,
           isDeleted: posts.isDeleted,
           isArchived: posts.isArchived,
+          mediaIds: posts.mediaIds,
           blockIsPrivate: blocks.isPrivate,
           authorIsBanned: users.isBanned,
           authorBannedUntil: users.bannedUntil,
@@ -2215,7 +2223,7 @@ export function createPostRoutes(deps: AppDeps) {
           .returning({ id: posts.id, status: posts.status, publishedAt: posts.publishedAt });
         if (res.length === 0) return false;
         const wasPublished = res[0]!.publishedAt != null || res[0]!.status === 'published';
-        await refreshPostTagCounts(tx, id);
+        await refreshPostTagCounts(tx, id, undefined, now);
 
         await tx
           .update(posts)
@@ -2275,6 +2283,15 @@ export function createPostRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.CONFLICT, '帖子状态已变更，请刷新后重试', 409);
       }
 
+      if (Array.isArray(row.mediaIds) && row.mediaIds.length > 0) {
+        await reclaimOrphanPostMedia(db, storage, id, row.mediaIds).catch((err) => {
+          console.warn('[post] reclaimOrphanPostMedia failed', {
+            postId: id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+      }
+
       await invalidateBlocksCache(kv);
       return ok(c, { deleted: true, id });
     })
@@ -2294,6 +2311,7 @@ export function createPostRoutes(deps: AppDeps) {
           status: posts.status,
           isDeleted: posts.isDeleted,
           isArchived: posts.isArchived,
+          mediaIds: posts.mediaIds,
           blockIsPrivate: blocks.isPrivate,
           authorIsBanned: users.isBanned,
           authorBannedUntil: users.bannedUntil,
@@ -2339,7 +2357,7 @@ export function createPostRoutes(deps: AppDeps) {
           .select({ c: sql<number>`COUNT(*)::int` })
           .from(posts)
           .innerJoin(users, eq(users.id, posts.authorId))
-          .where(commentCond),
+          .where(and(commentCond, hasLiveRootCommentSql(postId, nowDate))),
         db
           .select(COMMENT_SELECT_FIELDS)
           .from(posts)
@@ -2518,6 +2536,30 @@ export function createPostRoutes(deps: AppDeps) {
           isEffectivelyBanned(target.authorIsBanned, target.authorBannedUntil, nowMs)
         ) {
           return fail(c, ERROR_CODES.NOT_FOUND, '回复的评论不存在或已删除', 404);
+        }
+        if (target.rootCommentId) {
+          const [rootRow] = await db
+            .select({
+              id: posts.id,
+              isDeleted: posts.isDeleted,
+              isArchived: posts.isArchived,
+              status: posts.status,
+              authorIsBanned: users.isBanned,
+              authorBannedUntil: users.bannedUntil,
+            })
+            .from(posts)
+            .innerJoin(users, eq(users.id, posts.authorId))
+            .where(and(eq(posts.id, target.rootCommentId), eq(posts.parentId, postId), isNull(posts.replyToId)))
+            .limit(1);
+          if (
+            !rootRow ||
+            rootRow.isDeleted ||
+            rootRow.isArchived ||
+            rootRow.status !== 'published' ||
+            isEffectivelyBanned(rootRow.authorIsBanned, rootRow.authorBannedUntil, nowMs)
+          ) {
+            return fail(c, ERROR_CODES.NOT_FOUND, '回复的评论不存在或已删除', 404);
+          }
         }
         replyTarget = {
           id: target.id,
@@ -2724,12 +2766,15 @@ export function createPostRoutes(deps: AppDeps) {
       if (commentStatus === 'published') {
         const siteOrigin = env.SITE_ORIGIN || new URL(c.req.url).origin;
         const postUrl = `${siteOrigin.replace(/\/+$/, '')}/post/${postId}`;
-        const hookPromise = dispatchRuntimeWebhooks(
-          db,
-          'post.commented',
-          { postId, commentId: cid, authorName: isAnon ? '匿名用户' : user.name },
-          { fetchFn: deps.fetchFn },
-        );
+        const isPublicPost = parent.visibility === 'public' && !parent.blockIsPrivate;
+        const hookPromise = isPublicPost
+          ? dispatchRuntimeWebhooks(
+              db,
+              'post.commented',
+              { postId, commentId: cid, authorName: isAnon ? '匿名用户' : user.name },
+              { fetchFn: deps.fetchFn, lookupFn: deps.dnsLookup },
+            )
+          : Promise.resolve();
         const notifyUserId = replyTarget?.authorId ?? parent.authorId;
         const mailNotifyPromise = (async () => {
           if (!deps.mailSender?.enabled || !notifyUserId || notifyUserId === user.id) return;

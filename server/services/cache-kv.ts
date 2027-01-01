@@ -12,6 +12,7 @@ export interface KvPutOptions {
 }
 
 import type { DbClient } from '../db/client.js';
+import { RedisKvStore } from './redis-kv.js';
 
 export interface KvStore {
   get(key: string): Promise<string | null>;
@@ -387,9 +388,14 @@ export class AtomicCounterKvStore implements KvStore {
   delete(key: string): Promise<void> { return this.base.delete(key); }
 
   async incrWithTtl(key: string, ttlSeconds: number, delta = 1): Promise<number> {
-    /* When wrapping ExternalKvStore, delegate directly to its per-key serialized incrWithTtl
-       so L1 micro-cache is strictly bypassed and invalidated on every counter mutation. */
-    if (this.base instanceof ExternalKvStore) {
+    /* Delegate directly when wrapping stores that already provide native atomic
+       or per-key serialized incrWithTtl (RedisKvStore Lua INCRBY, MemoryKvStore
+       in-memory Map, ExternalKvStore per-key mutex + L1 bypass). */
+    if (
+      this.base instanceof ExternalKvStore ||
+      this.base instanceof RedisKvStore ||
+      this.base instanceof MemoryKvStore
+    ) {
       return this.base.incrWithTtl(key, ttlSeconds, delta);
     }
     const mutexMap = getCounterMutexMap(this.base);
@@ -454,24 +460,28 @@ export function createKvStore(
   memoryOptions?: MemoryKvOptions,
   db?: DbClient,
 ): KvStore {
-  let store: KvStore;
   if (isKvStore(binding)) {
-    store = binding;
-  } else if (isExternalKvBinding(binding)) {
-    store = new ExternalKvStore(binding, memoryOptions?.now);
-  } else {
-    if (!warnedProdMemoryKv && typeof process !== 'undefined' && process.env?.NODE_ENV === 'production') {
-      warnedProdMemoryKv = true;
-      console.warn(
-        '[cache-kv] No 外部 KV 命名空间绑定 provided in production; falling back to per-instance MemoryKvStore.',
-      );
+    /* RedisKvStore (Lua INCRBY) and MemoryKvStore already have atomic incrWithTtl;
+       only wrap non-native KvStore implementations in AtomicCounterKvStore. */
+    if (binding instanceof RedisKvStore || binding instanceof MemoryKvStore) {
+      return binding;
     }
-    store = new MemoryKvStore(memoryOptions);
+    return db ? new AtomicCounterKvStore(binding, db, memoryOptions?.now) : binding;
   }
-  return db ? new AtomicCounterKvStore(store, db, memoryOptions?.now) : store;
+  if (isExternalKvBinding(binding)) {
+    const store = new ExternalKvStore(binding, memoryOptions?.now);
+    return db ? new AtomicCounterKvStore(store, db, memoryOptions?.now) : store;
+  }
+  if (!warnedProdMemoryKv && typeof process !== 'undefined' && process.env?.NODE_ENV === 'production') {
+    warnedProdMemoryKv = true;
+    console.warn(
+      '[cache-kv] No 外部 KV 命名空间绑定 provided in production; falling back to per-instance MemoryKvStore.',
+    );
+  }
+  return new MemoryKvStore(memoryOptions);
 }
 
-export { RedisKvStore } from './redis-kv.js';
+export { RedisKvStore };
 
 export async function kvGetJson<T>(kv: KvStore, key: string): Promise<T | null> {
   const raw = await kv.get(key);

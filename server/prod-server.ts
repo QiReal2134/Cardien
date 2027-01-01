@@ -78,7 +78,8 @@ async function startProdServer(): Promise<void> {
 
   const socketIpMap = new WeakMap<Request, string>();
   const mailSender = createMailSender(env);
-  const kv = createKvStore(env.REDIS_URL ? new RedisKvStore(env.REDIS_URL) : null);
+  const redisKv = env.REDIS_URL ? new RedisKvStore(env.REDIS_URL) : null;
+  const kv = createKvStore(redisKv);
   const app = createApp({
     pageTemplate: readFileSync(new URL('../web/dist/index.html', import.meta.url), 'utf8'),
     db: dbHandle.db,
@@ -154,17 +155,22 @@ async function startProdServer(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     console.info(`[prod] 收到 ${signal}，开始优雅关闭…`);
+    clearInterval(scheduleTimer);
     const forceTimer = setTimeout(() => {
       console.error('[prod] 优雅关闭超时，强制退出');
       (server as { closeAllConnections?: () => void }).closeAllConnections?.();
       process.exit(exitCode || 1);
     }, 10_000);
     forceTimer.unref();
-    server.close();
-    clearInterval(scheduleTimer);
-    (server as { closeIdleConnections?: () => void }).closeIdleConnections?.();
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      (server as { closeIdleConnections?: () => void }).closeIdleConnections?.();
+    });
     await flushIpAccessLogs(dbHandle.db).catch(() => {});
-    await dbHandle.close().catch(() => {});
+    await Promise.allSettled([
+      dbHandle.close().catch(() => {}),
+      redisKv ? redisKv.close().catch(() => {}) : Promise.resolve(),
+    ]);
     clearTimeout(forceTimer);
     console.info('[prod] 已安全退出');
     process.exit(exitCode);

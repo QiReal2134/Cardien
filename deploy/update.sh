@@ -6,9 +6,9 @@
 #   sudo -u cardien /var/www/cardien/deploy/update.sh
 #   或在后台管理页触发（见 README「一键更新」）
 #
-# 流程：按 Release Tag 拉取对应提交 → 装运行时依赖(--omit=dev) → 下载并校验 Release 预编译产物
-#       → 原子替换 web/dist → 运行时幂等迁移（安全解析 api.env，绝不 shell source）
-#       → 重启 API → 清理旧产物
+# 流程：按 Release Tag 解析提交 → 下载并校验 Release 预编译前端产物（先验后改）
+#       → 切换代码 / 执行 pre 步骤 / 装运行时依赖(--omit=dev) → 替换 web/dist
+#       → 运行时幂等迁移（安全解析 api.env，绝不 shell source）→ 重启 API → 清理旧产物
 #
 # 失败回滚保证：
 #   - 脚本执行失败时尝试恢复代码、依赖、旧前端与步骤状态。已提交的数据库迁移
@@ -20,13 +20,17 @@ set -Eeuo pipefail
 APP_DIR="${APP_DIR:-/var/www/cardien}"
 SERVICE="${SERVICE:-cardien-api}"
 ENV_FILE="${ENV_FILE:-/etc/cardien/api.env}"
-REPO="${REPO:-QiReal2134/Cardien}"
+REPO_EXPLICIT="${REPO:-${UPDATE_CHECK_REPO:-}}"
+REPO="${REPO:-${UPDATE_CHECK_REPO:-QiReal2134/Cardien}}"
 COMPONENT="${UPDATE_COMPONENT:-core}"
 GXSC_VERSION=""
+GAME_VERSION=""
 PLUGIN_UPDATED=0
+PLUGIN_ARGS=()
 case "$COMPONENT" in
   core) ;;
-  gxsc) REPO=QiReal2134/GXSC-plugin ;;
+  gxsc) REPO=QiReal2134/GXSC-plugin; PLUGIN_DIR=GXSC-plugin ;;
+  game) REPO=QiReal2134/Game-plugin; PLUGIN_DIR=Game-plugin; PLUGIN_ARGS=(--game) ;;
   *) echo "无效的更新组件" >&2; exit 1 ;;
 esac
 # 留空则自动取远端最新 release tag
@@ -59,6 +63,8 @@ OLD_DIR=""
 PREV_SHA=""
 GIT_UPDATED=0
 DEPS_ATTEMPTED=0
+DEPS_INSTALLED=0
+LOCKFILE_CHANGED=1
 DIST_SWAPPED=0
 INCOMPLETE_MARKER=""
 STEPS_PATH=""
@@ -138,6 +144,14 @@ STEPS_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/update-steps.sh"
 # shellcheck source=deploy/update-steps.sh
 . "$STEPS_LIB"
 
+# relink 会重建全部三个入口并校验所有回执，任一已安装组件均可触发。
+relink_plugins() {
+  if [ -n "$GAME_VERSION" ]; then
+    node scripts/components.mjs --game relink
+  elif [ -n "$GXSC_VERSION" ]; then
+    node scripts/components.mjs relink
+  fi
+}
 
 # ---- 退出兜底与失败回滚（仅注册单一 EXIT trap）------------------------------
 on_exit() {
@@ -156,7 +170,7 @@ on_exit() {
       steps_restore_state || rollback_warning "更新步骤状态回滚失败：$STEPS_STATE"
     fi
     if [ "$PLUGIN_UPDATED" -eq 1 ]; then
-      node scripts/components.mjs replace "$TMP_DIR/plugin.previous" || {
+      node scripts/components.mjs "${PLUGIN_ARGS[@]}" replace "$TMP_DIR/plugin.previous" || {
         rollback_warning "扩展恢复失败，保留备份：$TMP_DIR/plugin.previous"
         TMP_DIR=""
       }
@@ -164,14 +178,16 @@ on_exit() {
     if [ "$GIT_UPDATED" -eq 1 ] && [ -n "$PREV_SHA" ]; then
       log "检测到失败，回滚代码至 $PREV_SHA …"
       git -C "$APP_DIR" reset --hard "$PREV_SHA" >/dev/null 2>&1 || rollback_warning "核心回滚失败"
-      if [ -n "$GXSC_VERSION" ]; then
-        node scripts/components.mjs relink || rollback_warning "扩展入口恢复失败"
-      fi
+      relink_plugins || rollback_warning "扩展入口恢复失败"
     fi
     if [ "$DEPS_ATTEMPTED" -eq 1 ]; then
-      log "按回滚后的锁文件恢复运行时依赖（npm ci --omit=dev）…"
-      npm --prefix "$APP_DIR" ci --omit=dev --no-audit --no-fund >/dev/null 2>&1 \
-        || rollback_warning "运行时依赖恢复失败，请人工执行：cd $APP_DIR && npm ci --omit=dev"
+      if [ "$DEPS_INSTALLED" -eq 1 ] && [ "$LOCKFILE_CHANGED" -eq 0 ]; then
+        log "回滚前后 package-lock.json 一致，跳过重复恢复运行时依赖"
+      else
+        log "按回滚后的锁文件恢复运行时依赖（npm ci --omit=dev --prefer-offline）…"
+        npm --prefix "$APP_DIR" ci --omit=dev --prefer-offline --no-audit --no-fund >/dev/null 2>&1 \
+          || rollback_warning "运行时依赖恢复失败，请人工执行：cd $APP_DIR && npm ci --omit=dev"
+      fi
     fi
     status_step "failed" "更新失败（退出码 $code，已尝试回滚）" "failed"
     if [ "$RESTART_PENDING" = 1 ] && [ "$ROLLBACK_OK" = 1 ]; then
@@ -227,19 +243,53 @@ command -v node >/dev/null || fail "缺少 node"
 [ -d .git ] || fail "$APP_DIR 不是 git 仓库"
 [ -f "$ENV_FILE" ] || fail "缺少环境变量文件：$ENV_FILE"
 
+if [ "$COMPONENT" = core ] && [ -z "${REPO_EXPLICIT:-}" ]; then
+  ENV_UPDATE_REPO="$(ENV_PATH="$ENV_FILE" node -e '
+    const fs = require("fs");
+    try {
+      const raw = fs.readFileSync(process.env.ENV_PATH, "utf8");
+      let found = "";
+      for (const rawLine of raw.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith("#")) continue;
+        const body = line.startsWith("export ") ? line.slice(7).trim() : line;
+        const eq = body.indexOf("=");
+        if (eq <= 0) continue;
+        if (body.slice(0, eq).trim() !== "UPDATE_CHECK_REPO") continue;
+        let val = body.slice(eq + 1).trim();
+        if (
+          (val.startsWith("\"") && val.endsWith("\"") && val.length >= 2) ||
+          (val.startsWith("\x27") && val.endsWith("\x27") && val.length >= 2)
+        ) {
+          val = val.slice(1, -1).trim();
+        }
+        found = val;
+      }
+      if (found) process.stdout.write(found);
+    } catch {}
+  ' 2>/dev/null || true)"
+  if [ -n "$ENV_UPDATE_REPO" ]; then
+    REPO="$ENV_UPDATE_REPO"
+  fi
+fi
+
 if ! validate_repo "$REPO"; then
   fail "非法的 REPO 格式：$REPO"
 fi
 
-if [ -e Game-plugin ] || [ -e .game-install.json ]; then
-  fail "已安装独立 Game-plugin，请用匹配的源码和前端产物一起更新"
-fi
+# status 会同时核对两个插件的目录、回执摘要和组合入口。
+node scripts/components.mjs status || fail "扩展校验失败"
 if [ -e GXSC-plugin ] || [ -e .gxsc-install.json ]; then
-  [ -f .gxsc-install.json ] || fail "扩展不受安装器管理，拒绝覆盖"
-  node scripts/components.mjs status || fail "扩展校验失败"
+  [ -f .gxsc-install.json ] || fail "GXSC-plugin 不受安装器管理，拒绝覆盖"
   GXSC_VERSION="$(node -p "require('./GXSC-plugin/manifest.json').version")"
 elif [ "$COMPONENT" = gxsc ]; then
   fail "GXSC-plugin 未安装"
+fi
+if [ -e Game-plugin ] || [ -e .game-install.json ]; then
+  [ -f .game-install.json ] || fail "Game-plugin 不受安装器管理，拒绝覆盖"
+  GAME_VERSION="$(node -p "require('./Game-plugin/manifest.json').version")"
+elif [ "$COMPONENT" = game ]; then
+  fail "Game-plugin 未安装"
 fi
 
 EXPLICIT_TAG="$RELEASE_TAG"
@@ -263,73 +313,55 @@ validate_semver_tag "$RELEASE_TAG" || fail "非法的 release tag：$RELEASE_TAG
 PREV_SHA="$(git rev-parse HEAD)"
 PREV_SHORT="$(git rev-parse --short HEAD)"
 
-# ---- 1. 后端代码、迁移与前端产物必须来自同一个 Release --------------------
+# ---- 1. 解析目标提交（只读校验，不触碰工作区与依赖）------------------------
+TARGET_SHA=""
+TAG_VERSION=""
 if [ "$COMPONENT" = core ]; then
-# The installer owns exactly three tracked entry points; preserve local edits elsewhere.
-git diff --quiet HEAD -- . ':!server/installed.ts' ':!shared/installed.ts' ':!web/src/installed.ts' || fail "本地代码已修改，拒绝覆盖"
-if [ -f scripts/components.mjs ]; then node scripts/components.mjs status; fi
-log "拉取 origin 的发布标签 $RELEASE_TAG …"
-git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
-if [ "$VERIFY_GIT_TAG" = "1" ]; then
-  log "校验 Release Tag 签名：$RELEASE_TAG …"
-  git verify-tag "$RELEASE_TAG" || fail "Release Tag 签名校验失败：$RELEASE_TAG"
-fi
-TARGET_SHA="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
-TARGET_SHORT="$(git rev-parse --short "$TARGET_SHA")"
-TAG_VERSION="$(git show "$TARGET_SHA:package.json" | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).version")"
-[ "$TAG_VERSION" = "${RELEASE_TAG#v}" ] || fail "发布标签与 package.json 版本不一致"
-
-if [ "$PREV_SHA" = "$TARGET_SHA" ] && [ "$FORCE_UPDATE" != "1" ] && [ -z "$EXPLICIT_TAG" ] && [ ! -f "$INCOMPLETE_MARKER" ]; then
-  log "已是最新版本（$PREV_SHORT），无需更新"
-  exit 0
-fi
-
-# 标记更新进行中：若进程异常中断，下次重试不会因 HEAD 相同而跳过后续步骤
-: > "$INCOMPLETE_MARKER"
-
-if [ "$PREV_SHA" != "$TARGET_SHA" ]; then
-  log "发现新版本：$PREV_SHORT -> $TARGET_SHORT"
-  GIT_UPDATED=1
-  git reset --hard "$TARGET_SHA"
-  if [ -n "$GXSC_VERSION" ]; then node scripts/components.mjs relink; fi
-else
-  log "代码已在最新提交（$PREV_SHORT），继续执行依赖、产物与迁移校验"
-fi
-
-# ---- 1.5 声明式更新步骤：先校验清单（fail-fast），再执行 pre 阶段 ------------
-resolve_steps_paths
-if [ -f "$STEPS_PATH" ]; then
-  if ! steps_list_pending "" >/dev/null; then
-    fail "更新步骤清单校验失败：$STEPS_PATH"
+  # The installer owns exactly three tracked entry points; preserve local edits elsewhere.
+  # Ignore filemode-only diffs so servers upgrading from legacy 100644 deploy scripts are not blocked.
+  git -c core.fileMode=false diff --quiet HEAD -- . ':!server/installed.ts' ':!shared/installed.ts' ':!web/src/installed.ts' || fail "本地代码已修改，拒绝覆盖"
+  log "拉取 origin 的发布标签 $RELEASE_TAG …"
+  git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
+  if [ "$VERIFY_GIT_TAG" = "1" ]; then
+    log "校验 Release Tag 签名：$RELEASE_TAG …"
+    git verify-tag FETCH_HEAD || fail "Release Tag 签名校验失败：$RELEASE_TAG"
   fi
-  log "更新步骤清单：$STEPS_PATH（状态文件 $STEPS_STATE）"
-fi
-steps_snapshot_state || fail "无法快照更新步骤状态：$STEPS_STATE"
-run_update_steps "pre"
+  TARGET_SHA="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
+  TARGET_SHORT="$(git rev-parse --short "$TARGET_SHA")"
+  TAG_VERSION="$(git show "$TARGET_SHA:package.json" | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).version")"
+  [ "$TAG_VERSION" = "${RELEASE_TAG#v}" ] || fail "发布标签与 package.json 版本不一致"
 
-# ---- 2. 安装运行时依赖（跳过 devDependencies）-------------------------------
-status_step "deps" "安装运行时依赖"
-log "安装运行时依赖（--omit=dev）…"
-[ -f package-lock.json ] || fail "缺少 package-lock.json，无法锁定依赖版本"
-start_heartbeat "deps" "安装运行时依赖（进行中）"
-DEPS_ATTEMPTED=1
-npm ci --omit=dev --no-audit --no-fund
-stop_heartbeat
+  if [ "$PREV_SHA" = "$TARGET_SHA" ] && [ "$FORCE_UPDATE" != "1" ] && [ -z "$EXPLICIT_TAG" ] && [ ! -f "$INCOMPLETE_MARKER" ]; then
+    log "已是最新版本（$PREV_SHORT），无需更新"
+    exit 0
+  fi
 
+  PREV_LOCK_BLOB="$(git rev-parse --verify "${PREV_SHA}:package-lock.json" 2>/dev/null || true)"
+  TARGET_LOCK_BLOB="$(git rev-parse --verify "${TARGET_SHA}:package-lock.json" 2>/dev/null || true)"
+  if [[ "$PREV_LOCK_BLOB" =~ ^[0-9a-f]{40,64}$ ]] && [ "$PREV_LOCK_BLOB" = "$TARGET_LOCK_BLOB" ]; then
+    LOCKFILE_CHANGED=0
+  fi
 else
   [ ! -f "$INCOMPLETE_MARKER" ] || fail "请先完成核心更新"
   TARGET_SHORT="$RELEASE_TAG"
-  GXSC_VERSION="${RELEASE_TAG#v}"
+  case "$COMPONENT" in
+    gxsc) GXSC_VERSION="${RELEASE_TAG#v}" ;;
+    game) GAME_VERSION="${RELEASE_TAG#v}" ;;
+  esac
 fi
 
-# ---- 3. 下载 Release 预编译前端产物、校验完整性与安全条目、原子替换 ---------
-status_step "dist" "下载并替换前端产物"
+# ---- 2. 先下载并校验 Release 预编译前端产物（验签/安全条目/资源匹配均在改代码前完成）----
+status_step "dist" "下载并校验前端产物"
 VERSION="${RELEASE_TAG#v}"
 ASSET_NAME="${ASSET_TEMPLATE//%s/$VERSION}"
-if [ -n "$GXSC_VERSION" ]; then
-  CORE_VERSION="$(node -p "require('./package.json').version")"
+if [ -n "$GXSC_VERSION$GAME_VERSION" ]; then
+  if [ "$COMPONENT" = core ]; then
+    CORE_VERSION="$TAG_VERSION"
+  else
+    CORE_VERSION="$(node -p "require('./package.json').version")"
+  fi
   validate_semver_tag "$CORE_VERSION" || fail "核心版本无效"
-  ASSET_NAME="cardien-web-dist-v${CORE_VERSION}-gxsc-v${GXSC_VERSION}.tar.gz"
+  ASSET_NAME="cardien-web-dist-v${CORE_VERSION}${GXSC_VERSION:+-gxsc-v$GXSC_VERSION}${GAME_VERSION:+-game-v$GAME_VERSION}.tar.gz"
 fi
 ASSET_URL="https://github.com/$REPO/releases/download/$RELEASE_TAG/$ASSET_NAME"
 SHA_URL="${ASSET_URL}.sha256"
@@ -338,7 +370,7 @@ log "下载前端产物：$ASSET_NAME（$RELEASE_TAG）"
 mkdir -p "$APP_DIR/web"
 TMP_DIR="$(mktemp -d "$APP_DIR/web/.dist-stage.XXXXXX")"
 
-start_heartbeat "dist" "下载并替换前端产物（进行中）"
+start_heartbeat "dist" "下载并校验前端产物（进行中）"
 curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 15 --max-time 300 --retry 3 --retry-delay 2 -o "$TMP_DIR/dist.tar.gz" "$ASSET_URL" \
   || fail "下载失败：$ASSET_URL"
 
@@ -377,7 +409,7 @@ if curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 15 --max-time 60 --re
       process.exit(1);
     }
   ' || fail "前端产物 SHA-256 校验失败"
-elif [ "$ALLOW_UNSIGNED_ASSET" = "1" ]; then
+elif [ "$ALLOW_UNSIGNED_ASSET" = "1" ] && [ -z "$GAME_VERSION" ]; then
   log "[WARN] 未找到 .sha256，因 ALLOW_UNSIGNED_ASSET=1 跳过校验"
 else
   fail "缺少产物校验文件：$SHA_URL（详见 RELEASE.md 生成 .sha256）"
@@ -418,24 +450,79 @@ tar --no-same-owner --no-same-permissions -xzf "$TMP_DIR/dist.tar.gz" -C "$TMP_D
 [ -f "$TMP_DIR/dist/index.html" ] && [ ! -L "$TMP_DIR/dist/index.html" ] \
   || fail "解压结果异常：未找到普通文件 dist/index.html"
 
-if [ "$COMPONENT" = gxsc ]; then
-  status_step "plugin" "更新 GXSC-plugin"
+if [ -n "$GAME_VERSION" ]; then
+  [ -f "$TMP_DIR/dist/game/js/engine.js" ] || fail "前端缺少 Game-plugin 资源"
+else
+  [ ! -e "$TMP_DIR/dist/game" ] || fail "前端包含未安装的游戏资源"
+fi
+
+# 核心更新且已安装 Game-plugin 时，在变更代码与依赖前即核对游戏资源一致性
+if [ "$COMPONENT" = core ] && [ -n "$GAME_VERSION" ]; then
+  diff -qr -x '*.gz' Game-plugin/public/game "$TMP_DIR/dist/game" \
+    || fail "前端游戏资源与 Game-plugin 不匹配"
+fi
+stop_heartbeat
+
+# ---- 3. 产物验证通过后再变更代码、步骤、运行时依赖或插件 --------------------
+if [ "$COMPONENT" = core ]; then
+  # 标记更新进行中：若进程异常中断，下次重试不会因 HEAD 相同而跳过后续步骤
+  : > "$INCOMPLETE_MARKER"
+
+  if [ "$PREV_SHA" != "$TARGET_SHA" ]; then
+    log "发现新版本：$PREV_SHORT -> $TARGET_SHORT"
+    GIT_UPDATED=1
+    git reset --hard "$TARGET_SHA"
+    relink_plugins
+  else
+    log "代码已在最新提交（$PREV_SHORT），继续执行依赖、产物与迁移校验"
+  fi
+
+  # ---- 3.1 声明式更新步骤：先校验清单（fail-fast），再执行 pre 阶段 ----------
+  resolve_steps_paths
+  if [ -f "$STEPS_PATH" ]; then
+    if ! steps_list_pending "" >/dev/null; then
+      fail "更新步骤清单校验失败：$STEPS_PATH"
+    fi
+    log "更新步骤清单：$STEPS_PATH（状态文件 $STEPS_STATE）"
+  fi
+  steps_snapshot_state || fail "无法快照更新步骤状态：$STEPS_STATE"
+  run_update_steps "pre"
+
+  # ---- 3.2 安装运行时依赖（跳过 devDependencies）-----------------------------
+  status_step "deps" "安装运行时依赖"
+  log "安装运行时依赖（--omit=dev）…"
+  [ -f package-lock.json ] || fail "缺少 package-lock.json，无法锁定依赖版本"
+  start_heartbeat "deps" "安装运行时依赖（进行中）"
+  DEPS_ATTEMPTED=1
+  npm ci --omit=dev --no-audit --no-fund
+  DEPS_INSTALLED=1
+  stop_heartbeat
+else
+  status_step "plugin" "更新 $PLUGIN_DIR"
   git init -q "$TMP_DIR/plugin"
   git -C "$TMP_DIR/plugin" fetch -q --depth=1 --no-tags "https://github.com/$REPO.git" "refs/tags/$RELEASE_TAG"
   if [ "$VERIFY_GIT_TAG" = "1" ]; then
     log "校验插件 Release Tag 签名：$RELEASE_TAG …"
-    git -C "$TMP_DIR/plugin" verify-tag "$RELEASE_TAG" || fail "插件 Release Tag 签名校验失败：$RELEASE_TAG"
+    git -C "$TMP_DIR/plugin" verify-tag FETCH_HEAD || fail "插件 Release Tag 签名校验失败：$RELEASE_TAG"
   fi
   git -C "$TMP_DIR/plugin" checkout -q --detach FETCH_HEAD
-  [ "$(node -p "require(process.argv[1]).version" "$TMP_DIR/plugin/manifest.json")" = "$GXSC_VERSION" ] || fail "插件标签与版本不符"
-  cp -a GXSC-plugin "$TMP_DIR/plugin.previous"
-  node scripts/components.mjs replace "$TMP_DIR/plugin"
+  [ "$(node -p "require(process.argv[1]).version" "$TMP_DIR/plugin/manifest.json")" = "$VERSION" ] || fail "插件标签与版本不符"
+  if [ -n "$GAME_VERSION" ]; then
+    if [ "$COMPONENT" = game ]; then
+      diff -qr -x '*.gz' "$TMP_DIR/plugin/public/game" "$TMP_DIR/dist/game" \
+        || fail "前端游戏资源与 Game-plugin 不匹配"
+    else
+      diff -qr -x '*.gz' Game-plugin/public/game "$TMP_DIR/dist/game" \
+        || fail "前端游戏资源与 Game-plugin 不匹配"
+    fi
+  fi
+  cp -a "$PLUGIN_DIR" "$TMP_DIR/plugin.previous"
+  node scripts/components.mjs "${PLUGIN_ARGS[@]}" replace "$TMP_DIR/plugin"
   PLUGIN_UPDATED=1
 fi
 
-[ ! -d "$TMP_DIR/dist/game" ] || fail "前端包含未安装的游戏资源"
-
 # 原子替换：先暂存旧目录，待数据库迁移成功后才删除，确保迁移失败时可回滚
+status_step "dist" "替换前端产物"
 log "替换 web/dist …"
 OLD_DIR="$APP_DIR/web/dist.old.$$"
 if [ -d "$APP_DIR/web/dist" ]; then
@@ -446,7 +533,6 @@ if ! mv "$TMP_DIR/dist" "$APP_DIR/web/dist"; then
   fail "替换 web/dist 失败，已回滚"
 fi
 DIST_SWAPPED=1
-stop_heartbeat
 
 if [ "$COMPONENT" = core ]; then
 # ---- 4. 应用数据库迁移（安全读取 api.env，绝不 shell source）-----------------
@@ -487,6 +573,7 @@ fi
 if [ "$COMPONENT" = core ]; then rm -f "$INCOMPLETE_MARKER"; fi
 PLUGIN_UPDATED=0
 DEPS_ATTEMPTED=0
+DEPS_INSTALLED=0
 DIST_SWAPPED=0
 GIT_UPDATED=0
 steps_discard_snapshot

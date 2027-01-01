@@ -4,7 +4,7 @@ import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { siteDescription } from '@shared/seo';
 import { isPluginEnabled } from '@shared/plugins';
 import { prefetchRouteByName } from '@web/router';
-import { api, type CustomPageItem } from '@web/api/client';
+import { api, ApiError, type CustomPageItem } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
@@ -250,6 +250,31 @@ const workspace = computed(() => !blog.value && wide.value && communityPage.valu
 const flatPage = computed(() => communityPage.value || route.path.startsWith('/toys/') || ['compose', 'me', 'messages', 'toys', 'privacy', 'guidelines'].includes(String(route.name)));
 
 const navCustomPages = ref<CustomPageItem[]>([]);
+let navPagesSeq = 0;
+let shellUnmounted = false;
+
+function loadNavCustomPages() {
+  const seq = ++navPagesSeq;
+  if (site.wallBlocked || (!auth.isLoggedIn && site.config.loginWall !== 'none')) {
+    navCustomPages.value = [];
+    return;
+  }
+  if (typeof api.listPages !== 'function') return;
+  void api.listPages().then((res) => {
+    if (shellUnmounted || seq !== navPagesSeq) return;
+    navCustomPages.value = res.pages || [];
+  }).catch((err) => {
+    if (!shellUnmounted && seq === navPagesSeq && err instanceof ApiError && err.code === 'LOGIN_WALL_REQUIRED') {
+      navCustomPages.value = [];
+    }
+  });
+}
+
+watch(
+  [() => auth.isLoggedIn, () => site.wallBlocked, () => site.config.loginWall],
+  loadNavCustomPages,
+  { immediate: true }
+);
 const customNavLinks = computed(() => {
   const fromConfig = Array.isArray(site.config.customNavLinks) ? site.config.customNavLinks : [];
   const fromPages = navCustomPages.value
@@ -487,11 +512,10 @@ onMounted(() => {
     dm.start();
     void registerNotificationServiceWorker();
   }
-  void api.listPages().then((res) => {
-    navCustomPages.value = res.pages || [];
-  }).catch(() => {});
 });
 onUnmounted(() => {
+  shellUnmounted = true;
+  ++navPagesSeq;
   ++notifSeq;
   window.removeEventListener('keydown', onGlobalKeydown);
   window.removeEventListener('pointerdown', onOutsideInteraction);

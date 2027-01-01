@@ -43,7 +43,7 @@ const tabStop = ref<Command | 'more'>('h2');
 const modifier = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+';
 
 function disabled(action: Command) {
-  if (props.mode === 'wysiwyg' && !['h1','h2','h3','bold','italic','strike','bullet','ordered','image'].includes(action)) return true;
+  if (props.mode === 'wysiwyg' && !['h1', 'h2', 'h3', 'bold', 'italic', 'strike', 'image'].includes(action)) return true;
   return (action === 'undo' && !props.canUndo) || (action === 'redo' && !props.canRedo) ||
     (action === 'image' && !props.canUpload);
 }

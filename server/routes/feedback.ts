@@ -17,6 +17,7 @@ import { directMessages, notifications, users } from '../db/schema';
 import { checkRouteRateLimit } from '../middleware/rate-limit';
 import { sanitizeTextInput } from '../middleware/security';
 import { randomId, sha256Hex } from '../services/password';
+import { isNotEffectivelyBannedSql } from './ban-filter';
 import {
   fail,
   loadEnabledForbiddenWords,
@@ -128,7 +129,7 @@ export function createFeedbackRoutes(deps: AppDeps) {
       .from(users)
       .where(
         and(
-          eq(users.isBanned, false),
+          isNotEffectivelyBannedSql(new Date(nowMs)),
           or(
             inArray(users.specialTitle, ['dev', 'Dev', 'Ownner', 'Owner', 'ownner', 'owner']),
             eq(users.role, 'super_admin'),

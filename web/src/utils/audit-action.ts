@@ -33,6 +33,8 @@ const actions: Readonly<Record<string, string>> = {
   create_block: '新建板块',
   update_block: '编辑板块',
   delete_block: '删除板块',
+  create_custom_page: '新建自定义页面',
+  update_custom_page: '编辑自定义页面',
   upsert_forbidden_words: '导入违禁词',
   update_forbidden_word: '调整违禁词',
   delete_forbidden_word: '删除违禁词',

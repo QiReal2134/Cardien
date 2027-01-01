@@ -359,8 +359,12 @@ export const useSiteStore = defineStore('site', () => {
         } else if (
           err instanceof ApiError &&
           err.code !== 'NETWORK_ERROR' &&
+          err.code !== 'TIMEOUT' &&
+          err.code !== 'RATE_LIMITED' &&
           err.status >= 400 &&
-          err.status < 500
+          err.status < 500 &&
+          err.status !== 408 &&
+          err.status !== 429
         ) {
           bootstrapped.value = true;
         }

@@ -5,11 +5,16 @@
 #   sudo bash /var/www/cardien/deploy/install-update-units.sh
 #
 # 做五件事：
-#   1. 创建状态目录 /var/lib/cardien/update（cardien 可写）
+#   1. 安全校验并创建状态目录 /var/lib/cardien/update（拒绝符号链接，支持 RUN_AS 与 API_GROUP 权限分离）
 #   2. 将 update-runner.sh 以 root:root 0750 安装到 /usr/local/libexec/cardien-update-runner.sh
 #   3. 按当前环境变量模板化安装 cardien-update.service / cardien-update.path
 #   4. 给 cardien-api.service 补 StateDirectory=cardien（备份存至 /var/backups/cardien）
 #   5. daemon-reload + 启用 path 单元 + 重启 API
+#
+# 权限分离示例（API 以 cardien:cardien 运行，更新器以 cardien-deploy 运行）：
+#   sudo usermod -aG cardien cardien-deploy
+#   sudo chown root:cardien /etc/cardien/api.env && sudo chmod 0640 /etc/cardien/api.env
+#   sudo RUN_AS=cardien-deploy API_GROUP=cardien bash /var/www/cardien/deploy/install-update-units.sh
 #
 # 注意：若仓库更新了 deploy/update-runner.sh，需由运维人工审阅后重新执行本脚本同步。
 # =============================================================================
@@ -19,6 +24,8 @@ set -Eeuo pipefail
 APP_DIR="${APP_DIR:-/var/www/cardien}"
 STATE_DIR="${UPDATE_STATE_DIR:-/var/lib/cardien/update}"
 RUN_AS="${RUN_AS:-cardien}"
+API_GROUP="${API_GROUP:-cardien}"
+ENV_FILE="${ENV_FILE:-/etc/cardien/api.env}"
 SERVICE="${SERVICE:-cardien-api}"
 RUNNER_DEST="${RUNNER_DEST:-/usr/local/libexec/cardien-update-runner.sh}"
 SYSTEMD_DIR=/etc/systemd/system
@@ -31,28 +38,118 @@ fail() { printf '[install-update][FATAL] %s\n' "$*" >&2; exit 1; }
 [ -d "$APP_DIR" ] || fail "应用目录不存在：$APP_DIR"
 command -v systemctl >/dev/null || fail "未检测到 systemd，无法安装触发单元"
 id "$RUN_AS" >/dev/null 2>&1 || fail "运行账号不存在：$RUN_AS"
+if command -v getent >/dev/null 2>&1; then
+  getent group "$API_GROUP" >/dev/null 2>&1 || fail "API 运行组不存在：$API_GROUP"
+else
+  grep -q "^${API_GROUP}:" /etc/group 2>/dev/null || fail "API 运行组不存在：$API_GROUP"
+fi
+
+STATE_DIR="${STATE_DIR%/}"
+[ -n "$STATE_DIR" ] || fail "状态目录不能为根目录 /"
 
 # 严格校验路径与账号/服务名，防止换行符、空白或 systemd 元字符破坏 unit 文件结构
-for p in "$APP_DIR" "$STATE_DIR" "$RUNNER_DEST"; do
+for p in "$APP_DIR" "$STATE_DIR" "$RUNNER_DEST" "$ENV_FILE"; do
   case "$p" in
-    *$'\n'*|*$'\r'*|*..* ) fail "路径不能包含换行符或 ..：$p" ;;
+    *$'\n'*|*$'\r'*|*..*|*//*|*/.|*/./* ) fail "路径不能包含换行符、..、. 或连续斜杠：$p" ;;
   esac
   [[ "$p" =~ ^/[A-Za-z0-9._/-]+$ ]] || fail "路径仅允许绝对路径与安全字符（禁止空格/元字符）：$p"
 done
-for v in "$RUN_AS" "$SERVICE"; do
+for v in "$RUN_AS" "$API_GROUP" "$SERVICE"; do
   case "$v" in
     *$'\n'*|*$'\r'* ) fail "名称不能包含换行符：$v" ;;
   esac
-  [[ "$v" =~ ^[A-Za-z0-9._@-]+$ ]] || fail "账号或服务名含非法字符：$v"
+  [[ "$v" =~ ^[A-Za-z0-9._@-]+$ ]] || fail "账号、用户组或服务名含非法字符：$v"
 done
 
 escape_sed_repl() {
   printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'
 }
 
-# ---- 1. 状态目录 ------------------------------------------------------------
-log "创建状态目录 $STATE_DIR"
-install -d -o "$RUN_AS" -g "$RUN_AS" -m 0755 "$STATE_DIR"
+# ---- 1. 状态目录（严禁跟随符号链接，防 cardien 通过 /var/lib/cardien 下符号链接提权）----
+verify_no_symlink_components() {
+  local target="$1"
+  local cur="" seg
+  local -a segments=()
+  IFS='/' read -r -a segments <<< "$target"
+  for seg in "${segments[@]}"; do
+    [ -n "$seg" ] || continue
+    cur="$cur/$seg"
+    if [ -L "$cur" ]; then
+      fail "拒绝操作包含符号链接的状态目录路径：$cur（目标：$target）"
+    fi
+    if [ -e "$cur" ] && [ ! -d "$cur" ]; then
+      fail "状态目录路径分量不是目录：$cur（目标：$target）"
+    fi
+  done
+}
+
+ensure_safe_state_dir() {
+  local target="$1" owner="$2" group="$3" mode="$4"
+  verify_no_symlink_components "$target"
+
+  local cur="" seg
+  local -a segments=()
+  IFS='/' read -r -a segments <<< "$target"
+  for seg in "${segments[@]}"; do
+    [ -n "$seg" ] || continue
+    cur="$cur/$seg"
+    if [ -L "$cur" ]; then
+      fail "拒绝创建或跨越符号链接：$cur"
+    fi
+    if [ ! -e "$cur" ]; then
+      if [ "$cur" = "$target" ]; then
+        mkdir -m "$mode" "$cur"
+      else
+        mkdir -m 0755 "$cur"
+      fi
+    fi
+    [ -d "$cur" ] && [ ! -L "$cur" ] || fail "目录校验失败（疑似符号链接竞争）：$cur"
+  done
+
+  [ ! -L "$target" ] && [ -d "$target" ] || fail "状态目录不是有效目录：$target"
+  [ "$(stat -c '%F' "$target")" = "directory" ] || fail "状态目录 lstat 类型非法：$target"
+  if command -v realpath >/dev/null 2>&1; then
+    local resolved
+    resolved="$(realpath -e "$target")" || fail "无法解析状态目录真实路径：$target"
+    [ "$resolved" = "$target" ] || fail "状态目录真实路径不一致（存在符号链接）：$target -> $resolved"
+  fi
+
+  # 仅使用不跟随符号链接的 chown -h，并在 chmod 前后复核 lstat 类型
+  chown -h "${owner}:${group}" "$target"
+  [ ! -L "$target" ] && [ "$(stat -c '%F' "$target")" = "directory" ] || fail "赋权后状态目录校验失败：$target"
+  chmod "$mode" "$target"
+  [ ! -L "$target" ] && [ "$(stat -c '%F' "$target")" = "directory" ] || fail "设置权限后状态目录校验失败：$target"
+}
+
+if [ "$RUN_AS" = "$API_GROUP" ]; then
+  STATE_GROUP="$RUN_AS"
+  STATE_MODE="0755"
+else
+  STATE_GROUP="$API_GROUP"
+  STATE_MODE="0770"
+fi
+log "创建状态目录 $STATE_DIR（${RUN_AS}:${STATE_GROUP} ${STATE_MODE}）"
+ensure_safe_state_dir "$STATE_DIR" "$RUN_AS" "$STATE_GROUP" "$STATE_MODE"
+
+if [ "$RUN_AS" != "$API_GROUP" ]; then
+  if ! id -nG "$RUN_AS" 2>/dev/null | tr ' ' '\n' | grep -Fqx "$API_GROUP"; then
+    log "[WARN] 部署账号 $RUN_AS 未加入组 $API_GROUP；为使迁移脚本可只读 $ENV_FILE（0640 root:$API_GROUP），请执行：sudo usermod -aG $API_GROUP $RUN_AS"
+  fi
+  if [ -f "$ENV_FILE" ] && [ ! -L "$ENV_FILE" ]; then
+    ENV_GRP="$(stat -c '%G' "$ENV_FILE" 2>/dev/null || true)"
+    ENV_MODE="$(stat -c '%a' "$ENV_FILE" 2>/dev/null || true)"
+    case "$ENV_MODE" in
+      *[4567]?)
+        if [ "$ENV_GRP" != "$API_GROUP" ]; then
+          log "[WARN] $ENV_FILE 属组为 ${ENV_GRP:-未知}（期望 $API_GROUP），建议执行：sudo chown root:$API_GROUP $ENV_FILE && sudo chmod 0640 $ENV_FILE"
+        fi
+        ;;
+      *)
+        log "[WARN] $ENV_FILE 权限为 ${ENV_MODE:-未知}（组不可读），$RUN_AS 将无法执行迁移；建议执行：sudo chown root:$API_GROUP $ENV_FILE && sudo chmod 0640 $ENV_FILE"
+        ;;
+    esac
+  fi
+fi
 
 # ---- 校验仓库内文件（防符号链接、非法写权限与未审阅的非 root 文件）--------
 verify_repo_file() {
@@ -174,6 +271,9 @@ systemctl enable --now cardien-update.path
 if systemctl cat "${SERVICE}.service" >/dev/null 2>&1; then
   log "重启 $SERVICE"
   systemctl restart "$SERVICE"
+  if [ "$RUN_AS" != "$API_GROUP" ]; then
+    ensure_safe_state_dir "$STATE_DIR" "$RUN_AS" "$STATE_GROUP" "$STATE_MODE"
+  fi
 else
   log "[WARN] 未找到 ${SERVICE}.service，跳过重启"
 fi

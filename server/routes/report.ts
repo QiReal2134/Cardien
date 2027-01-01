@@ -288,8 +288,8 @@ export function createReportRoutes(deps: AppDeps) {
 
             if (foldedRows.length > 0) {
               newlyFolded = true;
-              await recountParentComments(tx, foldedRows[0]?.parentId ?? null);
-              if (targetType === 'post') await refreshPostTagCounts(tx, targetId);
+              await recountParentComments(tx, foldedRows[0]?.parentId ?? null, now);
+              if (targetType === 'post') await refreshPostTagCounts(tx, targetId, undefined, now);
               await tx
                 .delete(pinnedItems)
                 .where(and(eq(pinnedItems.targetType, 'post'), eq(pinnedItems.targetId, targetId)));
@@ -353,7 +353,7 @@ export function createReportRoutes(deps: AppDeps) {
     }
 
     scheduleBackground(c, deps, dispatchRuntimeWebhooks(
-      db, 'report.created', { reportId, targetType, targetId, reasonCode, autoFolded }, { fetchFn: deps.fetchFn },
+      db, 'report.created', { reportId, targetType, targetId, reasonCode, autoFolded }, { fetchFn: deps.fetchFn, lookupFn: deps.dnsLookup },
     ));
 
     if (newlyFolded) {

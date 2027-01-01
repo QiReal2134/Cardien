@@ -17,6 +17,7 @@ import {
   UPDATE_STATUS_FILE,
 } from '@server/services/update-apply';
 import { ADMIN_PERMISSIONS, ALL_PERMISSIONS } from '@shared/permissions';
+import { GAME_INSTALLED } from '@shared/plugins';
 
 const ORIGIN = 'https://wall.school.test';
 const TOKEN = 'd'.repeat(48);
@@ -70,12 +71,12 @@ describe('update-apply · 状态目录与触发', () => {
     expect(raw.targetTag).toBe('v2.6.0');
   });
 
-  it('persists GXSC separately and serializes both components', async () => {
+  it.each(['gxsc', 'game'] as const)('persists %s separately and serializes updates', async component => {
     const dir = await makeStateDir();
-    const result = await requestUpdate({ dir, requestedBy: 'owner', component: 'gxsc', targetTag: 'v1.2.0' });
+    const result = await requestUpdate({ dir, requestedBy: 'owner', component, targetTag: 'v1.2.0' });
     expect(result.ok).toBe(true);
-    expect(JSON.parse(await readFile(join(dir, UPDATE_REQUEST_FILE), 'utf8'))).toMatchObject({ component: 'gxsc', targetTag: 'v1.2.0' });
-    expect(await readUpdateStatus(dir)).toMatchObject({ component: 'gxsc', toVersion: '1.2.0', state: 'queued' });
+    expect(JSON.parse(await readFile(join(dir, UPDATE_REQUEST_FILE), 'utf8'))).toMatchObject({ component, targetTag: 'v1.2.0' });
+    expect(await readUpdateStatus(dir)).toMatchObject({ component, toVersion: '1.2.0', state: 'queued' });
     expect(await requestUpdate({ dir, requestedBy: 'owner', component: 'core' })).toMatchObject({ ok: false, reason: 'in_progress' });
   });
 
@@ -281,6 +282,18 @@ describe('一键更新路由 · 鉴权与触发', () => {
   it('rejects arbitrary components before enqueuing', async () => {
     const res = await req('/api/admin/update-apply', { cookie: ownerCookie, ip: '203.0.113.101', body: { component: 'other' } });
     expect(res.status).toBe(400);
+  });
+
+  it('仅允许站长提交已安装的 Game，状态和请求都保留组件名', async () => {
+    const body = { component: 'game', targetTag: 'v1.2.0' };
+    expect((await req('/api/admin/update-apply', { cookie: adminCookie, body })).status).toBe(403);
+    const res = await req('/api/admin/update-apply', { cookie: ownerCookie, ip: '203.0.113.102', body });
+    expect(res.status).toBe(GAME_INSTALLED ? 202 : 400);
+    if (GAME_INSTALLED) {
+      expect(res.body.data.request).toMatchObject(body);
+      expect(await readUpdateStatus(stateDir)).toMatchObject({ component: 'game', state: 'queued' });
+      await writeFile(join(stateDir, UPDATE_STATUS_FILE), JSON.stringify({ state: 'success', component: 'game' }));
+    }
   });
 
   it('站长触发更新返回 202 并写入触发文件', async () => {

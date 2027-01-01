@@ -1,17 +1,27 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRoute } from 'vue-router';
 import { isPluginEnabled } from '@shared/plugins';
-import { api } from '@web/api/client';
+import { api, ApiError } from '@web/api/client';
 import { usePostNavigation } from '@web/composables/usePostNavigation';
 import { useHomePosters } from '@web/composables/useHomePosters';
 import { useMediaQuery } from '@web/composables/useMediaQuery';
+import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { CheckinHeroWidget, extensionRoutes, getVisiblePlayLinks } from '@web/installed';
 import MarkdownBody from './MarkdownBody.vue';
 import PosterCarousel from './PosterCarousel.vue';
 import IconSvg, { type IconName } from './IconSvg.vue';
 
+function tryUseAuthStore(): { isLoggedIn: boolean } {
+  try {
+    return useAuthStore();
+  } catch {
+    return { isLoggedIn: false };
+  }
+}
+
+const auth = tryUseAuthStore();
 const site = useSiteStore();
 const route = useRoute();
 const { desktop, posters } = useHomePosters();
@@ -42,12 +52,35 @@ const visibleTools = computed<Array<{ to: string; icon: IconName; label: string 
 });
 
 const sidebarWidgets = ref<Array<{ id: string; title: string; content: string }>>([]);
-onMounted(() => {
-  if (typeof api.listWidgets === 'function') {
-    void api.listWidgets().then((res) => {
-      sidebarWidgets.value = (res.widgets || []).filter((w) => w.slot === 'sidebar' && w.content?.trim());
-    }).catch(() => {});
+let widgetsSeq = 0;
+let isUnmounted = false;
+
+function loadSidebarWidgets() {
+  const seq = ++widgetsSeq;
+  if (site.wallBlocked || (!auth.isLoggedIn && site.config.loginWall !== 'none')) {
+    sidebarWidgets.value = [];
+    return;
   }
+  if (typeof api.listWidgets !== 'function') return;
+  void api.listWidgets().then((res) => {
+    if (isUnmounted || seq !== widgetsSeq) return;
+    sidebarWidgets.value = (res.widgets || []).filter((w) => w.slot === 'sidebar' && w.content?.trim());
+  }).catch((err) => {
+    if (!isUnmounted && seq === widgetsSeq && err instanceof ApiError && err.code === 'LOGIN_WALL_REQUIRED') {
+      sidebarWidgets.value = [];
+    }
+  });
+}
+
+watch(
+  [() => auth.isLoggedIn, () => site.wallBlocked, () => site.config.loginWall],
+  loadSidebarWidgets,
+  { immediate: true }
+);
+
+onUnmounted(() => {
+  isUnmounted = true;
+  ++widgetsSeq;
 });
 
 const showTools = computed(() => wide.value && directory.value && visibleTools.value.length > 0);

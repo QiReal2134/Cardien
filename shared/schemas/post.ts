@@ -46,12 +46,27 @@ export const postSlugSchema = z
   .regex(POST_SLUG_PATTERN, 'Slug 仅支持小写字母、数字和连字符')
   .refine((s) => !/^\d+$/.test(s), 'Slug 不能为纯数字');
 
+const safeCanonicalUrlSchema = z
+  .string()
+  .trim()
+  .max(500, 'Canonical URL 最多 500 个字符')
+  .refine((val) => {
+    if (!val) return true;
+    if (/[\x00-\x1f\x7f\s\\]/.test(val)) return false;
+    try {
+      const parsed = new URL(val);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }, 'Canonical URL 须为合法的 http:// 或 https:// 链接');
+
 export const postCustomSeoSchema = z
   .object({
     metaTitle: z.string().trim().max(120).optional(),
     metaDescription: z.string().trim().max(300).optional(),
     keywords: z.string().trim().max(200).optional(),
-    canonicalUrl: z.string().trim().url('Canonical URL 须为合法链接').max(500).optional().or(z.literal('')),
+    canonicalUrl: safeCanonicalUrlSchema.optional(),
   })
   .optional()
   .nullable();

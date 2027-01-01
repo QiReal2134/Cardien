@@ -2,12 +2,13 @@
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import type { PostStatus } from '@shared/constants';
-import { api, ApiError, type ReviewQueueItem } from '@web/api/client';
+import { api, ApiError, type PostMediaItem, type ReviewQueueItem } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { confirmAction, confirmState } from '@web/composables/useConfirm';
 import { escapeHtml } from '@web/utils/markdown';
 import { formatShanghaiFull } from '@web/utils/format';
+import { formatBytes } from '@web/utils/image-compress';
 
 const ImageLightbox = defineAsyncComponent(() => import('@web/components/ImageLightbox.vue'));
 
@@ -47,8 +48,25 @@ const rejectReason = computed({
     if (id) notes.value.set(id, value);
   },
 });
+function isImageMedia(m: PostMediaItem): boolean {
+  return m.mediaKind ? m.mediaKind === 'image' : Boolean(m.mimeType?.startsWith('image/'));
+}
+
+function attachmentMediaKind(m: PostMediaItem): 'audio' | 'video' | 'file' {
+  if (m.mediaKind === 'audio' || m.mediaKind === 'video' || m.mediaKind === 'file') return m.mediaKind;
+  if (m.mimeType?.startsWith('audio/')) return 'audio';
+  if (m.mimeType?.startsWith('video/')) return 'video';
+  return 'file';
+}
+
+const currentImageMedia = computed(() =>
+  (currentItem.value?.media || []).filter((m) => Boolean(m.url) && isImageMedia(m))
+);
 const currentMediaUrls = computed(() =>
-  (currentItem.value?.media || []).map((m) => m.url).filter((u): u is string => Boolean(u))
+  currentImageMedia.value.map((m) => m.url).filter((u): u is string => Boolean(u))
+);
+const currentAttachmentMedia = computed(() =>
+  (currentItem.value?.media || []).filter((m) => !isImageMedia(m))
 );
 
 function isCommentItem(item: ReviewQueueRow): boolean {
@@ -198,6 +216,14 @@ async function handleAction(action: 'approve' | 'reject' | 'delete', banAuthor =
       banAuthor,
     })) as AdminPostStatusResponse;
     if (isUnmounted) return;
+    if (action === 'approve' && (res.status === 'pending' || (res.pendingMediaCount ?? 0) > 0)) {
+      site.notify('附件待审核，内容保留在队列', 'warning', 3500);
+      await loadQueue(true);
+      if (isUnmounted) return;
+      const stillIdx = items.value.findIndex((x) => x.id === item.id);
+      if (stillIdx !== -1) selectedIdx.value = stillIdx;
+      return;
+    }
     const label =
       action === 'approve'
         ? '已通过'
@@ -413,25 +439,68 @@ onUnmounted(() => {
               />
 
               <!-- Attached Images -->
-              <div v-if="currentMediaUrls.length" class="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                <template v-for="m in currentItem.media" :key="m.id">
-                  <button
-                    v-if="m.url"
-                    type="button"
-                    class="p-0 border border-[var(--ds-color-border)] bg-transparent rounded-[var(--ds-radius-md)] overflow-hidden cursor-zoom-in block w-full h-36"
-                    aria-label="查看大图"
-                    @click="openLightbox(m.url)"
-                  >
-                    <img
-                      :src="m.url"
-                      loading="lazy"
-                      decoding="async"
-                      referrerpolicy="no-referrer"
-                      alt="待审图片"
-                      class="w-full h-full object-cover block"
-                    />
-                  </button>
-                </template>
+              <div v-if="currentImageMedia.length" class="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                <button
+                  v-for="m in currentImageMedia"
+                  :key="m.id"
+                  type="button"
+                  class="p-0 border border-[var(--ds-color-border)] bg-transparent rounded-[var(--ds-radius-md)] overflow-hidden cursor-zoom-in block w-full h-36"
+                  aria-label="查看大图"
+                  @click="openLightbox(m.url!)"
+                >
+                  <img
+                    :src="m.url!"
+                    loading="lazy"
+                    decoding="async"
+                    referrerpolicy="no-referrer"
+                    alt="待审图片"
+                    class="w-full h-full object-cover block"
+                  />
+                </button>
+              </div>
+
+              <!-- Non-image Attachments -->
+              <div v-if="currentAttachmentMedia.length" class="flex flex-col gap-2">
+                <div
+                  v-for="m in currentAttachmentMedia"
+                  :key="m.id"
+                  class="p-3 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] bg-[var(--ds-color-surface-soft)] flex flex-col gap-2"
+                >
+                  <div class="flex items-center justify-between gap-2 text-xs">
+                    <div class="min-w-0 flex items-center gap-2">
+                      <span class="font-medium truncate">{{ m.originalName || m.id }}</span>
+                      <span v-if="m.mimeType" class="text-[var(--ds-color-text-3)] shrink-0">{{ m.mimeType }}</span>
+                      <span v-if="typeof m.sizeBytes === 'number' && m.sizeBytes > 0" class="text-[var(--ds-color-text-3)] tabular-nums shrink-0">
+                        {{ formatBytes(m.sizeBytes) }}
+                      </span>
+                    </div>
+                    <a
+                      v-if="m.url"
+                      :href="m.url"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      :download="m.originalName || true"
+                      class="text-[var(--ds-color-brand-text)] no-underline hover:underline shrink-0"
+                    >
+                      下载
+                    </a>
+                    <span v-else class="text-[var(--ds-color-text-3)] shrink-0">不可预览</span>
+                  </div>
+                  <audio
+                    v-if="m.url && attachmentMediaKind(m) === 'audio'"
+                    controls
+                    preload="none"
+                    :src="m.url"
+                    class="w-full"
+                  />
+                  <video
+                    v-else-if="m.url && attachmentMediaKind(m) === 'video'"
+                    controls
+                    preload="none"
+                    :src="m.url"
+                    class="w-full max-h-[320px] rounded"
+                  />
+                </div>
               </div>
 
               <!-- Reason Input & Fast Action Buttons -->

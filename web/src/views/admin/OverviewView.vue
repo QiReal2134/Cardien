@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { GAME_INSTALLED, GXSC_INSTALLED } from '@shared/plugins';
-import type { UpdateComponent } from '@shared/updates';
+import { updateLabels as labels, type UpdateComponent } from '@shared/updates';
 import { RouterLink } from 'vue-router';
 import PostingTrend from './PostingTrend.vue';
 import ResponsiveTable from './ResponsiveTable.vue';
@@ -43,11 +43,12 @@ const canViewIpLogs = computed(() => auth.canAdmin('ipLogs'));
 
 /* 系统更新：仅站长可见（manageConfig 为 owner-only 能力） */
 const canCheckUpdate = computed(() => auth.canAdmin('manageConfig'));
-const components: UpdateComponent[] = GXSC_INSTALLED ? ['core', 'gxsc'] : ['core'];
-const labels = { core: 'Cardien', gxsc: 'GXSC-plugin' };
-const updateChecking = ref({ core: false, gxsc: false });
+const components: UpdateComponent[] = ['core'];
+if (GXSC_INSTALLED) components.push('gxsc');
+if (GAME_INSTALLED) components.push('game');
+const updateChecking = ref({ core: false, gxsc: false, game: false });
 const results = ref<Partial<Record<UpdateComponent, UpdateCheckResult>>>({});
-const checkErrors = ref({ core: '', gxsc: '' });
+const checkErrors = ref({ core: '', gxsc: '', game: '' });
 const updateError = ref('');
 
 /* 一键更新：API 只写触发文件，进度由 update-runner.sh 写回 status.json */
@@ -112,7 +113,7 @@ function updateStatusText(component: UpdateComponent) {
   if (!r) return checkErrors.value[component];
   if (!r.reachable) return r.error || '检查失败';
   if (!r.hasUpdate) return '已是最新版本';
-  return r.assetUrl ? '可更新至 v' + r.latestVersion : '未发布匹配的安装包';
+  return r.assetUrl ? '可更新至 v' + r.latestVersion : `v${r.latestVersion} 暂无匹配安装包`;
 }
 
 const applyStateTag = computed(() => {
@@ -151,6 +152,7 @@ async function loadUpdateStatus(generation = pollGeneration, requestId?: string 
       if (++consecutivePollErrors < MAX_POLL_ERRORS) return null;
       updateError.value = '更新任务已变更，请刷新查看';
       updateRestarting.value = false;
+      updateStatus.value = updateStatus.value ? { ...updateStatus.value, stale: true } : null;
       return 'failed' as const;
     }
     consecutivePollErrors = 0;
@@ -163,17 +165,20 @@ async function loadUpdateStatus(generation = pollGeneration, requestId?: string 
     if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
       stopUpdatePolling();
       updateRestarting.value = false;
+      updateStatus.value = updateStatus.value ? { ...updateStatus.value, stale: true } : null;
       updateError.value = err.message;
       return 'failed' as const;
     }
     if (requestId === undefined) {
       updateRestarting.value = false;
+      updateError.value = '读取更新状态失败，请刷新重试';
       return null;
     }
     consecutivePollErrors += 1;
     if (consecutivePollErrors >= MAX_POLL_ERRORS) {
       stopUpdatePolling();
       updateRestarting.value = false;
+      updateStatus.value = updateStatus.value ? { ...updateStatus.value, stale: true } : null;
       updateError.value = '更新状态轮询超时，请稍后刷新查看';
       return 'failed' as const;
     }
@@ -231,6 +236,7 @@ async function applyUpdate(component: UpdateComponent) {
   stopUpdatePolling();
   updateApplying.value = true;
   updateError.value = '';
+  showUpdateLog.value = false;
   try {
     const { request } = await api.adminApplyUpdate({ component, targetTag: 'v' + latest });
     if (isUnmounted) return;
@@ -433,17 +439,18 @@ onUnmounted(() => {
                 class="ml-1 text-[var(--ds-color-brand-text)]">更新说明</a>
             </div>
           </div>
-          <t-button v-if="!GAME_INSTALLED && results[component]?.hasUpdate && results[component]?.assetUrl"
+          <t-button v-if="results[component]?.hasUpdate && results[component]?.assetUrl && results[component]?.latestVersion"
             size="small" theme="primary" :disabled="updateInProgress || !updateConfigured || updateChecking[component]"
             @click="applyUpdate(component)">更新 {{ labels[component] }}</t-button>
           <t-button v-else size="small" variant="outline" :loading="updateChecking[component]"
             :disabled="updateInProgress" @click="checkUpdate(component)">检查 {{ labels[component] }} 更新</t-button>
         </div>
-        <t-tag v-if="GAME_INSTALLED" theme="warning" variant="light" size="small">Game 需手动更新组合包</t-tag>
-        <t-tag v-else-if="updateConfigured === false" theme="warning" variant="light" size="small">自动更新未部署</t-tag>
+        <t-tag v-if="updateConfigured === false" theme="warning" variant="light" size="small">自动更新未部署</t-tag>
 
         <!-- 更新进度 -->
         <div v-if="applyStateTag" class="mt-3 flex flex-wrap items-center gap-2 text-[0.8125rem]">
+          <span v-if="updateStatus?.state === 'success' || updateStatus?.state === 'failed'"
+            class="text-[var(--ds-color-text-3)]">上次更新</span>
           <t-tag :theme="applyStateTag.theme" variant="light" size="small">
             {{ labels[updateStatus?.component ?? 'core'] }} · {{ applyStateTag.text }}
           </t-tag>

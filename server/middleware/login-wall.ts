@@ -23,13 +23,15 @@ export const ALWAYS_ALLOW_EXACT: ReadonlySet<string> = new Set([
   '/api/bootstrap',
   '/api/health',
   '/api/permissions/me',
+  '/api/newsletter/confirm',
+  '/api/newsletter/unsubscribe',
 ]);
 
 /**
  * 软墙下按「路径 + 显式允许查询参数集合」放行（修复 CODE-REVIEW P1-12）
  */
 export const SOFT_WALL_PARAM_WHITELIST: Readonly<Record<string, ReadonlySet<string>>> = {
-  '/api/post': new Set(['id']),
+  '/api/post': new Set(['id', 'slug']),
   '/api/post/comments': new Set(['postId', 'id', 'limit']),
   '/api/user/profile': new Set(['id', 'userId']),
   '/api/block': new Set(['id', 'slug']),
@@ -108,12 +110,18 @@ function hasOnlyAllowedParams(searchParams: URLSearchParams, allowed: ReadonlySe
 
 export function isSoftWallAllowedRequest(method: string, url: URL): boolean {
   if (method !== 'GET' && method !== 'HEAD') return false;
+  if (
+    url.pathname.startsWith('/api/upload/local-public/') &&
+    url.pathname.length > '/api/upload/local-public/'.length
+  ) {
+    return Array.from(url.searchParams.keys()).length === 0;
+  }
   const allowedParams = SOFT_WALL_PARAM_WHITELIST[url.pathname];
   if (!allowedParams) return false;
   if (!hasOnlyAllowedParams(url.searchParams, allowedParams)) return false;
 
   if (url.pathname === '/api/post') {
-    return Boolean(url.searchParams.get('id')?.trim());
+    return Boolean(url.searchParams.get('id')?.trim() || url.searchParams.get('slug')?.trim());
   }
   if (url.pathname === '/api/block') {
     return Boolean(url.searchParams.get('id')?.trim() || url.searchParams.get('slug')?.trim());

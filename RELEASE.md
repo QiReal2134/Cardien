@@ -1,9 +1,44 @@
-# 从 v2.19.0 起：独立组件发布
+# 独立组件发布
 
-- 主仓库跟踪纯核心入口，不提交安装后的三个 installed.ts。GXSC-plugin 使用独立仓库和 vX.Y.Z 标签。纯核心使用 cardien-core-web-dist-vX.Y.Z.tar.gz，刻意不复用旧版产物名。
-- 本地在干净的核心检出运行 npm ci、npm run check，打包 web/dist。再安装指定标签的插件，重新运行 npm run check，打包为 cardien-web-dist-vX.Y.Z-gxsc-vA.B.C.tar.gz。两个包都要附同名 .sha256；组合包上传至对应的两个 Release。后续单独更新时，将支持的组合包及校验上传至待更新组件的 Release。不要覆盖已发布组合。
-- 核心更新重新连接已安装且校验通过的插件；插件更新只替换插件和匹配的前端，不切换核心提交、不装依赖、不迁移数据库。无匹配包时不能更新。两者共享执行锁。非默认端口须在 cardien-update.service 指定 HEALTH_URL。
-- **旧站首次拆分**：先备份并恢复验证 PostgreSQL，保存原代码、前端、服务和环境配置。在独立目录检出核心标签、安装原站所需的插件标签，使用组合包、npm ci --omit=dev、运行时迁移。部署后重新安装经核验的 root runner 与 systemd 单元，再启用两个按钮。旧版一键更新不能代替首次迁移。禁止 seed/reset。重启后核对 /api/health、业务行数和媒体引用；异常时切回旧目录和旧单元，勿自动覆盖数据库。
+核心仓库跟踪纯核心入口，不提交安装后的三个 `installed.ts`。三个仓库分别使用 `vX.Y.Z` 标签。站长一次只更新一个组件，三个组件共享执行锁。检查和下载均以**本次更新的组件**为准。
+
+| 更新目标 | 发布附件所在仓库 | 构建时固定的版本 |
+| --- | --- | --- |
+| Cardien | `QiReal2134/Cardien` | 新核心 + 站点已安装的各插件当前版本 |
+| GXSC-plugin | `QiReal2134/GXSC-plugin` | 当前核心 + 新 GXSC + 已安装的 Game 当前版本 |
+| Game-plugin | `QiReal2134/Game-plugin` | 当前核心 + 已安装的 GXSC 当前版本 + 新 Game |
+
+`C`、`X`、`G` 分别代表去掉 `v` 前缀的核心、GXSC 和 Game 版本号。按实际安装情况选择文件名，关闭插件开关仍按已安装处理。
+
+| 已安装插件 | 前端附件 |
+| --- | --- |
+| 无 | `cardien-core-web-dist-vC.tar.gz` |
+| GXSC | `cardien-web-dist-vC-gxsc-vX.tar.gz` |
+| Game | `cardien-web-dist-vC-game-vG.tar.gz` |
+| GXSC 和 Game | `cardien-web-dist-vC-gxsc-vX-game-vG.tar.gz` |
+
+每个 `.tar.gz` 必须附同名 `.tar.gz.sha256`。要支持从多个组件的更新入口到达同一组合，在对应仓库的目标 Release 上传相同的一对文件。先核对现有附件，禁止覆盖已发布组合。同时升版时，还要为先更新的组件构建保留其他旧版本的中间组合。只上传最终组合会使旧站无法逐项到达目标版本。
+
+核心更新重新连接已安装且校验通过的插件。插件更新只替换目标插件和匹配的前端，保留核心提交、其余插件、运行时依赖和数据库。
+
+## 首次升级与更新服务
+
+旧后台提示「Game 需手动更新组合包」、从内置游戏的 GXSC v1.3.x 拆分插件，或各候选版本均缺少可用中间组合时，第一次需手动部署。例如从 Cardien 2.23.0、GXSC 1.4.0、Game 1.0.0 一起升级到 2.24.0、1.5.0、1.0.0，使用 Cardien v2.24.0 里的 `cardien-web-dist-v2.24.0-gxsc-v1.5.0-game-v1.0.0.tar.gz` 和同名校验文件。
+
+**原版 v2.24.0 的标签和发布附件尚未包含 Game 更新按钮。** 要在此版本启用按钮，请在独立构建目录使用已支持 Game 更新的核心源码，按相同版本安装两个插件并重新构建前端，部署配套的 API、前端、`deploy/update.sh` 和独立安装的 `update-runner.sh`。后续更新任一组件时，也要确认所选前端包保留该功能。
+
+1. 备份并验证 PostgreSQL 可恢复，保存媒体、旧程序、环境及服务配置。在独立目录检出目标核心，保留 `.git` 和 `origin`。用 `npm run gxsc:install -- ../GXSC-plugin` 和 `npm run game:install -- ../Game-plugin` 按需安装指定标签，保留回执，用 `npm run gxsc:status` 和 `npm run game:status` 核对安装状态。不要在旧目录叠加覆盖。
+2. 安装运行时依赖，校验目标组合的 SHA-256、归档路径和文件类型后将 `dist/` 部署到新目录的 `web/`。暂停写入并保留最终备份，按下文执行运行时迁移，切换到新目录。禁止对生产库执行 seed/reset。
+3. 人工核验 `deploy/install-update-units.sh`、`deploy/update-runner.sh` 和两个更新单元。安装器默认要求 runner 与单元模板由 root 所有，组和其他用户不可写。按实际目录与账号运行安装器。该操作会重启 API。非默认健康检查地址在 `cardien-update.service` 的 systemd 覆盖配置中设置 `HEALTH_URL`。
+
+```bash
+# 默认部署目录与服务名
+sudo bash /var/www/cardien/deploy/install-update-units.sh
+sudo systemctl is-active cardien-update.path cardien-api.service
+sudo cmp /var/www/cardien/deploy/update-runner.sh /usr/local/libexec/cardien-update-runner.sh
+```
+
+安装器将 runner 复制到 root 独占路径。以后修改 runner 仍需重新审阅、同步。重启后核对 `/api/health`、业务行数、媒体引用、游戏静态资源和后台各组件版本。异常时核对数据库兼容性，再恢复旧程序及单元。不要自动覆盖数据库。
 
 # 发布流程（Agent 必读）
 
@@ -27,13 +62,13 @@
 - `MemoryMax=1G` —— Vite 编译峰值内存远超此值，服务进程内触发会 OOM
 - `ProtectSystem=strict` 且不放开 `web/dist` 与代码目录写权限（仅放开 `StateDirectory=cardien`）—— 服务进程内**无法**写 `node_modules`，也**无法**篡改前端产物 `web/dist`
 
-结论：**"后台一键更新"不可能在服务进程内完成编译**。更新动作必须由外部脚本（`deploy/update.sh`）以 `sudo -u cardien` 身份执行，且只做解压 + 重启。
+API 只提交更新请求。systemd runner 降权执行 `deploy/update.sh`，负责重启 API 和确认健康状态。
 
 ---
 
 ## 一、发布前：本地必须完成的全部工作
 
-以下每一步都在**本地或 CI** 执行，全部通过才允许发布。
+以下每一步都在**本地或 CI** 执行，全部通过才允许发布。每组版本使用独立的干净核心检出，固定各仓库的标签和提交，运行 `npm ci` 并按需安装插件。下方示例为纯核心，含插件时按上表替换文件名并逐组验证。
 
 ```bash
 # 1. 类型检查（必须 0 error）
@@ -66,7 +101,7 @@ tar -tzf cardien-core-web-dist-v<版本号>.tar.gz | head -5
 tar -tzf cardien-core-web-dist-v<版本号>.tar.gz | grep -c '^dist/index\.html$'   # 期望 1
 tar -tzf cardien-core-web-dist-v<版本号>.tar.gz | grep -c '^dist/assets/'        # 期望 > 0
 
-# c) 体积应在 1~3 MB 量级（明显偏大说明把 node_modules 打进去了）
+# c) 与同类组合比较体积，核对仅含 Game 的构建及双插件构建均带有 dist/game/，其他包不带
 ls -la cardien-core-web-dist-v<版本号>.tar.gz
 ```
 
@@ -77,7 +112,7 @@ git add -A && git commit -m "<提交信息>"
 git push origin main
 ```
 
-### 创建 Release 并上传产物
+### 创建 Release 并上传产物（纯核心示例）
 
 ```bash
 gh release create v<版本号> \
@@ -90,12 +125,12 @@ gh release create v<版本号> \
 
 版本号取自 `package.json` 的 `version` 字段（例如 `2.12.0` 对应 tag `v2.12.0`）。
 
-### 推荐：改用一键发布脚本
+### 纯核心与 GXSC 双包发布脚本
 
-上面的手工步骤已由 `scripts/release.mjs` 封装，**优先使用脚本**（它把易错点都做成了硬校验）：
+`scripts/release.mjs` 支持纯核心和 `--with-gxsc` 配对包。含 Game 的两种组合及额外的过渡组合需另行构建、校验并上传，发布前逐一核对目标仓库及附件。
 
 ```bash
-# 完整发布：类型检查 + 全量测试 + 构建 → 打包 + sha256 → 产物自检 → 提交版本号 → tag → 推送 → 创建 Release
+# 纯核心发布，包含类型检查、全量测试、构建、打包、校验和发布
 npm run release -- --version 2.10.0
 
 # 只验证不发布（不提交、不打 tag、不创建 Release）
@@ -150,9 +185,9 @@ Vitest 使用线程池，线程上限随可用资源调整。日志分别显示 
 
 ---
 
-## 二、发布后：服务器只做这四件事
+## 二、发布后：服务器核心更新
 
-服务器**只允许**执行以下动作，顺序不可调换：
+下面以纯核心为例。装有插件时使用匹配当前安装组合的更新器，首次手动升级使用独立目录，见[首次升级与更新服务](#首次升级与更新服务)。
 
 ```bash
 # 1. 按与前端产物相同的 Release 标签拉取代码（不触发编译）
@@ -245,13 +280,13 @@ Nginx 的 `root` 直接指向 `web/dist`，`/assets/` 配了 `Cache-Control: imm
 - [ ] `npx vitest run` → 全绿
 - [ ] `npm run build` → 成功
 - [ ] `tar -czf ... -C web dist` 与 `.sha256` → 已打包并生成校验文件
-- [ ] `tar -tzf` 自检 → 正斜杠、含 `dist/index.html`、无符号链接/路径穿越、体积 1~3 MB
+- [ ] `tar -tzf` 与 `tar -tvzf` 自检 → 正斜杠、含 `dist/index.html`、无链接或路径穿越，插件资源与组合一致
 - [ ] `git push origin main` → 成功
-- [ ] `gh release create` → `.tar.gz` 与 `.tar.gz.sha256` 均已上传
+- [ ] 逐项核对目标仓库的 Release 附件，确认每个支持的安装组合及过渡版本都已上传 `.tar.gz` 和 `.tar.gz.sha256`，包括仅装 Game 和同时安装两个插件的站点
 - [ ] 确认服务器端流程**不含** `npm run build` 与全量 `npm ci`
 - [ ] 本次是否需要新增 `deploy/update-steps.json` 步骤（见第六节）
 
-> 用 `npm run release -- --version <v>` 时，前 7 项由脚本自动完成并硬校验。
+> 使用 `npm run release` 时仍需检查所有支持的更新路径，尤其是含 Game 的组合和各中间版本。用发布后的附件清单验证每条路径都能选到目标包，去掉其 `.sha256` 时应拒绝选包。
 
 ---
 
@@ -323,8 +358,3 @@ sudo cat /var/lib/cardien/update/steps-applied.json
 - 修复了某个**会导致更新失败**的环境问题（如脚本可执行位、目录权限）
 - 需要重装 systemd 单元 / 重载 Nginx（用 `requiresRoot`）
 - 需要做一次性的数据修正（**务必确认命令可重入**，或依赖 `id` 机制保证只跑一次）
-
-
-## 独立 Game-plugin
-
-Game 是独立的源码组件。运行 `npm run components:pack` 分发核心和已安装插件。需要游戏的站点在构建机安装相应组件后运行 `npm run check`，部署同一次构建的源码、组件回执与 `web/dist`，并重启 API。原有核心和 GXSC 两种预编译产物不包含独立 Game。安装 Game 时，在线更新脚本会在替换文件前停止，以免覆盖游戏入口。

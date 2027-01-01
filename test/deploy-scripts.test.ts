@@ -1,9 +1,10 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
+import { componentState } from '../scripts/component-files.mjs';
 
 const ROOT = process.cwd();
 const DEPLOY_DIR = resolve(ROOT, 'deploy');
@@ -132,7 +133,7 @@ describe.skipIf(!BASH)('deploy/*.sh bash execution tests', () => {
     if (mode === 'probe-failed') expect(readFileSync(join(dir,'probes'),'utf8').trim().split('\n')).toHaveLength(30);
   });
 
-  it('pins the release commit and restores the old lockfile after a later download failure', async () => {
+  it('pins the release commit and avoids mutating git or node_modules when download fails', async () => {
     const src = readFileSync(resolve(DEPLOY_DIR, 'update.sh'), 'utf8').replace(/\r/g, '');
     const dir = await makeTempDir('cardien-release-');
     const mockScript = join(dir, 'simulate.sh');
@@ -140,8 +141,8 @@ describe.skipIf(!BASH)('deploy/*.sh bash execution tests', () => {
       set -eu
       cd "$SANDBOX"
       export APP_DIR="$PWD" ENV_FILE="$PWD/fixture" RELEASE_TAG=v2.1.0 UPDATE_STATUS_FILE=""
-      mkdir .git web
-      touch fixture package-lock.json
+      mkdir .git web scripts
+      touch fixture package-lock.json scripts/components.mjs
       git() {
         echo "git $*" >> trace
         case "$1" in
@@ -161,7 +162,7 @@ describe.skipIf(!BASH)('deploy/*.sh bash execution tests', () => {
       run_update_steps() { :; }
       (
         ${src.slice(0, src.indexOf('STEPS_LIB='))}
-        ${src.slice(src.indexOf('on_exit() {'))}
+        ${src.slice(src.indexOf('relink_plugins() {'))}
       )
     `, 'utf8');
     const result = spawnSync(BASH!, [toBashPath(mockScript)], {
@@ -171,20 +172,208 @@ describe.skipIf(!BASH)('deploy/*.sh bash execution tests', () => {
     expect(result.stderr).toContain('下载失败');
     const trace = readFileSync(join(dir, 'trace'), 'utf8');
     expect(trace).toContain('git fetch --no-tags origin refs/tags/v2.1.0');
-    expect(trace).toContain('git reset --hard newcommit');
     expect(trace).toContain('download/v2.1.0/cardien-core-web-dist-v2.1.0.tar.gz');
-    expect(trace).toMatch(/reset --hard oldcommit\s+npm --prefix .* ci --omit=dev/);
+    expect(trace).not.toContain('git reset --hard');
+    expect(trace).not.toContain('npm ');
   });
 
-  it('routes the plugin through a pinned checkout after verifying the paired asset', () => {
-    const runner = readFileSync(resolve(DEPLOY_DIR, 'update-runner.sh'), 'utf8');
-    const update = readFileSync(resolve(DEPLOY_DIR, 'update.sh'), 'utf8');
-    expect(runner).toContain('UPDATE_COMPONENT="$COMPONENT"');
-    expect(update).toContain('gxsc) REPO=QiReal2134/GXSC-plugin');
-    expect(update).toContain('cardien-web-dist-v${CORE_VERSION}-gxsc-v${GXSC_VERSION}.tar.gz');
-    expect(update.indexOf('node scripts/components.mjs replace "$TMP_DIR/plugin"')).toBeGreaterThan(update.indexOf('校验产物 SHA-256'));
-    expect(update).toContain('node scripts/components.mjs relink');
+  it.each(['changed', 'unchanged'])('rolls back core on migration failure with lockfile %s', async (lockState) => {
+    const src = readFileSync(resolve(DEPLOY_DIR, 'update.sh'), 'utf8').replace(/\r/g, '');
+    const dir = await makeTempDir(`cardien-rollback-${lockState}-`);
+    const mockScript = join(dir, 'simulate.sh');
+    await writeFile(mockScript, `
+      set -eu
+      cd "$SANDBOX"
+      export APP_DIR="$PWD" ENV_FILE="$PWD/fixture" RELEASE_TAG=v2.1.0 UPDATE_STATUS_FILE=""
+      mkdir -p .git web/dist scripts dist/assets
+      echo old > web/dist/index.html
+      echo new > dist/index.html
+      echo new > dist/assets/app.js
+      tar -czf bundle.tar.gz dist
+      sha256sum bundle.tar.gz | cut -d ' ' -f 1 > bundle.sha256
+      touch fixture package-lock.json scripts/components.mjs scripts/migrate-runtime.ts
+      git() {
+        echo "git $*" >> trace
+        case "$1" in
+          rev-parse)
+            case "$*" in
+              *oldcommit:package-lock.json*) echo 1111111111111111111111111111111111111111 ;;
+              *newcommit:package-lock.json*)
+                if [ "$LOCK_STATE" = unchanged ]; then echo 1111111111111111111111111111111111111111
+                else echo 2222222222222222222222222222222222222222; fi ;;
+              *FETCH_HEAD*|*newcommit*) echo newcommit ;;
+              *) echo oldcommit ;;
+            esac ;;
+          show) echo '{"version":"2.1.0"}' ;;
+        esac
+      }
+      npm() { echo "npm $*" >> trace; }
+      npx() { echo "npx $*" >> trace; return 1; }
+      curl() {
+        echo "curl $*" >> trace
+        while [ "$#" -gt 0 ] && [ "$1" != -o ]; do shift; done
+        if [[ "$3" = *.sha256 ]]; then cp bundle.sha256 "$2"; else cp bundle.tar.gz "$2"; fi
+      }
+      resolve_steps_paths() { :; }
+      steps_snapshot_state() { :; }
+      steps_discard_snapshot() { :; }
+      run_update_steps() { :; }
+      (
+        ${src.slice(0, src.indexOf('STEPS_LIB='))}
+        ${src.slice(src.indexOf('relink_plugins() {'))}
+      )
+    `, 'utf8');
+    const result = spawnSync(BASH!, [toBashPath(mockScript)], {
+      cwd: dir, encoding: 'utf8', env: { ...process.env, SANDBOX: toBashPath(dir), LOCK_STATE: lockState },
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('数据库迁移失败');
+    const trace = readFileSync(join(dir, 'trace'), 'utf8');
+    expect(trace).toContain('git reset --hard newcommit');
+    expect(trace).toContain('reset --hard oldcommit');
+    if (lockState === 'changed') {
+      expect(trace).toMatch(/reset --hard oldcommit[\s\S]*npm --prefix .* ci --omit=dev --prefer-offline/);
+    } else {
+      expect(trace).not.toMatch(/reset --hard oldcommit[\s\S]*npm --prefix .* ci --omit=dev/);
+    }
+    expect(readFileSync(join(dir, 'web/dist/index.html'), 'utf8').trim()).toBe('old');
   });
+
+  it('accepts Game requests and reads its manifest in the runner', async () => {
+    const runner = readFileSync(resolve(DEPLOY_DIR, 'update-runner.sh'), 'utf8');
+    const dir = await makeTempDir('cardien-game-request-');
+    const result = runBash(`
+      set -eu
+      cd "$SANDBOX"
+      APP_DIR="$PWD"
+      REQUEST_FILE=request.json
+      mkdir Game-plugin
+      echo '{"version":"1.0.0"}' > Game-plugin/manifest.json
+      run_as_cardien() { "$@"; }
+      ${runner.slice(runner.indexOf('read_request() {'), runner.indexOf('reset_log_file() {'))}
+      echo '{"id":"test","component":"invalid"}' > request.json
+      if read_request; then exit 1; fi
+      echo '{"id":"test","component":"game","targetTag":"v1.0.1"}' > request.json
+      read -r id COMPONENT tag <<< "$(read_request)"
+      echo "$id $COMPONENT $tag $(read_version)"
+    `, { SANDBOX: toBashPath(dir) });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe('test game v1.0.1 1.0.0');
+  });
+
+  it.each([
+    ['game', 'solo', 'success'],
+    ['game', 'both', 'success'],
+    ['game', 'both', 'missing-sha'],
+    ['game', 'both', 'wrong-assets'],
+    ['game', 'both', 'restart-failed'],
+    ['gxsc', 'both', 'success'],
+    ['core', 'solo', 'success'],
+    ['core', 'both', 'download-failed'],
+  ])('updates %s with Game (%s, %s) while preserving installed components', async (target, layout, mode) => {
+    const dir = await makeTempDir('cardien-game-update-');
+    function write(name: string, data = 'old') {
+      const file = join(dir, name);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, data);
+    }
+    function plugin(id: string, version: string, files: string[]) {
+      const entries = { server: 'server/index.ts', shared: 'shared/index.ts', web: 'web/index.ts' };
+      write(`${id}/manifest.json`, JSON.stringify({ id, version, entries, cardienApi: 1 }));
+      for (const file of [...Object.values(entries), ...files]) write(`${id}/${file}`);
+    }
+    cpSync('scripts', join(dir, 'scripts'), { recursive: true });
+    for (const [id, dest] of [['server', 'server'], ['shared', 'shared'], ['web', 'web/src']]) {
+      write(`${dest}/installed.ts`, readFileSync(`scripts/cardien-stubs/${id}.txt`, 'utf8'));
+    }
+    write('package.json', '{"version":"2.24.0"}');
+    write('web/dist/index.html');
+    plugin('GXSC-plugin', '1.5.0', ['web/views/admin/PluginsView.vue']);
+    plugin('Game-plugin', '1.0.0', [
+      'shared/game.ts', 'web/game-api.ts', 'server/routes/game.ts', 'server/services/game-matchmaker.ts',
+      'web/play-links.ts', 'web/components/GamePlayLinks.vue',
+      ...['GameView.vue', 'gamePeer.ts', 'gameRelay.ts', 'levelDevilController.ts', 'progressStore.ts']
+        .map(name => 'web/views/game/' + name),
+      ...['audio', 'engine', 'sprites-inline', 'renderer', 'worlds'].map(name => `public/game/js/${name}.js`),
+      ...['ch1', 'ch2', 'ch3', 'versus'].map(name => `public/game/data/${name}.json`),
+    ]);
+    const result = runBash(`
+      set -eu
+      cd "$SANDBOX"
+      mkdir .git input dist dist/assets
+      mv Game-plugin GXSC-plugin input
+      node scripts/components.mjs --game install input/Game-plugin
+      if [ "$LAYOUT" = both ]; then node scripts/components.mjs install input/GXSC-plugin; fi
+      touch fixture package-lock.json scripts/migrate-runtime.ts
+      export APP_DIR="$PWD" ENV_FILE="$PWD/fixture" UPDATE_STATUS_FILE="" RELEASE_TAG=v9.0.0
+      echo new > dist/index.html
+      echo new > dist/assets/app.js
+      if [ "$UPDATE_COMPONENT" = game ]; then echo new > input/Game-plugin/public/game/js/engine.js; fi
+      cp -r input/Game-plugin/public/game dist/game
+      if [ "$MODE" = wrong-assets ]; then echo stale > dist/game/js/engine.js; fi
+      tar -czf bundle.tar.gz dist
+      sha256sum bundle.tar.gz | cut -d ' ' -f 1 > bundle.sha256
+      git() {
+        echo "git $*" >> trace
+        case "$1" in
+          rev-parse) if [[ "$*" = *FETCH_HEAD* ]]; then echo new; else echo old; fi ;;
+          show) echo '{"version":"9.0.0"}' ;;
+          reset|-C)
+            if [[ "$*" = *"reset --hard"* ]]; then
+              cp scripts/cardien-stubs/server.txt server/installed.ts
+              cp scripts/cardien-stubs/shared.txt shared/installed.ts
+              cp scripts/cardien-stubs/web.txt web/src/installed.ts
+              if [[ "$*" = *"reset --hard new" ]]; then echo '{"version":"9.0.0"}' > package.json
+              else echo '{"version":"2.24.0"}' > package.json; fi
+            elif [[ "$*" = *checkout* ]]; then
+              cp -r "input/$PLUGIN_DIR" "$2"
+              sed -i 's/"version":"[^"]*"/"version":"9.0.0"/' "$2/manifest.json"
+            fi ;;
+        esac
+      }
+      npm() { :; }
+      npx() { :; }
+      systemctl() { test "$MODE" != restart-failed; }
+      curl() {
+        echo "curl $*" >> trace
+        while [ "$#" -gt 0 ] && [ "$1" != -o ]; do shift; done
+        if [ "$#" = 0 ]; then return 0; fi
+        if [ "$MODE" = download-failed ]; then return 1; fi
+        if [[ "$3" = *.sha256 ]]; then
+          if [ "$MODE" = missing-sha ]; then return 1; fi
+          cp bundle.sha256 "$2"
+        else cp bundle.tar.gz "$2"; fi
+      }
+      . "$WORKER"
+    `, {
+      SANDBOX: toBashPath(dir), WORKER: toBashPath(resolve(DEPLOY_DIR, 'update.sh')),
+      UPDATE_COMPONENT: target, MODE: mode, LAYOUT: layout,
+    });
+    const ok = mode === 'success';
+    const trace = readFileSync(join(dir, 'trace'), 'utf8');
+    const repo = target === 'game' ? 'Game-plugin' : target === 'gxsc' ? 'GXSC-plugin' : 'Cardien';
+    const core = target === 'core' ? '9.0.0' : '2.24.0';
+    const gxsc = target === 'gxsc' ? '9.0.0' : '1.5.0';
+    const game = target === 'game' ? '9.0.0' : '1.0.0';
+    const asset = `cardien-web-dist-v${core}${layout === 'both' ? '-gxsc-v' + gxsc : ''}-game-v${game}.tar.gz`;
+    expect(trace).toContain(`QiReal2134/${repo}/releases/download/v9.0.0/${asset}`);
+    expect(result.status, result.stderr + result.stdout).toBe(ok ? 0 : 1);
+    if (mode === 'missing-sha') {
+      expect(result.stderr).toContain('缺少产物校验文件');
+      expect(trace).not.toContain('git init');
+    }
+    if (mode === 'download-failed' && target === 'core') {
+      expect(trace).not.toContain('reset --hard');
+    }
+    if (mode === 'wrong-assets') expect(result.stderr).toContain('游戏资源与 Game-plugin 不匹配');
+    if (ok && target !== 'core') expect(trace).toContain(`QiReal2134/${repo}.git refs/tags/v9.0.0`);
+    expect(componentState(dir)).toBe('installed');
+    const version = (name: string) => JSON.parse(readFileSync(join(dir, name), 'utf8')).version;
+    expect(version('package.json')).toBe(ok ? core : '2.24.0');
+    expect(version('Game-plugin/manifest.json')).toBe(ok ? game : '1.0.0');
+    if (layout === 'both') expect(version('GXSC-plugin/manifest.json')).toBe(ok ? gxsc : '1.5.0');
+    expect(readFileSync(join(dir, 'web/dist/index.html'), 'utf8').trim()).toBe(ok ? 'new' : 'old');
+  }, 30_000);
 
   it('all deploy/*.sh scripts pass bash -n syntax check', () => {
     for (const name of ['update.sh', 'update-runner.sh', 'update-steps.sh', 'install-update-units.sh']) {

@@ -63,9 +63,8 @@ describe('Local disk attachment streams', () => {
     expect(total).toBe(length);
   });
 
-  it('cancels an oversized stream and leaves a previous complete file intact', async () => {
+  it('cancels an oversized stream without leaving partial or temp files behind', async () => {
     const token = await sign(3);
-    await storage.handleSignedPut(token, Buffer.from('old'), mime);
     const cancel = vi.fn();
     const body = new ReadableStream<Uint8Array>({
       pull(controller) { controller.enqueue(Buffer.from('xx')); },
@@ -73,6 +72,15 @@ describe('Local disk attachment streams', () => {
     });
     await expect(storage.handleSignedPut(token, body, mime)).rejects.toThrow('CONTENT_LENGTH_MISMATCH');
     expect(cancel).toHaveBeenCalledOnce();
+    expect(await readdir(join(storage.rootDir, 'quarantine'))).toEqual([]);
+  });
+
+  it('enforces single-use put tokens and refuses to overwrite an existing quarantine file', async () => {
+    const token = await sign(3);
+    await storage.handleSignedPut(token, Buffer.from('old'), mime);
+    await expect(storage.handleSignedPut(token, Buffer.from('new'), mime)).rejects.toThrow('UPLOAD_TOKEN_ALREADY_USED');
+    const freshToken = await sign(3);
+    await expect(storage.handleSignedPut(freshToken, Buffer.from('new'), mime)).rejects.toThrow('UPLOAD_ALREADY_EXISTS');
     expect(await storage.getObjectBytes(key)).toEqual(Buffer.from('old'));
     expect(await readdir(join(storage.rootDir, 'quarantine'))).toEqual(['example.txt']);
   });

@@ -8,9 +8,18 @@ import { useSiteStore } from '@web/stores/site';
 
 // undefined: awaiting the detail request; null: unavailable or not public.
 const detail = shallowRef<PostItem | null>();
+const customPage = shallowRef<{ slug: string; title: string; summary?: string } | null>();
 
 export function setPostMetadata(post: PostItem | null) {
   detail.value = post?.publiclyVisible ? post : null;
+}
+
+export function setCustomPageMetadata(
+  page: { slug: string; title: string; summary?: string | null } | null
+) {
+  customPage.value = page
+    ? { slug: page.slug, title: page.title, ...(page.summary ? { summary: page.summary } : {}) }
+    : null;
 }
 
 export function installPageMetadata(router: Router) {
@@ -21,14 +30,23 @@ export function installPageMetadata(router: Router) {
   watch(() => router.currentRoute.value.path, path => {
     if (path !== initialPath) initial = false;
     detail.value = undefined;
+    customPage.value = undefined;
   }, { flush: 'sync' });
 
   watchEffect(() => {
     const route = router.currentRoute.value;
     if (!route.matched.length) return;
     const post = detail.value;
+    const page = customPage.value;
     // Preserve the server's original metadata while the SPA is starting up.
-    if (initial && (!site.bootstrapped || (route.name === 'post-detail' && post === undefined))) return;
+    if (
+      initial &&
+      (!site.bootstrapped ||
+        (route.name === 'post-detail' && post === undefined) ||
+        (route.name === 'custom-page' && page === undefined))
+    ) {
+      return;
+    }
     const url = new URL(origin);
     url.pathname = route.path;
     if ('q' in route.query) url.searchParams.set('q', '');
@@ -44,16 +62,21 @@ export function installPageMetadata(router: Router) {
       (path === '/chat' && !isPluginEnabled(config, 'chat'));
     const tagSlug = typeof route.params.slug === 'string' && path.startsWith('/tags/') ? route.params.slug : '';
     const pageSlug = typeof route.params.slug === 'string' && path.startsWith('/page/') ? route.params.slug : '';
+    const matchedCustomPage =
+      pageSlug && page && page.slug.toLowerCase() === pageSlug.toLowerCase()
+        ? { slug: pageSlug, title: page.title, ...(page.summary ? { summary: page.summary } : {}) }
+        : null;
+    const fallbackTitle = disabledPluginRoute ? '' : (matchedCustomPage?.title || route.meta.title);
     const meta = pageMetadata(
       config,
       url,
       visible ? post : undefined,
-      disabledPluginRoute ? '' : route.meta.title,
+      fallbackTitle,
       board ? { ...board, isPrivate: false } : undefined,
       tagSlug
         ? { tag: { slug: tagSlug, name: tagSlug } }
-        : pageSlug
-          ? { customPage: { slug: pageSlug, title: route.meta.title || pageSlug } }
+        : matchedCustomPage
+          ? { customPage: matchedCustomPage }
           : undefined,
     );
     document.title = meta.title;

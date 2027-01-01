@@ -9,10 +9,11 @@
 
 import { readFile } from 'node:fs/promises';
 
-import { GXSC_INSTALLED } from '../../shared/plugins';
+import { GAME_INSTALLED, GXSC_INSTALLED } from '../../shared/plugins';
 import { webAsset, type UpdateComponent } from '../../shared/updates';
 
 export const GXSC_UPDATE_REPO = 'QiReal2134/GXSC-plugin';
+export const GAME_UPDATE_REPO = 'QiReal2134/Game-plugin';
 export const DEFAULT_UPDATE_REPO = 'QiReal2134/Cardien';
 
 const NOTES_MAX_LENGTH = 2000;
@@ -61,10 +62,16 @@ export function isNewerVersion(latest: unknown, current: unknown): boolean {
   return compareSemver(l, c) > 0;
 }
 
-/** 读取本地 package.json 的 version 字段（读不到时返回空串，由调用方降级展示） */
+const manifests = {
+  core: '../../package.json',
+  gxsc: '../../GXSC-plugin/manifest.json',
+  game: '../../Game-plugin/manifest.json',
+};
+
+/** 读取核心或插件本地清单，读不到时返回空串。 */
 export async function readCurrentVersion(component: UpdateComponent = 'core'): Promise<string> {
   try {
-    const raw = await readFile(new URL(component === 'gxsc' ? '../../GXSC-plugin/manifest.json' : '../../package.json', import.meta.url), 'utf8');
+    const raw = await readFile(new URL(manifests[component], import.meta.url), 'utf8');
     const parsed = JSON.parse(raw) as { version?: unknown };
     return typeof parsed.version === 'string' ? parsed.version.trim() : '';
   } catch {
@@ -111,6 +118,8 @@ export interface UpdateCheckResult {
 export interface CheckForUpdateOptions {
   component?: UpdateComponent;
   pluginInstalled?: boolean;
+  gameInstalled?: boolean;
+  readVersion?: (id: UpdateComponent) => Promise<string>;
   fetchFn?: typeof fetch;
   repo?: string | null;
   currentVersion?: string;
@@ -167,12 +176,20 @@ function pickAssetUrl(assets: unknown, expected: string): string | null {
  */
 export async function checkForUpdate(opts: CheckForUpdateOptions = {}): Promise<UpdateCheckResult> {
   const component = opts.component ?? 'core';
-  const repo = component === 'gxsc' ? GXSC_UPDATE_REPO : normalizeRepo(opts.repo);
-  const installed = opts.pluginInstalled ?? GXSC_INSTALLED;
-  const currentVersion =
-    opts.currentVersion !== undefined ? opts.currentVersion : await readCurrentVersion(component);
-  const otherVersion = component === 'gxsc' ? await readCurrentVersion() :
-    installed ? await readCurrentVersion('gxsc') : undefined;
+  const repo = {
+    core: normalizeRepo(opts.repo),
+    gxsc: GXSC_UPDATE_REPO,
+    game: GAME_UPDATE_REPO,
+  }[component];
+  const gxsc = opts.pluginInstalled ?? GXSC_INSTALLED;
+  const game = opts.gameInstalled ?? GAME_INSTALLED;
+  const readVersion = opts.readVersion ?? readCurrentVersion;
+  const version = (id: UpdateComponent) => id === component && opts.currentVersion !== undefined
+    ? opts.currentVersion : readVersion(id);
+  const [coreVersion, gxscVersion, gameVersion] = await Promise.all([
+    version('core'), gxsc ? version('gxsc') : undefined, game ? version('game') : undefined,
+  ]);
+  const currentVersion = { core: coreVersion, gxsc: gxscVersion, game: gameVersion }[component] ?? '';
   const nowMs = opts.now ? opts.now() : Date.now();
   const fetchFn = opts.fetchFn ?? fetch;
 
@@ -192,8 +209,8 @@ export async function checkForUpdate(opts: CheckForUpdateOptions = {}): Promise<
     assetUrl: null,
   };
 
-  if ((component === 'gxsc' && !installed) || !parseSemver(currentVersion) ||
-      (installed && !parseSemver(otherVersion))) {
+  if (!currentVersion || !parseSemver(coreVersion) || (gxsc && !parseSemver(gxscVersion)) ||
+      (game && !parseSemver(gameVersion))) {
     base.error = '组件未安装或版本不可读';
     return base;
   }
@@ -248,9 +265,11 @@ export async function checkForUpdate(opts: CheckForUpdateOptions = {}): Promise<
       releaseName: typeof payload.name === 'string' && payload.name.trim() ? payload.name : tag,
       publishedAt: typeof payload.published_at === 'string' ? payload.published_at : null,
       notes: truncateNotes(payload.body),
-      assetUrl: pickAssetUrl(payload.assets, component === 'core'
-        ? webAsset(latestVersion, otherVersion)
-        : webAsset(otherVersion!, latestVersion)),
+      assetUrl: pickAssetUrl(payload.assets, webAsset(
+        component === 'core' ? latestVersion : coreVersion,
+        component === 'gxsc' ? latestVersion : gxscVersion,
+        component === 'game' ? latestVersion : gameVersion,
+      )),
     };
   } catch (err) {
     const aborted = err instanceof Error && err.name === 'AbortError';

@@ -4,9 +4,9 @@
    ========================================================================== */
 
 import { Hono } from 'hono';
-import { and, asc, desc, eq, isNotNull, isNull, sql } from 'drizzle-orm';
-import { ERROR_CODES, isValidPostId } from '../../shared/constants';
-import { canAdminCap, PERM, hasPerm } from '../../shared/permissions';
+import { and, asc, desc, eq, gt, isNotNull, isNull, sql } from 'drizzle-orm';
+import { ERROR_CODES, isValidPostId, type PostStatus } from '../../shared/constants';
+import { canAdminCap, PERM, hasPerm, isSiteOwner } from '../../shared/permissions';
 import {
   createTagSchema,
   upsertCustomPageSchema,
@@ -15,9 +15,12 @@ import {
 import { z } from 'zod';
 import { publicationTime } from '../db/queries/public-post';
 import { getCachedSiteConfigRow } from '../db/queries/config';
+import { canUserSeePost } from '../db/queries/pinned';
 import {
   blocks,
   customPages,
+  moderationLogs,
+  pinnedItems,
   postRevisions,
   posts,
   runtimeExtensions,
@@ -25,14 +28,25 @@ import {
   users,
 } from '../db/schema';
 import { checkRouteRateLimit } from '../middleware/rate-limit';
-import { dispatchRuntimeWebhooks, isSafeExternalUrl } from '../services/extensions';
+import { sanitizeTextInput } from '../middleware/security';
+import {
+  deliverWebhookToExtension,
+  isSafeExternalUrl,
+  resolveAndValidateExternalUrl,
+} from '../services/extensions';
 import { randomId } from '../services/password';
-import { savePostRevision, resolvePostTag } from '../services/blog-helpers';
+import { refreshPostTagCounts, savePostRevision, resolvePostTag } from '../services/blog-helpers';
 import { isNotEffectivelyBannedOrNullSql } from './ban-filter';
 import {
   fail,
+  hasExecutionCtx,
+  invalidateBlocksCache,
+  loadEnabledForbiddenWords,
   ok,
   parseJsonBody,
+  resolveAdminUrl,
+  resolveOwnSiteHostname,
+  scheduleBackground,
   writeAudit,
   type AppDeps,
   type AppHonoEnv,
@@ -77,8 +91,42 @@ function nextPage(rows: Array<{ id: string; pubTime: string }>, limit: number) {
     ? Buffer.from(JSON.stringify([last.pubTime, last.id])).toString('base64url') : null;
 }
 
+const LINK_PREVIEW_MAX_BYTES = 65_536;
+
+async function readLimitedUtf8(res: Response, maxBytes = LINK_PREVIEW_MAX_BYTES): Promise<string> {
+  if (!res.body) {
+    return (await res.text()).slice(0, maxBytes);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  let totalBytes = 0;
+  let out = '';
+  try {
+    while (totalBytes < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = maxBytes - totalBytes;
+      if (value.byteLength <= remaining) {
+        out += decoder.decode(value, { stream: true });
+        totalBytes += value.byteLength;
+      } else {
+        out += decoder.decode(value.subarray(0, remaining), { stream: false });
+        totalBytes = maxBytes;
+        await reader.cancel().catch(() => {});
+        return out;
+      }
+    }
+    out += decoder.decode();
+    await reader.cancel().catch(() => {});
+    return out;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export function createBlogRoutes(deps: AppDeps) {
-  const { db, kv } = deps;
+  const { db, kv, env, moderation } = deps;
 
   return new Hono<AppHonoEnv>()
     /* ---------- 标签 ---------- */
@@ -94,6 +142,7 @@ export function createBlogRoutes(deps: AppDeps) {
           createdAt: tags.createdAt,
         })
         .from(tags)
+        .where(gt(tags.postCount, 0))
         .orderBy(desc(tags.postCount), asc(tags.name))
         .limit(200);
       return ok(c, { tags: rows });
@@ -396,13 +445,38 @@ export function createBlogRoutes(deps: AppDeps) {
       if (!isValidPostId(postId)) return fail(c, ERROR_CODES.INVALID_ID, '无效的帖子 ID', 400);
 
       const [postRow] = await db
-        .select({ id: posts.id, authorId: posts.authorId })
+        .select({
+          id: posts.id,
+          authorId: posts.authorId,
+          isAnonymous: posts.isAnonymous,
+          visibility: posts.visibility,
+          status: posts.status,
+          isDeleted: posts.isDeleted,
+          isArchived: posts.isArchived,
+          blockId: posts.blockId,
+          blockIsPrivate: blocks.isPrivate,
+        })
         .from(posts)
+        .leftJoin(blocks, eq(blocks.id, posts.blockId))
         .where(and(eq(posts.id, postId), isNull(posts.parentId), eq(posts.isDeleted, false)))
         .limit(1);
       if (!postRow) return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在', 404);
-      if (postRow.authorId !== user.id && !hasPerm(user.permissions, PERM.MODERATE_POST)) {
-        return fail(c, ERROR_CODES.FORBIDDEN, '无权查看该帖编辑历史', 403);
+
+      if (postRow.authorId !== user.id) {
+        const canSee =
+          postRow.status !== 'draft' &&
+          postRow.status !== 'scheduled' &&
+          (await canUserSeePost(db, postRow, {
+            id: user.id,
+            permissions: user.permissions,
+            role: user.role,
+          }));
+        if (!canSee) {
+          return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在或无权查看', 404);
+        }
+        if (!hasPerm(user.permissions, PERM.MODERATE_POST)) {
+          return fail(c, ERROR_CODES.FORBIDDEN, '无权查看该帖编辑历史', 403);
+        }
       }
 
       const rows = await db
@@ -422,12 +496,28 @@ export function createBlogRoutes(deps: AppDeps) {
         .orderBy(desc(postRevisions.version))
         .limit(50);
 
-      return ok(c, { revisions: rows });
+      const redactEditor = postRow.isAnonymous && !isSiteOwner(user.role);
+      const revisions = redactEditor
+        ? rows.map((r) => ({ ...r, editorId: null, editorName: '匿名用户' }))
+        : rows;
+
+      return ok(c, { revisions });
     })
 
     .post('/post/revisions/rollback', async (c) => {
       const user = c.get('user');
       if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
+      if (!hasPerm(user.permissions, PERM.CREATE_POST)) {
+        return fail(c, ERROR_CODES.FORBIDDEN, '当前账号已被禁言，无法回滚帖子内容', 403);
+      }
+
+      const nowMs = deps.now ? deps.now() : Date.now();
+      const rl = await checkRouteRateLimit(kv, 'rollback_post', user.id, 20, 60_000, nowMs);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSec));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '操作过于频繁，请稍后再试', 429);
+      }
+
       const parsed = await parseJsonBody(
         c,
         z.object({
@@ -439,16 +529,43 @@ export function createBlogRoutes(deps: AppDeps) {
       const { postId, revisionId } = parsed.data;
 
       const [postRow] = await db
-        .select({ id: posts.id, authorId: posts.authorId, status: posts.status })
+        .select({
+          id: posts.id,
+          authorId: posts.authorId,
+          blockId: posts.blockId,
+          mediaIds: posts.mediaIds,
+          visibility: posts.visibility,
+          status: posts.status,
+          reviewReason: posts.reviewReason,
+          isAnonymous: posts.isAnonymous,
+          isDeleted: posts.isDeleted,
+          isArchived: posts.isArchived,
+          updatedAt: posts.updatedAt,
+          blockIsPrivate: blocks.isPrivate,
+          blockIsAnonymous: blocks.isAnonymous,
+        })
         .from(posts)
+        .leftJoin(blocks, eq(blocks.id, posts.blockId))
         .where(and(eq(posts.id, postId), isNull(posts.parentId), eq(posts.isDeleted, false)))
         .limit(1);
       if (!postRow) return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在', 404);
       if (postRow.authorId !== user.id) {
+        const canSee = await canUserSeePost(db, postRow, {
+          id: user.id,
+          permissions: user.permissions,
+          role: user.role,
+        });
+        if (!canSee) return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在', 404);
         return fail(c, ERROR_CODES.FORBIDDEN, '仅作者可回滚自己的文章版本', 403);
+      }
+      if (postRow.isArchived) {
+        return fail(c, ERROR_CODES.FORBIDDEN, '已归档的帖子不可回滚', 403);
       }
       if (postRow.status === 'rejected') {
         return fail(c, ERROR_CODES.FORBIDDEN, '已拒绝的帖子不可回滚', 403);
+      }
+      if (postRow.status === 'folded') {
+        return fail(c, ERROR_CODES.FORBIDDEN, '已折叠待审的帖子不可回滚', 403);
       }
 
       const [rev] = await db
@@ -458,36 +575,258 @@ export function createBlogRoutes(deps: AppDeps) {
         .limit(1);
       if (!rev) return fail(c, ERROR_CODES.NOT_FOUND, '未找到对应历史版本', 404);
 
-      const now = new Date(deps.now ? deps.now() : Date.now());
-      const version = await db.transaction(async (tx) => {
-        await tx
+      const rawTitle = sanitizeTextInput(rev.title, { singleLine: true });
+      const rawContent = sanitizeTextInput(rev.content);
+      if (!rawTitle || !rawContent) {
+        return fail(c, ERROR_CODES.VALIDATION_ERROR, '历史版本标题或正文为空，无法回滚', 400);
+      }
+
+      const now = new Date(nowMs);
+      const auditActor = postRow.isAnonymous
+        ? { id: null, name: '匿名用户' }
+        : { id: user.id, name: user.name };
+
+      const [{ config }, rules, userPostCountRows] = await Promise.all([
+        getCachedSiteConfigRow(db, kv),
+        loadEnabledForbiddenWords(db, kv),
+        db
+          .select({ c: sql<number>`COUNT(*)::int` })
+          .from(posts)
+          .where(
+            and(
+              eq(posts.authorId, user.id),
+              isNull(posts.parentId),
+              eq(posts.isDeleted, false),
+              eq(posts.status, 'published')
+            )
+          ),
+      ]);
+
+      const modResult = await moderation.moderateContent({
+        targetType: 'post',
+        title: rawTitle,
+        content: rawContent,
+        skipDuplicateCheck: true,
+        userId: user.id,
+        isAnonymous: postRow.isAnonymous,
+        userPostCount: Number(userPostCountRows[0]?.c ?? 0),
+        hasImages: Array.isArray(postRow.mediaIds) && postRow.mediaIds.length > 0,
+        isSensitiveBlock: Boolean(postRow.blockIsAnonymous),
+        nightGuardOnlyAnonAndSensitive: true,
+        bypassModeHold: hasPerm(user.permissions, PERM.MODERATE_POST),
+        mode: config.moderationMode,
+        nightGuardWindow: config.nightGuardWindow,
+        ownSiteHostname: resolveOwnSiteHostname(env, c.req.url),
+        forbiddenWords: rules,
+        now,
+      });
+
+      if (modResult.decision === 'block') {
+        await db.transaction(async (tx) => {
+          await tx.insert(moderationLogs).values({
+            id: randomId('mod'),
+            targetType: 'post',
+            targetId: postId,
+            stage:
+              modResult.internalDetail.stages[modResult.internalDetail.stages.length - 1]?.stage ??
+              'local_ac',
+            decision: 'block',
+            riskTags: modResult.internalDetail.riskTags,
+            rawSnapshot: `${rawTitle}\n${rawContent}`.slice(0, 2000),
+            detail: modResult.internalDetail as unknown as Record<string, unknown>,
+            operatorId: null,
+            createdAt: now,
+          });
+          await writeAudit(
+            tx,
+            auditActor,
+            'block_forbidden_post_rollback',
+            'post',
+            postId,
+            {
+              message: '回滚历史版本触发内容安全拦截',
+              fromRevisionId: rev.id,
+              fromVersion: rev.version,
+              reasonSummary: modResult.internalDetail.reasonSummary,
+              riskTags: modResult.internalDetail.riskTags,
+            },
+            now
+          );
+        });
+        if (modResult.shouldAlertAdmin) {
+          const alertPromise = moderation.notifyHighRisk({
+            result: modResult,
+            targetType: 'post',
+            targetId: postId,
+            adminUrl: resolveAdminUrl(env, '/admin/review'),
+          });
+          if (hasExecutionCtx(c) || deps.waitUntil) {
+            scheduleBackground(c, deps, alertPromise);
+          } else {
+            await alertPromise.catch((err) => console.error('[webhook]', err));
+          }
+        }
+        return fail(
+          c,
+          ERROR_CODES.CONTENT_BLOCKED,
+          modResult.userMessage || '历史版本内容不符合社区规范，暂无法回滚',
+          400,
+          modResult.careNotice ? { careNotice: modResult.careNotice } : undefined
+        );
+      }
+
+      const finalTitle = modResult.sanitizedTitle.trim();
+      const finalContent = modResult.sanitizedContent.trim();
+      if (!finalTitle || !finalContent) {
+        return fail(c, ERROR_CODES.CONTENT_BLOCKED, '历史版本内容不符合社区规范，暂无法回滚', 400);
+      }
+
+      let nextStatus: PostStatus = postRow.status;
+      let nextReviewReason: string | null = postRow.reviewReason ?? null;
+      if (postRow.status === 'pending') {
+        nextStatus = 'pending';
+        nextReviewReason = modResult.internalDetail.reasonSummary || postRow.reviewReason || '待人工审核';
+      } else if (postRow.status === 'draft') {
+        nextStatus = 'draft';
+        nextReviewReason =
+          modResult.postStatus === 'pending'
+            ? modResult.internalDetail.reasonSummary || postRow.reviewReason
+            : postRow.reviewReason;
+      } else if (modResult.postStatus === 'pending') {
+        nextStatus = 'pending';
+        nextReviewReason = modResult.internalDetail.reasonSummary || '回滚内容触发人工审核';
+      } else {
+        nextReviewReason = null;
+      }
+
+      const shouldUnpin = nextStatus !== 'published';
+      const txResult = await db.transaction(async (tx) => {
+        const updated = await tx
           .update(posts)
-          .set({ title: rev.title, content: rev.content, updatedAt: now })
-          .where(eq(posts.id, postId));
-        return savePostRevision(tx, {
+          .set({
+            title: finalTitle,
+            content: finalContent,
+            status: nextStatus,
+            reviewReason: nextReviewReason,
+            ...(shouldUnpin ? { isPinned: false } : {}),
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(posts.id, postId),
+              eq(posts.authorId, user.id),
+              isNull(posts.parentId),
+              eq(posts.isDeleted, false),
+              eq(posts.isArchived, false),
+              eq(posts.status, postRow.status),
+              sql`date_trunc('milliseconds', ${posts.updatedAt}) = ${postRow.updatedAt.toISOString()}::timestamptz`
+            )
+          )
+          .returning({ id: posts.id });
+
+        if (updated.length === 0) return null;
+
+        if (shouldUnpin) {
+          await tx
+            .delete(pinnedItems)
+            .where(and(eq(pinnedItems.targetType, 'post'), eq(pinnedItems.targetId, postId)));
+        }
+        if (nextStatus !== postRow.status) {
+          await refreshPostTagCounts(tx, postId, undefined, now);
+        }
+
+        const nextVer = await savePostRevision(tx, {
           postId,
           editorId: user.id,
-          title: rev.title,
-          content: rev.content,
+          title: finalTitle,
+          content: finalContent,
           summary: `回滚到 v${rev.version}`,
           now,
         });
+
+        await tx.insert(moderationLogs).values({
+          id: randomId('mod'),
+          targetType: 'post',
+          targetId: postId,
+          stage:
+            modResult.internalDetail.stages[modResult.internalDetail.stages.length - 1]?.stage ??
+            'local_ac',
+          decision: modResult.decision,
+          riskTags: modResult.internalDetail.riskTags,
+          rawSnapshot: nextStatus === 'pending' ? `${rawTitle}\n${rawContent}`.slice(0, 2000) : null,
+          detail: modResult.internalDetail as unknown as Record<string, unknown>,
+          operatorId: null,
+          createdAt: now,
+        });
+
+        await writeAudit(
+          tx,
+          auditActor,
+          'rollback_post_revision',
+          'post',
+          postId,
+          {
+            message: `回滚帖子《${finalTitle.slice(0, 24)}》至历史版本 v${rev.version}`,
+            fromRevisionId: rev.id,
+            fromVersion: rev.version,
+            toVersion: nextVer,
+            status: nextStatus,
+          },
+          now
+        );
+
+        return nextVer;
       });
 
-      return ok(c, { rolledBack: true, version, title: rev.title, content: rev.content });
+      if (txResult === null) {
+        return fail(c, ERROR_CODES.CONFLICT, '帖子状态已变更，请刷新后重试', 409);
+      }
+
+      if (modResult.shouldAlertAdmin) {
+        const alertPromise = moderation.notifyHighRisk({
+          result: modResult,
+          targetType: 'post',
+          targetId: postId,
+          adminUrl: resolveAdminUrl(env, '/admin/review'),
+        });
+        if (hasExecutionCtx(c) || deps.waitUntil) {
+          scheduleBackground(c, deps, alertPromise);
+        } else {
+          await alertPromise.catch((err) => console.error('[webhook]', err));
+        }
+      }
+      if (nextStatus !== postRow.status) {
+        await invalidateBlocksCache(kv);
+      }
+
+      return ok(c, {
+        rolledBack: true,
+        version: txResult,
+        title: finalTitle,
+        content: finalContent,
+        status: nextStatus,
+        needsReview: nextStatus === 'pending',
+        sanitized: modResult.decision === 'replace',
+      });
     })
 
-    /* ---------- 外链预览卡片解析（SSRF 隔离 + KV 缓存） ---------- */
+    /* ---------- 外链预览卡片解析（SSRF 隔离 + DNS 校验 + 64 KiB 流式上限 + KV 缓存） ---------- */
     .get('/link-preview', async (c) => {
       const rawUrl = (c.req.query('url') || '').trim();
-      if (!rawUrl || !isSafeExternalUrl(rawUrl, true)) {
+      if (!rawUrl || rawUrl.length > 2048 || !isSafeExternalUrl(rawUrl, true)) {
         return fail(c, ERROR_CODES.VALIDATION_ERROR, '仅支持安全的公网 http(s) 链接', 400);
       }
 
+      const user = c.get('user');
       const clientIp = c.get('clientIp') || 'unknown';
       const nowMs = deps.now ? deps.now() : Date.now();
-      const rl = await checkRouteRateLimit(kv, 'link_preview', clientIp, 30, 60_000, nowMs);
-      if (!rl.allowed) return fail(c, ERROR_CODES.RATE_LIMITED, '请求过于频繁', 429);
+      const rlKey = user ? `u:${user.id}` : `ip:${clientIp}`;
+      const rlLimit = user ? 30 : 20;
+      const rl = await checkRouteRateLimit(kv, 'link_preview', rlKey, rlLimit, 60_000, nowMs);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSec));
+        return fail(c, ERROR_CODES.RATE_LIMITED, '请求过于频繁', 429);
+      }
 
       const cacheKey = `linkpreview:${rawUrl}`;
       const cached = await kv.get(cacheKey);
@@ -499,28 +838,40 @@ export function createBlogRoutes(deps: AppDeps) {
         }
       }
 
+      const urlCheck = await resolveAndValidateExternalUrl(rawUrl, {
+        allowHttp: true,
+        lookupFn: deps.dnsLookup,
+        skipDnsLookup: Boolean(deps.fetchFn && !deps.dnsLookup),
+      });
+      if (!urlCheck.ok) {
+        return fail(c, ERROR_CODES.VALIDATION_ERROR, '仅支持安全的公网 http(s) 链接', 400);
+      }
+
+      const parsedUrl = urlCheck.url;
       const fetchFn = deps.fetchFn ?? fetch;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 4_000);
       try {
-        const res = await fetchFn(rawUrl, {
+        const res = await fetchFn(parsedUrl.toString(), {
           headers: { 'User-Agent': 'CardienLinkPreview/1.0', Accept: 'text/html' },
           signal: controller.signal,
-          redirect: 'manual',
+          redirect: 'error',
         });
         if (!res.ok) {
-          return fail(c, ERROR_CODES.NOT_FOUND, `目标链接返回状态 ${res.status}`, 404);
+          await res.body?.cancel().catch(() => {});
+          return fail(c, ERROR_CODES.NOT_FOUND, '无法获取目标链接预览', 404);
         }
         const ct = (res.headers.get('content-type') || '').toLowerCase();
         if (!ct.includes('text/html') && !ct.includes('application/xhtml')) {
-          return ok(c, { url: rawUrl, title: new URL(rawUrl).hostname, description: '', image: '' });
+          await res.body?.cancel().catch(() => {});
+          return ok(c, { url: rawUrl, hostname: parsedUrl.hostname, title: parsedUrl.hostname, description: '', image: '' });
         }
-        const html = (await res.text()).slice(0, 65_536);
+        const html = await readLimitedUtf8(res, LINK_PREVIEW_MAX_BYTES);
         const titleMatch = /<title[^>]*>([^<]{1,200})<\/title>/i.exec(html);
         const title =
           extractMetaTag(html, 'property', 'og:title') ||
           (titleMatch ? decodeBasicEntities(titleMatch[1]!.trim()) : '') ||
-          new URL(rawUrl).hostname;
+          parsedUrl.hostname;
         const description =
           extractMetaTag(html, 'property', 'og:description') ||
           extractMetaTag(html, 'name', 'description');
@@ -528,7 +879,7 @@ export function createBlogRoutes(deps: AppDeps) {
         const image = rawImage && isSafeExternalUrl(rawImage, true) ? rawImage : '';
         const payload = {
           url: rawUrl,
-          hostname: new URL(rawUrl).hostname,
+          hostname: parsedUrl.hostname,
           title: title.slice(0, 120),
           description: description.slice(0, 240),
           image,
@@ -536,7 +887,7 @@ export function createBlogRoutes(deps: AppDeps) {
         await kv.put(cacheKey, JSON.stringify(payload), { expirationTtl: 3600 });
         return ok(c, payload);
       } catch {
-        return ok(c, { url: rawUrl, hostname: new URL(rawUrl).hostname, title: new URL(rawUrl).hostname, description: '', image: '' });
+        return ok(c, { url: rawUrl, hostname: parsedUrl.hostname, title: parsedUrl.hostname, description: '', image: '' });
       } finally {
         clearTimeout(timer);
       }
@@ -589,7 +940,14 @@ export function createBlogRoutes(deps: AppDeps) {
       const d = parsed.data;
       if (d.kind === 'webhook') {
         const url = typeof d.config.url === 'string' ? d.config.url.trim() : '';
-        if (!url || !isSafeExternalUrl(url, true)) {
+        const urlCheck = url
+          ? await resolveAndValidateExternalUrl(url, {
+              allowHttp: true,
+              lookupFn: deps.dnsLookup,
+              skipDnsLookup: Boolean(deps.fetchFn && !deps.dnsLookup),
+            })
+          : { ok: false as const, reason: 'empty' };
+        if (!urlCheck.ok) {
           return fail(c, ERROR_CODES.VALIDATION_ERROR, 'Webhook URL 须为合法公网 http(s) 地址', 400);
         }
       }
@@ -647,11 +1005,12 @@ export function createBlogRoutes(deps: AppDeps) {
       if (!ext || ext.kind !== 'webhook') {
         return fail(c, ERROR_CODES.NOT_FOUND, 'Webhook 扩展不存在', 404);
       }
-      await dispatchRuntimeWebhooks(
+      await deliverWebhookToExtension(
         db,
+        ext,
         'post.published',
         { test: true, extensionId: ext.id, triggeredBy: user.username },
-        { fetchFn: deps.fetchFn },
+        { fetchFn: deps.fetchFn, lookupFn: deps.dnsLookup, ignoreEventFilter: true },
       );
       const [refreshed] = await db.select().from(runtimeExtensions).where(eq(runtimeExtensions.id, id)).limit(1);
       return ok(c, { extension: refreshed });

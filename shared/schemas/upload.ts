@@ -9,6 +9,7 @@ import {
   MAX_ATTACHMENT_SIZE_BYTES,
   MAX_IMAGE_SIZE_BYTES,
   MEDIA_VISIBILITIES,
+  MULTIPART_MAX_PARTS,
 } from '../constants';
 import { formatUploadSizeError } from '../levels';
 
@@ -42,6 +43,7 @@ const uploadPresignFields = z
     visibility: z.enum(MEDIA_VISIBILITIES).default('public'),
     purpose: z.enum(UPLOAD_PURPOSES).default('post'),
     filename: z.string().trim().max(160).optional(),
+    allowMultipart: z.boolean().optional(),
   });
 
 export function createUploadPresignSchema(attachmentLimit: number) {
@@ -83,7 +85,25 @@ export function createUploadPresignSchema(attachmentLimit: number) {
 
 export const uploadPresignSchema = createUploadPresignSchema(MAX_ATTACHMENT_SIZE_BYTES);
 
+export const uploadCompletePartSchema = z.object({
+  partNumber: z.number().int('分片号必须为整数').min(1).max(MULTIPART_MAX_PARTS),
+  etag: z.string().trim().min(1, '缺少分片 ETag').max(256, '无效的分片 ETag'),
+});
+
 export const uploadCompleteSchema = z.object({
+  mediaId: z.string().trim().min(1, '缺少 mediaId').max(64, '无效的 mediaId'),
+  parts: z.array(uploadCompletePartSchema).min(1).max(MULTIPART_MAX_PARTS).optional(),
+});
+
+export const uploadMultipartPartUrlsSchema = z.object({
+  mediaId: z.string().trim().min(1, '缺少 mediaId').max(64, '无效的 mediaId'),
+  partNumbers: z
+    .array(z.number().int('分片号必须为整数').min(1).max(MULTIPART_MAX_PARTS))
+    .min(1, '至少需要一个分片号')
+    .max(16, '单次最多请求 16 个分片签名'),
+});
+
+export const uploadMultipartAbortSchema = z.object({
   mediaId: z.string().trim().min(1, '缺少 mediaId').max(64, '无效的 mediaId'),
 });
 
@@ -93,4 +113,6 @@ export const privateMediaParamSchema = z.object({
 
 export type UploadPresignInput = z.infer<typeof uploadPresignSchema>;
 export type UploadCompleteInput = z.infer<typeof uploadCompleteSchema>;
+export type UploadMultipartPartUrlsInput = z.infer<typeof uploadMultipartPartUrlsSchema>;
+export type UploadMultipartAbortInput = z.infer<typeof uploadMultipartAbortSchema>;
 export type PrivateMediaParam = z.infer<typeof privateMediaParamSchema>;

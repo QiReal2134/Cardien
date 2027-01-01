@@ -39,8 +39,8 @@ import {
   resolveUserTitles,
 } from '../../shared/levels';
 import { formatBannedLabel, isEffectivelyBanned } from '../../shared/ban';
-import { GXSC_INSTALLED, isPluginEnabled } from '../../shared/plugins';
-import { updateComponent } from '../../shared/updates';
+import { GAME_INSTALLED, GXSC_INSTALLED, isPluginEnabled } from '../../shared/plugins';
+import { updateComponent, updateLabels } from '../../shared/updates';
 import {
   ADMIN_CAPABILITY_PERMS,
   ADMIN_PERMISSIONS,
@@ -105,6 +105,7 @@ import {
   normalizeWord,
 } from '../services/moderation';
 import { randomId } from '../services/password';
+import { dispatchRuntimeWebhooks } from '../services/extensions';
 import { refreshPostTagCounts, refreshTagCounts } from '../services/blog-helpers';
 import { deliverPublication, recordFirstPublication } from '../services/publication';
 import { validateNicknameWithRules } from '../services/profile';
@@ -128,6 +129,7 @@ import {
   parseJsonBody,
   parseQuery,
   readSafeJsonBody,
+  reclaimOrphanPostMedia,
   recountParentComments,
   scheduleBackground,
   writeAudit,
@@ -241,8 +243,15 @@ function buildAdminPostScopeConditions(
   canManageBlocks: boolean,
   viewableBlockIds: Set<string> | null
 ): SQL[] {
-  // 审核入口必须能查看所有可见性，否则待审私密帖会永久无法处理。
-  const conds: SQL[] = [];
+  // 排除草稿与定时未发布稿件；仅对 pending / folded 暴露 private / selected 帖子，
+  // 防止已发布私密帖与未发布草稿泄露给版主或生成私密媒体预览链接。
+  const conds: SQL[] = [
+    sql`${posts.status} NOT IN ('draft', 'scheduled')`,
+    or(
+      eq(posts.visibility, 'public'),
+      inArray(posts.status, ['pending', 'folded'])
+    )!,
+  ];
 
   if (!canManageBlocks) {
     const allowed = viewableBlockIds ? [...viewableBlockIds] : [];
@@ -269,6 +278,13 @@ function parseReviewCursor(raw?: string): { createdAt: Date; id: string } | null
   const id = raw.slice(idx + 1).trim();
   if (!Number.isFinite(ts) || !id) return null;
   return { createdAt: new Date(ts), id };
+}
+
+function installedUpdateComponent(value: unknown) {
+  const component = updateComponent(value);
+  if (component === 'gxsc' && !GXSC_INSTALLED) return null;
+  if (component === 'game' && !GAME_INSTALLED) return null;
+  return component;
 }
 
 export function createAdminRoutes(deps: AppDeps) {
@@ -576,6 +592,7 @@ export function createAdminRoutes(deps: AppDeps) {
           mediaIds: posts.mediaIds,
           authorId: posts.authorId,
           isAnonymous: posts.isAnonymous,
+          visibility: posts.visibility,
           status: posts.status,
           reportCount: posts.reportCount,
           reviewReason: posts.reviewReason,
@@ -595,7 +612,15 @@ export function createAdminRoutes(deps: AppDeps) {
       const hasMore = rows.length > limit;
       const sliced = hasMore ? rows.slice(0, limit) : rows;
       const postIds = sliced.map((r) => r.id);
-      const allMediaIds = [...new Set(sliced.flatMap((r) => (Array.isArray(r.mediaIds) ? r.mediaIds : [])))];
+      const canExposeMediaForRow = (r: { visibility: string; status: string }) =>
+        r.visibility === 'public' || r.status === 'pending' || r.status === 'folded';
+      const allMediaIds = [
+        ...new Set(
+          sliced
+            .filter(canExposeMediaForRow)
+            .flatMap((r) => (Array.isArray(r.mediaIds) ? r.mediaIds : []))
+        ),
+      ];
 
       const [modLogRows, mediaRows] = await Promise.all([
         postIds.length > 0
@@ -622,6 +647,9 @@ export function createAdminRoutes(deps: AppDeps) {
                 visibility: mediaAssets.visibility,
                 status: mediaAssets.status,
                 mimeType: mediaAssets.mimeType,
+                mediaKind: mediaAssets.mediaKind,
+                originalName: mediaAssets.originalName,
+                sizeBytes: mediaAssets.sizeBytes,
               })
               .from(mediaAssets)
               .where(inArray(mediaAssets.id, allMediaIds))
@@ -658,10 +686,19 @@ export function createAdminRoutes(deps: AppDeps) {
         }
       }
 
-      /* 为审核员生成 5 分钟私密/隔离图片预览链接 */
+      /* 为审核员生成 5 分钟私密/隔离媒体预览链接（附带完整类型/文件名/大小元数据供前端区分图片与大附件） */
       const mediaPreviewMap = new Map<
         string,
-        { id: string; url: string | null; visibility: 'public' | 'private'; status: string; mimeType: string }
+        {
+          id: string;
+          url: string | null;
+          visibility: 'public' | 'private';
+          status: string;
+          mimeType: string;
+          mediaKind: 'image' | 'audio' | 'video' | 'file';
+          originalName: string | null;
+          sizeBytes: number;
+        }
       >();
       await Promise.all(
         mediaRows.map(async (m) => {
@@ -679,15 +716,20 @@ export function createAdminRoutes(deps: AppDeps) {
             visibility: m.visibility,
             status: m.status,
             mimeType: m.mimeType,
+            mediaKind: m.mediaKind,
+            originalName: m.originalName ?? null,
+            sizeBytes: Number(m.sizeBytes ?? 0),
           });
         })
       );
 
       const items = sliced.map((p) => {
         const modAgg = modByPost.get(p.id);
-        const media = (Array.isArray(p.mediaIds) ? p.mediaIds : [])
-          .map((id) => mediaPreviewMap.get(id))
-          .filter((m): m is NonNullable<typeof m> => Boolean(m));
+        const media = canExposeMediaForRow(p)
+          ? (Array.isArray(p.mediaIds) ? p.mediaIds : [])
+              .map((id) => mediaPreviewMap.get(id))
+              .filter((m): m is NonNullable<typeof m> => Boolean(m))
+          : [];
 
         return {
           id: p.id,
@@ -802,6 +844,14 @@ export function createAdminRoutes(deps: AppDeps) {
       let nextStatus: PostStatus = postRow.status;
       let bannedAuthor = false;
       let awaitingMedia = false;
+      interface ApprovedCommentNotify {
+        parentId: string;
+        commentId: string;
+        isPublicPost: boolean;
+        recipientId: string | null;
+        authorName: string;
+        content: string;
+      }
       const scheduleAfterApproval = !postRow.parentId && postRow.scheduledAt && postRow.scheduledAt > now
         ? postRow.scheduledAt : null;
 
@@ -811,10 +861,14 @@ export function createAdminRoutes(deps: AppDeps) {
         { uploader: Pick<typeof users.$inferSelect, 'role' | 'level' | 'exp'> }
       > = [];
 
-      type Outcome = { kind: 'ok' } | { kind: 'conflict' } | { kind: 'not_found' };
+      type Outcome =
+        | { kind: 'ok'; approvedCommentNotify: ApprovedCommentNotify | null }
+        | { kind: 'conflict' }
+        | { kind: 'not_found' };
       const modTargetType = postRow.parentId ? ('comment' as const) : ('post' as const);
       const outcome: Outcome = await db.transaction(async (tx) => {
         let expAwarded: boolean | undefined;
+        let approvedCommentNotify: ApprovedCommentNotify | null = null;
         let currentMediaIds: string[] = Array.isArray(postRow.mediaIds) ? postRow.mediaIds : [];
         if (action === 'approve') {
           if (!postRow.parentId) {
@@ -893,6 +947,19 @@ export function createAdminRoutes(deps: AppDeps) {
             currentMediaIds = Array.isArray(upd[0]?.mediaIds) ? upd[0].mediaIds : [];
             /* 首次审核通过：若是评论则发送回复通知（commentCount 由下方 recountParentComments 统一重算）；主帖补发发帖 EXP */
             if (isFirstApproval && postRow.parentId) {
+              const [parentPost] = await tx
+                .select({
+                  authorId: posts.authorId,
+                  visibility: posts.visibility,
+                  status: posts.status,
+                  isArchived: posts.isArchived,
+                  blockIsPrivate: blocks.isPrivate,
+                })
+                .from(posts)
+                .leftJoin(blocks, eq(blocks.id, posts.blockId))
+                .where(and(eq(posts.id, postRow.parentId), eq(posts.isDeleted, false)))
+                .limit(1);
+
               let recipientId: string | null = null;
               if (postRow.replyToId) {
                 const [replyTarget] = await tx
@@ -903,15 +970,10 @@ export function createAdminRoutes(deps: AppDeps) {
                 recipientId = replyTarget?.authorId ?? null;
               }
               if (!recipientId) {
-                const [parentPost] = await tx
-                  .select({ authorId: posts.authorId })
-                  .from(posts)
-                  .where(and(eq(posts.id, postRow.parentId), eq(posts.isDeleted, false)))
-                  .limit(1);
                 recipientId = parentPost?.authorId ?? null;
               }
+              const actorLabel = postRow.isAnonymous ? '匿名用户' : postRow.authorName || '用户';
               if (recipientId && recipientId !== postRow.authorId) {
-                const actorLabel = postRow.isAnonymous ? '匿名用户' : postRow.authorName || '用户';
                 await tx
                   .insert(notifications)
                   .values({
@@ -928,6 +990,23 @@ export function createAdminRoutes(deps: AppDeps) {
                     createdAt: now,
                   })
                   .catch(() => {});
+              }
+              if (nextStatus === 'published') {
+                const isPublicPost = Boolean(
+                  parentPost &&
+                    parentPost.status === 'published' &&
+                    !parentPost.isArchived &&
+                    parentPost.visibility === 'public' &&
+                    !parentPost.blockIsPrivate
+                );
+                approvedCommentNotify = {
+                  parentId: postRow.parentId,
+                  commentId: id,
+                  isPublicPost,
+                  recipientId: recipientId && recipientId !== postRow.authorId ? recipientId : null,
+                  authorName: actorLabel,
+                  content: String(postRow.content || ''),
+                };
               }
             }
             if (isFirstApproval && postRow.parentId && postRow.authorId) {
@@ -968,7 +1047,7 @@ export function createAdminRoutes(deps: AppDeps) {
             .set({ reportCount: 0, updatedAt: now })
             .where(eq(posts.id, id));
           if (postRow.parentId) {
-            await recountParentComments(tx, postRow.parentId);
+            await recountParentComments(tx, postRow.parentId, now);
           }
 
           if (currentMediaIds.length > 0) {
@@ -1028,7 +1107,7 @@ export function createAdminRoutes(deps: AppDeps) {
                 eq(contentReports.status, 'open')
               )
             );
-          await recountParentComments(tx, postRow.parentId);
+          await recountParentComments(tx, postRow.parentId, now);
           nextStatus = 'rejected';
         } else if (action === 'archive') {
           const upd = await tx
@@ -1088,6 +1167,21 @@ export function createAdminRoutes(deps: AppDeps) {
               .update(posts)
               .set({ isDeleted: true, updatedAt: now })
               .where(and(eq(posts.parentId, id), eq(posts.isDeleted, false)));
+          } else if (!postRow.replyToId) {
+            /* 删除一级根评论时，级联软删除该根评下的所有子回复，避免孤儿回复破坏计数与 SSR/SPA 一致性 */
+            await tx
+              .update(posts)
+              .set({ isDeleted: true, updatedAt: now })
+              .where(
+                and(
+                  eq(posts.parentId, postRow.parentId),
+                  or(
+                    eq(posts.rootCommentId, id),
+                    and(isNull(posts.rootCommentId), eq(posts.replyToId, id))
+                  ),
+                  eq(posts.isDeleted, false)
+                )
+              );
           }
           await tx
             .delete(pinnedItems)
@@ -1124,10 +1218,10 @@ export function createAdminRoutes(deps: AppDeps) {
         }
 
         if (postRow.parentId && (action === 'delete' || action === 'archive' || action === 'hide')) {
-          await recountParentComments(tx, postRow.parentId);
+          await recountParentComments(tx, postRow.parentId, now);
         }
         if (!postRow.parentId) {
-          await refreshPostTagCounts(tx, id);
+          await refreshPostTagCounts(tx, id, undefined, now);
           if (action === 'approve' && nextStatus === 'published') {
             expAwarded = (await recordFirstPublication(tx, id, now))?.expAwarded;
           }
@@ -1159,7 +1253,7 @@ export function createAdminRoutes(deps: AppDeps) {
           },
           now
         );
-        return { kind: 'ok' };
+        return { kind: 'ok', approvedCommentNotify };
       });
 
       if (outcome.kind === 'conflict') {
@@ -1194,8 +1288,8 @@ export function createAdminRoutes(deps: AppDeps) {
                 .update(mediaAssets)
                 .set({
                   status: 'blocked',
-                  // 登记摘要尚未通过内容复核，不能作为全站附件黑名单。
-                  modProvider: isImage ? 'human' : 'invalid_upload',
+                  // 登记摘要尚未通过内容复核，严禁写入 'human' 等可信黑名单来源，避免客户端未验证 sha256 投毒全站黑名单。
+                  modProvider: 'invalid_upload',
                   modDetail: { reason: 'failed_reverify_before_promote', magicReason: magic?.reason ?? null },
                   updatedAt: now,
                 })
@@ -1279,18 +1373,74 @@ export function createAdminRoutes(deps: AppDeps) {
           const scheduledAt = scheduleAfterApproval && scheduleAfterApproval > readyAt ? scheduleAfterApproval : null;
           const status = scheduledAt ? 'scheduled' : 'published';
           await tx.update(posts).set({ status, scheduledAt, reviewReason: null, updatedAt: readyAt }).where(eq(posts.id, id));
-          await refreshPostTagCounts(tx, id);
+          await refreshPostTagCounts(tx, id, undefined, readyAt);
           if (!scheduledAt) await recordFirstPublication(tx, id, readyAt);
           return status;
         });
         if (!result) return fail(c, ERROR_CODES.CONFLICT, '帖子状态已变更，请刷新后重试', 409);
         nextStatus = result;
       }
+      if (action === 'delete' && !postRow.parentId && Array.isArray(postRow.mediaIds) && postRow.mediaIds.length > 0) {
+        await reclaimOrphanPostMedia(db, storage, id, postRow.mediaIds).catch((err) => {
+          console.warn('[admin] reclaimOrphanPostMedia failed', {
+            postId: id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+      }
       if (action === 'approve' && !postRow.parentId && nextStatus === 'published') {
         scheduleBackground(c, deps, deliverPublication(db, id, {
           kv, now: new Date(deps.now?.() ?? Date.now()), mailSender: deps.mailSender,
           siteOrigin: env.SITE_ORIGIN || new URL(c.req.url).origin, fetchFn: deps.fetchFn,
         }));
+      }
+      if (action === 'approve' && outcome.approvedCommentNotify && nextStatus === 'published') {
+        const notifyInfo = outcome.approvedCommentNotify;
+        const siteOrigin = env.SITE_ORIGIN || new URL(c.req.url).origin;
+        const postUrl = `${siteOrigin.replace(/\/+$/, '')}/post/${notifyInfo.parentId}`;
+        const tasks: Array<Promise<unknown>> = [];
+        if (notifyInfo.isPublicPost) {
+          tasks.push(
+            dispatchRuntimeWebhooks(
+              db,
+              'post.commented',
+              {
+                postId: notifyInfo.parentId,
+                commentId: notifyInfo.commentId,
+                authorName: notifyInfo.authorName,
+              },
+              { fetchFn: deps.fetchFn, lookupFn: deps.dnsLookup },
+            ),
+          );
+        }
+        if (deps.mailSender?.enabled && notifyInfo.recipientId) {
+          tasks.push(
+            (async () => {
+              const [{ config }, [recipient]] = await Promise.all([
+                getCachedSiteConfigRow(db, kv),
+                db
+                  .select({
+                    email: users.email,
+                    emailVerified: users.emailVerified,
+                    emailNotifyReply: users.emailNotifyReply,
+                  })
+                  .from(users)
+                  .where(eq(users.id, notifyInfo.recipientId!))
+                  .limit(1),
+              ]);
+              if (recipient?.email && recipient.emailVerified && recipient.emailNotifyReply) {
+                await deps.mailSender!.send({
+                  to: recipient.email,
+                  subject: `[${config.siteName}] ${notifyInfo.authorName} 回复了你`,
+                  text: `${notifyInfo.content.slice(0, 200)}\n\n查看详情：${postUrl}`,
+                });
+              }
+            })(),
+          );
+        }
+        if (tasks.length > 0) {
+          scheduleBackground(c, deps, Promise.allSettled(tasks));
+        }
       }
       await invalidateBlocksCache(kv);
       return ok(c, { id, action, updated: true, status: nextStatus, bannedAuthor, pendingMediaCount });
@@ -1986,18 +2136,18 @@ export function createAdminRoutes(deps: AppDeps) {
       const gate = requireAdminCap(c, 'manageConfig');
       if (!gate.ok) return gate.response;
 
+      const component = installedUpdateComponent(c.req.query('component'));
+      if (!component) {
+        return fail(c, ERROR_CODES.VALIDATION_ERROR, '更新组件不可用', 400);
+      }
       const clientIp = c.get('clientIp') || 'unknown';
       const nowMs = deps.now ? deps.now() : Date.now();
-      const rl = await checkRouteRateLimit(kv, 'admin-update-check', clientIp, 6, 60_000, nowMs);
+      const rl = await checkRouteRateLimit(kv, `admin-update-check-${component}`, clientIp, 6, 60_000, nowMs);
       if (!rl.allowed) {
         c.header('Retry-After', String(rl.retryAfterSec));
         return fail(c, ERROR_CODES.RATE_LIMITED, '检查更新过于频繁，请稍后再试', 429);
       }
 
-      const component = updateComponent(c.req.query('component'));
-      if (!component || (component === 'gxsc' && !GXSC_INSTALLED)) {
-        return fail(c, ERROR_CODES.VALIDATION_ERROR, '更新组件不可用', 400);
-      }
       const result = await checkForUpdate({
         component,
         fetchFn: deps.fetchFn,
@@ -2042,8 +2192,8 @@ export function createAdminRoutes(deps: AppDeps) {
       if (body === null) {
         return fail(c, ERROR_CODES.VALIDATION_ERROR, '请求体 JSON 格式非法', 400);
       }
-      const component = updateComponent(body.component);
-      if (!component || (component === 'gxsc' && !GXSC_INSTALLED)) {
+      const component = installedUpdateComponent(body.component);
+      if (!component) {
         return fail(c, ERROR_CODES.VALIDATION_ERROR, '更新组件不可用', 400);
       }
       const targetTag = typeof body.targetTag === 'string' ? body.targetTag.trim() : '';
@@ -2085,7 +2235,7 @@ export function createAdminRoutes(deps: AppDeps) {
         null,
         {
           component,
-          message: `更新${component === 'core' ? 'Cardien' : 'GXSC-plugin'}${targetTag ? `（目标 ${targetTag}）` : ''}`,
+          message: `更新${updateLabels[component]}${targetTag ? `（目标 ${targetTag}）` : ''}`,
           requestId: result.request.id,
         },
         new Date(nowMs)

@@ -326,7 +326,7 @@ Node 进程只监听 `127.0.0.1`，公网无法直连；`systemd` 负责守护�
 ### 10.3 关键安全约束
 
 1. **`EO-Connecting-IP` 必须由 Nginx 覆写**。应用在生产环境只信任该头获取客户端 IP；若反代未覆写，客户端可伪造 IP 绕过限流，或使全部流量落入 `unknown` 桶。
-2. **`.env` / `/etc/cardien/api.env` 权限设为 `600`，属主 `cardien`**，且不在版本控制内。
+2. **`.env` / `/etc/cardien/api.env` 权限设为 `0640`，属主 `root:cardien`**（仅允许服务组只读，防止应用账号篡改自身环境文件；若启用独立部署账号 `RUN_AS=cardien-deploy`，需将其加入 `cardien` 组以便迁移脚本只读该文件），且不在版本控制内。
 3. **生产必须配置 `SITE_ORIGIN`（`https://`）**，否则启动 Fail-Fast（CSRF 同源判定依赖它）。
 4. **未初始化前必须配置 `SETUP_TOKEN`**（建议 `openssl rand -hex 24`），初始化完成后可移除。
 5. **PostgreSQL 只监听回环**（`listen_addresses = 'localhost'`），不暴露公网。
@@ -334,19 +334,17 @@ Node 进程只监听 `127.0.0.1`，公网无法直连；`systemd` 负责守护�
 
 ### 10.4 更新与数据安全
 
-**已有站点升级附件功能时需同步 Nginx 配置。** 更新脚本保留系统站点配置。将 `deploy/nginx.conf` 的以下四个子块合并到现有 `location /api/` 内，保留站点域名、证书和上游配置。执行 `sudo nginx -t && sudo systemctl reload nginx`。
+**已有站点升级附件功能时需同步 Nginx 配置。** 更新脚本保留系统站点配置。将 `deploy/nginx.conf` 的以下五个子块合并到现有 `location /api/` 内，保留站点域名、证书和上游配置。执行 `sudo nginx -t && sudo systemctl reload nginx`。
 
-- `/api/upload/local-put/` 仅供本地签名上传使用，关闭请求缓冲并允许最大 1 GiB，实际限额由账户等级和签名决定。如果另有前置代理，也要检查这条路径的请求体上限。R2 和 S3 直传不经过这条路径。
-- `/api/upload/local-private/` 和本地上传路径均关闭访问日志，以免记录签名。
+- `/api/upload/local-put/` 仅供本地签名上传使用，关闭请求缓冲并允许最大 1 GiB，上传超时对齐 Node 的 3600 秒，实际限额由账户等级和签名决定。如果另有前置代理，也要检查这条路径的请求体上限。R2 和 S3 直传不经过这条路径。
+- `/api/upload/local-private/` 与 `/api/upload/local-public/` 均关闭代理响应缓冲（`proxy_buffering off`），避免大附件下载在 Nginx 临时目录落盘；其中 `/api/upload/local-private/` 和本地上传路径同时关闭访问日志，以免记录签名。
 - `/api/upload/complete` 与 `/api/admin/post-status` 保留 JSON 请求体上限，等待响应的超时延长至 300 秒，以便完成大附件校验或人工复审。
 
 上传签名在 60 秒内使用。启用本地磁盘时，Node 的请求接收时限为 1 小时。未完成的音视频及附件预留 66 分钟的空间，包含签名、传输和校验时间。图片仍预留 5 分钟。下一次签发上传地址时清理过期记录，仍在校验的文件继续占用配额。
 
-**组件交付目录不运行上游 Release 更新器。** 按 [README 的更新步骤](../README.md#更新与回滚) 备份、用匹配的本地核心和扩展构建、迁移并重启；以下传统发布脚本只适用于维护同版本完整 Release 的环境。
+按 [README 的更新步骤](../README.md#更新与回滚) 备份。无 Git 检出的分发目录及无法逐项升级的组合走手动部署。
 
-- `deploy/update.sh` 只做「拉代码 → 装运行时依赖 → 替换预编译前端 → 运行时迁移 → 重启」，**不触碰任何业务数据**：
-  - `drizzle/*.sql` 全部幂等（`IF NOT EXISTS` / `ON CONFLICT` / `DO $$ … EXCEPTION`），只新增结构与索引，不删除或截断既有表；
-  - 站点自定义内容（板块、聊天室名、举报理由、反馈分类、违禁词、轮播图）存于 `site_config`，更新过程不覆盖；
-  - 媒体存储独立备份，更新过程不触碰；
-  - 环境变量文件不在仓库内，不会被 `git reset --hard` 覆盖。
-- 更新失败时服务由 systemd 按 `Restart=on-failure` 拉起；如需回滚，`git reset --hard <上一 SHA>` 后重新执行脚本即可（已应用的迁移均为新增结构，回滚代码不需要回滚数据库）。
+- 站长可检查 Cardien 和已安装的 GXSC-plugin、Game-plugin。目标仓库的发布附件须覆盖更新后的完整版本组合，包含前端包与同名 `.sha256`。
+- API 写入更新请求，`cardien-update.path` 触发独立 runner。三个组件共用执行锁。runner 降权执行 `deploy/update.sh`，随后重启 API 并检查健康状态。
+- 核心更新切换提交、重新接入已安装插件、安装运行时依赖、替换前端并执行数据库迁移。插件更新只替换目标插件及组合前端，保留核心和其他插件的版本。
+- 健康检查失败时尝试回滚程序及前端。数据库迁移不会自动撤销，恢复旧核心前须确认兼容性。部署目录之外的环境变量文件和媒体存储单独备份。

@@ -93,6 +93,7 @@ useModalA11y(revisionsOpen, revisionsDialog, {
   onClose: () => { revisionsOpen.value = false; },
 });
 const revisionsLoading = ref(false);
+const revisionsError = ref('');
 const revisions = ref<PostRevisionItem[]>([]);
 const rollbackBusyId = ref<string | null>(null);
 let loadSeq = 0;
@@ -158,6 +159,10 @@ const loadingReplies = ref(new Set<string>());
 
 async function loadMoreReplies(root: CommentItem) {
   if (!post.value || root.nextReplyOffset == null || loadingReplies.value.has(root.id)) return;
+  if (!auth.isLoggedIn && site.config.loginWall === 'soft') {
+    auth.openAuthModal('login', '请先登录');
+    return;
+  }
   const seq = loadSeq;
   loadingReplies.value.add(root.id);
   try {
@@ -171,7 +176,12 @@ async function loadMoreReplies(root: CommentItem) {
     );
     root.nextReplyOffset = page?.nextReplyOffset ?? null;
   } catch (err) {
-    if (seq === loadSeq) site.notify(err instanceof ApiError ? err.message : '加载回复失败', 'error');
+    if (seq !== loadSeq) return;
+    if (err instanceof ApiError && err.code === 'LOGIN_WALL_REQUIRED') {
+      auth.openAuthModal('login', '请先登录');
+    } else {
+      site.notify(err instanceof ApiError ? err.message : '加载回复失败', 'error');
+    }
   } finally {
     loadingReplies.value.delete(root.id);
   }
@@ -320,36 +330,56 @@ async function loadComments(seq = loadSeq, targetId = post.value?.id || postId.v
 }
 
 let revisionsRequest = 0;
-async function openRevisionsModal() {
+async function loadRevisions() {
   if (!post.value) return;
   const request = ++revisionsRequest;
-  revisionsOpen.value = true;
-  revisions.value = [];
+  const targetPostId = post.value.id;
   revisionsLoading.value = true;
+  revisionsError.value = '';
   try {
-    const res = await api.listPostRevisions(post.value.id);
-    if (request !== revisionsRequest || !revisionsOpen.value) return;
+    const res = await api.listPostRevisions(targetPostId);
+    if (request !== revisionsRequest || !revisionsOpen.value || post.value?.id !== targetPostId) return;
     revisions.value = res.revisions || [];
   } catch (err) {
-    if (request !== revisionsRequest || !revisionsOpen.value) return;
-    site.notify(err instanceof ApiError ? err.message : '加载修订历史失败', 'error');
+    if (request !== revisionsRequest || !revisionsOpen.value || post.value?.id !== targetPostId) return;
+    revisionsError.value = err instanceof ApiError ? err.message : '加载修订历史失败';
   } finally {
     if (request === revisionsRequest) revisionsLoading.value = false;
   }
 }
 
+async function openRevisionsModal() {
+  if (!post.value) return;
+  revisionsOpen.value = true;
+  revisions.value = [];
+  await loadRevisions();
+}
+
 async function rollbackToRevision(revId: string) {
   if (!post.value || rollbackBusyId.value) return;
+  const targetPostId = post.value.id;
+  const rev = revisions.value.find((item) => item.id === revId);
+  const current = trackAction();
+  const confirmed = await confirmAction({
+    title: '恢复历史版本',
+    message: rev ? `将帖子恢复为 v${rev.version}，当前正文将被覆盖。` : '将帖子恢复为此历史版本，当前正文将被覆盖。',
+    confirmText: '恢复',
+    danger: true,
+  });
+  if (!confirmed || !current() || !post.value || post.value.id !== targetPostId || rollbackBusyId.value) return;
   rollbackBusyId.value = revId;
   try {
-    await api.rollbackPostRevision(post.value.id, revId);
+    await api.rollbackPostRevision(targetPostId, revId);
+    if (!current() || post.value?.id !== targetPostId) return;
     revisionsOpen.value = false;
     site.notify('已恢复到历史版本', 'success');
     await loadPostAndComments();
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '恢复失败', 'error');
+    if (current() && post.value?.id === targetPostId) {
+      site.notify(err instanceof ApiError ? err.message : '恢复失败', 'error');
+    }
   } finally {
-    rollbackBusyId.value = null;
+    if (current()) rollbackBusyId.value = null;
   }
 }
 
@@ -536,9 +566,11 @@ function appendReplyToTree(comment: CommentItem) {
     void loadPostAndComments();
     return;
   }
-  if (!root.replies) root.replies = [];
+  const existing = root.replies ?? [];
   if (root.nextReplyOffset != null) return;
-  if (!root.replies.some((x) => x.id === comment.id)) root.replies.push(comment);
+  if (!existing.some((x) => x.id === comment.id)) {
+    root.replies = [...existing, comment];
+  }
 }
 
 async function submitReply() {
@@ -598,6 +630,12 @@ function onReplyKeydown(e: KeyboardEvent) {
 
 /* ---------- 作者：修改可见范围 / 删除帖子 ---------- */
 
+const allowUserPlaceholder = computed(() =>
+  auth.user?.role === 'super_admin'
+    ? '手机号 / 用户名 / 昵称 / 用户 ID'
+    : '用户名 / 昵称 / 用户 ID'
+);
+
 function openVisibilityPanel() {
   if (!post.value) return;
   visDraft.value = (post.value.visibility ?? 'public') as PostVisibility;
@@ -619,7 +657,9 @@ async function saveVisibility() {
       : undefined;
 
   if (visDraft.value === 'selected' && (!allowedUserIds || allowedUserIds.length === 0)) {
-    visError.value = '请填写至少一位用户的手机号、昵称或 ID';
+    visError.value = auth.user?.role === 'super_admin'
+      ? '请填写至少一位用户的手机号、用户名、昵称或 ID'
+      : '请填写至少一位用户的用户名、昵称或 ID';
     return;
   }
 
@@ -746,8 +786,12 @@ watch(
   [postId, () => auth.currentUid, () => auth.isLoggedIn],
   ([id, uid], [previousId, previousUid]) => {
     ++actionVersion;
+    ++revisionsRequest;
     sharing.value = false;
     revisionsOpen.value = false;
+    revisionsLoading.value = false;
+    revisionsError.value = '';
+    rollbackBusyId.value = null;
     // Let a guest finish writing after sign-in. Never carry drafts across accounts.
     if (id !== previousId || (previousUid && uid !== previousUid)) {
       commentInput.value = '';
@@ -911,7 +955,7 @@ onUnmounted(() => {
               type="text"
               class="ds-input"
               aria-label="指定可见用户"
-              placeholder="手机号 / 昵称 / 用户 ID"
+              :placeholder="allowUserPlaceholder"
             />
             <p v-if="visError" class="text-[0.75rem] text-[var(--ds-color-danger)]">{{ visError }}</p>
             <div class="flex items-center justify-end gap-2">
@@ -1197,6 +1241,7 @@ onUnmounted(() => {
                   c.id,
                   c.content,
                   c.replies,
+                  c.replies?.length ?? 0,
                   c.nextReplyOffset,
                   loadingReplies.has(c.id),
                   activeReplyRootId === c.id,
@@ -1375,6 +1420,10 @@ onUnmounted(() => {
             <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="revisionsOpen = false">关闭</button>
           </div>
           <p v-if="revisionsLoading" class="py-6 text-center text-sm text-[var(--ds-color-text-3)]">加载中…</p>
+          <div v-else-if="revisionsError" class="py-6 text-center flex flex-col items-center gap-2.5">
+            <p role="alert" class="text-sm text-[var(--ds-color-danger)]">{{ revisionsError }}</p>
+            <button type="button" class="ds-btn ds-btn--sm" @click="loadRevisions">重试</button>
+          </div>
           <p v-else-if="!revisions.length" class="py-6 text-center text-sm text-[var(--ds-color-text-3)]">暂无修订记录</p>
           <div v-else class="max-h-[60vh] overflow-y-auto divide-y divide-[var(--ds-color-border)]">
             <div v-for="rev in revisions" :key="rev.id" class="py-3 flex items-center justify-between gap-3">
@@ -1386,10 +1435,10 @@ onUnmounted(() => {
                 v-if="isOwner"
                 type="button"
                 class="ds-btn ds-btn--sm shrink-0"
-                :disabled="rollbackBusyId === rev.id"
+                :disabled="Boolean(rollbackBusyId)"
                 @click="rollbackToRevision(rev.id)"
               >
-                恢复此版本
+                {{ rollbackBusyId === rev.id ? '恢复中…' : '恢复此版本' }}
               </button>
             </div>
           </div>

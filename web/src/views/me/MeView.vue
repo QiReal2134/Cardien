@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { usePageEnd } from '@web/composables/usePageEnd';
 import { useReadingPosition } from '@web/composables/useReadingPosition';
+import { confirmAction } from '@web/composables/useConfirm';
 import { computed, defineAsyncComponent, nextTick, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { api, ApiError, uploadFileToPresignedUrl, type PostItem } from '@web/api/client';
@@ -10,7 +11,7 @@ import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
 import { computeLevelInfo } from '@shared/levels';
 import { isPluginEnabled } from '@shared/plugins';
-import { extractPlainExcerpt } from '@web/utils/text';
+import { extractPlainExcerpt, sanitizeUrl } from '@web/utils/text';
 import { formatRelativeTime } from '@web/utils/format';
 import {
   getNotificationPermission,
@@ -62,13 +63,14 @@ const userBio = ref<string | null>(null);
 const tabListRef = ref<HTMLElement | null>(null);
 let loadSeq = 0;
 let statsSeq = 0;
+let oauthSeq = 0;
 const loadMore = () => void loadList(false);
 const { loadSentinel, moreError } = usePageEnd(loadMore);
 const listEl = useReadingPosition({
   count: computed(() => items.value.length),
   busy: computed(() => loading.value || loadingMore.value),
   hasMore, moreError, loadMore,
-  controls: { activeTab, sortMode, searchText },
+  controls: { activeTab, postsFilter, sortMode, searchText },
 });
 
 let isUnmounted = false;
@@ -96,6 +98,7 @@ const bindEmailError = ref('');
 const emailNotifySaving = ref(false);
 const oauthProviders = ref<Array<{ id: string; label: string }>>([]);
 const oauthAccounts = ref<Array<{ id: string; provider: string; providerUsername?: string | null; providerEmail?: string | null }>>([]);
+const unbindingIds = ref(new Set<string>());
 
 const visibleTabs = [
   { key: 'posts', label: '帖子' },
@@ -310,14 +313,20 @@ async function handleSaveProfile() {
     return;
   }
 
+  const owner = auth.currentUid;
+  const isCurrentOwner = () => !isUnmounted && auth.isLoggedIn && auth.currentUid === owner;
+
   profileSubmitting.value = true;
   try {
     await auth.updateProfile(payload);
+    if (!isCurrentOwner()) return;
     site.notify('资料已更新', 'success');
   } catch (err) {
-    profileError.value = err instanceof ApiError ? err.message : '保存失败';
+    if (isCurrentOwner()) {
+      profileError.value = err instanceof ApiError ? err.message : '保存失败';
+    }
   } finally {
-    profileSubmitting.value = false;
+    if (isCurrentOwner()) profileSubmitting.value = false;
   }
 }
 
@@ -415,26 +424,35 @@ async function handleChangePassword() {
     pwdError.value = '请填写完整密码';
     return;
   }
+  const owner = auth.currentUid;
+  const isCurrentOwner = () => !isUnmounted && auth.isLoggedIn && auth.currentUid === owner;
   pwdSubmitting.value = true;
   try {
     await api.changePassword({
       currentPassword: currentPassword.value,
       newPassword: newPassword.value,
     });
+    if (!isCurrentOwner()) return;
     currentPassword.value = '';
     newPassword.value = '';
     site.notify('密码已修改', 'success');
   } catch (err) {
-    pwdError.value = err instanceof ApiError ? err.message : '修改失败';
+    if (isCurrentOwner()) {
+      pwdError.value = err instanceof ApiError ? err.message : '修改失败';
+    }
   } finally {
-    pwdSubmitting.value = false;
+    if (isCurrentOwner()) pwdSubmitting.value = false;
   }
 }
 
 async function loadOauthSettings() {
-  if (typeof api.listOAuthProviders !== 'function') return;
+  if (!auth.isLoggedIn || !auth.currentUid || typeof api.listOAuthProviders !== 'function') return;
+  const owner = auth.currentUid;
+  const seq = ++oauthSeq;
+  const isCurrent = () => !isUnmounted && seq === oauthSeq && auth.isLoggedIn && auth.currentUid === owner;
   try {
     const [pRes, aRes] = await Promise.all([api.listOAuthProviders(), api.listOAuthAccounts()]);
+    if (!isCurrent()) return;
     oauthProviders.value = pRes.providers || [];
     oauthAccounts.value = aRes.accounts || [];
   } catch {
@@ -443,26 +461,32 @@ async function loadOauthSettings() {
 }
 
 async function handleSendBindEmailCode() {
+  if (!auth.user || bindEmailSending.value) return;
   bindEmailError.value = '';
   const email = bindEmailAddress.value.trim().toLowerCase();
   if (!email) {
     bindEmailError.value = '请输入邮箱';
     return;
   }
+  const owner = auth.currentUid;
+  const isCurrentOwner = () => !isUnmounted && auth.isLoggedIn && auth.currentUid === owner;
   bindEmailSending.value = true;
   try {
     const res = await api.sendEmailCode(email, 'bind');
+    if (!isCurrentOwner()) return;
     if (res.devCode) bindEmailCode.value = res.devCode;
     site.notify('验证码已发送', 'success');
   } catch (err) {
-    bindEmailError.value = err instanceof ApiError ? err.message : '发送失败';
+    if (isCurrentOwner()) {
+      bindEmailError.value = err instanceof ApiError ? err.message : '发送失败';
+    }
   } finally {
-    bindEmailSending.value = false;
+    if (isCurrentOwner()) bindEmailSending.value = false;
   }
 }
 
 async function handleBindEmail() {
-  if (bindEmailSaving.value) return;
+  if (!auth.user || bindEmailSaving.value) return;
   bindEmailError.value = '';
   const email = bindEmailAddress.value.trim().toLowerCase();
   const code = bindEmailCode.value.trim();
@@ -470,9 +494,12 @@ async function handleBindEmail() {
     bindEmailError.value = '请填写邮箱与 6 位验证码';
     return;
   }
+  const owner = auth.currentUid;
+  const isCurrentOwner = () => !isUnmounted && auth.isLoggedIn && auth.currentUid === owner;
   bindEmailSaving.value = true;
   try {
     const res = await api.bindEmail({ email, code });
+    if (!isCurrentOwner()) return;
     if (auth.user) {
       auth.applySessionUser({ ...auth.user, email: res.email, emailVerified: res.emailVerified });
     }
@@ -480,32 +507,58 @@ async function handleBindEmail() {
     bindEmailCode.value = '';
     site.notify('邮箱已绑定', 'success');
   } catch (err) {
-    bindEmailError.value = err instanceof ApiError ? err.message : '绑定失败';
+    if (isCurrentOwner()) {
+      bindEmailError.value = err instanceof ApiError ? err.message : '绑定失败';
+    }
   } finally {
-    bindEmailSaving.value = false;
+    if (isCurrentOwner()) bindEmailSaving.value = false;
   }
 }
 
 async function toggleEmailNotifyReply() {
   if (!auth.user || emailNotifySaving.value) return;
+  const owner = auth.currentUid;
+  const isCurrentOwner = () => !isUnmounted && auth.isLoggedIn && auth.currentUid === owner;
   emailNotifySaving.value = true;
   try {
     await auth.updateProfile({ emailNotifyReply: !auth.user.emailNotifyReply });
+    if (!isCurrentOwner()) return;
     site.notify('已更新邮件提醒设置', 'success');
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '更新失败', 'error');
+    if (isCurrentOwner()) {
+      site.notify(err instanceof ApiError ? err.message : '更新失败', 'error');
+    }
   } finally {
-    emailNotifySaving.value = false;
+    if (isCurrentOwner()) emailNotifySaving.value = false;
   }
 }
 
 async function handleUnbindOauth(id: string) {
+  if (!auth.user || unbindingIds.value.has(id)) return;
+  const owner = auth.currentUid;
+  const isCurrentOwner = () => !isUnmounted && auth.isLoggedIn && auth.currentUid === owner;
+  const acc = oauthAccounts.value.find((a) => a.id === id);
+  const identity = acc?.providerUsername || acc?.providerEmail;
+  const targetLabel = acc ? (identity ? `${acc.provider}（${identity}）` : acc.provider) : '该第三方账号';
+  const confirmed = await confirmAction({
+    title: '解绑第三方账号',
+    message: `解绑 ${targetLabel} 后将无法继续用该账号直接登录。`,
+    confirmText: '解绑',
+    danger: true,
+  });
+  if (!confirmed || !isCurrentOwner() || unbindingIds.value.has(id)) return;
+  unbindingIds.value.add(id);
   try {
     await api.unbindOAuthAccount(id);
+    if (!isCurrentOwner()) return;
     oauthAccounts.value = oauthAccounts.value.filter((a) => a.id !== id);
     site.notify('已解绑', 'success');
   } catch (err) {
-    site.notify(err instanceof ApiError ? err.message : '解绑失败', 'error');
+    if (isCurrentOwner()) {
+      site.notify(err instanceof ApiError ? err.message : '解绑失败', 'error');
+    }
+  } finally {
+    unbindingIds.value.delete(id);
   }
 }
 
@@ -542,8 +595,16 @@ function onTabKeydown(e: KeyboardEvent) {
 }
 
 function postCoverUrl(post: PostItem): string | null {
-  const first = post.media?.find((m) => Boolean(m?.url));
-  return first?.url ?? null;
+  for (const m of post.media ?? []) {
+    if (!m?.url) continue;
+    const isImage = m.mediaKind
+      ? m.mediaKind === 'image'
+      : !m.mimeType || m.mimeType.startsWith('image/');
+    if (!isImage) continue;
+    const safe = sanitizeUrl(m.url, true);
+    if (safe) return safe;
+  }
+  return null;
 }
 
 watch(
@@ -553,17 +614,35 @@ watch(
     avatarUploading.value = false;
     profileSubmitting.value = false;
     pwdSubmitting.value = false;
+    bindEmailSending.value = false;
+    bindEmailSaving.value = false;
+    emailNotifySaving.value = false;
+    unbindingIds.value.clear();
+    ++oauthSeq;
     if (previous) {
       resettingAuth = true;
       activeTab.value = 'posts';
+      postsFilter.value = 'all';
       searchText.value = '';
       sortMode.value = 'latest';
       currentPassword.value = '';
       newPassword.value = '';
       pwdError.value = '';
+      profileError.value = '';
+      bindEmailAddress.value = '';
+      bindEmailCode.value = '';
+      bindEmailError.value = '';
+      oauthAccounts.value = [];
       userBio.value = null;
       postCount.value = likeCount.value = followerCount.value = followingCount.value = myTotalViews.value = 0;
       void nextTick(() => { resettingAuth = false; });
+    } else if (!loggedIn) {
+      oauthAccounts.value = [];
+      bindEmailAddress.value = '';
+      bindEmailCode.value = '';
+      bindEmailError.value = '';
+      profileError.value = '';
+      postsFilter.value = 'all';
     }
     ++loadSeq;
     ++statsSeq;
@@ -582,6 +661,7 @@ onUnmounted(() => {
   isUnmounted = true;
   ++loadSeq;
   ++statsSeq;
+  ++oauthSeq;
   window.clearTimeout(searchTimer);
 });
 </script>
@@ -904,7 +984,14 @@ onUnmounted(() => {
               <div v-if="oauthAccounts.length" class="flex flex-col gap-2">
                 <div v-for="acc in oauthAccounts" :key="acc.id" class="flex items-center justify-between gap-3 text-sm">
                   <span>{{ acc.provider }} · {{ acc.providerUsername || acc.providerEmail || '已绑定' }}</span>
-                  <button type="button" class="ds-btn ds-btn--sm ds-btn--danger" @click="handleUnbindOauth(acc.id)">解绑</button>
+                  <button
+                    type="button"
+                    class="ds-btn ds-btn--sm ds-btn--danger"
+                    :disabled="unbindingIds.has(acc.id)"
+                    @click="handleUnbindOauth(acc.id)"
+                  >
+                    {{ unbindingIds.has(acc.id) ? '解绑中…' : '解绑' }}
+                  </button>
                 </div>
               </div>
               <div class="flex flex-wrap gap-2">
@@ -987,8 +1074,10 @@ onUnmounted(() => {
               <div v-else ref="listEl" class="px-4 md:px-6 divide-y divide-[var(--ds-color-border)]">
                 <article
                   v-for="post in visibleItems"
-                  :key="post.id" :data-article="post.id"
-                  v-memo="[post.title, post.content, post.blockName, post.status, post.isPinned, post.likeCount, post.commentCount, post.viewCount, post.publishedAt, post.createdAt, postCoverUrl(post)]"
+                  :key="post.id"
+                  :data-article="post.id"
+                  :data-article-slug="post.slug || undefined"
+                  v-memo="[post.slug, post.title, post.content, post.blockName, post.status, post.isPinned, post.likeCount, post.commentCount, post.viewCount, post.publishedAt, post.createdAt, postCoverUrl(post)]"
                   class="ds-cv-row group relative py-4 flex items-start gap-3 focus-within:outline-2 focus-within:outline-[var(--ds-color-focus)]"
                 >
                   <img
@@ -997,6 +1086,8 @@ onUnmounted(() => {
                     alt=""
                     class="order-last w-20 h-14 sm:w-28 sm:h-20 object-cover rounded-[var(--ds-radius-sm)] shrink-0"
                     loading="lazy"
+                    decoding="async"
+                    referrerpolicy="no-referrer"
                   />
                   <div class="min-w-0 flex-1 flex flex-col gap-1.5">
                     <div v-if="post.isPinned || post.blockName || post.status === 'pending' || post.status === 'draft' || post.status === 'scheduled'" class="flex items-center gap-2 text-[0.8125rem] text-[var(--ds-color-text-3)]">

@@ -83,10 +83,19 @@ function tryParseResp(buf: Buffer, offset = 0): RespParseResult | null {
   throw new Error(`Unexpected RESP prefix: ${prefix}`);
 }
 
+export interface RedisKvOptions {
+  keyPrefix?: string;
+  connectTimeoutMs?: number;
+  commandTimeoutMs?: number;
+}
+
 export class RedisKvStore implements KvStore {
   private readonly cfg: ParsedRedisUrl;
   private readonly keyPrefix: string;
+  private readonly connectTimeoutMs: number;
+  private readonly commandTimeoutMs: number;
   private socket: net.Socket | tls.TLSSocket | null = null;
+  private connectingSocket: net.Socket | tls.TLSSocket | null = null;
   private connectPromise: Promise<net.Socket | tls.TLSSocket> | null = null;
   private recvBuffer = Buffer.alloc(0);
   private pending: Array<{
@@ -95,9 +104,11 @@ export class RedisKvStore implements KvStore {
     timer: ReturnType<typeof setTimeout>;
   }> = [];
 
-  constructor(redisUrl: string, opts: { keyPrefix?: string } = {}) {
+  constructor(redisUrl: string, opts: RedisKvOptions = {}) {
     this.cfg = parseRedisUrl(redisUrl);
     this.keyPrefix = opts.keyPrefix ?? 'cardien:';
+    this.connectTimeoutMs = opts.connectTimeoutMs ?? 5000;
+    this.commandTimeoutMs = opts.commandTimeoutMs ?? 3000;
   }
 
   private k(key: string): string {
@@ -112,42 +123,76 @@ export class RedisKvStore implements KvStore {
     }
   }
 
+  private tearDownSocket(sock: net.Socket | tls.TLSSocket, err: Error): void {
+    const isActive = this.socket === sock || this.connectingSocket === sock;
+    if (this.socket === sock) this.socket = null;
+    if (this.connectingSocket === sock) this.connectingSocket = null;
+    if (isActive) {
+      this.recvBuffer = Buffer.alloc(0);
+      this.failAllPending(err);
+    }
+    if (!sock.destroyed) {
+      sock.destroy();
+    }
+  }
+
   private async ensureSocket(): Promise<net.Socket | tls.TLSSocket> {
     if (this.socket && !this.socket.destroyed) return this.socket;
     if (this.connectPromise) return this.connectPromise;
 
-    this.connectPromise = new Promise<net.Socket | tls.TLSSocket>((resolveConn, rejectConn) => {
-      const sock = this.cfg.useTls
-        ? tls.connect({ host: this.cfg.host, port: this.cfg.port, servername: this.cfg.host })
-        : net.createConnection({ host: this.cfg.host, port: this.cfg.port });
-
-      const onError = (err: Error) => {
-        sock.destroy();
-        if (this.socket === sock) this.socket = null;
-        this.connectPromise = null;
-        this.failAllPending(err);
+    const p = new Promise<net.Socket | tls.TLSSocket>((resolveConn, rejectConn) => {
+      let settled = false;
+      const settleResolve = (s: net.Socket | tls.TLSSocket) => {
+        if (settled) return;
+        settled = true;
+        resolveConn(s);
+      };
+      const settleReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
         rejectConn(err);
       };
 
-      sock.setTimeout(5000, () => {
-        onError(new Error('Redis socket timeout'));
+      const sock = this.cfg.useTls
+        ? tls.connect({
+            host: this.cfg.host,
+            port: this.cfg.port,
+            ...(net.isIP(this.cfg.host) ? {} : { servername: this.cfg.host }),
+          })
+        : net.createConnection({ host: this.cfg.host, port: this.cfg.port });
+
+      this.connectingSocket = sock;
+      this.recvBuffer = Buffer.alloc(0);
+
+      const handleDisconnect = (err: Error) => {
+        if (this.connectPromise === p) this.connectPromise = null;
+        this.tearDownSocket(sock, err);
+        settleReject(err);
+      };
+
+      sock.setTimeout(this.connectTimeoutMs, () => {
+        handleDisconnect(new Error('Redis socket timeout'));
       });
 
-      sock.once('error', onError);
+      /* Keep persistent 'error' listener for the entire socket lifetime so post-connect
+         TCP/TLS errors never become unhandled 'error' events crashing the process. */
+      sock.on('error', (err: Error) => {
+        handleDisconnect(err instanceof Error ? err : new Error(String(err)));
+      });
+
       sock.on('close', () => {
-        if (this.socket === sock) this.socket = null;
-        this.failAllPending(new Error('Redis connection closed'));
+        handleDisconnect(new Error('Redis connection closed'));
       });
 
       sock.on('data', (chunk: Buffer) => {
+        if (sock !== this.socket && sock !== this.connectingSocket) return;
         this.recvBuffer = Buffer.concat([this.recvBuffer, chunk]);
         while (this.pending.length > 0) {
           let parsed: RespParseResult | null;
           try {
             parsed = tryParseResp(this.recvBuffer, 0);
           } catch (err) {
-            this.recvBuffer = Buffer.alloc(0);
-            this.failAllPending(err instanceof Error ? err : new Error(String(err)));
+            handleDisconnect(err instanceof Error ? err : new Error(String(err)));
             return;
           }
           if (!parsed) break;
@@ -160,10 +205,7 @@ export class RedisKvStore implements KvStore {
       });
 
       const onReady = async () => {
-        sock.removeListener('error', onError);
         sock.setTimeout(0);
-        this.socket = sock;
-        this.connectPromise = null;
         try {
           if (this.cfg.password) {
             const authArgs = this.cfg.username
@@ -174,11 +216,16 @@ export class RedisKvStore implements KvStore {
           if (this.cfg.db > 0) {
             await this.sendRaw(sock, ['SELECT', this.cfg.db]);
           }
-          resolveConn(sock);
+          if (sock.destroyed || settled || this.connectingSocket !== sock) {
+            throw new Error('Redis connection closed during handshake');
+          }
+          /* Only expose this.socket after AUTH and SELECT have both succeeded */
+          this.socket = sock;
+          this.connectingSocket = null;
+          if (this.connectPromise === p) this.connectPromise = null;
+          settleResolve(sock);
         } catch (err) {
-          sock.destroy();
-          this.socket = null;
-          rejectConn(err instanceof Error ? err : new Error(String(err)));
+          handleDisconnect(err instanceof Error ? err : new Error(String(err)));
         }
       };
 
@@ -189,16 +236,24 @@ export class RedisKvStore implements KvStore {
       }
     });
 
-    return this.connectPromise;
+    this.connectPromise = p;
+    return p;
   }
 
   private sendRaw(sock: net.Socket | tls.TLSSocket, args: Array<string | number>): Promise<unknown> {
+    if (sock.destroyed || !sock.writable) {
+      return Promise.reject(new Error('Redis socket not writable'));
+    }
     return new Promise((resolveCmd, rejectCmd) => {
       const timer = setTimeout(() => {
-        rejectCmd(new Error('Redis command timeout'));
-      }, 3000);
+        this.tearDownSocket(sock, new Error('Redis command timeout'));
+      }, this.commandTimeoutMs);
       this.pending.push({ resolve: resolveCmd, reject: rejectCmd, timer });
-      sock.write(encodeRespCommand(args));
+      try {
+        sock.write(encodeRespCommand(args));
+      } catch (err) {
+        this.tearDownSocket(sock, err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
@@ -239,9 +294,18 @@ export class RedisKvStore implements KvStore {
   }
 
   async close(): Promise<void> {
-    if (this.socket && !this.socket.destroyed) {
-      this.socket.destroy();
-    }
+    const active = this.socket;
+    const connecting = this.connectingSocket;
     this.socket = null;
+    this.connectingSocket = null;
+    this.connectPromise = null;
+    this.recvBuffer = Buffer.alloc(0);
+    this.failAllPending(new Error('Redis client closed'));
+    if (active && !active.destroyed) {
+      active.destroy();
+    }
+    if (connecting && connecting !== active && !connecting.destroyed) {
+      connecting.destroy();
+    }
   }
 }

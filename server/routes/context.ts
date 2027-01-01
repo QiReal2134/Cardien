@@ -4,19 +4,23 @@
 
 import type { Context } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
-import { and, asc, eq, inArray, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, lte, ne, or, sql, type SQL } from 'drizzle-orm';
 import type { z } from 'zod';
 import { ERROR_CODES } from '../../shared/constants';
 import type { AppEnv } from '../env';
 import type { DbClient, DbExecutor } from '../db/client';
+import { ilikeEscaped } from '../db/escape';
+import { getSiteConfigRow } from '../db/queries/config';
 import { auditLogs, blocks, forbiddenWords, mediaAssets, posts, sessions, users } from '../db/schema';
 import type { KvStore } from '../services/cache-kv';
+import type { DnsLookupFn } from '../services/extensions';
 import type { ForbiddenWordRule, ModerationService } from '../services/moderation';
 import { randomId } from '../services/password';
 import type { StorageService } from '../services/storage-r2';
 import type { SmsSender } from '../services/sms';
 import type { MailSender } from '../services/mailer';
 import type { AuthSession, AuthUser } from '../middleware/auth';
+import { isNotEffectivelyBannedOrNullSql, isNotEffectivelyBannedSql } from './ban-filter';
 
 export type RealtimeBroadcastFn = (
   roomId: string,
@@ -37,6 +41,7 @@ export interface AppDeps {
   resolveSocketIp?: (req: Request) => string | undefined;
   realtimeBroadcast?: RealtimeBroadcastFn;
   fetchFn?: typeof fetch;
+  dnsLookup?: DnsLookupFn;
   waitUntil?: (promise: Promise<unknown>) => void;
 }
 
@@ -303,7 +308,8 @@ export interface CachedBlockSummary {
  */
 export async function loadBlocksWithPostCounts(
   db: DbExecutor,
-  kv?: KvStore | null
+  kv?: KvStore | null,
+  now: Date = new Date()
 ): Promise<CachedBlockSummary[]> {
   if (kv) {
     try {
@@ -345,7 +351,7 @@ export async function loadBlocksWithPostCounts(
           eq(posts.isArchived, false),
           eq(posts.status, 'published'),
           eq(posts.visibility, 'public'),
-          or(isNull(users.isBanned), eq(users.isBanned, false))
+          isNotEffectivelyBannedOrNullSql(now)
         )
       )
       .groupBy(posts.blockId),
@@ -466,9 +472,31 @@ export async function broadcastChatEvent(
   }
 }
 
+/**
+ * 评论可见根评约束：一级评论直接通过；子回复必须挂在未删、未归档、已发布且作者未被有效封禁的一级评论之下。
+ */
+export function hasLiveRootCommentSql(parentId: string, now: Date = new Date()): SQL {
+  const nowIso = now.toISOString();
+  return or(
+    isNull(posts.replyToId),
+    sql`EXISTS (
+      SELECT 1 FROM posts rc
+      INNER JOIN users rcu ON rcu.id = rc.author_id
+      WHERE rc.id = COALESCE(${posts.rootCommentId}, ${posts.replyToId})
+        AND rc.parent_id = ${parentId}
+        AND rc.reply_to_id IS NULL
+        AND rc.is_deleted = FALSE
+        AND rc.is_archived = FALSE
+        AND rc.status = 'published'
+        AND (rcu.is_banned = FALSE OR (rcu.banned_until IS NOT NULL AND rcu.banned_until <= ${nowIso}::timestamptz))
+    )`
+  )!;
+}
+
 export async function recountParentComments(
   db: DbExecutor,
-  parentId: string | null
+  parentId: string | null,
+  now: Date = new Date()
 ): Promise<void> {
   if (!parentId) return;
   /* 先锁定父帖行，防止与并发评论插入（comment_count + 1）产生计数覆盖漂移 */
@@ -489,13 +517,110 @@ export async function recountParentComments(
         eq(posts.status, 'published'),
         eq(posts.isDeleted, false),
         eq(posts.isArchived, false),
-        eq(users.isBanned, false)
+        isNotEffectivelyBannedSql(now),
+        hasLiveRootCommentSql(parentId, now)
       )
     );
   await db
     .update(posts)
     .set({ commentCount: Number(rows[0]?.cnt ?? 0) })
     .where(eq(posts.id, parentId));
+}
+
+/**
+ * 删帖后回收孤儿已过审媒体：仅当该媒体未被任何其他未删主帖、用户头像或站点配置（海报/鸣谢）引用时，
+ * 才删除 media_assets 行与底层对象，绝不破坏跨帖去重共享媒体或黑名单记录。
+ */
+export async function reclaimOrphanPostMedia(
+  db: DbClient,
+  storage: StorageService,
+  deletedPostId: string,
+  mediaIds: readonly string[]
+): Promise<string[]> {
+  const uniqueIds = [...new Set(mediaIds.filter((id): id is string => typeof id === 'string' && id.length > 0))].sort();
+  if (uniqueIds.length === 0) return [];
+
+  const reclaimedKeys: string[] = [];
+  const reclaimedIds: string[] = [];
+
+  await db.transaction(async (tx) => {
+    for (const mid of uniqueIds) {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`media-vis:${mid}`}))`);
+    }
+
+    const assets = await tx
+      .select({
+        id: mediaAssets.id,
+        r2Key: mediaAssets.r2Key,
+        status: mediaAssets.status,
+      })
+      .from(mediaAssets)
+      .where(and(inArray(mediaAssets.id, uniqueIds), eq(mediaAssets.status, 'approved')));
+
+    if (assets.length === 0) return;
+
+    const { config } = await getSiteConfigRow(tx);
+    const configUrls = [
+      ...(Array.isArray(config.posterSlides) ? config.posterSlides.map((s) => String(s?.url || '').trim()) : []),
+      ...(Array.isArray(config.credits) ? config.credits.map((c) => String(c?.avatarUrl || '').trim()) : []),
+    ].filter(Boolean);
+
+    for (const asset of assets) {
+      const otherPostRefs = await tx
+        .select({ id: posts.id })
+        .from(posts)
+        .where(
+          and(
+            ne(posts.id, deletedPostId),
+            isNull(posts.parentId),
+            eq(posts.isDeleted, false),
+            sql`${posts.mediaIds} @> CAST(${JSON.stringify([asset.id])} AS JSONB)`
+          )
+        )
+        .limit(1);
+      if (otherPostRefs.length > 0) continue;
+
+      const publicUrl = storage.getPublicUrl(asset.r2Key);
+      const encodedKey = asset.r2Key.split('/').map(encodeURIComponent).join('/');
+      if (
+        configUrls.some(
+          (u) => (publicUrl && u === publicUrl) || u.includes(asset.r2Key) || u.includes(encodedKey)
+        )
+      ) {
+        continue;
+      }
+
+      const avatarConds: SQL[] = [ilikeEscaped(users.avatarUrl, asset.r2Key)];
+      if (encodedKey !== asset.r2Key) avatarConds.push(ilikeEscaped(users.avatarUrl, encodedKey));
+      if (publicUrl) avatarConds.push(eq(users.avatarUrl, publicUrl));
+      const avatarRefs = await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(or(...avatarConds)!)
+        .limit(1);
+      if (avatarRefs.length > 0) continue;
+
+      const deleted = await tx
+        .delete(mediaAssets)
+        .where(and(eq(mediaAssets.id, asset.id), eq(mediaAssets.status, 'approved')))
+        .returning({ id: mediaAssets.id });
+      if (deleted.length > 0) {
+        reclaimedIds.push(asset.id);
+        reclaimedKeys.push(asset.r2Key);
+      }
+    }
+  });
+
+  for (const key of reclaimedKeys) {
+    await storage.deleteObject(key).catch((err) => {
+      console.warn('[media] orphan deleteObject failed', {
+        key,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+  }
+
+  return reclaimedIds;
 }
 
 export interface HydratedMediaItem {

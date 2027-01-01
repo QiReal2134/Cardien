@@ -5,6 +5,7 @@ import { RouterLink, useRoute, useRouter } from 'vue-router';
 import {
   ALLOWED_AUDIO_MIME_TYPES,
   ALLOWED_FILE_MIME_TYPES,
+  ALLOWED_UPLOAD_MIME_SET,
   ALLOWED_VIDEO_MIME_TYPES,
   ATTACHMENT_VERIFY_TIMEOUT_MS,
   MAX_IMAGE_SIZE_BYTES,
@@ -19,7 +20,7 @@ import {
   type PostStatus,
 } from '@shared/constants';
 import { formatAttachmentSizeLimit, formatUploadSizeError, getAttachmentSizeLimit } from '@shared/levels';
-import { api, ApiError, uploadFileToPresignedUrl } from '@web/api/client';
+import { api, ApiError, uploadFileToPresignedUrl, uploadMultipartFile, type UploadCompletedPart } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
@@ -40,6 +41,7 @@ interface UploadedImageEntry {
   previewUrl: string;
   visibility: MediaVisibility;
   status: 'compressing' | 'uploading' | 'checking' | 'approved' | 'review' | 'error';
+  cancel?: () => void;
   progress: number;
   sizeText: string;
   errorText?: string;
@@ -66,7 +68,11 @@ const auth = useAuthStore();
 const prefs = usePrefsStore();
 const site = useSiteStore();
 const blog = computed(() => site.config.siteMode === 'blog');
-const blogReadOnly = computed(() => blog.value && (!auth.isLoggedIn || auth.user?.role !== 'super_admin'));
+const isSiteOwner = computed(() => auth.user?.role === 'super_admin');
+const allowUserPlaceholder = computed(() =>
+  isSiteOwner.value ? '用户名 / 昵称 / 手机号 / 用户 ID' : '用户名 / 昵称 / 用户 ID'
+);
+const blogReadOnly = computed(() => blog.value && (!auth.isLoggedIn || !isSiteOwner.value));
 
 // App keys the editor by edit ID. Keep the outgoing editor's mode stable
 // during the leave transition so it never writes a post into the new draft.
@@ -110,11 +116,71 @@ const fileInputEl = ref<HTMLInputElement | null>(null);
 const attachInputEl = ref<HTMLInputElement | null>(null);
 const attachmentLimit = computed(() => getAttachmentSizeLimit(auth.user));
 const attachmentLimitText = computed(() => formatAttachmentSizeLimit(attachmentLimit.value));
+const MIME_ALIASES: Readonly<Record<string, string>> = {
+  'application/x-zip-compressed': 'application/zip',
+  'application/x-zip': 'application/zip',
+  'multipart/x-zip': 'application/zip',
+  'audio/x-m4a': 'audio/mp4',
+  'audio/m4a': 'audio/mp4',
+  'audio/x-wav': 'audio/wav',
+  'audio/wave': 'audio/wav',
+  'audio/vnd.wave': 'audio/wav',
+  'audio/mp3': 'audio/mpeg',
+  'audio/x-mpeg': 'audio/mpeg',
+  'application/ogg': 'audio/ogg',
+  'text/x-markdown': 'text/markdown',
+  'image/jpg': 'image/jpeg',
+};
+
+const EXT_TO_UPLOAD_MIME: Readonly<Record<string, string>> = {
+  webp: 'image/webp',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  gif: 'image/gif',
+  mp3: 'audio/mpeg',
+  ogg: 'audio/ogg',
+  oga: 'audio/ogg',
+  wav: 'audio/wav',
+  weba: 'audio/webm',
+  m4a: 'audio/mp4',
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  pdf: 'application/pdf',
+  zip: 'application/zip',
+  txt: 'text/plain',
+  md: 'text/markdown',
+  markdown: 'text/markdown',
+};
+
+function resolveAttachmentMime(file: Pick<File, 'name' | 'type'>): string | null {
+  const raw = (file.type || '').split(';')[0]!.trim().toLowerCase();
+  if (raw && raw !== 'application/octet-stream') {
+    const mapped = MIME_ALIASES[raw] ?? raw;
+    return ALLOWED_UPLOAD_MIME_SET.has(mapped) ? mapped : null;
+  }
+  const dot = file.name.lastIndexOf('.');
+  if (dot > 0 && dot < file.name.length - 1) {
+    const ext = file.name.slice(dot + 1).toLowerCase();
+    const mapped = EXT_TO_UPLOAD_MIME[ext];
+    if (mapped && ALLOWED_UPLOAD_MIME_SET.has(mapped)) return mapped;
+  }
+  return null;
+}
+
 const attachmentAccept = [
   ...ALLOWED_AUDIO_MIME_TYPES,
   ...ALLOWED_VIDEO_MIME_TYPES,
   ...ALLOWED_FILE_MIME_TYPES,
+  '.mp3',
+  '.ogg',
+  '.wav',
+  '.weba',
+  '.m4a',
+  '.mp4',
+  '.webm',
   '.md',
+  '.markdown',
   '.txt',
   '.pdf',
   '.zip',
@@ -344,6 +410,7 @@ function resetComposeFields() {
   activeTopic.value = undefined;
   unavailableTopic.value = '';
   for (const img of images.value) {
+    img.cancel?.();
     if (img.previewUrl.startsWith('blob:')) {
       URL.revokeObjectURL(img.previewUrl);
     }
@@ -444,12 +511,14 @@ async function addImages(files: File[]) {
   for (const file of files.slice(0, remaining)) {
     if (isUnmounted || session !== editorSession.value || !remainingMedia.value) return;
     const mediaVisibility = requiredMediaVisibility.value;
+    const controller = new AbortController();
     const entry = reactive<UploadedImageEntry>({
       order: nextMediaOrder++,
       localId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
       previewUrl: '',
       visibility: mediaVisibility,
       status: 'compressing',
+      cancel: () => controller.abort(),
       progress: 5,
       sizeText: formatBytes(file.size),
     });
@@ -463,7 +532,7 @@ async function addImages(files: File[]) {
           entry.progress = Math.round(p.percent * 0.35);
         },
       });
-      if (isUnmounted || !images.value.some((i) => i.localId === entry.localId)) {
+      if (controller.signal.aborted || isUnmounted || !images.value.some((i) => i.localId === entry.localId)) {
         if (compressed.previewUrl.startsWith('blob:')) {
           URL.revokeObjectURL(compressed.previewUrl);
         }
@@ -483,8 +552,8 @@ async function addImages(files: File[]) {
         mimeType: compressed.mimeType,
         visibility: currentMediaVisibility,
         filename: `${compressed.sha256.slice(0, 12)}.${compressed.extension}`,
-      });
-      if (isUnmounted || !images.value.some((i) => i.localId === entry.localId)) {
+      }, { signal: controller.signal });
+      if (controller.signal.aborted || isUnmounted || !images.value.some((i) => i.localId === entry.localId)) {
         if (isUnmounted) return;
         continue;
       }
@@ -508,9 +577,10 @@ async function addImages(files: File[]) {
         (pct) => {
           entry.progress = 40 + Math.round(pct * 0.45);
         },
-        presign.requiredHeaders
+        presign.requiredHeaders,
+        controller.signal
       );
-      if (isUnmounted || !images.value.some((i) => i.localId === entry.localId)) {
+      if (controller.signal.aborted || isUnmounted || !images.value.some((i) => i.localId === entry.localId)) {
         if (isUnmounted) return;
         continue;
       }
@@ -518,8 +588,8 @@ async function addImages(files: File[]) {
       entry.status = 'checking';
       entry.progress = 90;
 
-      const done = await api.completeUpload({ mediaId: presign.mediaId });
-      if (isUnmounted || !images.value.some((i) => i.localId === entry.localId)) {
+      const done = await api.completeUpload({ mediaId: presign.mediaId }, { signal: controller.signal });
+      if (controller.signal.aborted || isUnmounted || !images.value.some((i) => i.localId === entry.localId)) {
         if (isUnmounted) return;
         continue;
       }
@@ -531,12 +601,14 @@ async function addImages(files: File[]) {
         entry.progress = 100;
       }
     } catch (err) {
-      if (isUnmounted || !images.value.some((i) => i.localId === entry.localId)) {
+      if (controller.signal.aborted || isUnmounted || !images.value.some((i) => i.localId === entry.localId)) {
         if (isUnmounted) return;
         continue;
       }
       entry.status = 'error';
       entry.errorText = err instanceof Error ? err.message : '图片处理或上传失败';
+    } finally {
+      entry.cancel = undefined;
     }
   }
 }
@@ -545,6 +617,7 @@ function removeImage(localId: string) {
   const idx = images.value.findIndex((i) => i.localId === localId);
   if (idx !== -1) {
     const [removed] = images.value.splice(idx, 1);
+    removed?.cancel?.();
     if (removed?.previewUrl.startsWith('blob:')) {
       URL.revokeObjectURL(removed.previewUrl);
     }
@@ -566,21 +639,32 @@ async function addAttachments(files: File[]) {
   }
   const session = editorSession.value;
   const warnings = new Set<string>();
-  const accepted = files.filter(file => {
+  const accepted: Array<{ file: File; mime: string }> = [];
+  for (const file of files) {
+    if (file.size <= 0) {
+      warnings.add('文件不能为空');
+      continue;
+    }
+    const mime = resolveAttachmentMime(file);
+    if (!mime) {
+      warnings.add('不支持的媒体或附件格式');
+      continue;
+    }
     // The file picker can override `accept`. This path sends original bytes without image compression.
-    const isImage = file.type.startsWith('image/');
+    const isImage = mime.startsWith('image/');
     const limit = isImage ? MAX_IMAGE_SIZE_BYTES : attachmentLimit.value;
-    if (file.size <= limit) return true;
-    warnings.add(formatUploadSizeError(limit, isImage));
-    return false;
-  });
+    if (file.size > limit) {
+      warnings.add(formatUploadSizeError(limit, isImage));
+      continue;
+    }
+    accepted.push({ file, mime });
+  }
   for (const warning of warnings) site.notify(warning, 'warning');
   if (accepted.length > remainingAttachments.value) {
     site.notify(`还可添加 ${remainingAttachments.value} 个附件`, 'warning');
   }
-  for (const file of accepted.slice(0, remainingAttachments.value)) {
+  for (const { file, mime } of accepted.slice(0, remainingAttachments.value)) {
     if (isUnmounted || session !== editorSession.value || !remainingAttachments.value) return;
-    const mime = (file.type || 'application/octet-stream').toLowerCase();
     const kind: 'audio' | 'video' | 'file' = mime.startsWith('audio/')
       ? 'audio'
       : mime.startsWith('video/')
@@ -601,40 +685,72 @@ async function addAttachments(files: File[]) {
       sizeText: formatBytes(file.size),
     });
     attachments.value.push(entry);
+    let activeMultipartMediaId: string | undefined;
     try {
       const sha256 = await computeAttachmentSha256(file, controller.signal, fraction => {
         entry.progress = Math.round(fraction * 20);
       });
-      if (isUnmounted || session !== editorSession.value || !attachments.value.includes(entry)) continue;
+      if (controller.signal.aborted || isUnmounted || session !== editorSession.value || !attachments.value.includes(entry)) continue;
+      const currentMediaVisibility = requiredMediaVisibility.value;
+      entry.visibility = currentMediaVisibility;
       const presign = await api.presignUpload({
         sha256,
         sizeBytes: file.size,
         mimeType: mime,
-        visibility: mediaVisibility,
+        visibility: currentMediaVisibility,
         purpose: 'attachment',
         filename: file.name,
-      });
-      if (isUnmounted || !attachments.value.some((a) => a.localId === entry.localId)) continue;
+        allowMultipart: true,
+      }, { signal: controller.signal });
+      if (controller.signal.aborted || isUnmounted || !attachments.value.some((a) => a.localId === entry.localId)) {
+        if (presign.multipart) {
+          void api.abortMultipartUpload({ mediaId: presign.mediaId }).catch(() => {});
+        }
+        continue;
+      }
       entry.mediaId = presign.mediaId;
       if (presign.deduplicated) {
         entry.status = presign.status === 'review' ? 'review' : 'approved';
         entry.progress = 100;
         continue;
       }
-      if (!presign.uploadUrl) throw new Error('未返回上传地址');
-      await uploadFileToPresignedUrl(
-        presign.uploadUrl,
-        file,
-        mime,
-        (pct) => { entry.progress = 20 + Math.round(pct * 0.7); },
-        presign.requiredHeaders,
-        controller.signal,
-      );
-      if (controller.signal.aborted) continue;
+      let completedParts: UploadCompletedPart[] | undefined;
+      if (presign.multipart) {
+        activeMultipartMediaId = presign.mediaId;
+        completedParts = await uploadMultipartFile({
+          mediaId: presign.mediaId,
+          blob: file,
+          partSize: presign.multipart.partSize,
+          partCount: presign.multipart.partCount,
+          onProgress: (pct) => { entry.progress = 20 + Math.round(pct * 0.7); },
+          signal: controller.signal,
+        });
+      } else {
+        if (!presign.uploadUrl) throw new Error('未返回上传地址');
+        await uploadFileToPresignedUrl(
+          presign.uploadUrl,
+          file,
+          mime,
+          (pct) => { entry.progress = 20 + Math.round(pct * 0.7); },
+          presign.requiredHeaders,
+          controller.signal,
+        );
+      }
+      if (controller.signal.aborted || isUnmounted || !attachments.value.some((a) => a.localId === entry.localId)) {
+        if (activeMultipartMediaId) {
+          const abortId = activeMultipartMediaId;
+          activeMultipartMediaId = undefined;
+          void api.abortMultipartUpload({ mediaId: abortId }).catch(() => {});
+        }
+        continue;
+      }
       entry.status = 'checking';
-      const done = await api.completeUpload({ mediaId: presign.mediaId }, {
-        timeoutMs: ATTACHMENT_VERIFY_TIMEOUT_MS, signal: controller.signal,
-      });
+      activeMultipartMediaId = undefined;
+      const done = await api.completeUpload(
+        completedParts ? { mediaId: presign.mediaId, parts: completedParts } : { mediaId: presign.mediaId },
+        { timeoutMs: ATTACHMENT_VERIFY_TIMEOUT_MS, signal: controller.signal },
+      );
+      if (controller.signal.aborted || isUnmounted || !attachments.value.some((a) => a.localId === entry.localId)) continue;
       if (done.status === 'blocked') {
         entry.status = 'error';
         entry.errorText = done.message || '附件未通过审核';
@@ -643,7 +759,12 @@ async function addAttachments(files: File[]) {
         entry.progress = 100;
       }
     } catch (err) {
-      if (controller.signal.aborted) continue;
+      if (activeMultipartMediaId) {
+        const abortId = activeMultipartMediaId;
+        activeMultipartMediaId = undefined;
+        void api.abortMultipartUpload({ mediaId: abortId }).catch(() => {});
+      }
+      if (controller.signal.aborted || isUnmounted || !attachments.value.some((a) => a.localId === entry.localId)) continue;
       entry.status = 'error';
       entry.errorText = err instanceof Error ? err.message : '附件上传失败';
     } finally {
@@ -781,7 +902,12 @@ async function submitPost(submitAsDraft = false) {
       : undefined;
 
   if (visibility.value === 'selected' && (!allowedUserIds || allowedUserIds.length === 0)) {
-    fail('compose-allow', '请填写至少一位用户的手机号、昵称或 ID');
+    fail(
+      'compose-allow',
+      isSiteOwner.value
+        ? '请填写至少一位用户的用户名、昵称、手机号或 ID'
+        : '请填写至少一位用户的用户名、昵称或 ID'
+    );
     return;
   }
 
@@ -1035,7 +1161,18 @@ async function loadEditPost() {
     originalMediaIds = readyMediaIds.value;
     initialEdit = editSnapshot();
     editReady.value = true;
-    const privateItems = (p.media || []).filter((m) => !m.url && m.visibility === 'private' && m.id);
+    const privateImageIds = new Set(
+      images.value.map((entry) => entry.mediaId).filter((id): id is string => Boolean(id))
+    );
+    const privateItems = (p.media || []).filter(
+      (m) =>
+        !m.url &&
+        m.visibility === 'private' &&
+        Boolean(m.id) &&
+        privateImageIds.has(m.id) &&
+        (!m.mediaKind || m.mediaKind === 'image') &&
+        (!m.mimeType || m.mimeType.startsWith('image/'))
+    );
     if (privateItems.length) {
       void Promise.all(
         privateItems.map(async (m) => {
@@ -1060,6 +1197,7 @@ async function loadEditPost() {
 onUnmounted(() => {
   isUnmounted = true;
   for (const entry of attachments.value) entry.cancel?.();
+  for (const img of images.value) img.cancel?.();
   if (draftTimer !== null) saveDraftNow();
   for (const img of images.value) {
     if (img.previewUrl.startsWith('blob:')) URL.revokeObjectURL(img.previewUrl);
@@ -1207,7 +1345,7 @@ onUnmounted(() => {
                   v-model="allowedUserIdsText"
                   type="text"
                   class="ds-input"
-                  placeholder="手机号 / 昵称 / 用户 ID"
+                  :placeholder="allowUserPlaceholder"
                 />
                 <p v-if="invalidId === 'compose-allow'" id="compose-error" role="alert" class="ds-field-error">{{ submitError }}</p>
               </div>

@@ -217,6 +217,23 @@ function parseTarVerboseLine(line) {
   return null;
 }
 
+export function checkTarballEntries(names) {
+  const problems = [];
+  let indexHtml = 0;
+  let assets = 0;
+  for (const entry of names) {
+    if (entry.includes('\\')) problems.push(`条目含反斜杠（zip 打包痕迹）：${entry}`);
+    if (entry.startsWith('/')) problems.push(`条目为绝对路径：${entry}`);
+    if (entry === '..' || entry.startsWith('../') || entry.includes('/../') || entry.endsWith('/..')) problems.push(`条目路径穿越：${entry}`);
+    if (entry !== 'dist' && !entry.startsWith('dist/')) problems.push(`条目超出 dist/ 范围：${entry}`);
+    if (entry === 'dist/index.html') indexHtml += 1;
+    if (entry.startsWith('dist/assets/')) assets += 1;
+  }
+  if (indexHtml !== 1) problems.push(`dist/index.html 应恰好出现 1 次，实际 ${indexHtml} 次`);
+  if (assets === 0) problems.push('缺少 dist/assets/ 目录');
+  return { problems, indexHtml, assets };
+}
+
 function verifyTarball(tarName, cwd) {
   const problems = [];
   const listing = run('tar', ['-tvzf', tarName], { capture: true, allowFail: true, cwd });
@@ -245,18 +262,8 @@ function verifyTarball(tarName, cwd) {
     }
   }
 
-  let indexHtml = 0;
-  let assets = 0;
-  for (const entry of names) {
-    if (entry.includes('\\')) problems.push(`条目含反斜杠（zip 打包痕迹）：${entry}`);
-    if (entry.startsWith('/')) problems.push(`条目为绝对路径：${entry}`);
-    if (entry === '..' || entry.startsWith('../') || entry.includes('/../')) problems.push(`条目路径穿越：${entry}`);
-    if (entry !== 'dist' && !entry.startsWith('dist/')) problems.push(`条目超出 dist/ 范围：${entry}`);
-    if (entry === 'dist/index.html') indexHtml += 1;
-    if (entry.startsWith('dist/assets/')) assets += 1;
-  }
-  if (indexHtml !== 1) problems.push(`dist/index.html 应恰好出现 1 次，实际 ${indexHtml} 次`);
-  if (assets === 0) problems.push('缺少 dist/assets/ 目录');
+  const { problems: entryProblems, assets } = checkTarballEntries(names);
+  problems.push(...entryProblems);
 
   const size = statSync(join(cwd, tarName)).size;
   if (size < MIN_TAR_BYTES || size > MAX_TAR_BYTES) {
@@ -653,5 +660,12 @@ async function main() {
   }
 }
 
-await main();
-console.log(`[release] 总耗时 ${((performance.now() - started) / 1000).toFixed(2)}s`);
+const isDirectExecution =
+  typeof process !== 'undefined' &&
+  Boolean(process.argv[1]) &&
+  resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+
+if (isDirectExecution) {
+  await main();
+  console.log(`[release] 总耗时 ${((performance.now() - started) / 1000).toFixed(2)}s`);
+}

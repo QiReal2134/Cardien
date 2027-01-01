@@ -1,41 +1,62 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onUnmounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { api, ApiError, type CustomPageItem } from '@web/api/client';
 import MarkdownBody from '@web/components/MarkdownBody.vue';
+import { setCustomPageMetadata } from '@web/utils/seo';
 
 const route = useRoute();
 const slug = computed(() => String(route.params.slug || '').trim().toLowerCase());
 const page = ref<CustomPageItem | null>(null);
 const loading = ref(true);
 const error = ref('');
+let loadSeq = 0;
+let isUnmounted = false;
 
 async function load() {
-  if (!slug.value) return;
+  const currentSlug = slug.value;
+  const seq = ++loadSeq;
+  if (!currentSlug) {
+    page.value = null;
+    error.value = '页面不存在';
+    loading.value = false;
+    setCustomPageMetadata(null);
+    return;
+  }
   loading.value = true;
   error.value = '';
   try {
-    const res = await api.getPage(slug.value);
+    const res = await api.getPage(currentSlug);
+    if (isUnmounted || seq !== loadSeq) return;
     page.value = res.page;
-    if (res.page?.title && typeof document !== 'undefined') {
-      document.title = `${res.page.title}`;
-    }
+    setCustomPageMetadata(res.page ?? null);
   } catch (err) {
+    if (isUnmounted || seq !== loadSeq) return;
     page.value = null;
     error.value = err instanceof ApiError ? err.message : '页面不存在';
+    setCustomPageMetadata(null);
   } finally {
-    loading.value = false;
+    if (!isUnmounted && seq === loadSeq) {
+      loading.value = false;
+    }
   }
 }
 
-onMounted(load);
-watch(slug, load);
+watch(slug, () => { void load(); }, { immediate: true });
+onUnmounted(() => {
+  isUnmounted = true;
+  ++loadSeq;
+  setCustomPageMetadata(null);
+});
 </script>
 
 <template>
   <div class="blog-page ds-mobile-flat">
     <p v-if="loading" class="state-msg">加载中…</p>
-    <p v-else-if="error" class="state-msg text-[var(--ds-color-danger)]">{{ error }}</p>
+    <div v-else-if="error" class="state-msg flex flex-col items-center gap-3">
+      <p role="alert" class="text-[var(--ds-color-danger)]">{{ error }}</p>
+      <button type="button" class="ds-btn ds-btn--sm" @click="load">重试</button>
+    </div>
     <article v-else-if="page" class="custom-page">
       <header class="page-head">
         <h1>{{ page.title }}</h1>

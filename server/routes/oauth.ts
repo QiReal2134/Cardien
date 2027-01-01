@@ -4,26 +4,35 @@
 
 import { createHash } from 'node:crypto';
 import { Hono } from 'hono';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, lte, sql } from 'drizzle-orm';
 import {
   ERROR_CODES,
+  MAX_SESSIONS_PER_USER,
   SESSION_REMEMBER_MAX_AGE_SEC,
 } from '../../shared/constants';
 import { computeNameColor, DEFAULT_USER_PERMISSIONS } from '../../shared/permissions';
 import { isEffectivelyBanned } from '../../shared/ban';
+import { emailAddressSchema } from '../../shared/schemas/blog';
 import { getCachedSiteConfigRow } from '../db/queries/config';
-import { loadCustomTitlesForUser } from '../db/queries/custom-titles';
 import { sessions, userOauthAccounts, users } from '../db/schema';
 import {
   buildSessionCookie,
+  countCookieOccurrences,
   hashSessionToken,
-  serializeAuthUser,
+  parseCookies,
 } from '../middleware/auth';
 import { checkRouteRateLimit } from '../middleware/rate-limit';
-import { hashPassword, randomId, randomToken } from '../services/password';
-import { deriveHandleBase, isUsableHandle } from '../services/profile';
+import type { ForbiddenWordRule } from '../services/moderation';
+import { hashPassword, randomId, randomToken, safeTokenEqual } from '../services/password';
+import {
+  deriveHandleBase,
+  isUsableHandle,
+  validateHandleWithRules,
+  validateNicknameWithRules,
+} from '../services/profile';
 import {
   fail,
+  loadEnabledForbiddenWords,
   ok,
   writeAudit,
   type AppDeps,
@@ -31,6 +40,10 @@ import {
 } from './context';
 
 type OAuthProviderId = 'github' | 'google' | 'oidc';
+
+const OAUTH_STATE_COOKIE = 'cardien_oauth_state';
+const OAUTH_STATE_TTL_SEC = 600;
+const OAUTH_FETCH_TIMEOUT_MS = 10_000;
 
 interface OAuthProviderMeta {
   id: OAuthProviderId;
@@ -49,6 +62,14 @@ interface OAuthStatePayload {
   bindUserId?: string | null;
   redirectTo: string;
   createdAt: number;
+}
+
+function makeOauthStateCookie(state: string, isSecure: boolean): string {
+  return `${OAUTH_STATE_COOKIE}=${encodeURIComponent(state)}; Path=/api/auth/oauth; HttpOnly; SameSite=Lax${isSecure ? '; Secure' : ''}; Max-Age=${OAUTH_STATE_TTL_SEC}`;
+}
+
+function clearOauthStateCookie(isSecure: boolean): string {
+  return `${OAUTH_STATE_COOKIE}=; Path=/api/auth/oauth; HttpOnly; SameSite=Lax${isSecure ? '; Secure' : ''}; Max-Age=0`;
 }
 
 function getConfiguredProviders(deps: AppDeps): Map<OAuthProviderId, OAuthProviderMeta> {
@@ -116,16 +137,91 @@ function sanitizeSafeRedirect(raw?: string | null): string {
   return '/';
 }
 
-async function allocateOauthHandle(db: AppDeps['db'], preferred: string): Promise<string> {
+function resolveSafeOauthNickname(
+  preferred: unknown,
+  fallbackUsername: string,
+  rules: readonly ForbiddenWordRule[],
+): string {
+  const first = validateNicknameWithRules(preferred, rules);
+  if (first.ok) return first.name;
+  const second = validateNicknameWithRules(fallbackUsername, rules);
+  if (second.ok) return second.name;
+  const generated = `用户_${randomId('').slice(-6)}`;
+  const third = validateNicknameWithRules(generated, rules);
+  return third.ok ? third.name : '新用户';
+}
+
+async function allocateOauthHandle(
+  db: AppDeps['db'],
+  preferred: string,
+  rules: readonly ForbiddenWordRule[],
+): Promise<string> {
   const base = deriveHandleBase(preferred) || 'oauth_user';
-  const seed = isUsableHandle(base) ? base : 'oauth_user';
+  const baseCheck = isUsableHandle(base) ? validateHandleWithRules(base, rules) : { ok: false as const };
+  const seed = baseCheck.ok ? baseCheck.username : 'oauth_user';
   for (let n = 0; n <= 9999; n++) {
     const suffix = n === 0 ? '' : `_${n}`;
     const cand = `${seed.slice(0, Math.max(1, 32 - suffix.length))}${suffix}`;
+    if (!validateHandleWithRules(cand, rules).ok) continue;
     const dup = await db.select({ id: users.id }).from(users).where(eq(users.username, cand)).limit(1);
     if (dup.length === 0) return cand;
   }
   return `u_${randomId('').slice(0, 14)}`;
+}
+
+async function resolveVerifiedOauthEmail(
+  providerId: OAuthProviderId,
+  profile: Record<string, unknown>,
+  accessToken: string,
+  fetchFn: typeof fetch,
+): Promise<{ providerEmail: string | null; verifiedEmail: string | null }> {
+  const rawEmailParsed =
+    typeof profile.email === 'string' ? emailAddressSchema.safeParse(profile.email) : null;
+  const validProfileEmail = rawEmailParsed?.success ? rawEmailParsed.data : null;
+
+  if (providerId === 'github') {
+    try {
+      const emailsRes = await fetchFn('https://api.github.com/user/emails', {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'Cardien-OAuth',
+        },
+        signal: AbortSignal.timeout(OAUTH_FETCH_TIMEOUT_MS),
+      });
+      if (emailsRes.ok) {
+        const list = (await emailsRes.json()) as unknown;
+        if (Array.isArray(list)) {
+          const primaryVerified = list.find(
+            (item): item is { email: string; primary?: boolean; verified?: boolean } =>
+              Boolean(
+                item &&
+                  typeof item === 'object' &&
+                  (item as Record<string, unknown>).verified === true &&
+                  (item as Record<string, unknown>).primary === true &&
+                  typeof (item as Record<string, unknown>).email === 'string',
+              ),
+          );
+          if (primaryVerified) {
+            const parsed = emailAddressSchema.safeParse(primaryVerified.email);
+            if (parsed.success) {
+              return { providerEmail: parsed.data, verifiedEmail: parsed.data };
+            }
+          }
+        }
+      }
+    } catch {
+      /* /user/emails unavailable or timed out — fall back to unverified status */
+    }
+    return { providerEmail: validProfileEmail, verifiedEmail: null };
+  }
+
+  /* Google / OIDC: require strict boolean email_verified === true */
+  const isExplicitlyVerified = profile.email_verified === true && validProfileEmail !== null;
+  return {
+    providerEmail: validProfileEmail,
+    verifiedEmail: isExplicitlyVerified ? validProfileEmail : null,
+  };
 }
 
 export function createOAuthRoutes(deps: AppDeps) {
@@ -191,7 +287,12 @@ export function createOAuthRoutes(deps: AppDeps) {
         redirectTo: sanitizeSafeRedirect(c.req.query('redirect')),
         createdAt: deps.now ? deps.now() : Date.now(),
       };
-      await kv.put(`oauth:state:${state}`, JSON.stringify(stateData), { expirationTtl: 600 });
+      await kv.put(`oauth:state:${state}`, JSON.stringify(stateData), {
+        expirationTtl: OAUTH_STATE_TTL_SEC,
+      });
+
+      const isSecure = c.get('isSecure') ?? false;
+      c.header('Set-Cookie', makeOauthStateCookie(state, isSecure), { append: true });
 
       const authUrl = new URL(provider.authUrl);
       authUrl.searchParams.set('client_id', provider.clientId);
@@ -212,6 +313,9 @@ export function createOAuthRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.NOT_FOUND, '该第三方登录渠道未启用', 404);
       }
 
+      const isSecure = c.get('isSecure') ?? false;
+      c.header('Set-Cookie', clearOauthStateCookie(isSecure), { append: true });
+
       const clientIp = c.get('clientIp') || 'unknown';
       const nowMs = deps.now ? deps.now() : Date.now();
       const rl = await checkRouteRateLimit(kv, 'oauth_callback', clientIp, 30, 60_000, nowMs);
@@ -221,6 +325,16 @@ export function createOAuthRoutes(deps: AppDeps) {
       const state = (c.req.query('state') || '').trim();
       if (!code || !state) {
         return fail(c, ERROR_CODES.VALIDATION_ERROR, '缺少授权码或状态参数', 400);
+      }
+
+      /* 校验浏览器 HttpOnly state Cookie，防止 Login CSRF 攻击 */
+      const rawCookie = c.req.header('cookie') || '';
+      if (countCookieOccurrences(rawCookie, OAUTH_STATE_COOKIE) !== 1) {
+        return fail(c, ERROR_CODES.FORBIDDEN, '授权状态校验失败，请重新发起登录', 403);
+      }
+      const cookieState = parseCookies(rawCookie)[OAUTH_STATE_COOKIE] || '';
+      if (!cookieState || !safeTokenEqual(cookieState, state)) {
+        return fail(c, ERROR_CODES.FORBIDDEN, '授权状态校验失败，请重新发起登录', 403);
       }
 
       const rawState = await kv.get(`oauth:state:${state}`);
@@ -239,21 +353,27 @@ export function createOAuthRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.FORBIDDEN, '授权渠道不匹配', 403);
       }
 
-      const tokenRes = await fetchFn(provider.tokenUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          Accept: 'application/json',
-        },
-        body: new URLSearchParams({
-          client_id: provider.clientId,
-          client_secret: provider.clientSecret,
-          code,
-          redirect_uri: resolveCallbackUrl(deps, c.req.url, providerId),
-          grant_type: 'authorization_code',
-          code_verifier: stateObj.codeVerifier,
-        }).toString(),
-      });
+      let tokenRes: Response;
+      try {
+        tokenRes = await fetchFn(provider.tokenUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Accept: 'application/json',
+          },
+          body: new URLSearchParams({
+            client_id: provider.clientId,
+            client_secret: provider.clientSecret,
+            code,
+            redirect_uri: resolveCallbackUrl(deps, c.req.url, providerId),
+            grant_type: 'authorization_code',
+            code_verifier: stateObj.codeVerifier,
+          }).toString(),
+          signal: AbortSignal.timeout(OAUTH_FETCH_TIMEOUT_MS),
+        });
+      } catch {
+        return fail(c, ERROR_CODES.UNAUTHORIZED, '连接第三方登录服务超时，请稍后重试', 502);
+      }
       if (!tokenRes.ok) {
         return fail(c, ERROR_CODES.UNAUTHORIZED, '换取第三方访问令牌失败', 401);
       }
@@ -263,13 +383,19 @@ export function createOAuthRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.UNAUTHORIZED, '未获取到访问令牌', 401);
       }
 
-      const userinfoRes = await fetchFn(provider.userinfoUrl, {
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          Accept: 'application/json',
-          'User-Agent': 'Cardien-OAuth',
-        },
-      });
+      let userinfoRes: Response;
+      try {
+        userinfoRes = await fetchFn(provider.userinfoUrl, {
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            Accept: 'application/json',
+            'User-Agent': 'Cardien-OAuth',
+          },
+          signal: AbortSignal.timeout(OAUTH_FETCH_TIMEOUT_MS),
+        });
+      } catch {
+        return fail(c, ERROR_CODES.UNAUTHORIZED, '获取第三方用户信息超时，请稍后重试', 502);
+      }
       if (!userinfoRes.ok) {
         return fail(c, ERROR_CODES.UNAUTHORIZED, '获取第三方用户信息失败', 401);
       }
@@ -281,8 +407,12 @@ export function createOAuthRoutes(deps: AppDeps) {
       const providerUsername = String(
         profile.login ?? profile.preferred_username ?? profile.name ?? `${providerId}_${providerUserId}`
       ).slice(0, 128);
-      const providerEmail = typeof profile.email === 'string' ? profile.email.trim().toLowerCase() : null;
-      const displayName = String(profile.name ?? providerUsername).trim().slice(0, 24) || '新用户';
+      const { providerEmail, verifiedEmail } = await resolveVerifiedOauthEmail(
+        providerId,
+        profile,
+        accessToken,
+        fetchFn,
+      );
 
       const now = new Date(nowMs);
       if (stateObj.bindUserId) {
@@ -343,15 +473,21 @@ export function createOAuthRoutes(deps: AppDeps) {
           return fail(c, ERROR_CODES.INVALID_INVITE_CODE, '当前站点开启了邀请码注册，请先用邀请码注册后再绑定第三方账号', 403);
         }
 
+        const forbiddenRules = await loadEnabledForbiddenWords(db, kv);
+        const displayName = resolveSafeOauthNickname(
+          profile.name ?? providerUsername,
+          providerUsername,
+          forbiddenRules,
+        );
         const uid = randomId('u');
-        const handle = await allocateOauthHandle(db, providerUsername);
+        const handle = await allocateOauthHandle(db, providerUsername, forbiddenRules);
         const pwdHash = await hashPassword(randomToken());
         const nameColor = computeNameColor('user', 1);
 
         let emailToSet: string | null = null;
-        if (providerEmail) {
-          const emailDup = await db.select({ id: users.id }).from(users).where(eq(users.email, providerEmail)).limit(1);
-          if (emailDup.length === 0) emailToSet = providerEmail;
+        if (verifiedEmail) {
+          const emailDup = await db.select({ id: users.id }).from(users).where(eq(users.email, verifiedEmail)).limit(1);
+          if (emailDup.length === 0) emailToSet = verifiedEmail;
         }
 
         targetUser = await db.transaction(async (tx) => {
@@ -401,25 +537,51 @@ export function createOAuthRoutes(deps: AppDeps) {
       if (isEffectivelyBanned(targetUser.isBanned, targetUser.bannedUntil, nowMs)) {
         return fail(c, ERROR_CODES.USER_BANNED, '该账号已被限制登录', 403);
       }
+      if (targetUser.isBanned) {
+        await db
+          .update(users)
+          .set({ isBanned: false, bannedUntil: null, updatedAt: now })
+          .where(eq(users.id, targetUser.id));
+        targetUser.isBanned = false;
+        targetUser.bannedUntil = null;
+      }
 
       const sessToken = randomToken();
       const sessTokenHash = hashSessionToken(sessToken);
       const maxAge = SESSION_REMEMBER_MAX_AGE_SEC;
       const expiresAt = new Date(nowMs + maxAge * 1000);
-      await db.insert(sessions).values({
-        id: randomId('sess'),
-        tokenHash: sessTokenHash,
-        userId: targetUser.id,
-        ipAddress: clientIp,
-        userAgent: (c.req.header('user-agent') || '').slice(0, 500),
-        expiresAt,
-        createdAt: now,
+      const userId = targetUser.id;
+      const userAgent = (c.req.header('user-agent') || '').slice(0, 500);
+
+      await db.transaction(async (tx) => {
+        await tx
+          .delete(sessions)
+          .where(and(eq(sessions.userId, userId), lte(sessions.expiresAt, now)));
+
+        await tx.insert(sessions).values({
+          id: randomId('sess'),
+          tokenHash: sessTokenHash,
+          userId,
+          ipAddress: clientIp,
+          userAgent,
+          expiresAt,
+          createdAt: now,
+        });
+
+        await tx.execute(sql`
+          WITH keep_sessions AS (
+            SELECT id FROM ${sessions}
+            WHERE user_id = ${userId}
+            ORDER BY created_at DESC, id DESC
+            LIMIT ${MAX_SESSIONS_PER_USER}
+          )
+          DELETE FROM ${sessions}
+          WHERE user_id = ${userId}
+            AND id NOT IN (SELECT id FROM keep_sessions)
+        `);
       });
 
-      const isSecure = c.get('isSecure') ?? false;
-      c.header('Set-Cookie', buildSessionCookie(sessToken, maxAge, isSecure, true));
-      const customTitles = await loadCustomTitlesForUser(db, targetUser.id);
-      serializeAuthUser({ ...targetUser, customTitles }, null, nowMs);
+      c.header('Set-Cookie', buildSessionCookie(sessToken, maxAge, isSecure, true), { append: true });
       return c.redirect(stateObj.redirectTo || '/', 302);
     });
 }

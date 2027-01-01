@@ -334,13 +334,22 @@ describe('Blog platform & ecosystem features integration', () => {
     expect(localPublic.status).toBe(200);
     expect(localPublic.headers.get('content-type')).toBe('application/pdf');
 
-    // Newsletter subscribe & unsubscribe
+    // Newsletter subscribe (double opt-in confirm) & stats
     const sub = await jsonReq('/api/newsletter/subscribe', { email: 'reader@example.test' });
     expect(sub.status).toBe(200);
+    const pendingStats = await jsonReq('/api/admin/newsletter/stats', undefined, admin.cookie);
+    expect(pendingStats.data.data.pending).toBe(1);
+    expect(pendingStats.data.data.active).toBe(0);
+    const confirmMatch = /\/api\/newsletter\/confirm\?token=([a-f0-9]+)/.exec(mailSender.sent.at(-1)!.text);
+    expect(confirmMatch).not.toBeNull();
+    const confirmRes = await app.request(`${ORIGIN}${confirmMatch![0]}`, {
+      headers: { 'EO-Connecting-IP': '203.0.113.99' },
+    });
+    expect(confirmRes.status).toBe(200);
     const stats = await jsonReq('/api/admin/newsletter/stats', undefined, admin.cookie);
     expect(stats.data.data.active).toBe(1);
 
-    // OAuth providers & GitHub callback login
+    // OAuth providers & GitHub callback login (with browser-bound state cookie)
     const providers = await jsonReq('/api/auth/oauth/providers');
     expect(providers.data.data.providers).toEqual([{ id: 'github', label: 'GitHub' }]);
     const startRes = await app.request(`${ORIGIN}/api/auth/oauth/github/start?redirect=/me`, {
@@ -348,8 +357,10 @@ describe('Blog platform & ecosystem features integration', () => {
     });
     expect(startRes.status).toBe(302);
     const state = new URL(startRes.headers.get('location')!).searchParams.get('state')!;
+    const stateCookie = /cardien_oauth_state=[^;]+/.exec(startRes.headers.get('set-cookie') || '')?.[0] ?? '';
+    expect(stateCookie).toContain('cardien_oauth_state=');
     const cbRes = await app.request(`${ORIGIN}/api/auth/oauth/github/callback?code=gh_code&state=${encodeURIComponent(state)}`, {
-      headers: { 'EO-Connecting-IP': '203.0.113.99' },
+      headers: { 'EO-Connecting-IP': '203.0.113.99', Cookie: stateCookie },
     });
     expect(cbRes.status).toBe(302);
     expect(cbRes.headers.get('set-cookie')).toContain('cardien_session=');

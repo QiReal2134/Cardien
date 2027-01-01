@@ -13,6 +13,7 @@ import { users } from './db/schema';
 import { createApp } from './app';
 import { flushIpAccessLogs } from './middleware/rate-limit';
 import { redactLocalMediaPath } from './middleware/security';
+import { RedisKvStore } from './services/cache-kv';
 
 async function startLocalServer(): Promise<void> {
   const loadedEnvFiles = loadLocalEnvFiles();
@@ -61,9 +62,11 @@ async function startLocalServer(): Promise<void> {
   }
 
   const socketIpMap = new WeakMap<Request, string>();
+  const redisKv = env.REDIS_URL ? new RedisKvStore(env.REDIS_URL) : null;
   const app = createApp({
     db: dbHandle.db,
     env,
+    kv: redisKv,
     resolveSocketIp: (req) => socketIpMap.get(req),
   });
 
@@ -107,13 +110,19 @@ async function startLocalServer(): Promise<void> {
     console.info(`[dev:api] Received ${signal}, shutting down...`);
     const forceTimer = setTimeout(() => {
       console.error('[dev:api] Graceful shutdown timed out, forcing exit');
+      (server as { closeAllConnections?: () => void }).closeAllConnections?.();
       process.exit(exitCode || 1);
     }, 5_000);
     forceTimer.unref();
-    server.close();
-    (server as { closeAllConnections?: () => void }).closeAllConnections?.();
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      (server as { closeIdleConnections?: () => void }).closeIdleConnections?.();
+    });
     await flushIpAccessLogs(dbHandle.db).catch(() => {});
-    await dbHandle.close().catch(() => {});
+    await Promise.allSettled([
+      dbHandle.close().catch(() => {}),
+      redisKv ? redisKv.close().catch(() => {}) : Promise.resolve(),
+    ]);
     clearTimeout(forceTimer);
     process.exit(exitCode);
   };

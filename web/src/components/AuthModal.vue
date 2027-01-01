@@ -86,6 +86,9 @@ const registrationMode = computed(() =>
 );
 const isSmsRegistration = computed(() => registrationMode.value === 'sms');
 const isEmailRegistration = computed(() => registrationMode.value === 'email');
+const loginAccountLabel = computed(() =>
+  isSmsRegistration.value ? '手机号或用户名' : isEmailRegistration.value ? '邮箱或用户名' : '用户名或手机号'
+);
 const showPhoneFields = computed(
   () =>
     (auth.authModalTab === 'reset' && resetChannel.value === 'phone') ||
@@ -120,7 +123,12 @@ function onAuthTabKeydown(event: KeyboardEvent) {
 watch(
   () => [auth.authModalOpen, auth.authModalTab, auth.pendingInviteCode] as const,
   ([open, tab, pendingInvite]) => {
-    if (!open) remember.value = false;
+    if (!open) {
+      remember.value = false;
+      errorMsg.value = '';
+      clearSensitiveFields(!auth.sessionExpired);
+      return;
+    }
     if (open) {
       errorMsg.value = '';
       showPassword.value = false;
@@ -301,7 +309,7 @@ async function submit() {
   try {
     if (auth.authModalTab === 'login') {
       if (!account.value.trim() || !password.value) {
-        errorMsg.value = isSmsRegistration.value ? '请输入手机号或用户名与密码' : '请输入用户名或手机号与密码';
+        errorMsg.value = `请输入${loginAccountLabel.value}与密码`;
         return;
       }
       await auth.login(account.value, password.value, remember.value);
@@ -392,7 +400,7 @@ async function submit() {
         ...(invitesEnabled.value && inviteCode.value.trim() ? { inviteCode: inviteCode.value.trim() } : {}),
       });
       site.notify(
-        !isSmsRegistration.value && !isEmailRegistration.value && created.username
+        !isSmsRegistration.value && created.username
           ? `注册成功，用户名：${created.username}`
           : '注册成功',
         'success'
@@ -539,17 +547,17 @@ async function submit() {
           <Transition name="ds-expand">
             <div v-if="auth.authModalTab === 'login'" class="flex flex-col gap-1.5">
               <label class="text-sm font-medium text-[var(--ds-color-text-2)]" for="auth-account">
-                {{ isSmsRegistration ? '手机号或用户名' : '用户名或手机号' }}
+                {{ loginAccountLabel }}
               </label>
               <input
                 id="auth-account"
                 ref="accountInputEl"
                 v-model="account"
                 type="text"
-                maxlength="64"
+                maxlength="255"
                 autocomplete="username"
                 class="ds-input"
-                :placeholder="isSmsRegistration ? '手机号或用户名' : '用户名或手机号'"
+                :placeholder="loginAccountLabel"
                 required
               />
             </div>
@@ -715,7 +723,7 @@ async function submit() {
               <button
                 type="button"
                 class="legal-link text-[0.8125rem]"
-                @click="auth.authModalTab = 'reset'; errorMsg = ''; password = ''; smsCode = ''"
+                @click="auth.authModalTab = 'reset'; errorMsg = ''; password = ''; smsCode = ''; emailCode = ''"
               >
                 忘记密码
               </button>
