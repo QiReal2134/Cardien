@@ -211,6 +211,32 @@ describe('multipart direct upload (500 MB–1 GB support)', () => {
     }
   });
 
+  it('recovers an already assembled object after losing the completion response', async () => {
+    const owner = await login('super_admin', 1);
+    const bytes = makeMp4HeaderChunk(1024, 0x55);
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const parts = [{ partNumber: 1, etag: 'first' }, { partNumber: 2, etag: 'second' }];
+    for (const exists of [true, false]) {
+      const mediaId = randomId('m');
+      const r2Key = `quarantine/${mediaId}.mp4`;
+      await handle.db.insert(mediaAssets).values({
+        id: mediaId, uploaderId: owner.id, r2Key, sha256, mimeType: 'video/mp4',
+        mediaKind: 'video', sizeBytes: bytes.byteLength, visibility: 'public', status: 'quarantine',
+        modDetail: { multipart: { uploadId: 'consumed', partSize: 512, partCount: 2 } },
+      });
+      if (exists) storage.putTestObject(r2Key, bytes, 'video/mp4');
+      const result = await post(owner.cookie, 'complete', { mediaId, parts });
+      expect(result.status).toBe(exists ? 200 : 400);
+      const [row] = await handle.db.select().from(mediaAssets).where(eq(mediaAssets.id, mediaId));
+      if (exists) {
+        expect(row).toMatchObject({ status: 'approved', sha256 });
+        expect(Buffer.from((await storage.getObjectBytes(row!.r2Key))!)).toEqual(bytes);
+      } else {
+        expect(row).toBeUndefined();
+      }
+    }
+  });
+
   it('plans 758 MB and 1 GB multipart uploads for super_admin with exact boundary part lengths and enforces level limits', async () => {
     const owner = await login('super_admin', 1);
     const lv2 = await login('user', 2);

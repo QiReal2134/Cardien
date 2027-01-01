@@ -23,6 +23,38 @@ afterEach(() => {
   localStorage.clear();
 });
 
+it.each(['switch', 'logout', 'expire'] as const)('ignores a late profile save after %s', async change => {
+  const auth = useAuthStore();
+  const late = pending<Awaited<ReturnType<typeof api.updateProfile>>>();
+  vi.spyOn(api, 'updateProfile').mockReturnValue(late.promise);
+  const save = auth.updateProfile({ nickname: '旧名字' });
+  if (change === 'switch') auth.applySessionUser({ ...user, id: 'second' });
+  else if (change === 'expire') auth.markSessionExpired();
+  else {
+    vi.spyOn(api, 'logout').mockResolvedValue({ loggedOut: true });
+    await auth.explicitLogout();
+  }
+  late.finish({ updated: true, user: { ...user, name: '旧名字' } });
+  await save;
+  expect(auth.currentUid).toBe(change === 'switch' ? 'second' : change === 'expire' ? user.id : null);
+  expect(auth.isLoggedIn).toBe(change === 'switch');
+  expect(auth.user?.name).not.toBe('旧名字');
+});
+
+it('clears the loading state when a bootstrap is invalidated without a replacement', async () => {
+  const site = useSiteStore();
+  const late = pending<Awaited<ReturnType<typeof api.bootstrap>>>();
+  vi.spyOn(api, 'bootstrap').mockReturnValue(late.promise);
+  const read = site.loadBootstrap();
+  expect(site.loading).toBe(true);
+  useAuthStore().markSessionExpired();
+  late.finish({ user, blocks: [board] });
+  await read;
+  expect(site.loading).toBe(false);
+  expect(site.blocks).toEqual([]);
+  expect(useAuthStore().sessionExpired).toBe(true);
+});
+
 it('orders background polls, explicit refresh and local read actions together', async () => {
   const site = useSiteStore();
   const first = pending<Awaited<ReturnType<typeof api.getUnreadCounts>>>();

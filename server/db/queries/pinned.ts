@@ -27,6 +27,7 @@ import {
   type PostPollJson,
   type PostStatus,
   type PostVisibility,
+  type VoteRow,
 } from '../schema.js';
 
 const IN_CHUNK = 80;
@@ -493,11 +494,14 @@ export async function preloadUserPollVotes(
 
 async function loadTagsForPinnedPosts(
   db: DbExecutor,
-  postIds: readonly string[],
+  candidates: readonly { id: string }[],
+  visibleIds: ReadonlySet<string>,
 ): Promise<Map<string, SerializedPostTag[]>> {
   const map = new Map<string, SerializedPostTag[]>();
-  if (postIds.length === 0) return map;
-  for (const chunk of chunkIds(postIds)) {
+  if (!visibleIds.size) return map;
+  // This query has no ORDER BY. Keep its original batches for tag order, skipping unused batches.
+  for (const chunk of chunkIds(candidates.map(r => r.id))) {
+    if (!chunk.some(id => visibleIds.has(id))) continue;
     const rows = await db
       .select({
         postId: postTags.postId,
@@ -510,6 +514,7 @@ async function loadTagsForPinnedPosts(
       .innerJoin(tags, eq(tags.id, postTags.tagId))
       .where(inArray(postTags.postId, chunk));
     for (const r of rows) {
+      if (!visibleIds.has(r.postId)) continue;
       const list = map.get(r.postId) ?? [];
       list.push({ id: r.id, slug: r.slug, name: r.name, color: r.color });
       map.set(r.postId, list);
@@ -530,10 +535,6 @@ export async function listActivePinned(
 ): Promise<PinnedFeedItem[]> {
   const now = opts.now ?? new Date();
   const nowMs = now.getTime();
-  const seen = new Set<string>();
-  const postOut: SerializedPostItem[] = [];
-  const voteOut: SerializedPinnedVoteItem[] = [];
-
   const [postRows, extraList] = await Promise.all([
     db
       .select({
@@ -604,90 +605,63 @@ export async function listActivePinned(
 
   const visCtx = await preloadVisibilityContext(db, postRows, user, preloadedMemberBlocks);
 
-  const effectiveOpts: SerializePostOptions = {
-    ...opts,
-    excerptLimit: opts.excerptLimit ?? 600,
-  };
-
-  const [votedMap, customTitleMap, tagsMap] = await Promise.all([
-    opts.pollsEnabled === false
-      ? Promise.resolve(new Map<string, number>())
-      : preloadUserPollVotes(db, postRows, user?.id),
-    effectiveOpts.customTitleMap
-      ? Promise.resolve(effectiveOpts.customTitleMap)
-      : loadCustomTitlesForUsers(db, postRows.map((r) => r.authorId)),
-    loadTagsForPinnedPosts(db, postRows.map((r) => r.id)),
-  ]);
-  const optsWithTitles: SerializePostOptions = { ...effectiveOpts, customTitleMap };
-
+  const visibleIds = new Set<string>();
+  const visible: FeedPostQueryRow[] = [];
   for (const row of postRows) {
     if (row.visibility === 'private') continue;
     if (!(await canUserSeePost(db, row, user, visCtx))) continue;
-    const key = `post:${row.id}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const normalizedRow: FeedPostQueryRow = {
-      ...row,
-      authorIsBanned: isEffectivelyBanned(Boolean(row.authorIsBanned), row.authorBannedUntil, nowMs),
-    };
-    postOut.push(
-      serializePostItem(
-        normalizedRow,
-        {
-          votedIndex: votedMap.get(row.id) ?? null,
-          tags: tagsMap.get(row.id) ?? [],
-        },
-        optsWithTitles,
-      ),
-    );
-    if (postOut.length >= MAX_PINNED_ITEMS) break;
+    if (visibleIds.has(row.id)) continue;
+    visibleIds.add(row.id);
+    visible.push(row);
+    if (visible.length >= MAX_PINNED_ITEMS) break;
   }
 
-  const voteIds = extraList.filter((i) => i.targetType === 'vote').map((i) => i.targetId);
-  const voteMap = new Map<
-    string,
+  const [votedMap, customTitleMap, tagsMap] = await Promise.all([
+    opts.pollsEnabled === false ? null : preloadUserPollVotes(db, visible, user?.id),
+    opts.customTitleMap ?? loadCustomTitlesForUsers(db, visible.map(r => r.authorId)),
+    loadTagsForPinnedPosts(db, postRows, visibleIds),
+  ]);
+  const postOpts = { ...opts, excerptLimit: opts.excerptLimit ?? 600, customTitleMap };
+  const result: PinnedFeedItem[] = visible.map(row => serializePostItem(
     {
-      id: string;
-      postId: string | null;
-      title: string;
-      optionsJson: string[];
-      expiresAt: Date | null;
-      createdAt: Date;
-    }
-  >();
+      ...row,
+      authorIsBanned: isEffectivelyBanned(Boolean(row.authorIsBanned), row.authorBannedUntil, nowMs),
+    },
+    { votedIndex: votedMap?.get(row.id) ?? null, tags: tagsMap.get(row.id) ?? [] },
+    postOpts,
+  ));
+  if (result.length >= MAX_PINNED_ITEMS || !extraList.length) return result;
 
-  if (voteIds.length) {
-    for (const chunk of chunkIds(voteIds)) {
-      const voteRows = await db
-        .select({
-          id: votes.id,
-          postId: votes.postId,
-          title: votes.title,
-          optionsJson: votes.optionsJson,
-          expiresAt: votes.expiresAt,
-          createdAt: votes.createdAt,
-        })
-        .from(votes)
-        .leftJoin(users, eq(users.id, votes.authorId))
-        .where(
-          and(
-            inArray(votes.id, chunk),
-            eq(votes.isDeleted, false),
-            eq(votes.isArchived, false),
-            or(isNull(votes.expiresAt), gt(votes.expiresAt, now)),
-            isNotEffectivelyBannedOrNullSql(now),
-          ),
-        );
-      for (const r of voteRows) {
-        voteMap.set(r.id, r);
-      }
+  const voteIds = extraList.filter((i) => i.targetType === 'vote').map((i) => i.targetId);
+  if (!voteIds.length) return result;
+  const voteMap = new Map<string, Pick<VoteRow, 'id' | 'postId' | 'title' | 'optionsJson' | 'expiresAt' | 'createdAt'>>();
+  const linkedPostIds: string[] = [];
+  for (const chunk of chunkIds(voteIds)) {
+    const voteRows = await db
+      .select({
+        id: votes.id,
+        postId: votes.postId,
+        title: votes.title,
+        optionsJson: votes.optionsJson,
+        expiresAt: votes.expiresAt,
+        createdAt: votes.createdAt,
+      })
+      .from(votes)
+      .leftJoin(users, eq(users.id, votes.authorId))
+      .where(and(
+        inArray(votes.id, chunk),
+        eq(votes.isDeleted, false),
+        eq(votes.isArchived, false),
+        or(isNull(votes.expiresAt), gt(votes.expiresAt, now)),
+        isNotEffectivelyBannedOrNullSql(now),
+      ));
+    for (const vote of voteRows) {
+      voteMap.set(vote.id, vote);
+      if (vote.postId) linkedPostIds.push(vote.postId);
     }
   }
 
   /* 当置顶投票关联到帖子时，必须校验关联帖子的审核状态、可见性、私有板块权限与作者封禁状态 */
-  const linkedPostIds = [...voteMap.values()]
-    .map((v) => v.postId)
-    .filter((id): id is string => Boolean(id));
   const linkedPostMap = new Map<
     string,
     PostVisibilityRow & { authorIsBanned: boolean | null; authorBannedUntil: Date | null }
@@ -721,43 +695,35 @@ export async function listActivePinned(
       ? await preloadVisibilityContext(db, [...linkedPostMap.values()], user, preloadedMemberBlocks)
       : null;
 
-  const maxVotes = Math.max(0, MAX_PINNED_ITEMS - postOut.length);
-  for (const item of extraList) {
-    if (voteOut.length >= maxVotes) break;
-    const key = `${item.targetType}:${item.targetId}`;
-    if (seen.has(key)) continue;
-
-    if (item.targetType === 'vote') {
-      const vt = voteMap.get(item.targetId);
-      if (!vt) continue;
-      if (vt.postId) {
-        const linkedPost = linkedPostMap.get(vt.postId);
-        if (
-          !linkedPost ||
-          isEffectivelyBanned(Boolean(linkedPost.authorIsBanned), linkedPost.authorBannedUntil, nowMs) ||
-          linkedPost.status !== 'published' ||
-          linkedPost.visibility === 'private' ||
-          !(await canUserSeePost(db, linkedPost, user, linkedPostVisCtx))
-        ) {
-          continue;
-        }
+  for (const id of voteIds) {
+    const vt = voteMap.get(id);
+    if (!vt) continue;
+    if (vt.postId) {
+      const linkedPost = linkedPostMap.get(vt.postId);
+      if (
+        !linkedPost ||
+        isEffectivelyBanned(Boolean(linkedPost.authorIsBanned), linkedPost.authorBannedUntil, nowMs) ||
+        linkedPost.status !== 'published' ||
+        linkedPost.visibility === 'private' ||
+        !(await canUserSeePost(db, linkedPost, user, linkedPostVisCtx))
+      ) {
+        continue;
       }
-      seen.add(key);
-      voteOut.push({
-        type: 'vote',
-        targetType: 'vote',
-        targetId: vt.id,
-        id: vt.id,
-        title: vt.title,
-        options: Array.isArray(vt.optionsJson) ? vt.optionsJson : [],
-        expiresAt: vt.expiresAt ? vt.expiresAt.toISOString() : null,
-        isPinned: true,
-        createdAt: vt.createdAt.toISOString(),
-      });
     }
-
-    if (voteOut.length >= maxVotes) break;
+    voteMap.delete(id);
+    result.push({
+      type: 'vote',
+      targetType: 'vote',
+      targetId: vt.id,
+      id: vt.id,
+      title: vt.title,
+      options: Array.isArray(vt.optionsJson) ? vt.optionsJson : [],
+      expiresAt: vt.expiresAt ? vt.expiresAt.toISOString() : null,
+      isPinned: true,
+      createdAt: vt.createdAt.toISOString(),
+    });
+    if (result.length >= MAX_PINNED_ITEMS) break;
   }
 
-  return [...postOut, ...voteOut];
+  return result;
 }

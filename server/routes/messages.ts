@@ -17,6 +17,7 @@ import {
   createDirectMessageSchema,
   markNotificationsReadSchema,
 } from '../../shared/schemas/chat';
+import { optionalIntParam } from '../../shared/schemas/params';
 import { resourceIdSchema } from '../../shared/schemas/post';
 import { directMessages, moderationLogs, notifications, users } from '../db/schema';
 import { extractRows } from '../db/client';
@@ -39,12 +40,6 @@ import {
 } from './context';
 import { isNotEffectivelyBannedSql } from './ban-filter';
 
-const optionalIntParam = (min: number, max: number) =>
-  z.preprocess(
-    (v) => (v === '' || v === null || v === undefined ? undefined : v),
-    z.coerce.number().int().min(min).max(max).optional()
-  );
-
 const messagesWithQuerySchema = z.object({
   after: z.string().trim().max(64).optional(),
   afterId: z.string().trim().max(64).optional(),
@@ -57,6 +52,19 @@ const notificationsQuerySchema = z.object({
   offset: optionalIntParam(0, 2000),
 });
 
+/** 首屏和未读轮询共用同一快照，分别利用私信及通知的未读索引。 */
+export async function loadUnreadCounts(db: AppDeps['db'], userId: string, now: Date) {
+  const result = await db.execute(sql`
+    SELECT
+      (SELECT count(*)::int FROM direct_messages dm JOIN users ON users.id = dm.sender_id
+       WHERE dm.recipient_id = ${userId} AND NOT dm.is_read AND ${isNotEffectivelyBannedSql(now)}) AS messages,
+      (SELECT count(*)::int FROM notifications
+       WHERE user_id = ${userId} AND NOT is_read) AS notifications
+  `);
+  const [row] = extractRows<{ messages: number; notifications: number }>(result);
+  return { unreadMessages: Number(row.messages), unreadNotifications: Number(row.notifications) };
+}
+
 export function createMessageRoutes(deps: AppDeps) {
   return new Hono<AppHonoEnv>()
     .get('/messages/unread', async (c) => {
@@ -66,28 +74,7 @@ export function createMessageRoutes(deps: AppDeps) {
       }
 
       const nowDate = new Date(deps.now ? deps.now() : Date.now());
-      const [[dmRow], [notifRow]] = await Promise.all([
-        deps.db
-          .select({ count: sql<number>`count(*)::int` })
-          .from(directMessages)
-          .innerJoin(users, eq(users.id, directMessages.senderId))
-          .where(
-            and(
-              eq(directMessages.recipientId, user.id),
-              eq(directMessages.isRead, false),
-              isNotEffectivelyBannedSql(nowDate)
-            )
-          ),
-        deps.db
-          .select({ count: sql<number>`count(*)::int` })
-          .from(notifications)
-          .where(and(eq(notifications.userId, user.id), eq(notifications.isRead, false))),
-      ]);
-
-      return apiOk(c, {
-        unreadMessages: Number(dmRow?.count ?? 0),
-        unreadNotifications: Number(notifRow?.count ?? 0),
-      });
+      return apiOk(c, await loadUnreadCounts(deps.db, user.id, nowDate));
     })
 
     .get('/messages/conversations', async (c) => {
@@ -97,87 +84,50 @@ export function createMessageRoutes(deps: AppDeps) {
       }
 
       const nowDate = new Date(deps.now ? deps.now() : Date.now());
-      const nowIso = nowDate.toISOString();
-      /* SQL DISTINCT ON 按会话对端取最新一条消息，再单独聚合未读数，避免 300 行截断丢失旧会话与未读统计 */
-      const [latestRes, unreadRows] = await Promise.all([
-        deps.db.execute(sql`
-          SELECT peer_id, content, created_at
-          FROM (
-            SELECT DISTINCT ON (peer_id)
-              CASE WHEN dm.sender_id = ${user.id} THEN dm.recipient_id ELSE dm.sender_id END AS peer_id,
-              dm.content,
-              dm.created_at,
-              dm.id
-            FROM direct_messages dm
-            INNER JOIN users peer_u
-              ON peer_u.id = (CASE WHEN dm.sender_id = ${user.id} THEN dm.recipient_id ELSE dm.sender_id END)
-            WHERE (dm.sender_id = ${user.id} OR dm.recipient_id = ${user.id})
-              AND (peer_u.is_banned = false OR (peer_u.banned_until IS NOT NULL AND peer_u.banned_until <= CAST(${nowIso} AS TIMESTAMPTZ)))
-            ORDER BY peer_id, dm.created_at DESC, dm.id DESC
-          ) conv
-          ORDER BY created_at DESC
-          LIMIT 200
-        `),
-        deps.db
-          .select({
-            senderId: directMessages.senderId,
-            unreadCount: sql<number>`count(*)::int`,
-          })
-          .from(directMessages)
-          .where(and(eq(directMessages.recipientId, user.id), eq(directMessages.isRead, false)))
-          .groupBy(directMessages.senderId),
-      ]);
-
-      const latestRows = extractRows<{
-        peer_id: string;
+      // 先按对端取最新消息，再关联用户和全部未读数。封禁过滤须先于会话条数上限。
+      const result = await deps.db.execute(sql`
+        SELECT users.id, users.name, users.username, users.role, users.level,
+               users.name_color AS "nameColor", users.avatar_url AS "avatarUrl",
+               conv.content, conv.created_at, unread.total
+        FROM (
+          SELECT DISTINCT ON (peer_id)
+            CASE WHEN sender_id = ${user.id} THEN recipient_id ELSE sender_id END AS peer_id,
+            content, created_at
+          FROM direct_messages
+          WHERE sender_id = ${user.id} OR recipient_id = ${user.id}
+          ORDER BY peer_id, created_at DESC, id DESC
+        ) conv
+        JOIN users ON users.id = conv.peer_id
+        LEFT JOIN (
+          SELECT sender_id, count(*)::int AS total FROM direct_messages
+          WHERE recipient_id = ${user.id} AND NOT is_read
+          GROUP BY sender_id
+        ) unread ON unread.sender_id = conv.peer_id
+        WHERE ${isNotEffectivelyBannedSql(nowDate)}
+        ORDER BY conv.created_at DESC
+        LIMIT 200
+      `);
+      const latestRows = extractRows<Pick<typeof users.$inferSelect,
+        'id' | 'name' | 'username' | 'role' | 'level' | 'nameColor' | 'avatarUrl'> & {
         content: string;
         created_at: Date | string;
-      }>(latestRes);
-      const unreadBySender = new Map<string, number>();
-      for (const r of unreadRows) {
-        unreadBySender.set(r.senderId, Number(r.unreadCount ?? 0));
-      }
+        total: number | null;
+      }>(result);
 
       const canManageUsers = canAdminCap(user.permissions, 'manageUsers', user.role);
       const canSeeRole = hasPerm(user.permissions, PERM.ACCESS_ADMIN);
-      const peerIds = latestRows.map((r) => r.peer_id).filter(Boolean);
-      const peerUsers = peerIds.length
-        ? await deps.db
-            .select({
-              id: users.id,
-              name: users.name,
-              username: users.username,
-              role: users.role,
-              level: users.level,
-              nameColor: users.nameColor,
-              avatarUrl: users.avatarUrl,
-            })
-            .from(users)
-            .where(and(inArray(users.id, peerIds), isNotEffectivelyBannedSql(nowDate)))
-        : [];
-      const userById = new Map(peerUsers.map((u) => [u.id, u]));
-
-      const items = latestRows
-        .filter((conv) => userById.has(conv.peer_id))
-        .map((conv) => {
-          const peer = userById.get(conv.peer_id)!;
-          const lastAtIso =
-            conv.created_at instanceof Date
-              ? conv.created_at.toISOString()
-              : new Date(String(conv.created_at)).toISOString();
-          return {
-            peerId: conv.peer_id,
-            peerName: peer.name || '用户',
-            ...(canManageUsers ? { peerUsername: peer.username || '' } : {}),
-            ...(canSeeRole || conv.peer_id === user.id ? { peerRole: peer.role || 'user' } : {}),
-            peerLevel: peer.level || 1,
-            peerNameColor: peer.nameColor || null,
-            peerAvatarUrl: peer.avatarUrl || null,
-            lastMessage: conv.content,
-            lastAt: lastAtIso,
-            unreadCount: unreadBySender.get(conv.peer_id) ?? 0,
-          };
-        });
+      const items = latestRows.filter(peer => peer.id).map(peer => ({
+        peerId: peer.id,
+        peerName: peer.name || '用户',
+        ...(canManageUsers ? { peerUsername: peer.username || '' } : {}),
+        ...(canSeeRole || peer.id === user.id ? { peerRole: peer.role || 'user' } : {}),
+        peerLevel: peer.level || 1,
+        peerNameColor: peer.nameColor || null,
+        peerAvatarUrl: peer.avatarUrl || null,
+        lastMessage: peer.content,
+        lastAt: new Date(peer.created_at).toISOString(),
+        unreadCount: Number(peer.total ?? 0),
+      }));
 
       return apiOk(c, { items });
     })

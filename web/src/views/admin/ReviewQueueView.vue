@@ -261,6 +261,7 @@ async function onRowKeydown(e: KeyboardEvent, idx: number) {
     if (idx !== selectedIdx.value) return;
     const action = key === 'a' ? 'approve' : key === 'r' ? 'reject' : key === 'd' ? 'delete' : null;
     if (!action || (action === 'delete' && !canBanUsers.value)) return;
+    if (action === 'reject' && currentItem.value?.status === 'rejected') return;
     e.preventDefault();
     const row = e.currentTarget;
     await handleAction(action, action === 'delete');
@@ -511,7 +512,7 @@ onUnmounted(() => {
                   <t-button theme="primary" aria-keyshortcuts="Alt+A" :loading="acting" @click="handleAction('approve', false)">
                     通过<kbd>Alt+A</kbd>
                   </t-button>
-                  <t-button variant="outline" aria-keyshortcuts="Alt+R" :loading="acting" @click="handleAction('reject', false)">
+                  <t-button v-if="currentItem.status !== 'rejected'" variant="outline" aria-keyshortcuts="Alt+R" :loading="acting" @click="handleAction('reject', false)">
                     驳回<kbd>Alt+R</kbd>
                   </t-button>
                   <t-button

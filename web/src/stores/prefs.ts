@@ -25,6 +25,7 @@ const DRAFT_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 export interface ComposeDraftData {
   uid: string;
+  topicId?: string;
   blockId: string;
   title: string;
   content: string;
@@ -123,6 +124,7 @@ export function readIsolatedComposeDraft(
 
     return {
       uid: curUid,
+      topicId: typeof parsed.topicId === 'string' ? parsed.topicId : undefined,
       blockId: typeof parsed.blockId === 'string' ? parsed.blockId : '',
       title: typeof parsed.title === 'string' ? parsed.title : '',
       content: typeof parsed.content === 'string' ? parsed.content : '',

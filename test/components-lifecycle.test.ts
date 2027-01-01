@@ -3,7 +3,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { componentState, digest } from '../scripts/component-files.mjs';
+import { componentState, copyCore, digest } from '../scripts/component-files.mjs';
 
 let root: string;
 let cli: string;
@@ -40,6 +40,22 @@ beforeEach(() => {
     ...['ch1','ch2','ch3','versus'].map(k => 'public/game/data/' + k + '.json')]) write('game/' + name, 'original');
 });
 afterEach(() => { rmSync(root, { recursive:true, force:true }); });
+
+it('ships the workflow required by the packed core infrastructure tests', () => {
+  const packed = join(root, 'packed');
+  copyCore(process.cwd(), packed);
+  const workflow = '.github/workflows/ci.yml';
+  expect(readFileSync(join(packed, workflow), 'utf8')).toBe(readFileSync(workflow, 'utf8'));
+  expect(componentState(packed)).toBe('core');
+});
+
+it('matches legacy receipts across multiple reads, a partial block and an empty file', () => {
+  const dir = join(root, 'digest');
+  mkdirSync(join(dir, 'assets'), { recursive: true });
+  writeFileSync(join(dir, 'assets/asset.bin'), Buffer.alloc(128 * 1024 + 1, 0xff));
+  writeFileSync(join(dir, 'empty'), '');
+  expect(digest(dir)).toBe('7ddbc6237ed3a0158c813b278a7fe74106e8c5b00cbc389b76016e905eacc105');
+});
 
 it('agrees on core, installed, updated, relinked and uninstalled states', () => {
   expect(componentState(root)).toBe('core');

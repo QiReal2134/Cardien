@@ -1,41 +1,11 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
 import { RouterLink } from 'vue-router';
-import { api, ApiError } from '@web/api/client';
+import { api } from '@web/api/client';
+import { useBlogGroups } from '@web/composables/useBlogGroups';
 
-const series = ref<Array<{
-  name: string;
-  count: number;
-  items: Array<{ id: string; slug?: string | null; title: string; createdAt: string }>;
-}>>([]);
-const loading = ref(true);
-const error = ref('');
-
-const cursor = ref<string | null>(null);
-async function load() {
-  loading.value = true;
-  error.value = '';
-  try {
-    const res = await api.listSeries(cursor.value ?? undefined);
-    const groups = new Map(series.value.map(group => [group.name, group]));
-    for (const group of res.series) {
-      const existing = groups.get(group.name);
-      if (!existing) groups.set(group.name, group);
-      else {
-        const seen = new Set(existing.items.map(item => item.id));
-        existing.items.push(...group.items.filter(item => !seen.has(item.id)));
-        existing.count = group.count;
-      }
-    }
-    series.value = [...groups.values()];
-    cursor.value = res.nextCursor ?? null;
-  } catch (err) {
-    error.value = err instanceof ApiError ? err.message : '加载失败';
-  } finally {
-    loading.value = false;
-  }
-}
-onMounted(load);
+const { groups: series, loading, error, cursor, load } = useBlogGroups(
+  api.listSeries, page => page.series, group => group.name,
+);
 </script>
 
 <template>

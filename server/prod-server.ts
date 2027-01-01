@@ -17,6 +17,7 @@ import { createApp } from './app';
 import { flushIpAccessLogs } from './middleware/rate-limit';
 import { createKvStore, RedisKvStore } from './services/cache-kv';
 import { createMailSender } from './services/mailer';
+import { clearExpiredBans } from './services/ban-counts';
 import { getPublicationBacklog, publishDueScheduledPosts } from './services/blog-helpers';
 import { retryPublications } from './services/publication';
 import { cleanupExpiredTransfers } from './installed';
@@ -108,6 +109,7 @@ async function startProdServer(): Promise<void> {
           console.info('[prod][scheduler]', backlog);
           await publishDueScheduledPosts(dbHandle.db, { ...opts, deferDelivery: true });
         }
+        await clearExpiredBans(dbHandle.db, new Date(), kv);
       })().catch(err => console.error('[prod][scheduler]', err)).finally(() => { publishing = false; });
     }
     if (!delivering) {

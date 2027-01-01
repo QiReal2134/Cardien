@@ -4,6 +4,7 @@
    ========================================================================== */
 
 import { Hono } from 'hono';
+import { z } from 'zod';
 import {
   and,
   asc,
@@ -14,7 +15,6 @@ import {
   inArray,
   isNotNull,
   isNull,
-  lt,
   lte,
   ne,
   or,
@@ -106,6 +106,7 @@ import {
 } from '../services/moderation';
 import { randomId } from '../services/password';
 import { dispatchRuntimeWebhooks } from '../services/extensions';
+import { refreshAuthorCounts } from '../services/ban-counts';
 import { refreshPostTagCounts, refreshTagCounts } from '../services/blog-helpers';
 import { deliverPublication, recordFirstPublication } from '../services/publication';
 import { validateNicknameWithRules } from '../services/profile';
@@ -270,14 +271,14 @@ function buildAdminPostScopeConditions(
   return conds;
 }
 
-function parseReviewCursor(raw?: string): { createdAt: Date; id: string } | null {
+function parseReviewCursor(raw?: string) {
   if (!raw) return null;
   const idx = raw.indexOf('|');
   if (idx === -1) return null;
-  const ts = Date.parse(raw.slice(0, idx));
+  const createdAt = raw.slice(0, idx);
   const id = raw.slice(idx + 1).trim();
-  if (!Number.isFinite(ts) || !id) return null;
-  return { createdAt: new Date(ts), id };
+  if (!id || !z.string().datetime().safeParse(createdAt).success || createdAt.startsWith('0000')) return null;
+  return { createdAt, id };
 }
 
 function installedUpdateComponent(value: unknown) {
@@ -325,6 +326,7 @@ export function createAdminRoutes(deps: AppDeps) {
 
       const [
         postStatRows,
+        pendingCommentRows,
         userStatRows,
         activeSessionRows,
         activeBlockRows,
@@ -347,6 +349,12 @@ export function createAdminRoutes(deps: AppDeps) {
           .from(posts)
           .leftJoin(blocks, eq(blocks.id, posts.blockId))
           .where(and(...baseRootPostConds)),
+        db.select({ count: sql<number>`COUNT(*)::int` })
+          .from(posts).leftJoin(blocks, eq(blocks.id, posts.blockId))
+          .where(and(
+            isNotNull(posts.parentId), eq(posts.isDeleted, false), eq(posts.isArchived, false),
+            inArray(posts.status, ['pending', 'folded']), ...scopeConds,
+          )),
         db
           .select({
             newUsers: sql<number>`COALESCE(SUM(CASE WHEN ${users.createdAt} >= ${todayStart.toISOString()}::timestamptz THEN 1 ELSE 0 END), 0)::int`,
@@ -498,7 +506,7 @@ export function createAdminRoutes(deps: AppDeps) {
           totalUsers: kpis.totalUsers,
           totalPosts: kpis.totalPosts,
           postsToday: kpis.todayPosts,
-          pendingReviews: kpis.pendingPosts,
+          pendingReviews: kpis.pendingPosts + Number(pendingCommentRows[0]?.count ?? 0),
           blockedRequests: ipData.stats.totalBlocked,
           activeBlocks: Number(activeBlockRows[0]?.c ?? 0),
         },
@@ -556,6 +564,9 @@ export function createAdminRoutes(deps: AppDeps) {
       const statusFilter = parsed.data.status;
       const limit = parsed.data.limit ?? 30;
       const cursor = parseReviewCursor(parsed.data.cursor);
+      if (parsed.data.cursor && !cursor) {
+        return fail(c, ERROR_CODES.VALIDATION_ERROR, '审核队列游标无效', 400);
+      }
 
       const canManageBlocks = canAdminCap(user.permissions, 'manageBlocks', user.role);
       const canManageUsers = canAdminCap(user.permissions, 'manageUsers', user.role);
@@ -566,21 +577,15 @@ export function createAdminRoutes(deps: AppDeps) {
       const conds: SQL[] = [
         eq(posts.isDeleted, false),
         ...scopeConds,
-        /* 允许待审核与被举报自动折叠的评论进入快审队列，防止评论失去审核出口 */
-        ...(statusFilter === 'pending' || statusFilter === 'folded'
-          ? []
-          : [or(isNull(posts.parentId), inArray(posts.status, ['pending', 'folded']))!]),
+        // Published comments stay in their threads. Moderated comments belong
+        // in every corresponding queue, including the rejected history.
+        or(isNull(posts.parentId), inArray(posts.status, ['pending', 'folded', 'rejected']))!,
       ];
       if (statusFilter !== 'all') {
         conds.push(eq(posts.status, statusFilter));
       }
       if (cursor) {
-        conds.push(
-          or(
-            lt(posts.createdAt, cursor.createdAt),
-            and(eq(posts.createdAt, cursor.createdAt), lt(posts.id, cursor.id))
-          )!
-        );
+        conds.push(sql`(${posts.createdAt}, ${posts.id}) < (${cursor.createdAt}::timestamptz, ${cursor.id})`);
       }
 
       const rows = await db
@@ -597,6 +602,8 @@ export function createAdminRoutes(deps: AppDeps) {
           reportCount: posts.reportCount,
           reviewReason: posts.reviewReason,
           createdAt: posts.createdAt,
+          // Preserve PostgreSQL microseconds across page boundaries. Date truncates them.
+          cursorTime: sql<string>`to_char(${posts.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
           authorName: users.name,
           authorUsername: users.username,
           blockName: blocks.name,
@@ -758,7 +765,7 @@ export function createAdminRoutes(deps: AppDeps) {
       const last = sliced[sliced.length - 1];
       const nextCursor =
         hasMore && last
-          ? `${last.createdAt instanceof Date ? last.createdAt.toISOString() : String(last.createdAt)}|${last.id}`
+          ? `${last.cursorTime}|${last.id}`
           : null;
 
       return ok(c, { items, nextCursor, hasMore });
@@ -1442,7 +1449,8 @@ export function createAdminRoutes(deps: AppDeps) {
           scheduleBackground(c, deps, Promise.allSettled(tasks));
         }
       }
-      await invalidateBlocksCache(kv);
+      if (bannedAuthor) await refreshAuthorCounts(db, [postRow.authorId], now, kv);
+      else await invalidateBlocksCache(kv);
       return ok(c, { id, action, updated: true, status: nextStatus, bannedAuthor, pendingMediaCount });
     })
 
@@ -2312,6 +2320,7 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
     | { kind: 'err'; code: string; message: string; status: 400 | 403 | 404 }
     | {
         kind: 'ok';
+        banChanged: boolean;
         updatedDto: {
           id: string;
           username: string;
@@ -2651,6 +2660,7 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
 
     return {
       kind: 'ok',
+      banChanged: target.isBanned !== nextBanned || wasBanned !== nextBanned,
       updatedDto: {
         id: target.id,
         username: target.username,
@@ -2677,6 +2687,7 @@ async function handleUpdateAdminUser(c: AppContext, deps: AppDeps) {
     return fail(c, txOutcome.code, txOutcome.message, txOutcome.status);
   }
 
+  if (txOutcome.banChanged) await refreshAuthorCounts(db, [targetId], now, deps.kv);
   const customTitlesForTarget = await loadCustomTitlesForUsers(db, [targetId]).then(
     (m) => m.get(targetId) ?? []
   );

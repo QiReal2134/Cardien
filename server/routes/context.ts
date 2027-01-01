@@ -475,7 +475,7 @@ export async function broadcastChatEvent(
 /**
  * 评论可见根评约束：一级评论直接通过；子回复必须挂在未删、未归档、已发布且作者未被有效封禁的一级评论之下。
  */
-export function hasLiveRootCommentSql(parentId: string, now: Date = new Date()): SQL {
+export function hasLiveRootCommentSql(parentId: string | typeof posts.parentId, now: Date = new Date()): SQL {
   const nowIso = now.toISOString();
   return or(
     isNull(posts.replyToId),

@@ -14,18 +14,8 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import {
-  AbortMultipartUploadCommand,
-  CompleteMultipartUploadCommand,
-  CopyObjectCommand,
-  CreateMultipartUploadCommand,
-  DeleteObjectCommand,
-  GetObjectCommand,
-  PutObjectCommand,
-  S3Client,
-  UploadPartCommand,
-} from '@aws-sdk/client-s3';
-import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { createRequire } from 'node:module';
+import type { S3Client } from '@aws-sdk/client-s3';
 
 import {
   ALLOWED_IMAGE_MIME_TYPES,
@@ -345,136 +335,50 @@ export function buildQuarantineKey(
   return `quarantine/${yyyy}/${mm}/${safeId || randomUUID()}.${safeExt}`;
 }
 
-/**
- * Validates raw file leading bytes (first 16 bytes) against true binary image signatures.
- * Strictly accepts ONLY JPEG, PNG, WebP, and GIF; rejects SVG, XML, HTML, JS, and unknown payloads.
- */
-export function detectImageMagicBytes(bytes: Uint8Array): MagicBytesResult {
-  const slice = bytes.subarray(0, 16);
-  const headerHex = Buffer.from(slice).toString('hex');
+function headerView(bytes: Uint8Array, limit: number) {
+  if (Buffer.isBuffer(bytes) && bytes.length <= limit) return bytes;
+  return Buffer.from(bytes.buffer, bytes.byteOffset, Math.min(limit, bytes.byteLength));
+}
 
-  if (slice.length < 4) {
-    return {
-      valid: false,
-      detectedMime: null,
-      failureKind: 'content',
-      reason: 'File too small to contain a valid image signature',
-      headerHex,
-    };
-  }
+function invalidHeader(headerHex: string, reason: string): MagicBytesResult {
+  return { valid: false, detectedMime: null, failureKind: 'content', reason, headerHex };
+}
 
-  // PNG: 89 50 4E 47 0D 0A 1A 0A
-  if (
-    slice.length >= 8 &&
-    slice[0] === 0x89 &&
-    slice[1] === 0x50 &&
-    slice[2] === 0x4e &&
-    slice[3] === 0x47 &&
-    slice[4] === 0x0d &&
-    slice[5] === 0x0a &&
-    slice[6] === 0x1a &&
-    slice[7] === 0x0a
-  ) {
-    return { valid: true, detectedMime: 'image/png', headerHex };
-  }
+function textPrefix(bytes: Buffer) {
+  // trimStart also removes the optional UTF-8 BOM.
+  return bytes.toString('utf8').trimStart().toLowerCase();
+}
 
-  // JPEG: FF D8 FF
-  if (slice[0] === 0xff && slice[1] === 0xd8 && slice[2] === 0xff) {
-    return { valid: true, detectedMime: 'image/jpeg', headerHex };
-  }
+const xmlPrefix = /^<(?:svg|\?xml)/;
+const htmlPrefix = /^<(?:!doc|html|scr|body|head|ifr)/;
 
-  // GIF: GIF87a or GIF89a
-  if (
-    slice.length >= 6 &&
-    slice[0] === 0x47 && // G
-    slice[1] === 0x49 && // I
-    slice[2] === 0x46 && // F
-    slice[3] === 0x38 && // 8
-    (slice[4] === 0x37 || slice[4] === 0x39) && // 7 or 9
-    slice[5] === 0x61 // a
-  ) {
+function inspectImage(slice: Buffer, headerHex: string): MagicBytesResult {
+  if (slice.length < 4) return invalidHeader(headerHex, 'File too small to contain a valid image signature');
+
+  if (headerHex.startsWith('89504e470d0a1a0a')) return { valid: true, detectedMime: 'image/png', headerHex };
+  if (headerHex.startsWith('ffd8ff')) return { valid: true, detectedMime: 'image/jpeg', headerHex };
+  // GIF87a / GIF89a
+  if (headerHex.startsWith('474946383761') || headerHex.startsWith('474946383961')) {
     return { valid: true, detectedMime: 'image/gif', headerHex };
   }
-
-  // WebP: RIFF....WEBP
-  if (
-    slice.length >= 12 &&
-    slice[0] === 0x52 && // R
-    slice[1] === 0x49 && // I
-    slice[2] === 0x46 && // F
-    slice[3] === 0x46 && // F
-    slice[8] === 0x57 && // W
-    slice[9] === 0x45 && // E
-    slice[10] === 0x42 && // B
-    slice[11] === 0x50 // P
-  ) {
+  // RIFF....WEBP
+  if (headerHex.startsWith('52494646') && headerHex.startsWith('57454250', 16)) {
     return { valid: true, detectedMime: 'image/webp', headerHex };
   }
 
-  // Explicitly diagnose dangerous text-based disguises (SVG/XML/HTML/JS)
-  // Strip optional UTF-8 BOM (EF BB BF) and leading whitespace across up to 512 bytes
-  const inspectTextBytes = bytes.subarray(0, 512);
-  let offset = 0;
-  if (
-    inspectTextBytes.length >= 3 &&
-    inspectTextBytes[0] === 0xef &&
-    inspectTextBytes[1] === 0xbb &&
-    inspectTextBytes[2] === 0xbf
-  ) {
-    offset = 3;
+  const prefix = textPrefix(slice);
+  if (xmlPrefix.test(prefix)) return invalidHeader(headerHex, 'SVG/XML files are strictly prohibited');
+  if (htmlPrefix.test(prefix)) return invalidHeader(headerHex, 'HTML/script content is strictly prohibited');
+  if (/^(?:function|import |export |const |let |var |#!)/.test(prefix)) {
+    return invalidHeader(headerHex, 'Executable or script content is strictly prohibited');
   }
-  const asciiPrefix = Buffer.from(inspectTextBytes.subarray(offset)).toString('utf8').trimStart().toLowerCase();
+  return invalidHeader(headerHex, 'Unsupported or unrecognized image signature');
+}
 
-  if (asciiPrefix.startsWith('<svg') || asciiPrefix.startsWith('<?xml')) {
-    return {
-      valid: false,
-      detectedMime: null,
-      failureKind: 'content',
-      reason: 'SVG/XML files are strictly prohibited',
-      headerHex,
-    };
-  }
-  if (
-    asciiPrefix.startsWith('<!doc') ||
-    asciiPrefix.startsWith('<html') ||
-    asciiPrefix.startsWith('<scr') ||
-    asciiPrefix.startsWith('<body') ||
-    asciiPrefix.startsWith('<head') ||
-    asciiPrefix.startsWith('<ifr')
-  ) {
-    return {
-      valid: false,
-      detectedMime: null,
-      failureKind: 'content',
-      reason: 'HTML/script content is strictly prohibited',
-      headerHex,
-    };
-  }
-  if (
-    asciiPrefix.startsWith('function') ||
-    asciiPrefix.startsWith('import ') ||
-    asciiPrefix.startsWith('export ') ||
-    asciiPrefix.startsWith('const ') ||
-    asciiPrefix.startsWith('let ') ||
-    asciiPrefix.startsWith('var ') ||
-    asciiPrefix.startsWith('#!')
-  ) {
-    return {
-      valid: false,
-      detectedMime: null,
-      failureKind: 'content',
-      reason: 'Executable or script content is strictly prohibited',
-      headerHex,
-    };
-  }
-
-  return {
-    valid: false,
-    detectedMime: null,
-    failureKind: 'content',
-    reason: 'Unsupported or unrecognized image signature',
-    headerHex,
-  };
+/** Validate the first 16 bytes and inspect up to 512 bytes for text diagnostics. */
+export function detectImageMagicBytes(bytes: Uint8Array): MagicBytesResult {
+  const slice = headerView(bytes, 512);
+  return inspectImage(slice, slice.toString('hex', 0, 16));
 }
 
 /**
@@ -486,97 +390,70 @@ export function detectUploadMagicBytes(bytes: Uint8Array, expectedMime?: string)
   if (!mime || ALLOWED_IMAGE_MIMES.has(mime)) {
     return detectImageMagicBytes(bytes);
   }
-  const slice = bytes.subarray(0, 32);
-  const headerHex = Buffer.from(slice.subarray(0, 16)).toString('hex');
+  const slice = headerView(bytes, 32);
+  const headerHex = slice.toString('hex', 0, 16);
   if (slice.length === 0) {
-    return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Empty file', headerHex };
+    return invalidHeader(headerHex, 'Empty file');
   }
 
-  // Always block executable binaries (MZ / ELF / Mach-O) and dangerous markup
+  // Always block MZ / ELF headers and dangerous markup
   if ((slice[0] === 0x4d && slice[1] === 0x5a) || (slice[0] === 0x7f && slice[1] === 0x45 && slice[2] === 0x4c && slice[3] === 0x46)) {
-    return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Executable binaries are prohibited', headerHex };
+    return invalidHeader(headerHex, 'Executable binaries are prohibited');
   }
-  const imgCheck = detectImageMagicBytes(slice);
+  const imgCheck = inspectImage(slice, headerHex);
   if (imgCheck.reason && /prohibited/i.test(imgCheck.reason)) {
     return imgCheck;
   }
 
   if (mime === 'application/pdf') {
-    if (slice.length >= 5 && Buffer.from(slice.subarray(0, 5)).toString('ascii') === '%PDF-') {
+    if (slice.length >= 5 && slice.toString('ascii', 0, 5) === '%PDF-') {
       return { valid: true, detectedMime: 'application/pdf', headerHex };
     }
-    return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Invalid PDF header', headerHex };
+    return invalidHeader(headerHex, 'Invalid PDF header');
   }
   if (mime === 'application/zip') {
     if (slice.length >= 4 && slice[0] === 0x50 && slice[1] === 0x4b && (slice[2] === 0x03 || slice[2] === 0x05 || slice[2] === 0x07)) {
       return { valid: true, detectedMime: 'application/zip', headerHex };
     }
-    return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Invalid ZIP signature', headerHex };
+    return invalidHeader(headerHex, 'Invalid ZIP signature');
   }
   if (mime === 'audio/mpeg') {
     const isId3 = slice.length >= 3 && slice[0] === 0x49 && slice[1] === 0x44 && slice[2] === 0x33;
     const isFrameSync = slice.length >= 2 && slice[0] === 0xff && (slice[1]! & 0xe0) === 0xe0;
     if (isId3 || isFrameSync) return { valid: true, detectedMime: 'audio/mpeg', headerHex };
-    return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Invalid MP3 signature', headerHex };
+    return invalidHeader(headerHex, 'Invalid MP3 signature');
   }
   if (mime === 'audio/ogg') {
-    if (slice.length >= 4 && Buffer.from(slice.subarray(0, 4)).toString('ascii') === 'OggS') {
+    if (slice.length >= 4 && slice.toString('ascii', 0, 4) === 'OggS') {
       return { valid: true, detectedMime: 'audio/ogg', headerHex };
     }
-    return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Invalid OGG signature', headerHex };
+    return invalidHeader(headerHex, 'Invalid OGG signature');
   }
   if (mime === 'audio/wav') {
-    if (slice.length >= 12 && Buffer.from(slice.subarray(0, 4)).toString('ascii') === 'RIFF' && Buffer.from(slice.subarray(8, 12)).toString('ascii') === 'WAVE') {
+    if (slice.length >= 12 && slice.toString('ascii', 0, 4) === 'RIFF' && slice.toString('ascii', 8, 12) === 'WAVE') {
       return { valid: true, detectedMime: 'audio/wav', headerHex };
     }
-    return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Invalid WAV signature', headerHex };
+    return invalidHeader(headerHex, 'Invalid WAV signature');
   }
   if (mime === 'video/mp4' || mime === 'audio/mp4') {
-    if (slice.length >= 8 && Buffer.from(slice.subarray(4, 8)).toString('ascii') === 'ftyp') {
+    if (slice.length >= 8 && slice.toString('ascii', 4, 8) === 'ftyp') {
       return { valid: true, detectedMime: mime, headerHex };
     }
-    return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Invalid MP4/M4A signature', headerHex };
+    return invalidHeader(headerHex, 'Invalid MP4/M4A signature');
   }
   if (mime === 'video/webm' || mime === 'audio/webm') {
     if (slice.length >= 4 && slice[0] === 0x1a && slice[1] === 0x45 && slice[2] === 0xdf && slice[3] === 0xa3) {
       return { valid: true, detectedMime: mime, headerHex };
     }
-    return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Invalid WebM signature', headerHex };
+    return invalidHeader(headerHex, 'Invalid WebM signature');
   }
   if (mime === 'text/plain' || mime === 'text/markdown') {
-    const textSlice = bytes.subarray(0, MAGIC_BYTES_INSPECT_BYTES);
-    for (let i = 0; i < textSlice.length; i++) {
-      if (textSlice[i] === 0x00) {
-        return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Binary NUL bytes not allowed in text attachment', headerHex };
-      }
-    }
-    let textOffset = 0;
+    const textSlice = headerView(bytes, MAGIC_BYTES_INSPECT_BYTES);
+    if (textSlice.includes(0)) return invalidHeader(headerHex, 'Binary NUL bytes not allowed in text attachment');
+    const trimmedLower = textPrefix(textSlice);
+    if (xmlPrefix.test(trimmedLower)) return invalidHeader(headerHex, 'SVG/XML files are strictly prohibited');
     if (
-      textSlice.length >= 3 &&
-      textSlice[0] === 0xef &&
-      textSlice[1] === 0xbb &&
-      textSlice[2] === 0xbf
-    ) {
-      textOffset = 3;
-    }
-    const decoded = Buffer.from(textSlice.subarray(textOffset)).toString('utf8');
-    const trimmedLower = decoded.trimStart().toLowerCase();
-    if (trimmedLower.startsWith('<svg') || trimmedLower.startsWith('<?xml')) {
-      return {
-        valid: false,
-        detectedMime: null,
-        failureKind: 'content',
-        reason: 'SVG/XML files are strictly prohibited',
-        headerHex,
-      };
-    }
-    if (
-      trimmedLower.startsWith('<!doc') ||
-      trimmedLower.startsWith('<html') ||
-      trimmedLower.startsWith('<scr') ||
-      trimmedLower.startsWith('<body') ||
-      trimmedLower.startsWith('<head') ||
-      trimmedLower.startsWith('<ifr') ||
+      htmlPrefix.test(trimmedLower) ||
       trimmedLower.startsWith('<object') ||
       trimmedLower.startsWith('<embed') ||
       /<(?:script|iframe|object|embed|svg)\b/i.test(trimmedLower) ||
@@ -585,17 +462,17 @@ export function detectUploadMagicBytes(bytes: Uint8Array, expectedMime?: string)
       /<meta\b[^>]{0,200}http-equiv\s*=/i.test(trimmedLower) ||
       /<[a-z][a-z0-9-]{0,31}(?:[\s/][^>]{0,200})?\bon[a-z]+\s*=/i.test(trimmedLower)
     ) {
-      return {
-        valid: false,
-        detectedMime: null,
-        failureKind: 'content',
-        reason: 'HTML/SVG/script content is strictly prohibited',
-        headerHex,
-      };
+      return invalidHeader(headerHex, 'HTML/SVG/script content is strictly prohibited');
     }
     return { valid: true, detectedMime: mime, headerHex };
   }
-  return { valid: false, detectedMime: null, failureKind: 'content', reason: 'Unsupported attachment signature', headerHex };
+  return invalidHeader(headerHex, 'Unsupported attachment signature');
+}
+
+// A server can ignore Range. Never copy the unused tail of a large last chunk.
+function joinChunks(chunks: Uint8Array[], total: number, limit = total) {
+  if (limit < 0) return Buffer.concat(chunks, total).subarray(0, limit);
+  return Buffer.concat(chunks, limit < total ? Math.trunc(limit) : total);
 }
 
 async function readBoundedAsyncIterable(
@@ -610,10 +487,7 @@ async function readBoundedAsyncIterable(
     total += buf.length;
     if (maxBytes !== undefined && total >= maxBytes) break;
   }
-  const merged = Buffer.concat(chunks);
-  return maxBytes !== undefined && merged.length > maxBytes
-    ? merged.subarray(0, maxBytes)
-    : merged;
+  return joinChunks(chunks, total, maxBytes);
 }
 
 async function readBoundedWebStream(
@@ -644,10 +518,7 @@ async function readBoundedWebStream(
     }
     reader.releaseLock();
   }
-  const merged = Buffer.concat(chunks);
-  return maxBytes !== undefined && merged.length > maxBytes
-    ? merged.subarray(0, maxBytes)
-    : merged;
+  return joinChunks(chunks, total, maxBytes);
 }
 
 async function bodyToUint8Array(body: unknown, maxBytes?: number): Promise<Uint8Array> {
@@ -662,7 +533,7 @@ async function bodyToUint8Array(body: unknown, maxBytes?: number): Promise<Uint8
     [Symbol.asyncIterator]?: () => AsyncIterator<Uint8Array>;
   };
 
-  if (maxBytes !== undefined) {
+  if (maxBytes !== undefined || typeof obj.transformToByteArray !== 'function') {
     if (typeof obj[Symbol.asyncIterator] === 'function') {
       return readBoundedAsyncIterable(obj as AsyncIterable<Uint8Array>, maxBytes);
     }
@@ -674,14 +545,6 @@ async function bodyToUint8Array(body: unknown, maxBytes?: number): Promise<Uint8
   if (typeof obj.transformToByteArray === 'function') {
     const arr = await obj.transformToByteArray();
     return maxBytes !== undefined && arr.length > maxBytes ? arr.subarray(0, maxBytes) : arr;
-  }
-
-  if (typeof obj[Symbol.asyncIterator] === 'function') {
-    return readBoundedAsyncIterable(obj as AsyncIterable<Uint8Array>, maxBytes);
-  }
-
-  if (typeof obj.transformToWebStream === 'function') {
-    return readBoundedWebStream(obj.transformToWebStream(), maxBytes);
   }
 
   return new Uint8Array(0);
@@ -757,10 +620,15 @@ function buildMovedApprovedKey(approvedKey: string, visibility: MediaVisibility)
   return `approved/${visibility}/${relative}`;
 }
 
+// The local and in-memory adapters share this module but never need the AWS SDK.
+const loadSdk = createRequire(typeof __filename === 'string' ? __filename : import.meta.url);
+
 /**
  * Production S3-compatible Cloudflare R2 storage service.
  */
 export class R2StorageService implements StorageService {
+  readonly #s3 = loadSdk('@aws-sdk/client-s3') as typeof import('@aws-sdk/client-s3');
+  readonly #signer = loadSdk('@aws-sdk/s3-request-presigner') as typeof import('@aws-sdk/s3-request-presigner');
   private readonly client: S3Client;
   private readonly presignClient: S3Client;
   private readonly bucket: string;
@@ -773,37 +641,18 @@ export class R2StorageService implements StorageService {
       ? config.publicCdnOrigin.trim().replace(/\/+$/, '')
       : null;
     this.maxUploadBytes = config.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
-    const internalEp = config.internalEndpoint?.trim();
-    const region = config.region?.trim() || 'auto';
-    const forcePathStyle = config.forcePathStyle ?? true;
-    this.presignClient =
-      config.s3Client ??
-      new S3Client({
-        region,
-        endpoint: config.endpoint,
-        credentials: {
-          accessKeyId: config.accessKeyId,
-          secretAccessKey: config.secretAccessKey,
-        },
-        forcePathStyle,
-        requestChecksumCalculation: 'WHEN_REQUIRED',
-        responseChecksumValidation: 'WHEN_REQUIRED',
-      });
-    this.client =
-      config.s3Client ??
-      (internalEp && internalEp !== config.endpoint.trim()
-        ? new S3Client({
-            region,
-            endpoint: internalEp,
-            credentials: {
-              accessKeyId: config.accessKeyId,
-              secretAccessKey: config.secretAccessKey,
-            },
-            forcePathStyle,
-            requestChecksumCalculation: 'WHEN_REQUIRED',
-            responseChecksumValidation: 'WHEN_REQUIRED',
-          })
-        : this.presignClient);
+    const internal = config.internalEndpoint?.trim();
+    const connect = (endpoint: string) => new this.#s3.S3Client({
+      endpoint,
+      region: config.region?.trim() || 'auto',
+      credentials: { accessKeyId: config.accessKeyId, secretAccessKey: config.secretAccessKey },
+      forcePathStyle: config.forcePathStyle ?? true,
+      requestChecksumCalculation: 'WHEN_REQUIRED',
+      responseChecksumValidation: 'WHEN_REQUIRED',
+    });
+    this.presignClient = config.s3Client ?? connect(config.endpoint);
+    this.client = !config.s3Client && internal && internal !== config.endpoint.trim()
+      ? connect(internal) : this.presignClient;
   }
 
   getPublicUrl(key: string): string | null {
@@ -815,14 +664,14 @@ export class R2StorageService implements StorageService {
   async createPresignedUploadUrl(params: PresignedUploadParams): Promise<PresignedUploadResult> {
     const validated = validateUploadParams(params, this.maxUploadBytes);
 
-    const cmd = new PutObjectCommand({
+    const cmd = new this.#s3.PutObjectCommand({
       Bucket: this.bucket,
       Key: validated.key,
       ContentType: validated.contentType,
       ContentLength: validated.contentLength,
     });
 
-    const uploadUrl = await getSignedUrl(this.presignClient, cmd, {
+    const uploadUrl = await this.#signer.getSignedUrl(this.presignClient, cmd, {
       expiresIn: validated.expiresInSec,
       signableHeaders: new Set(['content-type', 'content-length', 'host']),
     });
@@ -841,7 +690,7 @@ export class R2StorageService implements StorageService {
   async createMultipartUpload(params: CreateMultipartUploadParams): Promise<CreateMultipartUploadResult> {
     const validated = validateUploadParams(params, this.maxUploadBytes);
     const res = await this.client.send(
-      new CreateMultipartUploadCommand({
+      new this.#s3.CreateMultipartUploadCommand({
         Bucket: this.bucket,
         Key: validated.key,
         ContentType: validated.contentType,
@@ -873,14 +722,14 @@ export class R2StorageService implements StorageService {
     }
     const expiresInSec = Math.max(10, Math.min(3600, Math.floor(params.expiresInSec ?? DEFAULT_READ_EXPIRES_SEC)));
 
-    const cmd = new UploadPartCommand({
+    const cmd = new this.#s3.UploadPartCommand({
       Bucket: this.bucket,
       Key: key,
       UploadId: uploadId,
       PartNumber: partNumber,
       ContentLength: contentLength,
     });
-    const uploadUrl = await getSignedUrl(this.presignClient, cmd, {
+    const uploadUrl = await this.#signer.getSignedUrl(this.presignClient, cmd, {
       expiresIn: expiresInSec,
       signableHeaders: new Set(['content-length', 'host']),
     });
@@ -906,7 +755,7 @@ export class R2StorageService implements StorageService {
       .map((p) => ({ PartNumber: p.partNumber, ETag: p.etag }));
 
     await this.client.send(
-      new CompleteMultipartUploadCommand({
+      new this.#s3.CompleteMultipartUploadCommand({
         Bucket: this.bucket,
         Key: cleanKey,
         UploadId: cleanUploadId,
@@ -921,7 +770,7 @@ export class R2StorageService implements StorageService {
     if (!isSafeStorageKey(cleanKey) || !cleanUploadId) return;
     try {
       await this.client.send(
-        new AbortMultipartUploadCommand({
+        new this.#s3.AbortMultipartUploadCommand({
           Bucket: this.bucket,
           Key: cleanKey,
           UploadId: cleanUploadId,
@@ -953,7 +802,7 @@ export class R2StorageService implements StorageService {
       if (attempt > 0) await sleep(MAGIC_READ_BACKOFF_MS[attempt - 1] ?? 300);
       try {
         const res = await this.client.send(
-          new GetObjectCommand({
+          new this.#s3.GetObjectCommand({
             Bucket: this.bucket,
             Key: key,
             Range: `bytes=0-${inspectLimit - 1}`,
@@ -1015,7 +864,7 @@ export class R2StorageService implements StorageService {
 
     if (!options?.expectedEtag && options?.verifiedBytes && options.verifiedBytes.byteLength > 0) {
       await this.client.send(
-        new PutObjectCommand({
+        new this.#s3.PutObjectCommand({
           Bucket: this.bucket,
           Key: destKey,
           Body: options.verifiedBytes,
@@ -1027,7 +876,7 @@ export class R2StorageService implements StorageService {
     } else {
       try {
         await this.client.send(
-          new CopyObjectCommand({
+          new this.#s3.CopyObjectCommand({
             Bucket: this.bucket,
             CopySource: encodeCopySource(this.bucket, quarantineKey),
             ...(options?.expectedEtag ? { CopySourceIfMatch: options.expectedEtag } : {}),
@@ -1049,7 +898,7 @@ export class R2StorageService implements StorageService {
     if (!options?.deferDelete) {
       try {
         await this.client.send(
-          new DeleteObjectCommand({
+          new this.#s3.DeleteObjectCommand({
             Bucket: this.bucket,
             Key: quarantineKey,
           }),
@@ -1072,7 +921,7 @@ export class R2StorageService implements StorageService {
   async deleteObject(key: string): Promise<void> {
     if (!isSafeStorageKey(key)) return;
     await this.client.send(
-      new DeleteObjectCommand({
+      new this.#s3.DeleteObjectCommand({
         Bucket: this.bucket,
         Key: key,
       }),
@@ -1102,7 +951,7 @@ export class R2StorageService implements StorageService {
       : buildAttachmentContentDisposition(basenameFromStorageKey(destKey));
 
     await this.client.send(
-      new CopyObjectCommand({
+      new this.#s3.CopyObjectCommand({
         Bucket: this.bucket,
         CopySource: encodeCopySource(this.bucket, key),
         Key: destKey,
@@ -1118,7 +967,7 @@ export class R2StorageService implements StorageService {
 
     try {
       await this.client.send(
-        new DeleteObjectCommand({
+        new this.#s3.DeleteObjectCommand({
           Bucket: this.bucket,
           Key: key,
         }),
@@ -1149,17 +998,17 @@ export class R2StorageService implements StorageService {
       throw new Error('Invalid storage key');
     }
     const safeExpires = Math.max(10, Math.min(3600, Math.floor(expiresInSec)));
-    const cmd = new GetObjectCommand({
+    const cmd = new this.#s3.GetObjectCommand({
       Bucket: this.bucket,
       Key: key,
     });
-    return getSignedUrl(this.presignClient, cmd, { expiresIn: safeExpires });
+    return this.#signer.getSignedUrl(this.presignClient, cmd, { expiresIn: safeExpires });
   }
 
   async openObjectStreamWithMeta(key: string): Promise<ObjectStreamWithMeta | null> {
     if (!isSafeStorageKey(key)) return null;
     try {
-      const res = await this.client.send(new GetObjectCommand({
+      const res = await this.client.send(new this.#s3.GetObjectCommand({
         Bucket: this.bucket,
         Key: key,
       }));
@@ -1206,14 +1055,14 @@ export class R2StorageService implements StorageService {
         `Invalid object size ${bytes.byteLength}: must be between 1 and ${this.maxUploadBytes} bytes`,
       );
     }
-    await this.client.send(new PutObjectCommand({ Bucket: this.bucket, Key: key, Body: bytes, ContentType: contentType }));
+    await this.client.send(new this.#s3.PutObjectCommand({ Bucket: this.bucket, Key: key, Body: bytes, ContentType: contentType }));
   }
 
   async getObjectBytesWithMeta(key: string, maxBytes?: number): Promise<ObjectBytesWithMeta | null> {
     if (!isSafeStorageKey(key)) return null;
     try {
       const res = await this.client.send(
-        new GetObjectCommand({
+        new this.#s3.GetObjectCommand({
           Bucket: this.bucket,
           Key: key,
           Range:
@@ -1331,11 +1180,11 @@ export class MemoryStorageService implements StorageService {
     const uploadId = u.searchParams.get('uploadId') ?? '';
     const partNumber = Number(u.searchParams.get('partNumber') ?? '0');
     const expectedLength = Number(u.searchParams.get('contentLength') ?? '0');
-    const data = typeof bytes === 'string' ? Buffer.from(bytes, 'utf8') : new Uint8Array(bytes);
-    if (expectedLength > 0 && data.byteLength !== expectedLength) {
-      throw new Error(`Part contentLength mismatch: expected ${expectedLength}, got ${data.byteLength}`);
+    const length = typeof bytes === 'string' ? Buffer.byteLength(bytes) : bytes.byteLength;
+    if (expectedLength > 0 && length !== expectedLength) {
+      throw new Error(`Part contentLength mismatch: expected ${expectedLength}, got ${length}`);
     }
-    return this.putTestPart(uploadId, partNumber, data);
+    return this.putTestPart(uploadId, partNumber, bytes);
   }
 
   getPublicUrl(key: string): string | null {
@@ -1418,7 +1267,8 @@ export class MemoryStorageService implements StorageService {
     }
     const merged = Buffer.concat(chunks);
     this.objects.set(key, {
-      bytes: new Uint8Array(merged),
+      // Reuse a dedicated allocation, but keep small objects out of the shared Buffer pool.
+      bytes: merged.buffer.byteLength === merged.byteLength ? new Uint8Array(merged.buffer) : new Uint8Array(merged),
       contentType: session.contentType,
       etag: `"${createHash('md5').update(merged).digest('hex')}-${sorted.length}"`,
     });

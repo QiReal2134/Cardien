@@ -148,120 +148,51 @@ const CONFUSABLE_RE = new RegExp(`[${Object.keys(CONFUSABLE_MAP).join('')}]`, 'g
  * Curated high-frequency Traditional -> Simplified Chinese 1-to-1 character pairs
  * covering everyday campus writing, moderation, spam, privacy, and sensitive vocabulary.
  */
-const TRAD_TO_SIMP_PAIRS: ReadonlyArray<readonly [string, string]> = [
-  ['學', '学'], ['國', '国'], ['體', '体'], ['網', '网'], ['機', '机'], ['電', '电'], ['話', '话'],
-  ['發', '发'], ['廣', '广'], ['賣', '卖'], ['買', '买'], ['寫', '写'], ['課', '课'], ['試', '试'],
-  ['賬', '账'], ['帳', '帐'], ['號', '号'], ['碼', '码'], ['訊', '讯'], ['聯', '联'], ['繫', '系'],
-  ['單', '单'], ['職', '职'], ['賺', '赚'], ['錢', '钱'], ['賭', '赌'], ['槍', '枪'], ['殺', '杀'],
-  ['罵', '骂'], ['賤', '贱'], ['滾', '滚'], ['廢', '废'], ['醜', '丑'], ['噁', '恶'], ['惡', '恶'],
-  ['媽', '妈'], ['幹', '干'], ['騷', '骚'], ['黃', '黄'], ['約', '约'], ['開', '开'], ['隱', '隐'],
-  ['證', '证'], ['個', '个'], ['這', '这'], ['們', '们'], ['說', '说'], ['請', '请'], ['進', '进'],
-  ['轉', '转'], ['貸', '贷'], ['詐', '诈'], ['騙', '骗'], ['藥', '药'], ['煙', '烟'], ['違', '违'],
-  ['詞', '词'], ['貼', '贴'], ['評', '评'], ['論', '论'], ['舉', '举'], ['報', '报'], ['審', '审'],
-  ['刪', '删'], ['師', '师'], ['長', '长'], ['園', '园'], ['牆', '墙'], ['圖', '图'], ['書', '书'],
-  ['館', '馆'], ['實', '实'], ['驗', '验'], ['畢', '毕'], ['業', '业'], ['幫', '帮'], ['費', '费'],
-  ['價', '价'], ['絡', '络'], ['諮', '咨'], ['詢', '询'], ['優', '优'], ['紅', '红'], ['現', '现'],
-  ['領', '领'], ['掃', '扫'], ['維', '维'], ['鏈', '链'], ['點', '点'], ['擊', '击'], ['關', '关'],
-  ['註', '注'], ['眾', '众'], ['頻', '频'], ['視', '视'], ['遊', '游'], ['戲', '戏'], ['掛', '挂'],
-  ['輔', '辅'], ['腳', '脚'], ['盜', '盗'], ['襲', '袭'], ['極', '极'], ['殘', '残'], ['輕', '轻'],
-  ['樓', '楼'], ['負', '负'], ['謠', '谣'], ['誹', '诽'], ['謗', '谤'], ['洩', '泄'], ['檔', '档'],
-  ['權', '权'], ['際', '际'], ['會', '会'], ['來', '来'], ['時', '时'], ['對', '对'], ['為', '为'],
-  ['過', '过'], ['還', '还'], ['從', '从'], ['經', '经'], ['當', '当'], ['動', '动'], ['頭', '头'],
-  ['問', '问'], ['題', '题'], ['後', '后'], ['裏', '里'], ['裡', '里'], ['見', '见'], ['給', '给'],
-  ['讓', '让'], ['無', '无'], ['與', '与'], ['區', '区'], ['門', '门'], ['間', '间'], ['東', '东'],
-  ['車', '车'], ['馬', '马'], ['風', '风'], ['飛', '飞'], ['魚', '鱼'], ['鳥', '鸟'], ['龍', '龙'],
-  ['萬', '万'], ['億', '亿'], ['兩', '两'], ['專', '专'], ['嚴', '严'], ['喪', '丧'], ['豐', '丰'],
-  ['臨', '临'], ['麗', '丽'], ['義', '义'], ['樂', '乐'], ['習', '习'], ['鄉', '乡'], ['亂', '乱'],
-  ['爭', '争'], ['於', '于'], ['亞', '亚'], ['產', '产'], ['親', '亲'], ['僅', '仅'], ['僕', '仆'],
-  ['傳', '传'], ['傷', '伤'], ['倫', '伦'], ['偽', '伪'], ['餘', '余'], ['俠', '侠'], ['偵', '侦'],
-  ['側', '侧'], ['僑', '侨'], ['傑', '杰'], ['備', '备'], ['傢', '家'], ['債', '债'], ['傾', '倾'],
-  ['償', '偿'], ['儲', '储'], ['兒', '儿'], ['兌', '兑'], ['黨', '党'], ['蘭', '兰'], ['興', '兴'],
-  ['養', '养'], ['冊', '册'], ['軍', '军'], ['農', '农'], ['衝', '冲'], ['決', '决'], ['況', '况'],
-  ['凍', '冻'], ['淨', '净'], ['準', '准'], ['涼', '凉'], ['減', '减'], ['幾', '几'], ['鳳', '凤'],
-  ['憑', '凭'], ['凱', '凯'], ['劉', '刘'], ['則', '则'], ['剛', '刚'], ['創', '创'], ['別', '别'],
-  ['劑', '剂'], ['劍', '剑'], ['劇', '剧'], ['勸', '劝'], ['辦', '办'], ['務', '务'], ['勵', '励'],
-  ['勁', '劲'], ['勞', '劳'], ['勢', '势'], ['勳', '勋'], ['匯', '汇'], ['醫', '医'], ['華', '华'],
-  ['協', '协'], ['衛', '卫'], ['卻', '却'], ['廠', '厂'], ['廳', '厅'], ['歷', '历'], ['厲', '厉'],
-  ['壓', '压'], ['厭', '厌'], ['廁', '厕'], ['參', '参'], ['雙', '双'], ['變', '变'], ['敘', '叙'],
-  ['疊', '叠'], ['葉', '叶'], ['嘆', '叹'], ['聽', '听'], ['啟', '启'], ['吳', '吴'], ['員', '员'],
-  ['響', '响'], ['啞', '哑'], ['嘩', '哗'], ['團', '团'], ['圍', '围'], ['圓', '圆'], ['聖', '圣'],
-  ['場', '场'], ['塊', '块'], ['堅', '坚'], ['壇', '坛'], ['壞', '坏'], ['墊', '垫'], ['墮', '堕'],
-  ['壯', '壮'], ['聲', '声'], ['殼', '壳'], ['壺', '壶'], ['處', '处'], ['復', '复'], ['夠', '够'],
-  ['夢', '梦'], ['夾', '夹'], ['奪', '夺'], ['獎', '奖'], ['奮', '奋'], ['婦', '妇'], ['娛', '娱'],
-  ['嬰', '婴'], ['孫', '孙'], ['寧', '宁'], ['寬', '宽'], ['寵', '宠'], ['寶', '宝'], ['將', '将'],
-  ['尋', '寻'], ['導', '导'], ['爾', '尔'], ['塵', '尘'], ['層', '层'], ['屬', '属'], ['岡', '冈'],
-  ['島', '岛'], ['峽', '峡'], ['嶺', '岭'], ['幣', '币'], ['帥', '帅'], ['帶', '带'], ['庫', '库'],
-  ['應', '应'], ['異', '异'], ['棄', '弃'], ['張', '张'], ['強', '强'], ['彈', '弹'], ['歸', '归'],
-  ['錄', '录'], ['彥', '彦'], ['徹', '彻'], ['徵', '征'], ['態', '态'], ['總', '总'], ['戀', '恋'],
-  ['懇', '恳'], ['惱', '恼'], ['悶', '闷'], ['慣', '惯'], ['慶', '庆'], ['憂', '忧'], ['憲', '宪'],
-  ['憶', '忆'], ['懷', '怀'], ['懸', '悬'], ['戰', '战'], ['戶', '户'], ['執', '执'], ['擴', '扩'],
-  ['揚', '扬'], ['換', '换'], ['損', '损'], ['搖', '摇'], ['搶', '抢'], ['撲', '扑'], ['擔', '担'],
-  ['據', '据'], ['擠', '挤'], ['擬', '拟'], ['擺', '摆'], ['擾', '扰'], ['攝', '摄'], ['攤', '摊'],
-  ['攬', '揽'], ['敵', '敌'], ['數', '数'], ['斷', '断'], ['舊', '旧'], ['暢', '畅'], ['暫', '暂'],
-  ['曉', '晓'], ['曆', '历'], ['雜', '杂'], ['條', '条'], ['楊', '杨'], ['構', '构'], ['標', '标'],
-  ['樣', '样'], ['樹', '树'], ['橋', '桥'], ['檢', '检'], ['櫃', '柜'], ['欄', '栏'], ['歐', '欧'],
-  ['歡', '欢'], ['歲', '岁'], ['毀', '毁'], ['氣', '气'], ['漢', '汉'], ['沒', '没'], ['溝', '沟'],
-  ['溫', '温'], ['滅', '灭'], ['滿', '满'], ['漁', '渔'], ['漲', '涨'], ['漸', '渐'], ['潔', '洁'],
-  ['潛', '潜'], ['潤', '润'], ['濃', '浓'], ['濟', '济'], ['濤', '涛'], ['濫', '滥'], ['濱', '滨'],
-  ['灣', '湾'], ['災', '灾'], ['煩', '烦'], ['熱', '热'], ['燈', '灯'], ['燒', '烧'], ['營', '营'],
-  ['愛', '爱'], ['爺', '爷'], ['牘', '牍'], ['牽', '牵'], ['獨', '独'], ['獄', '狱'], ['獅', '狮'],
-  ['獵', '猎'], ['獸', '兽'], ['獻', '献'], ['環', '环'], ['畫', '画'], ['瘋', '疯'], ['療', '疗'],
-  ['監', '监'], ['盤', '盘'], ['盧', '卢'], ['睜', '睁'], ['確', '确'], ['礎', '础'], ['禮', '礼'],
-  ['離', '离'], ['種', '种'], ['稱', '称'], ['穩', '稳'], ['積', '积'], ['窮', '穷'], ['竊', '窃'],
-  ['競', '竞'], ['筆', '笔'], ['節', '节'], ['範', '范'], ['築', '筑'], ['簡', '简'], ['籌', '筹'],
-  ['簽', '签'], ['籃', '篮'], ['類', '类'], ['級', '级'], ['紀', '纪'], ['純', '纯'], ['紙', '纸'],
-  ['紛', '纷'], ['細', '细'], ['終', '终'], ['組', '组'], ['結', '结'], ['絕', '绝'], ['統', '统'],
-  ['絲', '丝'], ['綜', '综'], ['綠', '绿'], ['緊', '紧'], ['線', '线'], ['練', '练'], ['縣', '县'],
-  ['縮', '缩'], ['績', '绩'], ['織', '织'], ['繞', '绕'], ['繪', '绘'], ['繳', '缴'], ['繼', '继'],
-  ['續', '续'], ['羅', '罗'], ['罰', '罚'], ['罷', '罢'], ['聞', '闻'], ['聰', '聪'], ['肅', '肃'],
-  ['勝', '胜'], ['腦', '脑'], ['脫', '脱'], ['臉', '脸'], ['騰', '腾'], ['臟', '脏'], ['臺', '台'],
-  ['艦', '舰'], ['蓋', '盖'], ['藍', '蓝'], ['藝', '艺'], ['蘇', '苏'], ['虛', '虚'], ['虧', '亏'],
-  ['蟲', '虫'], ['裝', '装'], ['補', '补'], ['複', '复'], ['褲', '裤'], ['規', '规'], ['覺', '觉'],
-  ['覽', '览'], ['觀', '观'], ['觸', '触'], ['計', '计'], ['討', '讨'], ['訓', '训'], ['記', '记'],
-  ['設', '设'], ['許', '许'], ['訴', '诉'], ['診', '诊'], ['詩', '诗'], ['該', '该'], ['詳', '详'],
-  ['語', '语'], ['誤', '误'], ['誰', '谁'], ['調', '调'], ['談', '谈'], ['諸', '诸'], ['諾', '诺'],
-  ['謀', '谋'], ['謂', '谓'], ['講', '讲'], ['謝', '谢'], ['識', '识'], ['譜', '谱'], ['譯', '译'],
-  ['議', '议'], ['護', '护'], ['讀', '读'], ['讚', '赞'], ['貝', '贝'], ['貞', '贞'], ['財', '财'],
-  ['貢', '贡'], ['貨', '货'], ['貧', '贫'], ['貪', '贪'], ['貫', '贯'], ['責', '责'], ['貴', '贵'],
-  ['貿', '贸'], ['賀', '贺'], ['資', '资'], ['賠', '赔'], ['賞', '赏'], ['賦', '赋'], ['質', '质'],
-  ['賴', '赖'], ['賽', '赛'], ['贈', '赠'], ['贊', '赞'], ['贏', '赢'], ['趕', '赶'], ['趙', '赵'],
-  ['趨', '趋'], ['躍', '跃'], ['軌', '轨'], ['軒', '轩'], ['軟', '软'], ['較', '较'], ['載', '载'],
-  ['輛', '辆'], ['輝', '辉'], ['輩', '辈'], ['輪', '轮'], ['輯', '辑'], ['輸', '输'], ['辭', '辞'],
-  ['辯', '辩'], ['連', '连'], ['週', '周'], ['運', '运'], ['達', '达'], ['遙', '遥'], ['遠', '远'],
-  ['適', '适'], ['選', '选'], ['遺', '遗'], ['邊', '边'], ['邏', '逻'], ['郵', '邮'], ['鄭', '郑'],
-  ['鄰', '邻'], ['釋', '释'], ['針', '针'], ['釣', '钓'], ['銀', '银'], ['銷', '销'], ['鋪', '铺'],
-  ['鎖', '锁'], ['錯', '错'], ['錦', '锦'], ['鍵', '键'], ['鍾', '钟'], ['鐘', '钟'], ['鎮', '镇'],
-  ['鏡', '镜'], ['鐵', '铁'], ['鑑', '鉴'], ['閃', '闪'], ['閉', '闭'], ['閒', '闲'], ['鬧', '闹'],
-  ['閣', '阁'], ['閱', '阅'], ['闆', '板'], ['闊', '阔'], ['隊', '队'], ['陽', '阳'], ['陰', '阴'],
-  ['陣', '阵'], ['階', '阶'], ['陸', '陆'], ['陳', '陈'], ['險', '险'], ['隨', '随'], ['隻', '只'],
-  ['雞', '鸡'], ['難', '难'], ['雲', '云'], ['靈', '灵'], ['靜', '静'], ['頁', '页'], ['頂', '顶'],
-  ['項', '项'], ['順', '顺'], ['須', '须'], ['預', '预'], ['頗', '颇'], ['額', '额'], ['顏', '颜'],
-  ['願', '愿'], ['顧', '顾'], ['顯', '显'], ['飯', '饭'], ['飲', '饮'], ['飾', '饰'], ['飽', '饱'],
-  ['餅', '饼'], ['駐', '驻'], ['駕', '驾'], ['騎', '骑'], ['驅', '驱'], ['驚', '惊'], ['髮', '发'],
-  ['鬱', '郁'], ['魯', '鲁'], ['鮮', '鲜'], ['鳴', '鸣'], ['鴨', '鸭'], ['鴻', '鸿'], ['齊', '齐'],
-  ['齋', '斋'], ['齒', '齿'], ['齡', '龄'], ['龜', '龟'],
-  ['姦', '奸'], ['毆', '殴'], ['綁', '绑'], ['褻', '亵'], ['販', '贩'], ['脅', '胁'], ['嚇', '吓'],
-  ['賄', '贿'], ['賂', '赂'], ['窺', '窥'], ['蕩', '荡'], ['髒', '脏'], ['誘', '诱'], ['癮', '瘾'],
-];
-
-const TRAD_TO_SIMP_MAP = new Map<string, string>(TRAD_TO_SIMP_PAIRS);
+const TRAD_TO_SIMP_MAP = new Map<string, string>();
+for (const pair of `
+  學学 國国 體体 網网 機机 電电 話话 發发 廣广 賣卖 買买 寫写 課课 試试 賬账 帳帐 號号 碼码
+  訊讯 聯联 繫系 單单 職职 賺赚 錢钱 賭赌 槍枪 殺杀 罵骂 賤贱 滾滚 廢废 醜丑 噁恶 惡恶 媽妈
+  幹干 騷骚 黃黄 約约 開开 隱隐 證证 個个 這这 們们 說说 請请 進进 轉转 貸贷 詐诈 騙骗 藥药
+  煙烟 違违 詞词 貼贴 評评 論论 舉举 報报 審审 刪删 師师 長长 園园 牆墙 圖图 書书 館馆 實实
+  驗验 畢毕 業业 幫帮 費费 價价 絡络 諮咨 詢询 優优 紅红 現现 領领 掃扫 維维 鏈链 點点 擊击
+  關关 註注 眾众 頻频 視视 遊游 戲戏 掛挂 輔辅 腳脚 盜盗 襲袭 極极 殘残 輕轻 樓楼 負负 謠谣
+  誹诽 謗谤 洩泄 檔档 權权 際际 會会 來来 時时 對对 為为 過过 還还 從从 經经 當当 動动 頭头
+  問问 題题 後后 裏里 裡里 見见 給给 讓让 無无 與与 區区 門门 間间 東东 車车 馬马 風风 飛飞
+  魚鱼 鳥鸟 龍龙 萬万 億亿 兩两 專专 嚴严 喪丧 豐丰 臨临 麗丽 義义 樂乐 習习 鄉乡 亂乱 爭争
+  於于 亞亚 產产 親亲 僅仅 僕仆 傳传 傷伤 倫伦 偽伪 餘余 俠侠 偵侦 側侧 僑侨 傑杰 備备 傢家
+  債债 傾倾 償偿 儲储 兒儿 兌兑 黨党 蘭兰 興兴 養养 冊册 軍军 農农 衝冲 決决 況况 凍冻 淨净
+  準准 涼凉 減减 幾几 鳳凤 憑凭 凱凯 劉刘 則则 剛刚 創创 別别 劑剂 劍剑 劇剧 勸劝 辦办 務务
+  勵励 勁劲 勞劳 勢势 勳勋 匯汇 醫医 華华 協协 衛卫 卻却 廠厂 廳厅 歷历 厲厉 壓压 厭厌 廁厕
+  參参 雙双 變变 敘叙 疊叠 葉叶 嘆叹 聽听 啟启 吳吴 員员 響响 啞哑 嘩哗 團团 圍围 圓圆 聖圣
+  場场 塊块 堅坚 壇坛 壞坏 墊垫 墮堕 壯壮 聲声 殼壳 壺壶 處处 復复 夠够 夢梦 夾夹 奪夺 獎奖
+  奮奋 婦妇 娛娱 嬰婴 孫孙 寧宁 寬宽 寵宠 寶宝 將将 尋寻 導导 爾尔 塵尘 層层 屬属 岡冈 島岛
+  峽峡 嶺岭 幣币 帥帅 帶带 庫库 應应 異异 棄弃 張张 強强 彈弹 歸归 錄录 彥彦 徹彻 徵征 態态
+  總总 戀恋 懇恳 惱恼 悶闷 慣惯 慶庆 憂忧 憲宪 憶忆 懷怀 懸悬 戰战 戶户 執执 擴扩 揚扬 換换
+  損损 搖摇 搶抢 撲扑 擔担 據据 擠挤 擬拟 擺摆 擾扰 攝摄 攤摊 攬揽 敵敌 數数 斷断 舊旧 暢畅
+  暫暂 曉晓 曆历 雜杂 條条 楊杨 構构 標标 樣样 樹树 橋桥 檢检 櫃柜 欄栏 歐欧 歡欢 歲岁 毀毁
+  氣气 漢汉 沒没 溝沟 溫温 滅灭 滿满 漁渔 漲涨 漸渐 潔洁 潛潜 潤润 濃浓 濟济 濤涛 濫滥 濱滨
+  灣湾 災灾 煩烦 熱热 燈灯 燒烧 營营 愛爱 爺爷 牘牍 牽牵 獨独 獄狱 獅狮 獵猎 獸兽 獻献 環环
+  畫画 瘋疯 療疗 監监 盤盘 盧卢 睜睁 確确 礎础 禮礼 離离 種种 稱称 穩稳 積积 窮穷 竊窃 競竞
+  筆笔 節节 範范 築筑 簡简 籌筹 簽签 籃篮 類类 級级 紀纪 純纯 紙纸 紛纷 細细 終终 組组 結结
+  絕绝 統统 絲丝 綜综 綠绿 緊紧 線线 練练 縣县 縮缩 績绩 織织 繞绕 繪绘 繳缴 繼继 續续 羅罗
+  罰罚 罷罢 聞闻 聰聪 肅肃 勝胜 腦脑 脫脱 臉脸 騰腾 臟脏 臺台 艦舰 蓋盖 藍蓝 藝艺 蘇苏 虛虚
+  虧亏 蟲虫 裝装 補补 複复 褲裤 規规 覺觉 覽览 觀观 觸触 計计 討讨 訓训 記记 設设 許许 訴诉
+  診诊 詩诗 該该 詳详 語语 誤误 誰谁 調调 談谈 諸诸 諾诺 謀谋 謂谓 講讲 謝谢 識识 譜谱 譯译
+  議议 護护 讀读 讚赞 貝贝 貞贞 財财 貢贡 貨货 貧贫 貪贪 貫贯 責责 貴贵 貿贸 賀贺 資资 賠赔
+  賞赏 賦赋 質质 賴赖 賽赛 贈赠 贊赞 贏赢 趕赶 趙赵 趨趋 躍跃 軌轨 軒轩 軟软 較较 載载 輛辆
+  輝辉 輩辈 輪轮 輯辑 輸输 辭辞 辯辩 連连 週周 運运 達达 遙遥 遠远 適适 選选 遺遗 邊边 邏逻
+  郵邮 鄭郑 鄰邻 釋释 針针 釣钓 銀银 銷销 鋪铺 鎖锁 錯错 錦锦 鍵键 鍾钟 鐘钟 鎮镇 鏡镜 鐵铁
+  鑑鉴 閃闪 閉闭 閒闲 鬧闹 閣阁 閱阅 闆板 闊阔 隊队 陽阳 陰阴 陣阵 階阶 陸陆 陳陈 險险 隨随
+  隻只 雞鸡 難难 雲云 靈灵 靜静 頁页 頂顶 項项 順顺 須须 預预 頗颇 額额 顏颜 願愿 顧顾 顯显
+  飯饭 飲饮 飾饰 飽饱 餅饼 駐驻 駕驾 騎骑 驅驱 驚惊 髮发 鬱郁 魯鲁 鮮鲜 鳴鸣 鴨鸭 鴻鸿 齊齐
+  齋斋 齒齿 齡龄 龜龟 姦奸 毆殴 綁绑 褻亵 販贩 脅胁 嚇吓 賄贿 賂赂 窺窥 蕩荡 髒脏 誘诱 癮瘾
+`.trim().split(/\s+/)) {
+  TRAD_TO_SIMP_MAP.set(pair[0], pair[1]);
+}
+const TRAD_TO_SIMP_RE = new RegExp(`[${[...TRAD_TO_SIMP_MAP.keys()].join('')}]`, 'g');
 
 export function toSimplifiedChinese(str: string): string {
-  const input = String(str ?? '');
-  if (!input) return '';
-  let out = '';
-  let changed = false;
-  for (let i = 0; i < input.length; i += 1) {
-    const ch = input[i];
-    const mapped = TRAD_TO_SIMP_MAP.get(ch);
-    if (mapped !== undefined) {
-      out += mapped;
-      changed = true;
-    } else {
-      out += ch;
-    }
-  }
-  return changed ? out : input;
+  return String(str ?? '').replace(TRAD_TO_SIMP_RE, ch => TRAD_TO_SIMP_MAP.get(ch)!);
 }
 
 export function foldConfusables(str: string): string {
@@ -329,13 +260,13 @@ function hasAsciiWordBoundaries(
 interface MappedNormalized {
   norm: string;
   /** Original UTF-16 start offset for each char in `norm`. */
-  starts: number[];
+  starts?: number[];
   /** Original UTF-16 exclusive end offset for each char in `norm`. */
-  ends: number[];
+  ends?: number[];
   /** Separator-stripped text (retaining `\n` and `\r`). */
   collapsed: string;
   /** Index in `norm` for each char in `collapsed`. */
-  collapsedToNorm: number[];
+  collapsedToNorm?: number[];
 }
 
 /**
@@ -344,6 +275,19 @@ interface MappedNormalized {
  * are never altered during `replace`.
  */
 function buildMappedNormalized(orig: string): MappedNormalized {
+  // These ranges normalize one-to-one without contextual case folding, so offsets stay intact.
+  if (!/[^\t\n\r\x20-\x7e\u3000-\u3002\u4e00-\u9fff\uff01-\uff5e]/.test(orig)) {
+    const norm = normalizeText(orig);
+    const collapsed = norm.replace(STRIP_SEP_GLOBAL_RE, '');
+    if (norm === collapsed) return { norm, collapsed };
+    const collapsedToNorm: number[] = [];
+    // All occurrences of a separator are removed, so each retained character matches greedily.
+    for (let i = 0; i < norm.length; i++) {
+      if (norm[i] === collapsed[collapsedToNorm.length]) collapsedToNorm.push(i);
+    }
+    return { norm, collapsed, collapsedToNorm };
+  }
+
   let norm = '';
   const starts: number[] = [];
   const ends: number[] = [];
@@ -351,33 +295,23 @@ function buildMappedNormalized(orig: string): MappedNormalized {
   const collapsedToNorm: number[] = [];
 
   let idx = 0;
-  while (idx < orig.length) {
-    const cp = orig.codePointAt(idx)!;
-    const charLen = cp > 0xffff ? 2 : 1;
-    const rawChar = orig.slice(idx, idx + charLen);
-
-    const nfkd = rawChar.normalize('NFKD');
-    const simp = toSimplifiedChinese(nfkd);
-    const folded = foldConfusables(simp).replace(ZERO_WIDTH_RE, '').toLowerCase();
-
-    if (folded) {
-      for (const sym of folded) {
-        const isSep = STRIP_SEP_SINGLE_RE.test(sym);
-        for (let j = 0; j < sym.length; j += 1) {
-          const ch = sym[j];
-          const normIdx = norm.length;
-          norm += ch;
-          starts.push(idx);
-          ends.push(idx + charLen);
-
-          if (!isSep) {
-            collapsed += ch;
-            collapsedToNorm.push(normIdx);
-          }
-        }
+  for (const raw of orig) {
+    // A single emoji or combining mark should not require NFKD for every ordinary character.
+    const folded = /^[\t\n\r\x20-\x7e\u4e00-\u9fff]$/.test(raw)
+      ? TRAD_TO_SIMP_MAP.get(raw) ?? raw.toLowerCase()
+      : normalizeText(raw);
+    for (const sym of folded) {
+      if (!STRIP_SEP_SINGLE_RE.test(sym)) {
+        collapsed += sym;
+        for (let j = 0; j < sym.length; j++) collapsedToNorm.push(norm.length + j);
+      }
+      norm += sym;
+      for (let j = 0; j < sym.length; j++) {
+        starts.push(idx);
+        ends.push(idx + raw.length);
       }
     }
-    idx += charLen;
+    idx += raw.length;
   }
 
   return { norm, starts, ends, collapsed, collapsedToNorm };
@@ -400,24 +334,10 @@ interface AcNode {
   outputs: CompiledPattern[];
 }
 
-interface AcRawMatch {
-  pattern: CompiledPattern;
-  start: number;
-  end: number;
-}
-
 class AcTrie {
   private readonly nodes: AcNode[] = [{ children: new Map(), fail: 0, outputs: [] }];
-  private finalized = false;
-  private patternCount = 0;
-
-  get size(): number {
-    return this.patternCount;
-  }
 
   addPattern(pattern: string, meta: CompiledPattern): void {
-    if (!pattern) return;
-    this.finalized = false;
     let state = 0;
     for (let i = 0; i < pattern.length; i += 1) {
       const ch = pattern[i];
@@ -430,16 +350,10 @@ class AcTrie {
       state = next;
     }
     this.nodes[state].outputs.push(meta);
-    this.patternCount += 1;
   }
 
   build(): void {
-    if (this.finalized) return;
-    const queue: number[] = [];
-    for (const child of this.nodes[0].children.values()) {
-      this.nodes[child].fail = 0;
-      queue.push(child);
-    }
+    const queue = [...this.nodes[0].children.values()];
 
     let head = 0;
     while (head < queue.length) {
@@ -457,14 +371,14 @@ class AcTrie {
         queue.push(next);
       }
     }
-    this.finalized = true;
   }
 
-  search(text: string): AcRawMatch[] {
-    if (this.patternCount === 0 || !text) return [];
-    if (!this.finalized) this.build();
-
-    const matches: AcRawMatch[] = [];
+  search(
+    text: string,
+    record: (pattern: CompiledPattern, start: number, end: number) => void,
+    toNorm?: number[],
+  ): void {
+    if (this.nodes.length === 1) return;
     let state = 0;
 
     for (let i = 0; i < text.length; i += 1) {
@@ -474,50 +388,24 @@ class AcTrie {
       }
       state = this.nodes[state].children.get(ch) ?? 0;
 
-      const outputs = this.nodes[state].outputs;
-      if (outputs.length > 0) {
-        const end = i + 1;
-        for (let k = 0; k < outputs.length; k += 1) {
-          const pattern = outputs[k];
-          matches.push({
-            pattern,
-            start: end - pattern.patternLen,
-            end,
-          });
-        }
+      for (const pattern of this.nodes[state].outputs) {
+        const start = i + 1 - pattern.patternLen;
+        record(pattern, toNorm ? toNorm[start] : start, (toNorm ? toNorm[i] : i) + 1);
       }
     }
-
-    return matches;
   }
 }
 
-function mergeSpans(spans: Array<[number, number]>): Array<[number, number]> {
-  if (spans.length === 0) return [];
-  const sorted = [...spans].sort((a, b) => a[0] - b[0] || b[1] - a[1]);
-  const merged: Array<[number, number]> = [];
-  for (const [s, e] of sorted) {
-    if (merged.length === 0 || s > merged[merged.length - 1][1]) {
-      merged.push([s, e]);
-    } else if (e > merged[merged.length - 1][1]) {
-      merged[merged.length - 1][1] = e;
-    }
-  }
-  return merged;
-}
-
-function applySpanReplacement(orig: string, spans: Array<[number, number]>): string {
-  if (spans.length === 0) return orig;
-  const merged = mergeSpans(spans);
+function applySpanReplacement(orig: string, ends: Uint32Array): string {
   let out = '';
   let cursor = 0;
-  for (const [s, e] of merged) {
-    out += orig.slice(cursor, s);
-    out += '***';
-    cursor = e;
+  // Merge adjacent/overlapping replacements from all passes in original UTF-16 order.
+  for (let i = 0; i < ends.length; i++) {
+    if (!ends[i]) continue;
+    if (!cursor || i > cursor) out += orig.slice(cursor, i) + '***';
+    cursor = Math.max(cursor, ends[i]);
   }
-  out += orig.slice(cursor);
-  return out;
+  return out + orig.slice(cursor);
 }
 
 export interface AcScanOptions {
@@ -534,11 +422,11 @@ export interface AcScanOptions {
  */
 export class AcAutomaton {
   private readonly exactTrie = new AcTrie();
-  private readonly collapsedTrie = new AcTrie();
+  private readonly collapsedTrie: AcTrie;
   public readonly ruleCount: number;
 
   constructor(rules: readonly ForbiddenWordRule[]) {
-    let added = 0;
+    const patterns: CompiledPattern[] = [];
     for (let idx = 0; idx < rules.length; idx += 1) {
       const rule = rules[idx];
       if (!rule || rule.isEnabled === false) continue;
@@ -555,7 +443,7 @@ export class AcAutomaton {
       const shortAscii = isPureShortAscii(word);
       const allowDigitAdjacency = shortAscii && /[a-z]/i.test(word);
 
-      this.exactTrie.addPattern(word, {
+      const pattern = {
         ruleIndex: idx,
         word,
         patternLen: word.length,
@@ -563,27 +451,25 @@ export class AcAutomaton {
         action,
         isShortAscii: shortAscii,
         allowDigitAdjacency,
-      });
-
-      const collapsedWord = word.replace(STRIP_SEP_GLOBAL_RE, '');
-      if (collapsedWord.length >= 2) {
-        this.collapsedTrie.addPattern(collapsedWord, {
-          ruleIndex: idx,
-          word,
-          patternLen: collapsedWord.length,
-          category,
-          action,
-          isShortAscii: shortAscii,
-          allowDigitAdjacency,
-        });
-      }
-
-      added += 1;
+      };
+      this.exactTrie.addPattern(word, pattern);
+      patterns.push(pattern);
     }
 
     this.exactTrie.build();
-    this.collapsedTrie.build();
-    this.ruleCount = added;
+    this.collapsedTrie = this.exactTrie;
+    // Rules without separators and with at least two code units are identical in both tries.
+    if (patterns.some(({ word }) => word.length < 2 || word.search(STRIP_SEP_GLOBAL_RE) >= 0)) {
+      this.collapsedTrie = new AcTrie();
+      for (const pattern of patterns) {
+        const collapsed = pattern.word.replace(STRIP_SEP_GLOBAL_RE, '');
+        if (collapsed.length < 2) continue;
+        this.collapsedTrie.addPattern(collapsed, collapsed === pattern.word
+          ? pattern : { ...pattern, patternLen: collapsed.length });
+      }
+      this.collapsedTrie.build();
+    }
+    this.ruleCount = patterns.length;
   }
 
   /**
@@ -606,7 +492,7 @@ export class AcAutomaton {
     }
 
     const hitByRuleIndex = new Map<number, AcMatchHit>();
-    const replaceSpans: Array<[number, number]> = [];
+    let replaceEnds: Uint32Array | undefined;
     const state: { decision: AcDecision } = { decision: 'pass' };
 
     const recordMatch = (pattern: CompiledPattern, nStart: number, nEnd: number): void => {
@@ -632,26 +518,16 @@ export class AcAutomaton {
       }
 
       if (pattern.action === 'replace') {
-        const origStart = mapped.starts[nStart];
-        const origEnd = mapped.ends[nEnd - 1];
-        if (Number.isInteger(origStart) && Number.isInteger(origEnd) && origEnd > origStart) {
-          replaceSpans.push([origStart, origEnd]);
-        }
+        const origStart = mapped.starts?.[nStart] ?? nStart;
+        const origEnd = mapped.ends?.[nEnd - 1] ?? nEnd;
+        replaceEnds ??= new Uint32Array(orig.length);
+        replaceEnds[origStart] = Math.max(replaceEnds[origStart], origEnd);
       }
     };
 
-    const exactMatches = this.exactTrie.search(mapped.norm);
-    for (let i = 0; i < exactMatches.length; i += 1) {
-      const m = exactMatches[i];
-      recordMatch(m.pattern, m.start, m.end);
-    }
-
-    const collapsedMatches = this.collapsedTrie.search(mapped.collapsed);
-    for (let i = 0; i < collapsedMatches.length; i += 1) {
-      const m = collapsedMatches[i];
-      const nStart = mapped.collapsedToNorm[m.start];
-      const nEnd = mapped.collapsedToNorm[m.end - 1] + 1;
-      recordMatch(m.pattern, nStart, nEnd);
+    this.exactTrie.search(mapped.norm, recordMatch);
+    if (this.collapsedTrie !== this.exactTrie || mapped.collapsed !== mapped.norm) {
+      this.collapsedTrie.search(mapped.collapsed, recordMatch, mapped.collapsedToNorm);
     }
 
     if (options?.collapseNewlines && state.decision !== 'block' && /[\r\n]/.test(mapped.collapsed)) {
@@ -661,24 +537,15 @@ export class AcAutomaton {
         const ch = mapped.collapsed[i];
         if (ch !== '\n' && ch !== '\r') {
           noNl += ch;
-          noNlToNorm.push(mapped.collapsedToNorm[i]);
+          noNlToNorm.push(mapped.collapsedToNorm?.[i] ?? i);
         }
       }
-      if (noNl) {
-        const nlMatches = this.collapsedTrie.search(noNl);
-        for (let i = 0; i < nlMatches.length; i += 1) {
-          const m = nlMatches[i];
-          const nStart = noNlToNorm[m.start];
-          const nEnd = noNlToNorm[m.end - 1] + 1;
-          recordMatch(m.pattern, nStart, nEnd);
-        }
-      }
+      this.collapsedTrie.search(noNl, recordMatch, noNlToNorm);
     }
 
     const hits = [...hitByRuleIndex.values()];
     const words = [...new Set(hits.map((h) => h.word))];
-    const sanitizedText =
-      replaceSpans.length > 0 ? applySpanReplacement(orig, replaceSpans) : orig;
+    const sanitizedText = replaceEnds ? applySpanReplacement(orig, replaceEnds) : orig;
 
     return {
       decision: state.decision,

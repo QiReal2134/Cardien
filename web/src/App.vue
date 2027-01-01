@@ -3,6 +3,7 @@ import { computed, defineAsyncComponent, onMounted } from 'vue';
 import { RouterView, useRoute } from 'vue-router';
 import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
+import { composeRouteKey } from '@web/composables/usePostNavigation';
 import AppShell from '@web/layouts/AppShell.vue';
 
 const ConfirmModal = defineAsyncComponent(() => import('@web/components/ConfirmModal.vue'));
@@ -12,7 +13,7 @@ const prefs = usePrefsStore();
 const site = useSiteStore();
 
 const pageKey = computed(() => {
-  if (route.name === 'compose') return 'compose:' + (route.query.edit || '');
+  if (route.name === 'compose') return composeRouteKey(route.query);
   // Send and receive share a draft, even when navigating to a pickup code.
   if (route.name === 'toys-transfer') return route.name;
   return route.path;

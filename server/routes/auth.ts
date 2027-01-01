@@ -20,6 +20,7 @@ import {
 } from '../../shared/constants';
 import { isPluginEnabled } from '../../shared/plugins';
 import { formatBannedLabel, isEffectivelyBanned } from '../../shared/ban';
+import { clearExpiredBans } from '../services/ban-counts';
 import {
   DEFAULT_USER_PERMISSIONS,
   PERM,
@@ -383,10 +384,7 @@ export function createAuthRoutes(deps: AppDeps) {
         );
       }
       if (row.isBanned) {
-        await db
-          .update(users)
-          .set({ isBanned: false, bannedUntil: null, updatedAt: new Date(nowMs) })
-          .where(eq(users.id, row.id));
+        await clearExpiredBans(db, new Date(nowMs), kv, row.id);
         row.isBanned = false;
         row.bannedUntil = null;
       }

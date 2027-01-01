@@ -25,12 +25,7 @@ import {
 } from '../constants';
 import { GXSC_INSTALLED, PLUGIN_DEFINITIONS, type PluginId } from '../plugins';
 import { commentIdSchema, postIdSchema } from './post';
-
-const optionalIntParam = (min: number, max: number) =>
-  z.preprocess(
-    (v) => (v === '' || v === null || v === undefined ? undefined : v),
-    z.coerce.number().int().min(min).max(max).optional(),
-  );
+import { optionalIntParam } from './params';
 
 export function isSafeHttpOrRelativeUrl(raw: string, allowEmpty = false): boolean {
   if (!raw) return allowEmpty;
@@ -105,6 +100,27 @@ const pluginFlagsShape = Object.fromEntries(
 export const pluginFlagsSchema = z.object(pluginFlagsShape).strict();
 export const partialPluginFlagsSchema = pluginFlagsSchema.partial().strict();
 
+const appearanceFields = {
+  themePreset: z.enum(THEME_PRESETS).optional(),
+  customCss: z.string().max(MAX_CUSTOM_CSS_LENGTH).optional(),
+  customNavLinks: z
+    .array(
+      z.object({
+        id: z.string().trim().min(1).max(40),
+        label: z.string().trim().min(1).max(24),
+        url: z
+          .string()
+          .trim()
+          .min(1)
+          .max(500)
+          .refine((v) => isSafeHttpOrRelativeUrl(v, false), '导航链接仅支持 http(s):// 或站内相对路径'),
+        newTab: z.boolean().optional(),
+      }),
+    )
+    .max(MAX_CUSTOM_NAV_LINKS)
+    .optional(),
+};
+
 export const siteConfigSchema = z.object({
   siteMode: z.enum(SITE_MODES).default('forum'),
   siteName: z.string().trim().min(1).max(40),
@@ -129,24 +145,7 @@ export const siteConfigSchema = z.object({
   credits: z.array(creditEntrySchema).max(MAX_CREDIT_ENTRIES),
   requireInviteCode: z.boolean(),
   registrationMode: z.enum(REGISTRATION_MODES),
-  themePreset: z.enum(THEME_PRESETS).optional(),
-  customCss: z.string().max(MAX_CUSTOM_CSS_LENGTH).optional(),
-  customNavLinks: z
-    .array(
-      z.object({
-        id: z.string().trim().min(1).max(40),
-        label: z.string().trim().min(1).max(24),
-        url: z
-          .string()
-          .trim()
-          .min(1)
-          .max(500)
-          .refine((v) => isSafeHttpOrRelativeUrl(v, false), '导航链接仅支持 http(s):// 或站内相对路径'),
-        newTab: z.boolean().optional(),
-      }),
-    )
-    .max(MAX_CUSTOM_NAV_LINKS)
-    .optional(),
+  ...appearanceFields,
   plugins: pluginFlagsSchema,
 });
 
@@ -155,24 +154,7 @@ export const adminUpdateConfigSchema = z.object({
   siteName: z.string().trim().min(1).max(40).optional(),
   siteIntro: z.string().trim().max(160).optional(),
   siteTheme: z.enum(SITE_THEMES).optional(),
-  themePreset: z.enum(THEME_PRESETS).optional(),
-  customCss: z.string().max(MAX_CUSTOM_CSS_LENGTH).optional(),
-  customNavLinks: z
-    .array(
-      z.object({
-        id: z.string().trim().min(1).max(40),
-        label: z.string().trim().min(1).max(24),
-        url: z
-          .string()
-          .trim()
-          .min(1)
-          .max(500)
-          .refine((v) => isSafeHttpOrRelativeUrl(v, false), '导航链接仅支持 http(s):// 或站内相对路径'),
-        newTab: z.boolean().optional(),
-      }),
-    )
-    .max(MAX_CUSTOM_NAV_LINKS)
-    .optional(),
+  ...appearanceFields,
   loginWall: z.enum(LOGIN_WALL_MODES).optional(),
   allowAnonymous: z.boolean().optional(),
   campusTopicsEnabled: z.boolean().optional(),

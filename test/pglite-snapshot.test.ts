@@ -13,6 +13,8 @@ it('rebuilds a corrupted test snapshot before returning a usable database', asyn
       const handle = await createPgliteDb({ applySchema: true });
       try {
         expect((await handle.client.query('SELECT 1 FROM posts LIMIT 1')).rows).toEqual([]);
+        // A second client must not inherit tables created by the first.
+        await handle.client.exec('CREATE TABLE private_probe (id int)');
       } finally {
         await handle.close();
       }
@@ -24,6 +26,17 @@ it('rebuilds a corrupted test snapshot before returning a usable database', asyn
     await open();
     expect((await readFile(path)).length).toBeGreaterThan(1024);
     await open();
+    const { setup } = await import('@server/db/test-snapshot');
+    const teardown = await setup();
+    expect(teardown).toBeTypeOf('function');
+    try {
+      await rm(path);
+      await open();
+      await open();
+      expect(await readdir(dir)).not.toContain(name);
+    } finally {
+      teardown?.();
+    }
   } finally {
     vi.unstubAllEnvs();
     await rm(dir, { recursive: true, force: true });

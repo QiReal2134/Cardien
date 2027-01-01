@@ -41,12 +41,6 @@ export interface MemoryKvOptions {
   now?: () => number;
 }
 
-interface MemoryEntry {
-  value: string;
-  /** Epoch milliseconds when entry expires, or `null` for persistent entries. */
-  expiresAt: number | null;
-}
-
 interface CounterEnvelope {
   __kvCounter: 1;
   count: number;
@@ -89,21 +83,22 @@ function parseCounterEnvelope(raw: string | null, nowMs: number): { count: numbe
 /** Security-sensitive prefixes protected from eviction by high-volume IP/view keys in MemoryKvStore. */
 const PROTECTED_EVICTION_PREFIXES = ['sms:', 'lockout:', 'feedback:', 'mod:dup:', 'wh:cd:', 'moderation:aliyun:'];
 
-function isProtectedEvictionKey(key: string): boolean {
-  for (const prefix of PROTECTED_EVICTION_PREFIXES) {
-    if (key.startsWith(prefix)) return true;
-  }
-  return false;
-}
-
 /**
- * Bounded O(1) LRU in-memory `KvStore` implementation for local dev and hermetic tests.
+ * Queue heads 0 and 1 share a pool of slots starting at 2. A negative map value
+ * identifies a protected key. Hits only relink a slot, without deleting and
+ * reinserting the key in Map. Removed slots are reused before growing the pool.
  */
 export class MemoryKvStore implements KvStore {
-  private readonly store = new Map<string, MemoryEntry>();
+  private readonly slots = new Map<string, number>();
+  private readonly keys: string[] = [];
+  private readonly values: string[] = [];
+  private readonly expiry: (number | null)[] = [];
+  private next: Uint16Array | Uint32Array = Uint16Array.of(0, 1);
+  private prev: Uint16Array | Uint32Array = Uint16Array.of(0, 1);
+  private free = 0;
+  private lastPruneAt = 0;
   private readonly maxEntries: number;
   private readonly now: () => number;
-  private lastPruneAt = 0;
 
   constructor(options: MemoryKvOptions = {}) {
     this.maxEntries = Math.max(16, Math.floor(options.maxEntries ?? 5000));
@@ -111,112 +106,131 @@ export class MemoryKvStore implements KvStore {
   }
 
   get size(): number {
-    return this.store.size;
+    return this.slots.size;
   }
 
   clear(): void {
-    this.store.clear();
+    this.slots.clear();
+    this.keys.length = this.values.length = this.expiry.length = 0;
+    this.free = 0;
+    this.next = Uint16Array.of(0, 1);
+    this.prev = Uint16Array.of(0, 1);
+  }
+
+  private unlink(i: number): void {
+    this.next[this.prev[i]] = this.next[i];
+    this.prev[this.next[i]] = this.prev[i];
+  }
+
+  private remove(i: number): void {
+    this.unlink(i);
+    this.slots.delete(this.keys[i]);
+    if (!this.size) return this.clear();
+    this.keys[i] = this.values[i] = '';
+    this.expiry[i] = null;
+    this.next[i] = this.free;
+    this.free = i;
   }
 
   pruneExpired(): number {
-    const nowMs = this.now();
-    this.lastPruneAt = nowMs;
-    let removed = 0;
-    for (const [k, entry] of this.store.entries()) {
-      if (entry.expiresAt !== null && entry.expiresAt <= nowMs) {
-        this.store.delete(k);
-        removed += 1;
-      }
+    const now = this.now();
+    this.lastPruneAt = now;
+    const before = this.size;
+    for (const slot of this.slots.values()) {
+      const i = Math.abs(slot);
+      const end = this.expiry[i];
+      if (end !== null && end <= now) this.remove(i);
     }
-    return removed;
+    return before - this.size;
   }
 
-  private evictIfNeeded(): void {
-    if (this.store.size < this.maxEntries) return;
-    const nowMs = this.now();
-    if (nowMs - this.lastPruneAt >= 5_000 || nowMs < this.lastPruneAt) {
-      this.pruneExpired();
+  private touch(slot: number, fresh = false): void {
+    const i = Math.abs(slot);
+    const head = slot < 0 ? 1 : 0;
+    if (!fresh) {
+      if (this.next[i] === head) return;
+      this.unlink(i);
     }
-    while (this.store.size >= this.maxEntries) {
-      let evictKey: string | undefined;
-      /* Prefer evicting non-security keys (e.g. rl:ip:*, view:*) so floods cannot evict sms:cooldown:* / lockout:* */
-      for (const k of this.store.keys()) {
-        if (!isProtectedEvictionKey(k)) {
-          evictKey = k;
-          break;
-        }
-      }
-      if (evictKey === undefined) {
-        evictKey = this.store.keys().next().value;
-      }
-      if (evictKey === undefined) break;
-      this.store.delete(evictKey);
-    }
+    this.next[i] = head;
+    this.prev[i] = this.prev[head];
+    this.next[this.prev[i]] = i;
+    this.prev[head] = i;
   }
 
-  private touch(key: string, entry: MemoryEntry): void {
-    this.store.delete(key);
-    this.store.set(key, entry);
+  private insert(key: string): number {
+    if (this.size >= this.maxEntries) {
+      const now = this.now();
+      if (now - this.lastPruneAt >= 5_000 || now < this.lastPruneAt) this.pruneExpired();
+      if (this.size >= this.maxEntries) this.remove(this.next[0] || this.next[1]);
+    }
+    const i = this.free || this.size + 2;
+    if (this.free) this.free = this.next[i];
+    if (i === this.next.length) {
+      const size = Math.min(this.maxEntries || Infinity, Math.max(32, this.size * 2)) + 2;
+      const Links = size <= 65536 ? Uint16Array : Uint32Array;
+      const next = new Links(size);
+      const prev = new Links(size);
+      next.set(this.next);
+      prev.set(this.prev);
+      this.next = next;
+      this.prev = prev;
+    }
+    const slot = PROTECTED_EVICTION_PREFIXES.some(p => key.startsWith(p)) ? -i : i;
+    this.keys[i] = key;
+    this.slots.set(key, slot);
+    return slot;
+  }
+
+  private save(key: string, existing: number | undefined, value: string, end: number | null): void {
+    const slot = existing ?? this.insert(key);
+    this.touch(slot, !existing);
+    this.values[Math.abs(slot)] = value;
+    this.expiry[Math.abs(slot)] = end;
   }
 
   async get(key: string): Promise<string | null> {
-    const entry = this.store.get(key);
-    if (!entry) return null;
-    if (entry.expiresAt !== null && entry.expiresAt <= this.now()) {
-      this.store.delete(key);
+    const slot = this.slots.get(key);
+    if (!slot) return null;
+    const i = Math.abs(slot);
+    const end = this.expiry[i];
+    if (end !== null && end <= this.now()) {
+      this.remove(i);
       return null;
     }
-    this.touch(key, entry);
-    return entry.value;
+    this.touch(slot);
+    return this.values[i];
   }
 
   async put(key: string, value: string, options?: KvPutOptions): Promise<void> {
     const ttl = options?.expirationTtl;
-    if (ttl !== undefined) {
-      if (typeof ttl !== 'number' || !Number.isFinite(ttl) || ttl <= 0) {
-        this.store.delete(key);
-        return;
-      }
+    if (ttl !== undefined && (!Number.isFinite(ttl) || ttl <= 0)) {
+      const slot = this.slots.get(key);
+      if (slot) this.remove(Math.abs(slot));
+      return;
     }
-    const expiresAt = ttl !== undefined ? this.now() + Math.ceil(ttl * 1000) : null;
-
-    if (this.store.has(key)) {
-      this.store.delete(key);
-    } else {
-      this.evictIfNeeded();
-    }
-    this.store.set(key, { value: String(value), expiresAt });
+    const end = ttl === undefined ? null : this.now() + Math.ceil(ttl * 1000);
+    this.save(key, this.slots.get(key), String(value), end);
   }
 
   async delete(key: string): Promise<void> {
-    this.store.delete(key);
+    const slot = this.slots.get(key);
+    if (slot) this.remove(Math.abs(slot));
   }
 
   async incrWithTtl(key: string, ttlSeconds: number, delta = 1): Promise<number> {
-    const safeTtlSec = normalizeTtlSeconds(ttlSeconds);
-    const safeDelta = Number.isFinite(delta) ? delta : 1;
-    const nowMs = this.now();
-    const existing = this.store.get(key);
-
-    if (existing && (existing.expiresAt === null || existing.expiresAt > nowMs)) {
-      const prevNum = Number(existing.value);
-      const nextCount = (Number.isFinite(prevNum) ? prevNum : 0) + safeDelta;
-      const updated: MemoryEntry = {
-        value: String(nextCount),
-        expiresAt: existing.expiresAt ?? nowMs + safeTtlSec * 1000,
-      };
-      this.touch(key, updated);
-      return nextCount;
+    const now = this.now();
+    const slot = this.slots.get(key);
+    const step = Number.isFinite(delta) ? delta : 1;
+    const i = Math.abs(slot ?? 0);
+    const end = this.expiry[i];
+    if (slot && (end === null || end > now)) {
+      const prev = Number(this.values[i]);
+      const count = (Number.isFinite(prev) ? prev : 0) + step;
+      this.save(key, slot, String(count), end ?? now + normalizeTtlSeconds(ttlSeconds) * 1000);
+      return count;
     }
-
-    if (existing) {
-      this.store.delete(key);
-    } else {
-      this.evictIfNeeded();
-    }
-    const expiresAt = nowMs + safeTtlSec * 1000;
-    this.store.set(key, { value: String(safeDelta), expiresAt });
-    return safeDelta;
+    this.save(key, slot, String(step), now + normalizeTtlSeconds(ttlSeconds) * 1000);
+    return step;
   }
 }
 
@@ -250,7 +264,7 @@ function isL1CacheableKey(key: string): boolean {
 export class ExternalKvStore implements KvStore {
   private readonly binding: ExternalKvBinding;
   private readonly now: () => number;
-  private readonly pendingIncr = new Map<string, Promise<unknown>>();
+  private readonly pendingIncr = new Map<string, Promise<number>>();
   private readonly l1 = new Map<string, { value: string | null; expiresAt: number }>();
   private readonly l1TtlMs: number;
   private readonly l1MaxEntries: number;
@@ -317,57 +331,45 @@ export class ExternalKvStore implements KvStore {
     await this.binding.delete(key);
   }
 
-  async incrWithTtl(key: string, ttlSeconds: number, delta = 1): Promise<number> {
-    /* 同实例内按 key 串行化递增，消除单实例并发 get→put 丢失更新 */
-    const prev = this.pendingIncr.get(key) ?? Promise.resolve();
-    const next = prev
-      .catch(() => {})
-      .then(async () => {
-        const safeTtlSec = normalizeTtlSeconds(ttlSeconds);
-        const safeDelta = Number.isFinite(delta) ? delta : 1;
-        const nowMs = this.now();
-        /* Always bypass and invalidate L1 on counter mutations to prevent stale null/counter reads */
-        this.l1.delete(key);
-        const rawVal = await this.binding.get(key);
-        const raw = typeof rawVal === 'string' ? rawVal : null;
-        const parsed = parseCounterEnvelope(raw, nowMs);
-
-        const nextCount = parsed ? parsed.count + safeDelta : safeDelta;
-        const expiresAt =
-          parsed && parsed.expiresAt > nowMs ? parsed.expiresAt : nowMs + safeTtlSec * 1000;
-        const remainingSec = Math.max(1, Math.ceil((expiresAt - nowMs) / 1000));
-
-        const envelope: CounterEnvelope = {
-          __kvCounter: 1,
-          count: nextCount,
-          expiresAt,
-        };
-        await this.binding.put(key, JSON.stringify(envelope), {
-          expirationTtl: remainingSec,
-        });
-        this.l1.delete(key);
-        return nextCount;
-      });
-    this.pendingIncr.set(key, next);
-    try {
-      return await next;
-    } finally {
-      if (this.pendingIncr.get(key) === next) {
-        this.pendingIncr.delete(key);
-      }
-    }
+  incrWithTtl(key: string, ttlSeconds: number, delta = 1): Promise<number> {
+    return incrementCounter(this.binding, this.pendingIncr, key, ttlSeconds, delta, this.now, this.l1);
   }
 }
 
-const counterMutexesByStore = new WeakMap<KvStore, Map<string, Promise<unknown>>>();
+type PendingCounters = Map<string, Promise<number>>;
+const counterMutexesByStore = new WeakMap<KvStore, PendingCounters>();
 
-function getCounterMutexMap(store: KvStore): Map<string, Promise<unknown>> {
-  let map = counterMutexesByStore.get(store);
-  if (!map) {
-    map = new Map<string, Promise<unknown>>();
-    counterMutexesByStore.set(store, map);
+/** Serialize per store and key, including after a failed write. No DB connection is held. */
+async function incrementCounter(
+  store: ExternalKvBinding, pending: PendingCounters, key: string, ttlSeconds: number,
+  delta: number, now: () => number, l1?: Pick<Map<string, unknown>, 'delete'>,
+): Promise<number> {
+  const update = async () => {
+    // External bindings start the window before the remote read and bypass L1.
+    const startedAt = l1 ? now() : undefined;
+    l1?.delete(key);
+    const raw = await store.get(key);
+    const nowMs = startedAt ?? now();
+    const current = parseCounterEnvelope(typeof raw === 'string' ? raw : null, nowMs);
+    const step = Number.isFinite(delta) ? delta : 1;
+    const count = current ? current.count + step : step;
+    const expiresAt = current && current.expiresAt > nowMs
+      ? current.expiresAt : nowMs + normalizeTtlSeconds(ttlSeconds) * 1000;
+    const envelope: CounterEnvelope = { __kvCounter: 1, count, expiresAt };
+    await store.put(key, JSON.stringify(envelope), {
+      expirationTtl: Math.max(1, Math.ceil((expiresAt - nowMs) / 1000)),
+    });
+    l1?.delete(key);
+    return count;
+  };
+  const prev = pending.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(update);
+  pending.set(key, next);
+  try {
+    return await next;
+  } finally {
+    if (pending.get(key) === next) pending.delete(key);
   }
-  return map;
 }
 
 /**
@@ -398,45 +400,17 @@ export class AtomicCounterKvStore implements KvStore {
     ) {
       return this.base.incrWithTtl(key, ttlSeconds, delta);
     }
-    const mutexMap = getCounterMutexMap(this.base);
-    const prev = mutexMap.get(key) ?? Promise.resolve();
-    const next = prev
-      .catch(() => {})
-      .then(async () => {
-        const safeTtlSec = normalizeTtlSeconds(ttlSeconds);
-        const safeDelta = Number.isFinite(delta) ? delta : 1;
-        const raw = await this.base.get(key);
-        const nowMs = this.now();
-        const current = parseCounterEnvelope(raw, nowMs);
-        const nextCount = current ? current.count + safeDelta : safeDelta;
-        const expiresAt =
-          current && current.expiresAt > nowMs ? current.expiresAt : nowMs + safeTtlSec * 1000;
-        const envelope: CounterEnvelope = { __kvCounter: 1, count: nextCount, expiresAt };
-        await this.base.put(key, JSON.stringify(envelope), {
-          expirationTtl: Math.max(1, Math.ceil((expiresAt - nowMs) / 1000)),
-        });
-        return nextCount;
-      });
-    mutexMap.set(key, next);
-    try {
-      return await next;
-    } finally {
-      if (mutexMap.get(key) === next) {
-        mutexMap.delete(key);
-      }
+    let pending = counterMutexesByStore.get(this.base);
+    if (!pending) {
+      pending = new Map();
+      counterMutexesByStore.set(this.base, pending);
     }
+    return incrementCounter(this.base, pending, key, ttlSeconds, delta, this.now);
   }
 }
 
 function isKvStore(candidate: unknown): candidate is KvStore {
-  if (!candidate || typeof candidate !== 'object') return false;
-  const obj = candidate as Record<string, unknown>;
-  return (
-    typeof obj.get === 'function' &&
-    typeof obj.put === 'function' &&
-    typeof obj.delete === 'function' &&
-    typeof obj.incrWithTtl === 'function'
-  );
+  return isExternalKvBinding(candidate) && typeof (candidate as KvStore).incrWithTtl === 'function';
 }
 
 function isExternalKvBinding(candidate: unknown): candidate is ExternalKvBinding {

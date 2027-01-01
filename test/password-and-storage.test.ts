@@ -306,4 +306,41 @@ describe('MemoryKvStore', () => {
     expect(await kv.get('k99')).toBe('v');
     expect(await kv.get('k0')).toBeNull();
   });
+
+  it('preserves recency within each eviction group, including after clear and expiry', async () => {
+    let now = 1_000;
+    const kv = new MemoryKvStore({ maxEntries: 16, now: () => now });
+    for (let i = 0; i < 14; i++) await kv.put('feedback:' + i, 'p');
+    await kv.put('a', '1');
+    await kv.put('b', '2');
+    await kv.get('a');
+    await kv.incrWithTtl('c', 1);
+    expect(await kv.get('b')).toBeNull();
+    expect(await kv.get('a')).toBe('1');
+    now += 1_000;
+    expect(kv.pruneExpired()).toBe(1);
+    for (let i = 0; i < 80; i++) await kv.put('tag:' + i, 'n');
+    expect(await kv.get('feedback:0')).toBe('p');
+    expect(await kv.get('tag:77')).toBeNull();
+    expect(await kv.get('tag:78')).toBe('n');
+    kv.clear();
+    for (let i = 0; i < 16; i++) await kv.put('feedback:' + i, 'v');
+    await kv.get('feedback:0');
+    await kv.put('new', 'n');
+    expect(await kv.get('feedback:1')).toBeNull();
+    expect(await kv.get('feedback:0')).toBe('v');
+    expect(kv.size).toBe(16);
+  });
+
+  it('keeps LRU order across 16-bit slot growth and reuses released slots', async () => {
+    const kv = new MemoryKvStore({ maxEntries: 65_535, now: () => 1_000 });
+    for (let i = 0; i < 65_535; i++) await kv.put(String(i), 'v');
+    expect(await kv.get('0')).toBe('v');
+    await kv.put('overflow', 'new');
+    expect(await kv.get('1')).toBeNull();
+    await kv.delete('65534');
+    await kv.put('replacement', 'ok');
+    expect(await kv.get('replacement')).toBe('ok');
+    expect(kv.size).toBe(65_535);
+  });
 });

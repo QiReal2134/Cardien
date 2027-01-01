@@ -31,7 +31,7 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, createReadStream, existsSync, lstatSync, mkdirSync, readFileSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -153,8 +153,8 @@ function runAsync(cmd, args, { cwd = ROOT, env = process.env } = {}) {
     const child = spawn(cmd, args.map(String), { cwd, env, shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
-    child.stdout.on('data', (chunk) => { stdout += chunk; });
-    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
     child.on('error', (err) => resolvePromise({ ok: false, status: -1, stdout, stderr: String(err) }));
     child.once('close', (status) => resolvePromise({ ok: status === 0, status: status ?? -1, stdout, stderr }));
   });
@@ -205,10 +205,6 @@ function compareSemver(a, b) {
   return idsA.length < idsB.length ? -1 : 1;
 }
 
-function sha256File(path) {
-  return createHash('sha256').update(readFileSync(path)).digest('hex');
-}
-
 function parseTarVerboseLine(line) {
   const gnu = /^([-dlbcps])[rwxstST-]{9}\s+\S+\s+\d+\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+(.+)$/.exec(line);
   if (gnu) return { type: gnu[1], name: gnu[2] };
@@ -234,10 +230,10 @@ export function checkTarballEntries(names) {
   return { problems, indexHtml, assets };
 }
 
-function verifyTarball(tarName, cwd) {
+async function verifyTarball(tarName, cwd) {
   const problems = [];
-  const listing = run('tar', ['-tvzf', tarName], { capture: true, allowFail: true, cwd });
-  if (!listing.ok) die('产物不是有效的 tar.gz');
+  const listing = await runAsync('tar', ['-tvzf', tarName], { cwd });
+  if (!listing.ok) throw new Error('产物不是有效的 tar.gz');
 
   const names = [];
   let needFallbackList = false;
@@ -256,7 +252,8 @@ function verifyTarball(tarName, cwd) {
   }
   if (needFallbackList) {
     names.length = 0;
-    const entries = run('tar', ['-tzf', tarName], { capture: true, cwd });
+    const entries = await runAsync('tar', ['-tzf', tarName], { cwd });
+    if (!entries.ok) throw new Error('无法读取归档条目：' + entries.stderr);
     for (const entry of entries.stdout.split(/\r?\n/)) {
       if (entry) names.push(entry);
     }
@@ -272,10 +269,22 @@ function verifyTarball(tarName, cwd) {
 
   if (problems.length > 0) {
     for (const p of problems) console.error(`  - ${p}`);
-    die(`产物自检未通过（共 ${problems.length} 项）`);
+    throw new Error(`产物自检未通过（共 ${problems.length} 项）`);
   }
   console.log(`  条目 ${names.length} 个，assets ${assets} 个，体积 ${(size / 1024).toFixed(1)} KB`);
-  return { entries: names.length, assets, size };
+}
+
+// Use relative tar arguments even on Windows (GNU tar treats drive letters as hosts).
+async function pack(cwd, name) {
+  const result = await runAsync('tar', ['-czf', name, '-C', 'web', 'dist'], { cwd });
+  if (!result.ok) throw new Error(name + ' 打包失败：' + result.stderr);
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(join(cwd, name))) hash.update(chunk);
+  const digest = hash.digest('hex');
+  console.log(`  ${name}  sha256 ${digest}`);
+  await verifyTarball(name, cwd);
+  writeFileSync(join(cwd, name + '.sha256'), `${digest}  ${name}\n`);
+  return 0;
 }
 
 function buildNotes(version, tag, lastTag, notesFile, comboAsset = null, gxscVersion = null) {
@@ -440,10 +449,12 @@ async function main() {
 
   const buildRoot = opts.cleanBuild ? createCleanWorktree('core', ROOT, head) : ROOT;
   let comboRoot = null;
-  let tarPath = null;
-  let shaPath = null;
-  let comboTarPath = null;
-  let comboShaPath = null;
+  const assetName = ASSET_TEMPLATE(target.version);
+  const comboAssetName = gxscMeta && COMBO_ASSET_TEMPLATE(target.version, gxscMeta.version);
+  const tarPath = join(ROOT, assetName);
+  const comboTarPath = comboAssetName && join(ROOT, comboAssetName);
+  const comboShaPath = comboTarPath && comboTarPath + '.sha256';
+  const artifacts = [];
   try {
     if (opts.cleanBuild) {
       step('干净 worktree 准备依赖');
@@ -472,79 +483,45 @@ async function main() {
     }
 
     if (['GXSC-plugin', 'Game-plugin'].some(dir => existsSync(join(buildRoot, dir)))) die('纯核心发布请使用干净检出；组合包按 RELEASE.md 或 --with-gxsc 构建');
-    const assetName = ASSET_TEMPLATE(target.version);
-    tarPath = join(ROOT, assetName);
-    shaPath = `${tarPath}.sha256`;
-    let comboAssetName = null;
-    if (gxscMeta && comboRoot) {
-      comboAssetName = COMBO_ASSET_TEMPLATE(target.version, gxscMeta.version);
-      comboTarPath = join(ROOT, comboAssetName);
-      comboShaPath = `${comboTarPath}.sha256`;
-      const coreTestFiles = opts.fullCoreTests ? [] : CORE_BOUNDARY_TESTS;
-      const budget = pairBudget(opts.serial, opts.fullCoreTests);
-      step((budget.parallel ? '并行' : '串行') + '执行纯核心与组合包检查/构建（GXSC-plugin v' + gxscMeta.version + '）');
-      if (opts.skipTests) console.log('[release][WARN] 已按 --skip-tests 跳过测试');
-      else if (coreTestFiles.length) console.log('  core：边界测试，combo：全量测试');
-      const common = { test: !opts.skipTests, serial: opts.serial };
-      const [coreStatus, comboStatus] = await runPair(budget.parallel,
-        () => runChecks({ ...common, variant: 'core', cwd: buildRoot, testFiles: coreTestFiles, maxWorkers: budget.core }),
-        () => runChecks({ ...common, variant: 'gxsc', cwd: comboRoot, maxWorkers: budget.combo }),
-      );
-      if (coreStatus !== 0) die('纯核心发布检查失败，未打包、未提交、未推送');
-      if (comboStatus !== 0) die('组合包发布检查失败，未打包、未提交、未推送');
-      if (!existsSync(join(buildRoot, 'web', 'dist', 'index.html'))) die('纯核心构建产物缺少 web/dist/index.html');
-      if (!existsSync(join(comboRoot, 'web', 'dist', 'index.html'))) die('组合构建产物缺少 web/dist/index.html');
+    const common = { test: !opts.skipTests, serial: opts.serial };
+    const budget = pairBudget(opts.serial, opts.fullCoreTests);
+    const coreTestFiles = comboRoot && !opts.fullCoreTests ? CORE_BOUNDARY_TESTS : [];
+    step(comboRoot
+      ? (budget.parallel ? '并行' : '串行') + '执行纯核心与组合包检查/构建（GXSC-plugin v' + gxscMeta.version + '）'
+      : '发布检查与前端构建（纯核心）');
+    if (opts.skipTests) console.log('[release][WARN] 已按 --skip-tests 跳过测试');
+    else if (coreTestFiles.length) console.log('  core：边界测试，combo：全量测试');
 
-      step('打包纯核心与组合产物 + SHA-256 + 自检');
-      const [corePack, comboPack] = await runPair(budget.parallel,
-        () => runAsync('tar', ['-czf', assetName, '-C', 'web', 'dist'], { cwd: buildRoot }),
-        () => runAsync('tar', ['-czf', comboAssetName, '-C', 'web', 'dist'], { cwd: comboRoot }),
-      );
-      if (!corePack.ok) die(`纯核心打包失败：${corePack.stderr}`);
-      if (!comboPack.ok) die(`组合打包失败：${comboPack.stderr}`);
-      const digest = sha256File(join(buildRoot, assetName));
-      writeFileSync(join(buildRoot, `${assetName}.sha256`), `${digest}  ${assetName}\n`, 'utf8');
-      const comboDigest = sha256File(join(comboRoot, comboAssetName));
-      writeFileSync(join(comboRoot, `${comboAssetName}.sha256`), `${comboDigest}  ${comboAssetName}\n`, 'utf8');
-      console.log(`  ${assetName}  sha256 ${digest}`);
-      verifyTarball(assetName, buildRoot);
-      console.log(`  ${comboAssetName}  sha256 ${comboDigest}`);
-      verifyTarball(comboAssetName, comboRoot);
-      for (const [src, dst] of [
-        [join(buildRoot, assetName), tarPath],
-        [join(buildRoot, `${assetName}.sha256`), shaPath],
-        [join(comboRoot, comboAssetName), comboTarPath],
-        [join(comboRoot, `${comboAssetName}.sha256`), comboShaPath],
-      ]) {
-        rmSync(dst, { force: true });
-        copyFileSync(src, dst);
-      }
-    } else {
-      step('发布检查与前端构建（纯核心）');
-      if (opts.skipTests) console.log('[release][WARN] 已按 --skip-tests 跳过测试');
-      const status = await runChecks({ cwd: buildRoot, variant: 'core', test: !opts.skipTests, serial: opts.serial });
-      if (status !== 0) die('发布检查失败，未打包、未提交、未推送');
-      if (!existsSync(join(buildRoot, 'web', 'dist', 'index.html'))) die('构建产物缺少 web/dist/index.html');
+    const checkCore = () => runChecks({
+      ...common, variant: 'core', cwd: buildRoot, testFiles: coreTestFiles,
+      maxWorkers: comboRoot ? budget.core : undefined,
+    });
+    const [coreStatus, comboStatus] = comboRoot
+      ? await runPair(budget.parallel, checkCore,
+          () => runChecks({ ...common, variant: 'gxsc', cwd: comboRoot, maxWorkers: budget.combo }))
+      : [await checkCore()];
+    if (coreStatus !== 0) die('纯核心发布检查失败，未打包、未提交、未推送');
+    if (comboRoot && comboStatus !== 0) die('组合包发布检查失败，未打包、未提交、未推送');
 
-      step('打包纯核心产物 + SHA-256');
-      // 注意：tar 参数一律用相对路径 + cwd。
-      // Windows 下 GNU tar 会把 `C:\...` 当成 `host:file` 远程路径而报
-      // "Cannot connect to C: resolve failed"。
-      run('tar', ['-czf', assetName, '-C', 'web', 'dist'], { cwd: buildRoot });
-      const digest = sha256File(join(buildRoot, assetName));
-      writeFileSync(join(buildRoot, `${assetName}.sha256`), `${digest}  ${assetName}\n`, 'utf8');
-      console.log(`  ${assetName}`);
-      console.log(`  sha256 ${digest}`);
+    const bundles = [[buildRoot, assetName]];
+    if (comboRoot) bundles.push([comboRoot, comboAssetName]);
+    for (const [dir, name] of bundles) {
+      if (!existsSync(join(dir, 'web/dist/index.html'))) die(name + ' 构建产物缺少 web/dist/index.html');
+    }
+    step('打包 + SHA-256 + 自检');
+    const packCore = () => pack(buildRoot, assetName);
+    if (comboRoot) await runPair(budget.parallel, packCore, () => pack(comboRoot, comboAssetName));
+    else await packCore();
 
-      step('纯核心产物自检（单遍 tar -tvzf）');
-      verifyTarball(assetName, buildRoot);
-
-      if (buildRoot !== ROOT) {
-        rmSync(tarPath, { force: true });
-        rmSync(shaPath, { force: true });
-        copyFileSync(join(buildRoot, assetName), tarPath);
-        copyFileSync(join(buildRoot, `${assetName}.sha256`), shaPath);
-        console.log(`  已复制到仓库根目录：${tarPath}`);
+    // Copy only after all packages have passed verification.
+    for (const [dir, name] of bundles) {
+      for (const file of [name, name + '.sha256']) {
+        const dest = join(ROOT, file);
+        if (dir !== ROOT) {
+          rmSync(dest, { force: true });
+          copyFileSync(join(dir, file), dest);
+        }
+        artifacts.push(dest);
       }
     }
 
@@ -597,11 +574,10 @@ async function main() {
     writeFileSync(notesPath, notes, 'utf8');
     console.log(`  Release 说明：${notesPath}`);
 
-    const cardienAssets = [tarPath, shaPath, ...(comboTarPath && comboShaPath ? [comboTarPath, comboShaPath] : [])];
     const uploadTasks = [
       {
         label: `${opts.repo}@${target.tag}`,
-        promise: runAsync('gh', ['release', 'create', target.tag, '--repo', opts.repo, '--title', `Cardien ${target.tag}`, '--notes-file', notesPath, ...cardienAssets], { env: netEnv }),
+        promise: runAsync('gh', ['release', 'create', target.tag, '--repo', opts.repo, '--title', `Cardien ${target.tag}`, '--notes-file', notesPath, ...artifacts], { env: netEnv }),
       },
     ];
     if (gxscMeta && comboTarPath && comboShaPath) {
@@ -640,18 +616,14 @@ async function main() {
     }
     console.log(`  ${info.tagName} 资产：${assetNames.join(', ')}`);
     if (!opts.keepArtifacts) {
-      for (const f of [tarPath, shaPath, comboTarPath, comboShaPath]) {
-        if (f) rmSync(f, { force: true });
-      }
+      for (const file of artifacts) rmSync(file, { force: true });
       console.log(`  已清理临时产物：${expectedAssets.join('、')}`);
     }
     console.log(`\n[release] 发布完成：${target.tag}`);
     console.log(`[release] https://github.com/${opts.repo}/releases/tag/${target.tag}`);
   } finally {
     if (!opts.dryRun && opts.publish && !opts.keepArtifacts) {
-      for (const f of [tarPath, shaPath, comboTarPath, comboShaPath]) {
-        if (f) rmSync(f, { force: true });
-      }
+      for (const file of artifacts) rmSync(file, { force: true });
     }
     if (opts.cleanBuild) {
       removeCleanWorktree(comboRoot);

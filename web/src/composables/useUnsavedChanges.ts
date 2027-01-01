@@ -1,11 +1,11 @@
 import { onUnmounted, watch } from 'vue';
-import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router';
+import { onBeforeRouteLeave, onBeforeRouteUpdate, type LocationQuery } from 'vue-router';
 import { confirmAction } from './useConfirm';
 
 export function useUnsavedChanges(
   dirty: () => boolean,
   message: string,
-  options: { flush?: () => void; guardEditId?: boolean } = {}
+  options: { flush?: () => void; queryKey?: (query: LocationQuery) => string } = {}
 ) {
   function beforeUnload(event: BeforeUnloadEvent) {
     options.flush?.();
@@ -27,7 +27,8 @@ export function useUnsavedChanges(
     });
   }
   onBeforeRouteLeave(guard);
-  if (options.guardEditId) {
-    onBeforeRouteUpdate((to, from) => to.query.edit === from.query.edit || guard());
+  const key = options.queryKey;
+  if (key) {
+    onBeforeRouteUpdate((to, from) => key(to.query) === key(from.query) || guard());
   }
 }

@@ -606,12 +606,13 @@ interface ShortCacheEntry {
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000;
-const MAX_ETAG_CACHE_ENTRIES = 64;
-const MAX_SHORT_CACHE_ENTRIES = 64;
+const MAX_CACHE_ENTRIES = 64;
 const etagCache = new Map<string, EtagCacheEntry>();
 const shortCache = new Map<string, ShortCacheEntry>();
-const inFlightGets = new Map<string, Promise<unknown>>();
+const inFlightGets = new Map<string, { promise: Promise<unknown>; options: RequestOptions }>();
 let cacheEpoch = 0;
+// A full reset separates login contexts. Ordinary writes only invalidate data.
+let resetEpoch = 0;
 // A forced refresh can overtake an older GET for the same URL. Only the newest
 // request may populate either cache, even after its response has been consumed.
 const latestGet = new Map<string, symbol>();
@@ -633,6 +634,7 @@ function cloneCacheData<T>(value: T): T {
 }
 
 export function clearApiCache(): void {
+  resetEpoch += 1;
   cacheEpoch += 1;
   etagCache.clear();
   shortCache.clear();
@@ -640,21 +642,27 @@ export function clearApiCache(): void {
   latestGet.clear();
 }
 
+// A visibility or publication change affects every index containing that post.
+const postIndexes = [
+  '/api/post', '/api/recommend', '/api/search', '/api/user/profile', '/api/block',
+  '/api/bootstrap', '/api/tags', '/api/archives', '/api/series',
+];
+
 const MUTATION_INVALIDATION_RULES: Array<[prefix: string, targets: string[]]> = [
-  ['/api/like', ['/api/post', '/api/recommend', '/api/search', '/api/user/profile']],
+  ['/api/like', ['/api/post', '/api/recommend', '/api/search', '/api/user/profile', '/api/archives']],
   ['/api/bookmark', ['/api/post', '/api/recommend', '/api/search', '/api/user/profile']],
   ['/api/vote/cast', ['/api/post', '/api/recommend']],
   ['/api/post/pin', ['/api/bootstrap', '/api/post', '/api/recommend', '/api/search']],
-  ['/api/post', ['/api/post', '/api/recommend', '/api/search', '/api/user/profile', '/api/admin/overview', '/api/admin/review-queue']],
-  ['/api/report', ['/api/post', '/api/recommend', '/api/admin/review-queue']],
+  ['/api/post', [...postIndexes, '/api/admin/overview', '/api/admin/review-queue']],
+  ['/api/report', [...postIndexes, '/api/admin/overview', '/api/admin/review-queue']],
   ['/api/notifications', ['/api/notifications', '/api/messages/unread', '/api/bootstrap']],
   ['/api/messages', ['/api/messages', '/api/notifications', '/api/bootstrap']],
   ['/api/chat', ['/api/chat']],
   ['/api/follow', ['/api/user/profile', '/api/follows']],
   ['/api/checkin', ['/api/checkin', '/api/bootstrap', '/api/auth/get-session']],
-  ['/api/admin/config', ['/api/config', '/api/bootstrap', '/api/block', '/api/post', '/api/recommend', '/api/admin/']],
-  ['/api/admin/blocks', ['/api/block', '/api/bootstrap', '/api/post', '/api/recommend', '/api/admin/']],
-  ['/api/admin/', ['/api/admin/', '/api/post', '/api/recommend', '/api/user/', '/api/block', '/api/config', '/api/bootstrap', '/api/pages', '/api/extensions/widgets']],
+  ['/api/admin/config', [...postIndexes, '/api/config', '/api/admin/']],
+  ['/api/admin/blocks', [...postIndexes, '/api/admin/']],
+  ['/api/admin/', [...postIndexes, '/api/admin/', '/api/user/', '/api/config', '/api/pages', '/api/extensions/widgets']],
   ['/api/toys/', ['/api/toys/']],
 ];
 
@@ -668,14 +676,7 @@ function invalidateCachesForMutation(url: string): void {
 
   cacheEpoch += 1;
 
-  let prefixes: string[] | null = null;
-  for (const [prefix, targets] of MUTATION_INVALIDATION_RULES) {
-    if (path.startsWith(prefix)) {
-      prefixes = targets;
-      break;
-    }
-  }
-
+  const prefixes = MUTATION_INVALIDATION_RULES.find(([prefix]) => path.startsWith(prefix))?.[1];
   if (!prefixes) {
     etagCache.clear();
     shortCache.clear();
@@ -683,20 +684,10 @@ function invalidateCachesForMutation(url: string): void {
     return;
   }
 
-  for (const key of [...etagCache.keys()]) {
-    if (prefixes.some((p) => key.startsWith(p))) {
-      etagCache.delete(key);
-    }
-  }
-  for (const key of [...shortCache.keys()]) {
-    if (prefixes.some((p) => key.startsWith(p))) {
-      shortCache.delete(key);
-    }
-  }
-  for (const key of [...inFlightGets.keys()]) {
-    const keyPath = key.slice(key.indexOf(':') + 1);
-    if (prefixes.some((p) => keyPath.startsWith(p))) {
-      inFlightGets.delete(key);
+  for (const cache of [etagCache, shortCache, inFlightGets]) {
+    for (const key of cache.keys()) {
+      const url = cache === inFlightGets ? key.slice(key.indexOf(':') + 1) : key;
+      if (prefixes.some(p => url.startsWith(p))) cache.delete(key);
     }
   }
 }
@@ -713,25 +704,17 @@ function getShortCache(url: string): unknown | undefined {
   return entry.data;
 }
 
-function setShortCache(url: string, data: unknown, ttlMs: number): void {
-  if (ttlMs <= 0) return;
-  if (shortCache.has(url)) {
-    shortCache.delete(url);
-  } else if (shortCache.size >= MAX_SHORT_CACHE_ENTRIES) {
-    const oldest = shortCache.keys().next().value;
-    if (oldest !== undefined) shortCache.delete(oldest);
+function putCache<T>(cache: Map<string, T>, url: string, entry: T): void {
+  cache.delete(url);
+  if (cache.size >= MAX_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
   }
-  shortCache.set(url, { expiresAt: Date.now() + ttlMs, data });
+  cache.set(url, entry);
 }
 
-function setEtagCache(url: string, etag: string, data: unknown): void {
-  if (etagCache.has(url)) {
-    etagCache.delete(url);
-  } else if (etagCache.size >= MAX_ETAG_CACHE_ENTRIES) {
-    const oldest = etagCache.keys().next().value;
-    if (oldest !== undefined) etagCache.delete(oldest);
-  }
-  etagCache.set(url, { etag, data });
+function setShortCache(url: string, data: unknown, ttlMs = 0): void {
+  if (ttlMs > 0) putCache(shortCache, url, { expiresAt: Date.now() + ttlMs, data });
 }
 
 async function performApiRequest<T>(
@@ -756,7 +739,7 @@ async function performApiRequest<T>(
   }
 
   const reqEpoch = cacheEpoch;
-  const canCache = () => reqEpoch === cacheEpoch && latestGet.get(url) === requestId;
+  const requestResetEpoch = resetEpoch;
   const cachedEntry = method === 'GET' && !opts.fresh ? etagCache.get(url) : undefined;
   if (cachedEntry) {
     headers['If-None-Match'] = cachedEntry.etag;
@@ -814,15 +797,17 @@ async function performApiRequest<T>(
     }
   }
 
-  /* 304 Not Modified -> 0 字节响应体，直接复用本地缓存数据（深拷贝隔离调用方变更） */
-  if (response.status === 304 && cachedEntry) {
-    const nextEtag = response.headers.get('ETag');
-    if (nextEtag && canCache()) setEtagCache(url, nextEtag, cachedEntry.data);
-    if (canCache() && (opts.cacheTtlMs ?? 0) > 0) {
-      setShortCache(url, cachedEntry.data, opts.cacheTtlMs!);
+  // Both caches and the in-flight GET share a private response. Only apiRequest
+  // hands data to callers, cloning once per consumer (including on a 304).
+  function cacheGet(data: T): T {
+    if (reqEpoch === cacheEpoch && latestGet.get(url) === requestId) {
+      const etag = response.headers.get('ETag');
+      if (etag) putCache(etagCache, url, { etag, data });
+      setShortCache(url, data, opts.cacheTtlMs);
     }
-    return cloneCacheData(cachedEntry.data as T);
+    return data;
   }
+  if (response.status === 304 && cachedEntry) return cacheGet(cachedEntry.data as T);
 
   const retryHeader = response.headers.get('Retry-After');
   const retryAfterSec = retryHeader && /^\d+$/.test(retryHeader.trim())
@@ -832,7 +817,7 @@ async function performApiRequest<T>(
   const contentType = response.headers.get('Content-Type') || '';
   if (!contentType.toLowerCase().includes('application/json')) {
     if (response.status === 401 && !opts.silentAuth) {
-      sessionExpiredHandler?.({ path: url, code: 'UNAUTHORIZED' });
+      if (requestResetEpoch === resetEpoch) sessionExpiredHandler?.({ path: url, code: 'UNAUTHORIZED' });
     }
     throw new ApiError(
       response.status === 429
@@ -876,7 +861,7 @@ async function performApiRequest<T>(
         code !== 'INVALID_CREDENTIALS'
       ) {
         // CRITICAL (P1-6): Notify auth store session expired — NEVER clear compose drafts!
-        sessionExpiredHandler?.({ path: url, code, message });
+        if (requestResetEpoch === resetEpoch) sessionExpiredHandler?.({ path: url, code, message });
       }
       throw new ApiError(message, {
         status: response.status,
@@ -886,22 +871,15 @@ async function performApiRequest<T>(
       });
     }
     const result = env.data as T;
-    if (method === 'GET') {
-      const etag = response.headers.get('ETag');
-      if (etag && canCache()) setEtagCache(url, etag, cloneCacheData(result));
-      if (canCache() && (opts.cacheTtlMs ?? 0) > 0) {
-        setShortCache(url, cloneCacheData(result), opts.cacheTtlMs!);
-      }
-    } else {
-      invalidateCachesForMutation(url);
-    }
+    if (method === 'GET') return cacheGet(result);
+    invalidateCachesForMutation(url);
     return result;
   }
 
   if (!response.ok) {
     const code = response.status === 401 ? 'UNAUTHORIZED' : 'INTERNAL_ERROR';
     if (response.status === 401 && !opts.silentAuth) {
-      sessionExpiredHandler?.({ path: url, code });
+      if (requestResetEpoch === resetEpoch) sessionExpiredHandler?.({ path: url, code });
     }
     throw new ApiError(resolveFriendlyMessage(code), {
       status: response.status,
@@ -910,15 +888,8 @@ async function performApiRequest<T>(
     });
   }
 
-  if (method === 'GET') {
-    const etag = response.headers.get('ETag');
-    if (etag && canCache()) setEtagCache(url, etag, cloneCacheData(json));
-    if (canCache() && (opts.cacheTtlMs ?? 0) > 0) {
-      setShortCache(url, cloneCacheData(json), opts.cacheTtlMs!);
-    }
-  } else {
-    clearApiCache();
-  }
+  if (method === 'GET') return cacheGet(json as T);
+  clearApiCache();
   return json as T;
 }
 
@@ -945,22 +916,19 @@ export async function apiRequest<T>(path: string, opts: RequestOptions = {}): Pr
   }
   const existing = !opts.signal && inFlightGets.get(inFlightKey);
   if (existing) {
-    const reqEpoch = cacheEpoch;
-    return existing.then((data) => {
-      if (reqEpoch === cacheEpoch && (opts.cacheTtlMs ?? 0) > 0) {
-        setShortCache(url, cloneCacheData(data), opts.cacheTtlMs!);
-      }
-      return cloneCacheData(data as T);
-    });
+    // Only the original request may write to the cache, after checking latestGet.
+    if ((opts.cacheTtlMs ?? 0) > 0) existing.options.cacheTtlMs = opts.cacheTtlMs;
+    return existing.promise.then(data => cloneCacheData(data as T));
   }
 
   const requestId = Symbol();
   latestGet.set(url, requestId);
-  const promise = performApiRequest<T>(method, url, opts, requestId).finally(() => {
+  const options = { ...opts };
+  const promise = performApiRequest<T>(method, url, options, requestId).finally(() => {
     if (latestGet.get(url) === requestId) latestGet.delete(url);
-    if (inFlightGets.get(inFlightKey) === promise) inFlightGets.delete(inFlightKey);
+    if (inFlightGets.get(inFlightKey)?.promise === promise) inFlightGets.delete(inFlightKey);
   });
-  if (!opts.signal) inFlightGets.set(inFlightKey, promise);
+  if (!opts.signal) inFlightGets.set(inFlightKey, { promise, options });
   return promise.then((data) => cloneCacheData(data));
 }
 
@@ -1004,6 +972,7 @@ async function downloadFileRequest(
   { signal, timeoutMs = 60_000, onProgress }: DownloadOptions = {},
 ): Promise<{ blob: Blob; filename: string }> {
   const url = buildUrl(path);
+  const requestResetEpoch = resetEpoch;
   if (signal?.aborted) {
     throw new DOMException('Aborted', 'AbortError');
   }
@@ -1053,7 +1022,7 @@ async function downloadFileRequest(
           const code = json?.error?.code || (response.status === 401 ? 'UNAUTHORIZED' : 'INTERNAL_ERROR');
           const message = resolveFriendlyMessage(code, json?.error?.message);
           if (response.status === 401 && code !== 'LOGIN_WALL_REQUIRED') {
-            sessionExpiredHandler?.({ path: url, code, message });
+            if (requestResetEpoch === resetEpoch) sessionExpiredHandler?.({ path: url, code, message });
           }
           throw new ApiError(message, {
             status: response.status,
@@ -1066,7 +1035,7 @@ async function downloadFileRequest(
         }
       }
       if (response.status === 401) {
-        sessionExpiredHandler?.({ path: url, code: 'UNAUTHORIZED' });
+        if (requestResetEpoch === resetEpoch) sessionExpiredHandler?.({ path: url, code: 'UNAUTHORIZED' });
       }
       throw new ApiError(
         response.status === 429
@@ -1547,7 +1516,8 @@ export const api = {
       body: payload,
       silentAuth: true,
     }),
-  bootstrap: () => apiRequest<BootstrapResponse>('/api/bootstrap', { silentAuth: true }),
+  bootstrap: (opts: Pick<RequestOptions, 'fresh'> = {}) =>
+    apiRequest<BootstrapResponse>('/api/bootstrap', { silentAuth: true, fresh: opts.fresh }),
   getConfig: () => apiRequest<Partial<SiteConfig>>('/api/config', { silentAuth: true, cacheTtlMs: 15_000 }),
 
   // Auth

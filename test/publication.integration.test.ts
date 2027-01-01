@@ -178,6 +178,12 @@ describe('Publication lifecycle', () => {
       const ids = [...first[route][0].items, ...last[route][0].items].map(item => item.id);
       expect(new Set(ids).size).toBe(501);
     }
+    // Only the trimmed name appears on this page. Its count still uses all exact matches.
+    await handle.client.exec(`UPDATE posts SET series_name =
+      CASE id WHEN '1' THEN ' Series ' WHEN '10' THEN ' ' WHEN '100' THEN 'Other' ELSE 'Series' END`);
+    const page = await request('series?limit=2');
+    expect(page.series).toMatchObject([{ name: 'Series', count: 498, items: [{ id: '1' }] }]);
+    expect(page.nextCursor).toBeTruthy();
     await create('Distribution');
     expect(new Set(mailSender.sent.map(m => m.to)).size).toBe(501);
   });

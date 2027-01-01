@@ -3,18 +3,15 @@
    + Injectable PGlite for Hermetic Unit & Integration Tests
    ========================================================================== */
 
-import { createHash, randomUUID } from 'node:crypto';
-import { createRequire } from 'node:module';
-import { readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { sql, type ExtractTablesWithRelations } from 'drizzle-orm';
 import type { PgDatabase, PgQueryResultHKT, PgTransaction } from 'drizzle-orm/pg-core';
 import { drizzle as drizzlePostgres } from 'drizzle-orm/postgres-js';
 import postgres, { type Options as PostgresOptions, type Sql as PostgresSql } from 'postgres';
 import type { PGlite } from '@electric-sql/pglite';
 import { schema, type Schema } from './schema.js';
+import { applyInitialSchemaToPglite, readAllMigrationSql } from './migrations.js';
+
+export * from './migrations.js';
 
 export type DbClient = PgDatabase<PgQueryResultHKT, Schema, ExtractTablesWithRelations<Schema>>;
 export type DbTransaction = PgTransaction<PgQueryResultHKT, Schema, ExtractTablesWithRelations<Schema>>;
@@ -62,75 +59,6 @@ export interface CreatePgliteDbOptions {
   dataDir?: string;
   /** Automatically apply all drizzle/*.sql migrations (via _journal.json) after connecting (default: false). */
   applySchema?: boolean;
-}
-
-let cachedInitialSql: string | null = null;
-let cachedAllMigrationSql: string | null = null;
-type Snapshot = { path: string; blob: Blob };
-let snapshotPromise: Promise<Snapshot> | undefined;
-
-function getDrizzleMigrationsDir(): string {
-  const currentDir = dirname(fileURLToPath(import.meta.url));
-  return resolve(currentDir, '../../drizzle');
-}
-
-export async function readInitialMigrationSql(): Promise<string> {
-  if (cachedInitialSql === null) {
-    cachedInitialSql = await readFile(
-      resolve(getDrizzleMigrationsDir(), '0001_initial_pg.sql'),
-      'utf8',
-    );
-  }
-  return cachedInitialSql;
-}
-
-export interface MigrationJournalEntry {
-  idx: number;
-  tag: string;
-  when: number;
-}
-
-/**
- * 读取 `drizzle/meta/_journal.json` 的 entries，作为迁移执行顺序的【唯一权威】。
- *
- * 为什么不按文件名 `.sort()`：`0007_custom_titles_and_handle` 与 `0007_comment_reply`
- * 曾前缀重复，ASCII 排序（`'o' < 'u'`）会得到与 journal 相反的顺序，两条执行路径
- * （drizzle-kit / 本文件）就会产生不同的 schema 结果。统一以 journal 为准后，
- * 新增迁移即使前缀重复也不会静默错序。
- */
-export async function readMigrationJournal(): Promise<MigrationJournalEntry[]> {
-  const dir = getDrizzleMigrationsDir();
-  const raw = await readFile(resolve(dir, 'meta/_journal.json'), 'utf8');
-  const parsed = JSON.parse(raw) as { entries?: unknown };
-  const entries = Array.isArray(parsed.entries) ? parsed.entries : [];
-  return entries
-    .map((entry) => {
-      const e = entry as { idx?: unknown; tag?: unknown; when?: unknown };
-      return {
-        idx: Number(e.idx ?? 0),
-        tag: String(e.tag ?? ''),
-        when: Number(e.when ?? 0),
-      };
-    })
-    .filter((entry) => entry.tag.endsWith('.sql') === false && entry.tag.length > 0)
-    .sort((a, b) => a.idx - b.idx);
-}
-
-export async function readAllMigrationSql(): Promise<string> {
-  if (cachedAllMigrationSql === null) {
-    const dir = getDrizzleMigrationsDir();
-    const journal = await readMigrationJournal();
-    /* journal 缺失时回退到文件名排序，保证旧环境与测试夹具不被硬性打断 */
-    const tags =
-      journal.length > 0
-        ? journal.map((entry) => `${entry.tag}.sql`)
-        : (await readdir(dir)).filter((name) => name.endsWith('.sql')).sort();
-    const chunks = await Promise.all(
-      tags.map((file) => readFile(resolve(dir, file), 'utf8')),
-    );
-    cachedAllMigrationSql = chunks.join('\n');
-  }
-  return cachedAllMigrationSql;
 }
 
 function resolveSslOption(
@@ -191,19 +119,6 @@ export function createPgDb(databaseUrl: string, options: CreatePgDbOptions = {})
 }
 
 /**
- * Applies all idempotent PostgreSQL DDL migrations atomically inside a transaction on a PGlite instance.
- */
-export async function applyInitialSchemaToPglite(pglite: PGlite): Promise<void> {
-  const ddl = await readAllMigrationSql();
-  try {
-    await pglite.exec(`BEGIN;\n${ddl}\nCOMMIT;`);
-  } catch (err) {
-    await pglite.exec('ROLLBACK;').catch(() => {});
-    throw err;
-  }
-}
-
-/**
  * Applies the initial idempotent PostgreSQL DDL migration on a postgres.js client.
  */
 export async function applyInitialSchemaToPg(client: PostgresSql): Promise<void> {
@@ -211,39 +126,6 @@ export async function applyInitialSchemaToPg(client: PostgresSql): Promise<void>
   await client.begin(async (tx) => {
     await tx.unsafe(ddl);
   });
-}
-
-// Vitest only. Store the checksum and tar together so a concurrent reader
-// always sees a complete generation, including during cache replacement.
-async function loadOrBuildPgliteSnapshot(PGliteCtor: typeof PGlite): Promise<Snapshot> {
-  const ddl = await readAllMigrationSql();
-  const entry = createRequire(import.meta.url).resolve('@electric-sql/pglite');
-  const engine = JSON.parse(await readFile(resolve(dirname(entry), '../package.json'), 'utf8'));
-  const key = createHash('sha256').update('v2:' + engine.version + ':').update(ddl).digest('hex');
-  const path = join(tmpdir(), 'cardien-pglite-snap-' + key + '.bin');
-  const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest();
-  try {
-    const cached = await readFile(path);
-    const bytes = cached.subarray(32);
-    if (bytes.length && cached.subarray(0, 32).equals(digest(bytes))) return { path, blob: new Blob([bytes]) };
-  } catch { /* cache miss */ }
-
-  const seed = new PGliteCtor();
-  try {
-    await applyInitialSchemaToPglite(seed);
-    const blob = await seed.dumpDataDir('none');
-    const bytes = new Uint8Array(await blob.arrayBuffer());
-    const temp = path + '.' + randomUUID() + '.tmp';
-    try {
-      await writeFile(temp, Buffer.concat([digest(bytes), bytes]));
-      await rename(temp, path);
-    } catch {
-      await rm(temp, { force: true }).catch(() => {});
-    }
-    return { path, blob };
-  } finally {
-    await seed.close().catch(() => {});
-  }
 }
 
 /**
@@ -270,23 +152,9 @@ export async function createPgliteDb(
   if (!client) {
     const { PGlite: PGliteCtor } = await import('@electric-sql/pglite');
     if (opts.applySchema && !opts.dataDir && process.env.VITEST) {
-      const pending = snapshotPromise ??= loadOrBuildPgliteSnapshot(PGliteCtor);
-      let snapshot: Snapshot | undefined;
-      try {
-        snapshot = await pending;
-        // The snapshot is immutable. Only the PGlite instance is private to each test.
-        client = new PGliteCtor({ loadDataDir: snapshot.blob });
-        await client.waitReady;
-        await client.query('SELECT 1 FROM posts LIMIT 0');
-        schemaLoadedFromSnapshot = true;
-      } catch {
-        if (snapshotPromise === pending) {
-          snapshotPromise = undefined;
-          if (snapshot) await rm(snapshot.path, { force: true }).catch(() => {});
-        }
-        await client?.close().catch(() => {});
-        client = undefined;
-      }
+      const { openTestDatabase } = await import('./test-snapshot.js');
+      client = await openTestDatabase(PGliteCtor);
+      schemaLoadedFromSnapshot = !!client;
     }
     if (!client) {
       client = opts.dataDir ? new PGliteCtor(opts.dataDir) : new PGliteCtor();

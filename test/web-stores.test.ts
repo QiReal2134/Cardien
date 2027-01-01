@@ -160,6 +160,20 @@ describe('P1-6 a 401 must not wipe drafts; explicit logout must', () => {
     expect(readIsolatedComposeDraft('u_A', storage)?.content).toBe('secret content');
   });
 
+  it('ignores a late 401 from a previous account without swallowing the request error', async () => {
+    const auth = useAuthStore();
+    auth.applySessionUser(userA);
+    let finish!: (response: Response) => void;
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(resolve => { finish = resolve; })));
+    const request = apiRequest('/api/messages/unread');
+    auth.applySessionUser(userB);
+    finish(jsonResponse(401, { success: false, error: { code: 'UNAUTHORIZED' } }));
+    await expect(request).rejects.toMatchObject({ status: 401 });
+    expect(auth.currentUid).toBe(userB.id);
+    expect(auth.sessionExpired).toBe(false);
+    expect(auth.authModalOpen).toBe(false);
+  });
+
   it('LOGIN_WALL_REQUIRED 401 does not mark the session expired', async () => {
     const auth = useAuthStore();
     auth.applySessionUser(userA);
@@ -429,6 +443,35 @@ describe('system notification defaults & service worker assets', () => {
   });
 });
 
+it('does not reuse the initial network request for a forced bootstrap', async () => {
+  const site = useSiteStore();
+  let finish!: (response: Response) => void;
+  const late = new Promise<Response>(resolve => { finish = resolve; });
+  const fetch = vi.fn().mockReturnValueOnce(late)
+    .mockResolvedValueOnce(jsonResponse(200, { user: userB }));
+  vi.stubGlobal('fetch', fetch);
+  const initial = site.loadBootstrap();
+  const replacement = site.loadBootstrap({ force: true });
+  finish(jsonResponse(200, { user: userA }));
+  await Promise.all([initial, replacement]);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(useAuthStore().currentUid).toBe(userB.id);
+});
+
+it('refreshes cached blog indexes immediately after post and moderation changes', async () => {
+  let revision = 0;
+  vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(200, { success: true, data: revision })));
+  const read = () => Promise.all(['tags', 'archives', 'series', 'block/list'].map(path =>
+    apiRequest('/api/' + path, { query: { page: 'index-cache' }, cacheTtlMs: 60_000 })
+  ));
+  expect(await read()).toEqual([0, 0, 0, 0]);
+  for (const path of ['/api/post', '/api/admin/post-status', '/api/report']) {
+    revision++;
+    await apiRequest(path, { method: 'POST', body: {} });
+    expect(await read()).toEqual(Array(4).fill(revision));
+  }
+});
+
 it('a forced refresh supersedes a pending GET even when the older response arrives last', async () => {
   let resolveOld!: (response: Response) => void;
   const old = new Promise<Response>(resolve => { resolveOld = resolve; });
@@ -436,9 +479,10 @@ it('a forced refresh supersedes a pending GET even when the older response arriv
   vi.stubGlobal('fetch', fetch);
   const read = (fresh = false) => apiRequest('/api/post', { query: { id: 'race' }, cacheTtlMs: 60_000, fresh });
   const first = read();
+  const joined = read();
   expect(await read(true)).toBe('new');
   resolveOld(jsonResponse(200, { success: true, data: 'old' }));
-  await first;
+  expect(await Promise.all([first, joined])).toEqual(['old', 'old']);
   expect(await read()).toBe('new');
   expect(fetch).toHaveBeenCalledTimes(2);
 });

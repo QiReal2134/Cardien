@@ -1,6 +1,27 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
 import { renderSafeMarkdown } from '@web/utils/markdown';
+import { highlightCodeElement, renderMathInContainer, renderMermaidToSvgElement } from '@web/utils/rich-render';
+
+it('keeps literal code and TeX text intact while formatting nested groups', () => {
+  const root = document.createElement('div');
+  const code = document.createElement('code');
+  code.textContent = 'const value = a < b && c > d; // $x$';
+  highlightCodeElement(code, 'js');
+  root.append(code, '$\\frac {\\sqrt{x_2}} {\\text{<b>}}$');
+  renderMathInContainer(root);
+  expect(code.innerHTML).toBe('<span class="hl-kw">const</span> value = a &lt; b &amp;&amp; c &gt; d; <span class="hl-cmt">// $x$</span>');
+  expect(root.querySelector('.md-tex-num .md-tex-sqrt sub')?.textContent).toBe('2');
+  expect(root.querySelector('.md-tex-den .md-tex-text')?.innerHTML).toBe('&lt;b&gt;');
+});
+
+it('keeps actor order, reverse arrows and wrapped flowchart rows', () => {
+  const seq = renderMermaidToSvgElement('sequenceDiagram\nparticipant A\nB-->>A: <go>\nA->>B: ok');
+  expect(seq?.querySelector('.mm-edge')?.getAttribute('x2')).toBe('94');
+  expect(seq?.querySelector('.mm-edge-label')?.innerHTML).toBe('&lt;go&gt;');
+  const flow = renderMermaidToSvgElement('graph LR\nA-->B\nB-->C\nC-->D\nD-->E');
+  expect(flow?.getAttribute('viewBox')).toBe('0 0 732 184');
+});
 
 describe('renderSafeMarkdown (DOMPurify XSS & CSS-injection hardening)', () => {
   it('returns empty string for empty or whitespace-only input', () => {

@@ -84,6 +84,26 @@ it('keeps the saved board and text ahead of the entry board', async () => {
   expect(get<HTMLTextAreaElement>('#compose-body').value).toBe('未完成');
 });
 
+it('requires explicit removal before publishing a restored poll when polls are disabled', async () => {
+  useSiteStore().config.plugins.polls = false;
+  usePrefsStore().saveComposeDraft(user.id, {
+    blockId: 'general', title: '投票', content: '选一个', visibility: 'public',
+    isAnonymous: false, allowedUserIdsText: '', pollEnabled: true, pollOptions: ['甲', '乙'],
+  });
+  const create = vi.spyOn(api, 'createPost').mockReturnValue(new Promise(() => {}));
+  await mount(Compose, '/compose');
+  key(get('#compose-body'), 'Enter', { ctrlKey: true });
+  await flush();
+  expect(create).not.toHaveBeenCalled();
+  expect(document.body.textContent).toContain('投票已关闭');
+  const poll = [...document.querySelectorAll('label')].find(el => el.textContent?.includes('投票'))!;
+  poll.querySelector('input')!.click();
+  await flush();
+  key(get('#compose-body'), 'Enter', { ctrlKey: true });
+  expect(create).toHaveBeenCalledOnce();
+  expect(create.mock.calls[0]?.[0]).not.toHaveProperty('pollOptions');
+});
+
 it('requires a new choice instead of silently moving a draft from a closed board', async () => {
   const create = vi.spyOn(api, 'createPost');
   usePrefsStore().saveComposeDraft(user.id, {
@@ -338,6 +358,23 @@ const peers = [
   { peerId: 'a', peerName: '山林', peerUsername: 'wood', lastMessage: '周日见' },
   { peerId: 'b', peerName: '河岸', lastMessage: '资料已经整理好' },
 ].map(peer => ({ ...peer, peerLevel: 1, peerNameColor: null, lastAt: '2026-12-10T13:00:00Z', unreadCount: 0 }));
+
+it.each([0, 2])('keeps %i unread after opening a thread before the conversation list arrives', async remainingUnread => {
+  let finish!: (res: Awaited<ReturnType<typeof api.listConversations>>) => void;
+  vi.spyOn(api, 'listConversations').mockReturnValue(new Promise(resolve => { finish = resolve; }));
+  vi.spyOn(useSiteStore(), 'refreshUnread').mockResolvedValue(undefined);
+  vi.spyOn(api, 'getConversationMessages').mockResolvedValue({
+    peer: { id: 'a', name: '山林', level: 1, nameColor: null },
+    items: [{ id: 'm1', senderId: 'a', recipientId: user.id, isRead: true, content: '周日见', createdAt: peers[0].lastAt }],
+    hasMore: remainingUnread > 0, remainingUnread,
+  });
+  await mount(Messages, '/messages?peer=a');
+  finish({ items: peers.map(peer => ({ ...peer, unreadCount: 3 })) });
+  await flush();
+  const rows = document.querySelectorAll('.conversation');
+  expect(rows[0].querySelector('[aria-label$="条未读"]')?.textContent?.trim() ?? '0').toBe(String(remainingUnread));
+  expect(rows[1].querySelector('[aria-label$="条未读"]')?.textContent?.trim()).toBe('3');
+});
 
 it('filters conversations by name, available username and preview without refetching', async () => {
   const list = vi.spyOn(api, 'listConversations').mockResolvedValue({ items: peers });

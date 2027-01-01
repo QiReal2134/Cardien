@@ -264,6 +264,21 @@ describe('FC-3 (FE): PostDetailView loadMoreReplies enforces soft wall and LOGIN
   });
 });
 
+it('keeps existing comment markup and renders a replaced reply on pagination', async () => {
+  const root = { postId: '103', id: 'c1', content: '**root**', createdAt: '2026-09-01T00:00:00Z' };
+  const reply = { ...root, id: 'r1', content: '_original_' };
+  vi.spyOn(api, 'getPost').mockResolvedValue({ post: { ...root, id: root.postId } });
+  vi.spyOn(api, 'getComments')
+    .mockResolvedValueOnce({ items: [{ ...root, replies: [reply], nextReplyOffset: 1 }] })
+    .mockResolvedValueOnce({ items: [{ ...root, replies: [{ ...reply, content: '_revised_' }] }] });
+  await mountWithRouter(PostDetailView, '/post/103');
+  expect(document.querySelector('#comments em')?.textContent).toBe('original');
+  findButton('加载更多回复')!.click();
+  await flush();
+  expect(document.querySelector('#comments strong')?.textContent).toBe('root');
+  expect(document.querySelector('#comments em')?.textContent).toBe('revised');
+});
+
 describe('FC-4: site.loadBootstrap does not mark bootstrapped=true on 408/429', () => {
   it('keeps bootstrapped=false on 408 TIMEOUT and 429 RATE_LIMITED', async () => {
     const site = useSiteStore();
@@ -507,6 +522,7 @@ describe('FC-10: AppShell navCustomPages and CommunityLayout sidebarWidgets trac
     expect(listPages).toHaveBeenCalledTimes(1);
     expect(listWidgets).toHaveBeenCalledTimes(1);
     expect(document.body.textContent).toContain('侧栏公告');
+    await vi.waitFor(() => expect(document.querySelector('.sidebar-widget .md-prose')?.textContent).toContain('欢迎'));
 
     // Open "更多" menu to confirm custom nav page is present
     document.querySelector<HTMLButtonElement>('button[aria-label="更多"]')!.click();
@@ -518,6 +534,7 @@ describe('FC-10: AppShell navCustomPages and CommunityLayout sidebarWidgets trac
     site.wallBlocked = true;
     await flush();
     expect(document.body.textContent).not.toContain('侧栏公告');
+    expect(document.querySelector('.sidebar-widget .md-prose')).toBeNull();
     document.querySelector<HTMLButtonElement>('button[aria-label="更多"]')!.click();
     await flush();
     expect(document.body.textContent).not.toContain('关于本站');

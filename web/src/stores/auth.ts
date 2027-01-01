@@ -223,8 +223,12 @@ export const useAuthStore = defineStore('auth', () => {
     emailNotifyReply?: boolean;
     avatarMediaId?: string | null;
   }): Promise<SessionUser> {
+    const owner = currentUid.value;
     const res = await api.updateProfile(payload);
-    applySessionUser(res.user, res.user.permissions ?? permissionsRaw.value);
+    // An old save must not sign the previous reader back in or purge the new reader's draft.
+    if (isLoggedIn.value && currentUid.value === owner && res.user.id === owner) {
+      applySessionUser(res.user, res.user.permissions ?? permissionsRaw.value);
+    }
     return res.user;
   }
 

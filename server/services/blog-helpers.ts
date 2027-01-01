@@ -3,21 +3,19 @@
    ========================================================================== */
 
 import { createHash } from 'node:crypto';
-import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull, lte, sql } from 'drizzle-orm';
 import { MAX_TAGS_PER_POST } from '../../shared/constants';
 import type { DbClient, DbExecutor } from '../db/client';
+import { publicPostCondition } from '../db/queries/public-post';
 import { invalidateBlocksCache } from '../routes/context';
 import { deliverPublication, recordFirstPublication, type PublicationOptions } from './publication';
 import {
-  blocks,
   mediaAssets,
   postRevisions,
   posts,
   postTags,
   tags,
-  users,
 } from '../db/schema';
-import { isNotEffectivelyBannedSql } from '../routes/ban-filter';
 import { randomId } from './password';
 
 export function slugifyTag(raw: string): string {
@@ -69,23 +67,18 @@ export async function syncPostTags(
     ).values(),
   ].slice(0, MAX_TAGS_PER_POST);
 
-  const oldLinks = await tx
-    .select({ tagId: postTags.tagId })
-    .from(postTags)
-    .where(eq(postTags.postId, postId));
-  const affectedTagIds = new Set(oldLinks.map((r) => r.tagId));
-
-  await tx.delete(postTags).where(eq(postTags.postId, postId));
+  const oldLinks = await tx.delete(postTags).where(eq(postTags.postId, postId))
+    .returning({ tagId: postTags.tagId });
 
   const resolvedTags: Array<{ id: string; slug: string; name: string; color: string }> = [];
   for (const name of uniqueNames) {
     const { id, slug, name: label, color } = await resolvePostTag(tx, name);
-    await tx.insert(postTags).values({ postId, tagId: id }).onConflictDoNothing();
-    affectedTagIds.add(id);
     resolvedTags.push({ id, slug, name: label, color });
   }
 
-  await refreshPostTagCounts(tx, postId, [...affectedTagIds]);
+  const links = resolvedTags.map(({ id }) => ({ postId, tagId: id }));
+  if (links.length) await tx.insert(postTags).values(links).onConflictDoNothing();
+  await refreshTagCounts(tx, [...oldLinks, ...links].map(link => link.tagId));
   return resolvedTags;
 }
 
@@ -109,33 +102,22 @@ export async function refreshTagCounts(tx: DbExecutor, affected: string[], now: 
     // FK inserts already hold KEY SHARE. Serialize recounts without upgrading
     // those locks to exclusive key locks across simultaneous post creations.
     await tx.select({ id: tags.id }).from(tags).where(inArray(tags.id, ids)).orderBy(asc(tags.id)).for('no key update');
-    const counts = await tx
-      .select({
-        tagId: postTags.tagId,
-        cnt: sql<number>`COUNT(*)::int`,
-      })
-      .from(postTags)
-      .innerJoin(posts, eq(posts.id, postTags.postId))
-      .innerJoin(users, eq(users.id, posts.authorId))
-      .leftJoin(blocks, eq(blocks.id, posts.blockId))
-      .where(
-        and(
-          inArray(postTags.tagId, ids),
-          isNull(posts.parentId),
-          eq(posts.isDeleted, false),
-          eq(posts.isArchived, false),
-          eq(posts.status, 'published'),
-          eq(posts.visibility, 'public'),
-          or(isNull(posts.blockId), eq(blocks.isPrivate, false)),
-          isNotEffectivelyBannedSql(now),
-        ),
+    // Recount after acquiring the locks. The left join also resets tags with no remaining public posts.
+    await tx.execute(sql`
+      WITH affected AS (SELECT id FROM tags WHERE ${inArray(tags.id, ids)}),
+      counts AS (
+        SELECT post_tags.tag_id, count(*)::int AS n
+        FROM affected JOIN post_tags ON post_tags.tag_id = affected.id
+        JOIN posts ON posts.id = post_tags.post_id
+        JOIN users ON users.id = posts.author_id
+        LEFT JOIN blocks ON blocks.id = posts.block_id
+        WHERE ${publicPostCondition(now)}
+        GROUP BY post_tags.tag_id
       )
-      .groupBy(postTags.tagId);
-    const countMap = new Map(counts.map(r => [r.tagId, r.cnt]));
-    const values = ids.map(id => sql`(${id}::varchar, ${countMap.get(id) ?? 0}::integer)`);
-    await tx.execute(sql`UPDATE tags AS t SET post_count = v.n
-      FROM (VALUES ${sql.join(values, sql`, `)}) AS v(id, n)
-      WHERE t.id = v.id AND t.post_count IS DISTINCT FROM v.n`);
+      UPDATE tags SET post_count = coalesce(counts.n, 0)
+      FROM affected LEFT JOIN counts ON counts.tag_id = affected.id
+      WHERE tags.id = affected.id AND tags.post_count IS DISTINCT FROM coalesce(counts.n, 0)
+    `);
   }
 }
 

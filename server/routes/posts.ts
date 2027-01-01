@@ -910,9 +910,8 @@ export function createPostRoutes(deps: AppDeps) {
           .leftJoin(users, eq(users.id, posts.authorId))
           .leftJoin(blocks, eq(blocks.id, posts.blockId))
           .where(and(...conds))
-          // Explicit latest is chronological across pages. Legacy callers without a sort retain pins.
-          .orderBy(...(mineOnly && personalOrder ? personalOrder
-            : sort === 'latest' ? chronological : [desc(posts.isPinned), ...chronological]))
+          // Rank before slicing for every explicit sort. Unsorted feeds retain pins.
+          .orderBy(...(personalOrder ?? [desc(posts.isPinned), ...chronological]))
           .limit(limit + 1)
           .offset(offset);
       }
@@ -2498,76 +2497,24 @@ export function createPostRoutes(deps: AppDeps) {
 
       /* 回复目标必须是同一帖子下未删除、已发布的评论 */
       const replyToId = parsed.data.replyToId ?? null;
-      let replyTarget: {
-        id: string;
-        rootCommentId: string | null;
-        authorId: string;
-        isAnonymous: boolean;
-        authorName: string | null;
-      } | null = null;
-      if (replyToId) {
-        const targetRows = await db
-          .select({
+      const now = new Date(nowMs);
+      const liveTarget = replyToId ? and(
+        eq(posts.id, replyToId), eq(posts.parentId, postId),
+        eq(posts.status, 'published'), eq(posts.isDeleted, false), eq(posts.isArchived, false),
+        isNotEffectivelyBannedSql(now), hasLiveRootCommentSql(postId, now),
+      ) : undefined;
+      const [replyTarget] = liveTarget
+        ? await db.select({
             id: posts.id,
-            parentId: posts.parentId,
-            replyToId: posts.replyToId,
-            rootCommentId: posts.rootCommentId,
+            // Older direct replies stored only reply_to_id. Match the thread used by GET.
+            rootCommentId: sql<string>`coalesce(${posts.rootCommentId}, ${posts.replyToId}, ${posts.id})`,
             authorId: posts.authorId,
             isAnonymous: posts.isAnonymous,
-            isDeleted: posts.isDeleted,
-            isArchived: posts.isArchived,
-            status: posts.status,
             authorName: users.name,
-            authorIsBanned: users.isBanned,
-            authorBannedUntil: users.bannedUntil,
-          })
-          .from(posts)
-          .innerJoin(users, eq(users.id, posts.authorId))
-          .where(eq(posts.id, replyToId))
-          .limit(1);
-
-        const target = targetRows[0];
-        if (
-          !target ||
-          target.parentId !== postId ||
-          target.isDeleted ||
-          target.isArchived ||
-          target.status !== 'published' ||
-          isEffectivelyBanned(target.authorIsBanned, target.authorBannedUntil, nowMs)
-        ) {
-          return fail(c, ERROR_CODES.NOT_FOUND, '回复的评论不存在或已删除', 404);
-        }
-        if (target.rootCommentId) {
-          const [rootRow] = await db
-            .select({
-              id: posts.id,
-              isDeleted: posts.isDeleted,
-              isArchived: posts.isArchived,
-              status: posts.status,
-              authorIsBanned: users.isBanned,
-              authorBannedUntil: users.bannedUntil,
-            })
-            .from(posts)
-            .innerJoin(users, eq(users.id, posts.authorId))
-            .where(and(eq(posts.id, target.rootCommentId), eq(posts.parentId, postId), isNull(posts.replyToId)))
-            .limit(1);
-          if (
-            !rootRow ||
-            rootRow.isDeleted ||
-            rootRow.isArchived ||
-            rootRow.status !== 'published' ||
-            isEffectivelyBanned(rootRow.authorIsBanned, rootRow.authorBannedUntil, nowMs)
-          ) {
-            return fail(c, ERROR_CODES.NOT_FOUND, '回复的评论不存在或已删除', 404);
-          }
-        }
-        replyTarget = {
-          id: target.id,
-          rootCommentId: target.rootCommentId ?? (target.replyToId ? null : target.id),
-          authorId: target.authorId,
-          isAnonymous: target.isAnonymous,
-          authorName: target.authorName,
-        };
+          }).from(posts).innerJoin(users, eq(users.id, posts.authorId)).where(liveTarget).limit(1)
+        : [];
+      if (replyToId && !replyTarget) {
+        return fail(c, ERROR_CODES.NOT_FOUND, '回复的评论不存在或已删除', 404);
       }
       if (parent.blockIsPrivate && !canManageAllBlocks(user.permissions, user.role)) {
         const bmRows = await db
@@ -2587,7 +2534,6 @@ export function createPostRoutes(deps: AppDeps) {
       const cmtAuditActor = isAnon
         ? { id: null, name: '匿名用户' }
         : { id: user.id, name: user.name };
-      const now = new Date(nowMs);
       const rules = await loadEnabledForbiddenWords(db, kv);
 
       const modResult = await moderation.moderateContent({
@@ -2683,13 +2629,20 @@ export function createPostRoutes(deps: AppDeps) {
 
         if (aliveParent.length === 0) return { inserted: false as const, expResult: null };
 
+        // Moderation may finish after the target or its thread was removed.
+        if (liveTarget) {
+          const [stillVisible] = await tx.select({ id: posts.id }).from(posts)
+            .innerJoin(users, eq(users.id, posts.authorId)).where(liveTarget).limit(1);
+          if (!stillVisible) return { inserted: false as const, expResult: null, missingReply: true };
+        }
+
         await tx.insert(posts).values({
           id: cid,
           authorId: user.id,
           blockId: parent.blockId,
           parentId: postId,
           replyToId: replyTarget?.id ?? null,
-          rootCommentId: replyTarget ? (replyTarget.rootCommentId ?? replyTarget.id) : null,
+          rootCommentId: replyTarget?.rootCommentId ?? null,
           title: '',
           content: finalContent,
           mediaIds: [],
@@ -2759,7 +2712,7 @@ export function createPostRoutes(deps: AppDeps) {
       });
 
       if (!txResult.inserted) {
-        return fail(c, ERROR_CODES.NOT_FOUND, '原帖不存在或不可评论', 404);
+        return fail(c, ERROR_CODES.NOT_FOUND, txResult.missingReply ? '回复的评论不存在或已删除' : '原帖不存在或不可评论', 404);
       }
       const expResult = txResult.expResult;
 

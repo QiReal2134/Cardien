@@ -25,10 +25,13 @@ export default defineConfig({
   },
   test: {
     environment: 'node',
+    globalSetup: process.env.CARDIEN_SHARE_SNAPSHOT === '1' ? ['server/db/test-snapshot.ts'] : [],
     include: ['test/**/*.test.ts', 'GXSC-plugin/test/**/*.test.ts', 'Game-plugin/test/**/*.test.ts'],
     // Only files coupled to GXSC-plugin routes/features live under test/with-gxsc/.
     // Nearly-core suites use narrow GXSC_INSTALLED guards in test/ so pure-core releases still run them.
     exclude: !gxsc ? ['test/with-gxsc/**'] : [],
+    // Steady limit for concurrent deployment simulations, each with its own Bash and Node processes.
+    maxConcurrency: 2,
     testTimeout: 30000,
     hookTimeout: 30000,
   },

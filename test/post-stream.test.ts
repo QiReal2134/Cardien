@@ -153,6 +153,20 @@ it('keeps loaded rows on failure, retries the cursor and stops a repeated cursor
   expect(list.hasMore.value).toBe(false);
 });
 
+it('admits a saved post again after removal or refresh while deduplicating each page', async () => {
+  vi.spyOn(api, 'listPosts')
+    .mockResolvedValueOnce({ items: [post('a'), post('b')], hasMore: true, nextOffset: 2 })
+    .mockResolvedValueOnce({ items: [post('b'), post('a'), post('a')] })
+    .mockResolvedValueOnce({ items: [post('a'), post('a')] });
+  const { list } = mountList({ mode: 'saved' });
+  await flush();
+  list.removeSaved(list.items.value[0]);
+  await list.load(false);
+  expect(list.items.value.map(p => p.id)).toEqual(['b', 'a']);
+  await list.load();
+  expect(list.items.value.map(p => p.id)).toEqual(['a']);
+});
+
 it('discards the previous account’s pending saved response on logout', async () => {
   const late = deferred<Awaited<ReturnType<typeof api.listPosts>>>();
   vi.spyOn(api, 'listPosts').mockReturnValue(late.promise);

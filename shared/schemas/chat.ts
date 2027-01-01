@@ -8,12 +8,7 @@ import {
   CHAT_ROOM_IDS,
   DEFAULT_CHAT_ROOM_ID,
 } from '../constants';
-
-const optionalIntParam = (min: number, max: number) =>
-  z.preprocess(
-    (v) => (v === '' || v === null || v === undefined ? undefined : v),
-    z.coerce.number().int().min(min).max(max).optional(),
-  );
+import { optionalIntParam } from './params';
 
 export const chatRoomIdSchema = z.enum(CHAT_ROOM_IDS, {
   errorMap: () => ({ message: '聊天室不存在' }),

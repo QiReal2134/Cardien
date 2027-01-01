@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checked, componentState, composedLink, copyCore, copyGamePlugin, copyPlugin, pluginSpecs, validateGamePlugin, digest, entries, fail, validatePlugin } from './component-files.mjs';
+import { checked, componentState, composedLink, copyCore, copyPlugin, pluginSpecs, digest, entries, fail, validatePlugin } from './component-files.mjs';
 
 // Resolve relative input against the operator's cwd, but always modify the core containing this script.
 const root = fs.realpathSync(fileURLToPath(new URL('..', import.meta.url)));
@@ -11,15 +11,13 @@ const key = game ? 'game' : 'gxsc';
 const spec = pluginSpecs[key];
 const extension = checked(root, spec.dir);
 const receipt = checked(root, spec.receipt);
-const validate = game ? validateGamePlugin : validatePlugin;
-const copyPackage = game ? copyGamePlugin : copyPlugin;
 const exists = fs.existsSync;
 const json = target => JSON.parse(fs.readFileSync(target, 'utf8'));
 const removeStage = p => fs.rmSync(p, { recursive: true, force: true });
 
 function state(migrateGxsc = false) {
-  const current = componentState(root, { migrateGxsc: !game && migrateGxsc });
-  return exists(extension) ? current : 'core';
+  const overall = componentState(root, { migrateGxsc: !game && migrateGxsc });
+  return { overall, current: exists(extension) ? overall : 'core' };
 }
 class IncompleteRollback extends Error {}
 
@@ -80,11 +78,11 @@ function relink() {
 function install(raw, replace = false) {
   if (!raw) fail('请提供扩展目录：npm run ' + key + ':install -- ../' + spec.id);
   const src = fs.realpathSync(path.resolve(raw));
-  const current = state(replace);
-  validate(src);
+  const { current, overall } = state(replace);
+  validatePlugin(src, spec);
   if (replace && current !== 'installed') fail('只能更新已安装的扩展');
   const cmp = p => (process.platform === 'win32' ? p.toLowerCase() : p);
-  if (current === 'core' && componentState(root) === 'source') fail('请先将源码集成组件安装到独立核心包');
+  if (current === 'core' && overall === 'source') fail('请先将源码集成组件安装到独立核心包');
   if (current === 'source') {
     if (cmp(src) !== cmp(extension) && digest(src) !== digest(extension)) fail('当前为源码集成，拒绝替换仓库扩展目录');
     return console.log(`${spec.id} 已随源码集成`);
@@ -92,7 +90,7 @@ function install(raw, replace = false) {
   if (cmp(src) === cmp(root) || cmp(root).startsWith(cmp(src) + path.sep)) fail('不能从核心目录或其祖先安装');
   stageAt(root,tmp => {
     const pkg = path.join(tmp,'new-package');
-    copyPackage(src,pkg);
+    copyPlugin(src,pkg,spec);
     const checksum = digest(pkg);
     if (current === 'installed' && !replace) {
       if (checksum !== json(receipt).digest) fail('已安装另一份扩展，请先卸载');
@@ -100,16 +98,13 @@ function install(raw, replace = false) {
     }
     const rec = path.join(tmp,'receipt');
     fs.writeFileSync(rec,JSON.stringify({ digest: checksum })+'\n');
-    if (replace) {
-      transaction([[extension,path.join(tmp,'old')],[receipt,path.join(tmp,'old-receipt')],[pkg,extension],...replaceEntries(tmp,true),[rec,receipt]]);
-    } else {
-      transaction([[pkg,extension],...replaceEntries(tmp,true),[rec,receipt]]);
-    }
+    const backup = replace ? [[extension,path.join(tmp,'old')],[receipt,path.join(tmp,'old-receipt')]] : [];
+    transaction([...backup,[pkg,extension],...replaceEntries(tmp,true),[rec,receipt]]);
     console.log(`已安装 ${spec.id}；请重新构建前端并重启服务`);
   });
 }
 function uninstall() {
-  const current = state(true);
+  const { current } = state(true);
   if (current === 'source') fail(`源码集成模式；不会删除仓库内 ${spec.id}。请在独立核心包中操作`);
   if (current === 'core') return console.log(`${spec.id} 未安装`);
   stageAt(root,tmp => {
@@ -132,10 +127,7 @@ function pack() {
   }
   stageAt(dist,tmp => {
     copyCore(root,path.join(tmp,'Cardien'));
-    for (const s of active) {
-      const copy = s === pluginSpecs.game ? copyGamePlugin : copyPlugin;
-      copy(checked(root,s.dir),path.join(tmp,s.dir));
-    }
+    for (const s of active) copyPlugin(checked(root,s.dir),path.join(tmp,s.dir),s);
     const hashes = Object.fromEntries(outputs.map(name => [name,digest(path.join(tmp,name))]));
     for (const s of Object.values(pluginSpecs)) {
       if (!outputs.includes(s.dir) && exists(checked(dist,s.dir)) && previous[s.dir]) hashes[s.dir] = previous[s.dir];
@@ -202,7 +194,7 @@ try {
   if (!['status','install','replace','relink','uninstall','pack'].includes(cmd) || args.length !== (['install','replace'].includes(cmd) ? 1 : 0)) {
     fail('用法：node scripts/components.mjs status | install <扩展目录> | uninstall | pack');
   }
-  if (cmd === 'status') console.log({core:`未安装 ${spec.id}`,installed:`已安装 ${spec.id}`,source:`${spec.id} 已随源码集成`}[state()]);
+  if (cmd === 'status') console.log({core:`未安装 ${spec.id}`,installed:`已安装 ${spec.id}`,source:`${spec.id} 已随源码集成`}[state().current]);
   else {
     const lock = checked(root,'.cardien-components.lock');
     const releaseLock = acquireLock(lock);

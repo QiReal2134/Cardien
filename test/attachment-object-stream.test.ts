@@ -53,3 +53,22 @@ it('does not use a partial digest when the object stream is interrupted', async 
   }
   expect(await inspectUploadContent(objectStorage(interrupted()), key, 1024, false)).toBeNull();
 });
+
+it('copies only the requested prefix and closes both kinds of readers when Range is ignored', async () => {
+  const large = Buffer.alloc(1024 * 1024, 66);
+  const closed = vi.fn();
+  async function* chunks() {
+    try { yield Buffer.from('A'); yield large; } finally { closed(); }
+  }
+  const stream = new ReadableStream({
+    start(controller) { controller.enqueue(large); },
+    cancel: closed,
+  });
+  for (const [body, prefix] of [[chunks(), 'AB'], [{ transformToWebStream: () => stream }, 'BB']] as const) {
+    const bytes = await objectStorage(body).getObjectBytes(key, 2);
+    expect(bytes).toEqual(Buffer.from(prefix));
+    expect(bytes!.buffer.byteLength).toBeLessThan(large.length);
+  }
+  expect(closed).toHaveBeenCalledTimes(2);
+  expect(stream.locked).toBe(false);
+});

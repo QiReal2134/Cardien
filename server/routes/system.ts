@@ -36,19 +36,13 @@ import {
   SITE_CONFIG_KEY,
 } from '../db/queries/config';
 import { listActivePinned } from '../db/queries/pinned';
-import {
-  blockMembers,
-  directMessages,
-  notifications,
-  siteConfig,
-  users,
-} from '../db/schema';
+import { blockMembers, siteConfig, users } from '../db/schema';
 import { toPublicAuthUser } from '../middleware/auth';
 import { invalidateLoginWallCache } from '../middleware/login-wall';
 import { checkRouteRateLimit } from '../middleware/rate-limit';
 import { isLoopbackIp, sanitizeTextInput } from '../middleware/security';
 import { hashPassword, randomId, safeTokenEqual } from '../services/password';
-import { isNotEffectivelyBannedSql } from './ban-filter';
+import { loadUnreadCounts } from './messages';
 import {
   fail,
   loadBlocksWithPostCounts,
@@ -341,8 +335,7 @@ export function createSystemRoutes(deps: AppDeps) {
         canPost: boolean;
       }> = [];
       let pinned: Awaited<ReturnType<typeof listActivePinned>> = [];
-      let unreadMessages = 0;
-      let unreadNotifications = 0;
+      let unread = { unreadMessages: 0, unreadNotifications: 0 };
 
       if (initialized && !wallBlocked) {
         // Count a signed-in page load from the day after registration. Concurrent
@@ -379,7 +372,7 @@ export function createSystemRoutes(deps: AppDeps) {
                 })
             : Promise.resolve();
 
-        const [blockRows, activePinned, dmUnreadRows, notifUnreadRows] = await Promise.all([
+        const [blockRows, activePinned, counts] = await Promise.all([
           loadBlocksWithPostCounts(db, kv),
           bmPromise.then(() =>
             listActivePinned(
@@ -394,25 +387,7 @@ export function createSystemRoutes(deps: AppDeps) {
               }
             )
           ),
-          user
-            ? db
-                .select({ count: sql<number>`count(*)::int` })
-                .from(directMessages)
-                .innerJoin(users, eq(users.id, directMessages.senderId))
-                .where(
-                  and(
-                    eq(directMessages.recipientId, user.id),
-                    eq(directMessages.isRead, false),
-                    isNotEffectivelyBannedSql(nowDate),
-                  ),
-                )
-            : Promise.resolve([]),
-          user
-            ? db
-                .select({ count: sql<number>`count(*)::int` })
-                .from(notifications)
-                .where(and(eq(notifications.userId, user.id), eq(notifications.isRead, false)))
-            : Promise.resolve([]),
+          user ? loadUnreadCounts(db, user.id, nowDate) : unread,
         ]);
 
         visibleBlocks = blockRows
@@ -438,8 +413,7 @@ export function createSystemRoutes(deps: AppDeps) {
                 hasBlockPerm(memberPerms.get(b.id), BLOCK_PERM.POST)),
           }));
         pinned = activePinned;
-        unreadMessages = Number(dmUnreadRows[0]?.count ?? 0);
-        unreadNotifications = Number(notifUnreadRows[0]?.count ?? 0);
+        unread = counts;
       }
 
       const canManageConfig = Boolean(
@@ -464,8 +438,7 @@ export function createSystemRoutes(deps: AppDeps) {
         permissions: user ? user.permissions : '0',
         blocks: visibleBlocks,
         pinned,
-        unreadMessages,
-        unreadNotifications,
+        ...unread,
         wallBlocked,
       });
     });

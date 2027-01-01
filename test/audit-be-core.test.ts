@@ -1055,10 +1055,20 @@ describe('Audit BE-Core Regression Suite (BC-1..BC-13, FC-5, VBE-1, VBE-3, PLG-B
     await h.db.insert(directMessages).values([
       { id: 'dm_from_banned', senderId: 'u_act_ban', recipientId: 'u_normal_rcpt', content: 'ghost', isRead: false, createdAt: now },
       { id: 'dm_from_expired', senderId: 'u_exp_ban', recipientId: 'u_normal_rcpt', content: 'live', isRead: false, createdAt: now },
+      { id: 'reply_1', senderId: 'u_normal_rcpt', recipientId: 'u_exp_ban', content: 'first', createdAt: future },
+      { id: 'reply_2', senderId: 'u_normal_rcpt', recipientId: 'u_exp_ban', content: 'latest', createdAt: future },
     ]);
     const boot = await h.jsonReq('/api/bootstrap', { cookie: normalCookie });
     expect(boot.status).toBe(200);
     expect(boot.body.unreadMessages).toBe(1);
+    const poll = await h.jsonReq('/api/messages/unread', { cookie: normalCookie });
+    expect(poll.body.data).toEqual({ unreadMessages: 1, unreadNotifications: boot.body.unreadNotifications });
+    const conversations = await h.jsonReq('/api/messages/conversations', { cookie: normalCookie });
+    const { items } = conversations.body.data;
+    expect(items).not.toContainEqual(expect.objectContaining({ peerId: 'u_act_ban' }));
+    expect(items[0]).toMatchObject({ peerId: 'u_exp_ban', unreadCount: 1, lastMessage: 'latest', lastAt: future.toISOString() });
+    expect(items[0]).not.toHaveProperty('peerRole');
+    expect(items[0]).not.toHaveProperty('peerUsername');
   });
 
   /* ========================================================================

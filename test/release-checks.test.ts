@@ -14,6 +14,7 @@ const { runChecks, pairBudget, runPair } = await vi.importActual<{
 
 beforeEach(() => {
   vi.stubEnv('UV_THREADPOOL_SIZE', undefined);
+  vi.stubEnv('NODE_COMPILE_CACHE', undefined);
   vi.spyOn(process, 'availableMemory').mockReturnValue(8 * 2 ** 30);
   vi.spyOn(console, 'log').mockImplementation(() => {});
 });
@@ -37,7 +38,11 @@ it('starts checks together in the selected worktree and waits for every child ev
   ], expect.objectContaining({
     cwd: 'worktree',
     stdio: 'inherit',
-    env: expect.objectContaining({ UV_THREADPOOL_SIZE: '8' }),
+    env: expect.objectContaining({
+      CARDIEN_SHARE_SNAPSHOT: '1',
+      NODE_COMPILE_CACHE: join('worktree', 'node_modules/.cache/cardien/node'),
+      UV_THREADPOOL_SIZE: '8',
+    }),
   }));
   finish(1, 7);
   finish(0, 0);
@@ -93,6 +98,7 @@ it('forwards testFiles, uses threads pool, sets UV_THREADPOOL_SIZE, and honors m
   ], expect.objectContaining({
     cwd: 'worktree',
     stdio: 'inherit',
+    env: expect.objectContaining({ CARDIEN_SHARE_SNAPSHOT: '0' }),
   }));
   finish(0, 0);
   finish(1, 0);

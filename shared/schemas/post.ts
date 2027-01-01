@@ -18,12 +18,7 @@ import {
   POST_SLUG_PATTERN,
   POST_VISIBILITIES,
 } from '../constants';
-
-const optionalIntParam = (min: number, max: number) =>
-  z.preprocess(
-    (v) => (v === '' || v === null || v === undefined ? undefined : v),
-    z.coerce.number().int().min(min).max(max).optional(),
-  );
+import { optionalIntParam } from './params';
 
 export const postIdSchema = z
   .string()
@@ -90,29 +85,52 @@ export const getPostQuerySchema = z.object({
   offset: optionalIntParam(0, 2000),
 });
 
+const postText = {
+  title: z
+    .string()
+    .trim()
+    .min(1, '标题不能为空')
+    .max(MAX_POST_TITLE_LENGTH, `标题最多 ${MAX_POST_TITLE_LENGTH} 个字符`),
+  content: z
+    .string()
+    .trim()
+    .min(1, '正文不能为空')
+    .max(MAX_POST_CONTENT_LENGTH, `正文最多 ${MAX_POST_CONTENT_LENGTH} 个字符`),
+};
+
+const postDetails = {
+  allowedUserIds: z.array(resourceIdSchema).max(100, '可见白名单最多 100 人').optional(),
+  mediaIds: z.array(resourceIdSchema).max(MAX_IMAGES_PER_POST, `最多附加 ${MAX_IMAGES_PER_POST} 个附件`).optional(),
+  slug: postSlugSchema.optional().nullable(),
+  tags: z.array(z.string().trim().min(1).max(MAX_TAG_NAME_LENGTH)).max(MAX_TAGS_PER_POST, `最多 ${MAX_TAGS_PER_POST} 个标签`).optional(),
+  seriesName: z.string().trim().max(MAX_SERIES_NAME_LENGTH).optional().nullable(),
+};
+
+const postStatusSchema = z.enum(['published', 'draft', 'scheduled']).optional();
+const scheduledAtSchema = z.string().datetime({ offset: true, message: '定时发布时间需为合法 ISO 时间' }).optional().nullable();
+
+function validateVisibility(
+  { visibility, allowedUserIds }: { visibility?: string; allowedUserIds?: string[] },
+  ctx: z.RefinementCtx,
+) {
+  const path = ['allowedUserIds'];
+  if (visibility === 'selected') {
+    if (!allowedUserIds?.length) ctx.addIssue({ code: 'custom', message: '指定可见范围时请至少选择 1 位可见用户', path });
+  } else if (allowedUserIds !== undefined) {
+    ctx.addIssue({ code: 'custom', message: '仅指定可见范围支持设置可见白名单', path });
+  }
+}
+
 export const createPostSchema = z
   .object({
-    title: z
-      .string()
-      .trim()
-      .min(1, '标题不能为空')
-      .max(MAX_POST_TITLE_LENGTH, `标题最多 ${MAX_POST_TITLE_LENGTH} 个字符`),
-    content: z
-      .string()
-      .trim()
-      .min(1, '正文不能为空')
-      .max(MAX_POST_CONTENT_LENGTH, `正文最多 ${MAX_POST_CONTENT_LENGTH} 个字符`),
+    ...postText,
     block: z.string().trim().min(1).max(64).optional(),
     blockId: z.string().trim().min(1).max(64).optional(),
     isAnonymous: z.boolean().optional(),
     visibility: z.enum(POST_VISIBILITIES).default('public'),
-    allowedUserIds: z.array(resourceIdSchema).max(100, '可见白名单最多 100 人').optional(),
-    mediaIds: z.array(resourceIdSchema).max(MAX_IMAGES_PER_POST, `最多附加 ${MAX_IMAGES_PER_POST} 个附件`).optional(),
-    slug: postSlugSchema.optional().nullable(),
-    tags: z.array(z.string().trim().min(1).max(MAX_TAG_NAME_LENGTH)).max(MAX_TAGS_PER_POST, `最多 ${MAX_TAGS_PER_POST} 个标签`).optional(),
-    seriesName: z.string().trim().max(MAX_SERIES_NAME_LENGTH).optional().nullable(),
-    status: z.enum(['published', 'draft', 'scheduled']).optional().default('published'),
-    scheduledAt: z.string().datetime({ offset: true, message: '定时发布时间需为合法 ISO 时间' }).optional().nullable(),
+    ...postDetails,
+    status: postStatusSchema.default('published'),
+    scheduledAt: scheduledAtSchema,
     tocEnabled: z.boolean().optional().default(true),
     customSeo: postCustomSeoSchema,
     pollOptions: z
@@ -138,20 +156,7 @@ export const createPostSchema = z
       path: ['pollOptions'],
     },
   )
-  .refine(
-    (data) => data.visibility !== 'selected' || (Array.isArray(data.allowedUserIds) && data.allowedUserIds.length > 0),
-    {
-      message: '指定可见范围时请至少选择 1 位可见用户',
-      path: ['allowedUserIds'],
-    },
-  )
-  .refine(
-    (data) => data.visibility === 'selected' || data.allowedUserIds === undefined,
-    {
-      message: '仅指定可见范围支持设置可见白名单',
-      path: ['allowedUserIds'],
-    },
-  );
+  .superRefine(validateVisibility);
 
 export const pinPostSchema = z.object({
   id: postIdSchema,
@@ -187,49 +192,23 @@ export const updatePostVisibilitySchema = z
   .object({
     id: postIdSchema,
     visibility: z.enum(POST_VISIBILITIES),
-    allowedUserIds: z.array(resourceIdSchema).max(100, '可见白名单最多 100 人').optional(),
+    allowedUserIds: postDetails.allowedUserIds,
   })
-  .refine(
-    (data) => data.visibility !== 'selected' || (Array.isArray(data.allowedUserIds) && data.allowedUserIds.length > 0),
-    {
-      message: '指定可见范围时请至少选择 1 位可见用户',
-      path: ['allowedUserIds'],
-    },
-  )
-  .refine(
-    (data) => data.visibility === 'selected' || data.allowedUserIds === undefined,
-    {
-      message: '仅指定可见范围支持设置可见白名单',
-      path: ['allowedUserIds'],
-    },
-  );
+  .superRefine(validateVisibility);
 
 export const updatePostSchema = z
   .object({
     id: postIdSchema,
-    title: z
-      .string()
-      .trim()
-      .min(1, '标题不能为空')
-      .max(MAX_POST_TITLE_LENGTH, `标题最多 ${MAX_POST_TITLE_LENGTH} 个字符`)
-      .optional(),
-    content: z
-      .string()
-      .trim()
-      .min(1, '正文不能为空')
-      .max(MAX_POST_CONTENT_LENGTH, `正文最多 ${MAX_POST_CONTENT_LENGTH} 个字符`)
-      .optional(),
-    mediaIds: z
-      .array(resourceIdSchema)
-      .max(MAX_IMAGES_PER_POST, `最多附加 ${MAX_IMAGES_PER_POST} 个附件`)
-      .optional(),
+    title: postText.title.optional(),
+    content: postText.content.optional(),
+    mediaIds: postDetails.mediaIds,
     visibility: z.enum(POST_VISIBILITIES).optional(),
-    allowedUserIds: z.array(resourceIdSchema).max(100, '可见白名单最多 100 人').optional(),
-    slug: postSlugSchema.optional().nullable(),
-    tags: z.array(z.string().trim().min(1).max(MAX_TAG_NAME_LENGTH)).max(MAX_TAGS_PER_POST, `最多 ${MAX_TAGS_PER_POST} 个标签`).optional(),
-    seriesName: z.string().trim().max(MAX_SERIES_NAME_LENGTH).optional().nullable(),
-    status: z.enum(['published', 'draft', 'scheduled']).optional(),
-    scheduledAt: z.string().datetime({ offset: true, message: '定时发布时间需为合法 ISO 时间' }).optional().nullable(),
+    allowedUserIds: postDetails.allowedUserIds,
+    slug: postDetails.slug,
+    tags: postDetails.tags,
+    seriesName: postDetails.seriesName,
+    status: postStatusSchema,
+    scheduledAt: scheduledAtSchema,
     tocEnabled: z.boolean().optional(),
     customSeo: postCustomSeoSchema,
     revisionSummary: z.string().trim().max(240).optional(),
@@ -252,20 +231,7 @@ export const updatePostSchema = z
       path: ['title'],
     },
   )
-  .refine(
-    (data) => data.visibility !== 'selected' || (Array.isArray(data.allowedUserIds) && data.allowedUserIds.length > 0),
-    {
-      message: '指定可见范围时请至少选择 1 位可见用户',
-      path: ['allowedUserIds'],
-    },
-  )
-  .refine(
-    (data) => data.visibility === 'selected' || data.allowedUserIds === undefined,
-    {
-      message: '仅指定可见范围支持设置可见白名单',
-      path: ['allowedUserIds'],
-    },
-  );
+  .superRefine(validateVisibility);
 
 export const deletePostSchema = z.object({
   id: postIdSchema,
@@ -291,23 +257,16 @@ export const toggleBookmarkSchema = z
     path: ['id'],
   });
 
+const optionIndexSchema = z.coerce.number()
+  .int('选项索引必须为整数')
+  .min(0, '选项索引不能为负')
+  .max(MAX_POLL_OPTIONS - 1, '选项索引超出上限');
+
 export const castVoteSchema = z
   .object({
     postId: postIdSchema,
-    optionIndex: z.coerce
-      .number()
-      .int('选项索引必须为整数')
-      .min(0, '选项索引不能为负')
-      .max(MAX_POLL_OPTIONS - 1, '选项索引超出上限')
-      .optional(),
-    optionIndices: z
-      .array(
-        z.coerce
-          .number()
-          .int('选项索引必须为整数')
-          .min(0, '选项索引不能为负')
-          .max(MAX_POLL_OPTIONS - 1, '选项索引超出上限'),
-      )
+    optionIndex: optionIndexSchema.optional(),
+    optionIndices: z.array(optionIndexSchema)
       .min(1, '请至少选择一个选项')
       .max(MAX_POLL_OPTIONS, `最多选择 ${MAX_POLL_OPTIONS} 个选项`)
       .optional(),

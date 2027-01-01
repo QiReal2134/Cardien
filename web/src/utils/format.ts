@@ -1,77 +1,58 @@
 export { isValidPostId } from '@shared/constants';
 
-const SHANGHAI_FULL_FMT = new Intl.DateTimeFormat('zh-CN', {
-  timeZone: 'Asia/Shanghai',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-  hour: '2-digit',
-  minute: '2-digit',
-  hour12: false,
-});
+type DateInput = string | number | Date | null | undefined;
 
-const SHANGHAI_DATE_FMT = new Intl.DateTimeFormat('zh-CN', {
-  timeZone: 'Asia/Shanghai',
-  month: '2-digit',
-  day: '2-digit',
-});
-
-const SHANGHAI_TIME_FMT = new Intl.DateTimeFormat('zh-CN', {
-  timeZone: 'Asia/Shanghai',
-  hour: '2-digit',
-  minute: '2-digit',
-  hour12: false,
-});
-
-function toDate(input: string | number | Date | null | undefined): Date | null {
-  if (input === null || input === undefined || input === '') return null;
-  const d = input instanceof Date ? input : new Date(input);
-  return Number.isNaN(d.getTime()) ? null : d;
+function timestamp(input: DateInput) {
+  if (input == null) return NaN;
+  if (typeof input === 'string') return Date.parse(input);
+  return (input instanceof Date ? input : new Date(input)).getTime();
 }
 
-const MAX_TIME_FMT_CACHE = 256;
-const fullFmtCache = new Map<number, string>();
-const timeFmtCache = new Map<number, string>();
-
-function setTimeCache(cache: Map<number, string>, ts: number, value: string): void {
-  if (cache.size >= MAX_TIME_FMT_CACHE) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
-  }
-  cache.set(ts, value);
+// Keep at most 512 formatted values across all three views of the same timestamp.
+function shanghai(options: Intl.DateTimeFormatOptions, cache = new Map<number, string>(), other?: Map<number, string>) {
+  let formatter: Intl.DateTimeFormat | undefined;
+  return (ts: number) => {
+    if (Number.isNaN(ts)) return '';
+    const cached = cache.get(ts);
+    if (cached !== undefined) return cached;
+    formatter ??= new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', ...options });
+    const text = formatter.format(ts);
+    const value = options.month ? text.replace(/\//g, '-') : text;
+    if (cache.size + (other?.size ?? 0) >= 256) {
+      const oldest = other?.size ? other : cache;
+      oldest.delete(oldest.keys().next().value!);
+    }
+    cache.set(ts, value);
+    return value;
+  };
 }
 
-export function formatShanghaiFull(input: string | number | Date | null | undefined): string {
-  const d = toDate(input);
-  if (!d) return '';
-  const ts = d.getTime();
-  const cached = fullFmtCache.get(ts);
-  if (cached !== undefined) return cached;
-  const formatted = SHANGHAI_FULL_FMT.format(d).replace(/\//g, '-');
-  setTimeCache(fullFmtCache, ts, formatted);
-  return formatted;
+const date = { month: '2-digit', day: '2-digit' } as const;
+const time = { hour: '2-digit', minute: '2-digit', hour12: false } as const;
+const full = shanghai({ year: 'numeric', ...date, ...time });
+// The two short forms share a budget. Each can use all 256 slots on its own.
+const times = new Map<number, string>();
+const dates = new Map<number, string>();
+const clock = shanghai(time, times, dates);
+const monthDay = shanghai(date, dates, times);
+
+export function formatShanghaiFull(input: DateInput): string {
+  return full(timestamp(input));
 }
 
-export function formatShanghaiTime(input: string | number | Date | null | undefined): string {
-  const d = toDate(input);
-  if (!d) return '';
-  const ts = d.getTime();
-  const cached = timeFmtCache.get(ts);
-  if (cached !== undefined) return cached;
-  const formatted = SHANGHAI_TIME_FMT.format(d);
-  setTimeCache(timeFmtCache, ts, formatted);
-  return formatted;
+export function formatShanghaiTime(input: DateInput): string {
+  return clock(timestamp(input));
 }
 
-export function formatRelativeTime(input: string | number | Date | null | undefined): string {
-  const d = toDate(input);
-  if (!d) return '';
-  const diffSec = Math.floor((Date.now() - d.getTime()) / 1000);
+export function formatRelativeTime(input: DateInput): string {
+  const ts = timestamp(input);
+  if (Number.isNaN(ts)) return '';
+  const diffSec = Math.floor((Date.now() - ts) / 1000);
   if (diffSec < 60) return '刚刚';
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
   if (diffSec < 86400 * 7) return `${Math.floor(diffSec / 86400)} 天前`;
-  return SHANGHAI_DATE_FMT.format(d).replace(/\//g, '-');
+  return monthDay(ts);
 }
 
 const PRESET_HEX_TO_TOKEN: Record<string, string> = {

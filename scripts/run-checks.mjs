@@ -99,7 +99,12 @@ export async function runChecks({
       binName: 'vitest',
       fallbackBin: 'vitest/vitest.mjs',
       args: ['run', '--pool=threads', '--minWorkers=1', `--maxWorkers=${workers}`, ...testFiles],
-      env: { UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE || uvPool },
+      env: {
+        CARDIEN_SHARE_SNAPSHOT: testFiles.length ? '0' : '1',
+        UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE || uvPool,
+        // Reuse compiled dependencies across Vitest threads. Keep compiler and bundler caches separate.
+        NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE ?? join(cwd, 'node_modules/.cache/cardien/node'),
+      },
     });
   }
   if (build) {

@@ -20,6 +20,7 @@ import {
   type SpecialTitle,
 } from '../../shared/levels';
 import { isEffectivelyBanned } from '../../shared/ban';
+import { clearExpiredBans } from '../services/ban-counts';
 import type { UserRole } from '../../shared/permissions';
 import { emailAddressSchema } from '../../shared/schemas/blog';
 import type { DbClient } from '../db/client';
@@ -453,11 +454,7 @@ export async function resolveSession(
     return { session: null, user: null, token: null, clearCookie: true };
   }
   if (row.isBanned) {
-    // 定时封禁已到期：自动清除封禁标记
-    await db
-      .update(users)
-      .set({ isBanned: false, bannedUntil: null, updatedAt: now })
-      .where(eq(users.id, row.id));
+    await clearExpiredBans(db, now, undefined, row.id);
     row.isBanned = false;
     row.bannedUntil = null;
   }

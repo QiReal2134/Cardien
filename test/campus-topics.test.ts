@@ -4,13 +4,16 @@ import { createApp, nextTick, type App } from 'vue';
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router';
 import { createPinia, setActivePinia } from 'pinia';
 import { api, type PostItem } from '@web/api/client';
-import { resolveConfirm } from '@web/composables/useConfirm';
+import { confirmState, resolveConfirm } from '@web/composables/useConfirm';
 import { useAuthStore } from '@web/stores/auth';
 import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
 import { campusBoard, campusQuestions, campusTopic, questionOfDay } from '@web/utils/campus-topics';
 import Feed from '@web/views/feed/FeedView.vue';
 import Compose from '@web/views/compose/ComposeView.vue';
+import AppRoot from '@web/App.vue';
+
+vi.mock('@web/layouts/AppShell.vue', () => ({ default: { template: '<slot />' } }));
 
 const reader = { id: 'reader', name: '读者', permissions: '31', role: 'user' as const, exp: 0, level: 1 };
 const midnight = Date.parse('2026-09-02T00:00:00+08:00');
@@ -37,6 +40,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resolveConfirm(false);
   app?.unmount();
   app = undefined;
   vi.restoreAllMocks();
@@ -45,14 +49,14 @@ afterEach(() => {
   localStorage.clear();
 });
 
-async function mount(path: string) {
+async function mount(path: string, withRoot = false) {
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/', name: 'feed', component: Feed },
-    { path: '/compose', component: Compose },
+    { path: '/compose', name: 'compose', component: Compose },
     { path: '/:rest(.*)*', component: { render: () => null } },
   ] });
   await router.push(path);
-  app = createApp(RouterView);
+  app = createApp(withRoot ? AppRoot : RouterView);
   app.use(router).mount(document.body.appendChild(document.createElement('div')));
   await vi.advanceTimersByTimeAsync(100);
   return router;
@@ -158,6 +162,40 @@ it('keeps a separate unfinished draft intact through template edits and unmount'
   app!.unmount();
   app = undefined;
   expect(prefs.readComposeDraft(reader.id)).toEqual(original);
+});
+
+it('restores edits after reloading the same public template and keeps autosave active', async () => {
+  await mount('/compose?topic=lost');
+  typeInto('#compose-title', '捡到钥匙');
+  typeInto('#compose-body', '操场东侧');
+  await vi.advanceTimersByTimeAsync(600);
+  app!.unmount();
+  document.body.replaceChildren();
+  await mount('/compose?topic=lost');
+  expect(document.querySelector<HTMLInputElement>('#compose-title')?.value).toBe('捡到钥匙');
+  expect(document.querySelector<HTMLTextAreaElement>('#compose-body')?.value).toBe('操场东侧');
+  typeInto('#compose-body', '操场东侧看台');
+  await vi.advanceTimersByTimeAsync(600);
+  expect(usePrefsStore().readComposeDraft(reader.id)?.content).toBe('操场东侧看台');
+});
+
+it('switches templates on the same route and guards unsaved anonymous text', async () => {
+  const prefs = usePrefsStore();
+  vi.spyOn(prefs, 'initThemeListener').mockImplementation(() => {});
+  prefs.setReduceMotion(true);
+  const router = await mount('/compose?topic=lost', true);
+  await router.push('/compose?topic=anonymous');
+  await vi.advanceTimersByTimeAsync(100);
+  expect(document.querySelector<HTMLInputElement>('.compose-choice input[type=checkbox]')?.checked).toBe(true);
+  typeInto('#compose-body', '匿名内容');
+  const leave = router.push('/compose?topic=lost');
+  await vi.advanceTimersByTimeAsync(100);
+  expect(confirmState.open).toBe(true);
+  resolveConfirm(false);
+  await leave;
+  expect(router.currentRoute.value.query.topic).toBe('anonymous');
+  expect(document.querySelector<HTMLTextAreaElement>('#compose-body')?.value).toBe('匿名内容');
+  expect(prefs.readComposeDraft(reader.id)).toBeNull();
 });
 
 it('does not open a signed editor or overwrite an existing draft from a disabled anonymous link', async () => {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { eq, inArray } from 'drizzle-orm';
+import { eq, inArray, sql } from 'drizzle-orm';
 import dns from 'node:dns/promises';
 import { createApp } from '@server/app';
 import { createPgliteDb, type PgliteDbHandle } from '@server/db/client';
@@ -27,7 +27,8 @@ import {
   isSafeExternalUrl,
   resolveAndValidateExternalUrl,
 } from '@server/services/extensions';
-import { refreshTagCounts } from '@server/services/blog-helpers';
+import { clearExpiredBans } from '@server/services/ban-counts';
+import { refreshTagCounts, syncPostTags } from '@server/services/blog-helpers';
 import { loadBlocksWithPostCounts, recountParentComments } from '@server/routes/context';
 import {
   ADMIN_PERMISSIONS,
@@ -535,6 +536,43 @@ describe('BCT-5: POST /api/post/revisions/rollback mute, archive/folded guards &
 });
 
 describe('BCT-6 & FEA-5: Admin review-queue/overview private/draft exclusion and media metadata', () => {
+  it('counts pending comments on the dashboard and keeps rejected comments in review history', async () => {
+    const h = await createHarness();
+    const cookie = h.ownerCookie;
+    const id = 'c_00000000000000000015';
+    await h.db.insert(posts).values([
+      { id: '410000', authorId: h.ownerId, blockId: 'blk_pub', title: 'Thread', content: 'parent', status: 'published' },
+      { id, parentId: '410000', authorId: h.ownerId, blockId: 'blk_pub', title: '', content: 'review', status: 'pending' },
+    ]);
+    const before = await h.req('/api/admin/overview', { cookie });
+    expect(before.data.kpi).toMatchObject({ totalPosts: 1, pendingReviews: 1 });
+    expect((await h.req('/api/admin/post-status', { cookie, body: { id, action: 'reject' } })).status).toBe(200);
+    const after = await h.req('/api/admin/overview', { cookie });
+    expect(after.data.kpi).toMatchObject({ totalPosts: 1, pendingReviews: 0 });
+    const rejected = await h.req('/api/admin/review-queue?status=rejected', { cookie });
+    expect(rejected.data.items).toMatchObject([{ id, targetType: 'comment', status: 'rejected' }]);
+  });
+
+  it('paginates reviews within one millisecond without losing timestamp ties', async () => {
+    const h = await createHarness();
+    const ids = ['410002', '410001', '410003'];
+    await h.db.insert(posts).values(ids.map((id, index) => ({
+      id, authorId: h.ownerId, blockId: 'blk_pub', title: id, content: 'pending',
+      status: 'pending' as const,
+      createdAt: sql`${index < 2 ? '2026-07-01T00:00:00.456789Z' : '2026-07-01T00:00:00.456111Z'}::timestamptz`,
+    })));
+    const url = '/api/admin/review-queue?status=pending&limit=1';
+    let cursor = '';
+    for (const id of ids) {
+      const page = await h.req(url + cursor, { cookie: h.ownerCookie });
+      expect(page.status).toBe(200);
+      expect(page.data.items.map((row: { id: string }) => row.id)).toEqual([id]);
+      cursor = page.data.nextCursor ? '&cursor=' + encodeURIComponent(page.data.nextCursor) : '';
+    }
+    expect(cursor).toBe('');
+    expect((await h.req(url + '&cursor=invalid', { cookie: h.ownerCookie })).status).toBe(400);
+  });
+
   it('excludes drafts/scheduled/published-private posts, avoids private presigns, and returns mediaKind/originalName/sizeBytes', async () => {
     const h = await createHarness();
     const author = await h.addUser('q_author');
@@ -704,6 +742,66 @@ describe('BCT-7: PATCH /api/post combined edit+privatize and non-image safeMime 
 });
 
 describe('BCT-8: Root comment deletion cascade & orphan reply exclusion', () => {
+  it('updates cached board, tag and whole-thread counts on ban, manual unban and expiration', async () => {
+    const h = await createHarness();
+    const author = await h.addUser('ban_counts');
+    const parentId = '601002';
+    const rootId = 'c_00000000000000000013';
+    const common = { blockId: 'blk_pub', title: '', status: 'published' as const, content: 'test' };
+    await h.db.insert(posts).values([
+      { ...common, id: parentId, authorId: h.ownerId, title: 'Thread', commentCount: 2 },
+      { ...common, id: '601003', authorId: author.id, title: 'Tagged' },
+      { ...common, id: rootId, authorId: author.id, parentId },
+      { ...common, id: 'c_00000000000000000014', authorId: h.ownerId, parentId, replyToId: rootId, rootCommentId: rootId },
+    ]);
+    await syncPostTags(h.db, '601003', ['counted']);
+    const checkCounts = async (visible: boolean) => {
+      const board = (await h.req('/api/block/list')).data.blocks.find((b: { id: string }) => b.id === 'blk_pub');
+      expect(board.postCount).toBe(visible ? 2 : 1);
+      const [post] = await h.db.select().from(posts).where(eq(posts.id, parentId));
+      expect(post?.commentCount).toBe(visible ? 2 : 0);
+      const [tag] = await h.db.select().from(tags).where(eq(tags.slug, 'counted'));
+      expect(tag?.postCount).toBe(visible ? 1 : 0);
+    };
+    const ban = async (isBanned: boolean) => {
+      const res = await h.req('/api/admin/users', {
+        method: 'PATCH', cookie: h.ownerCookie,
+        body: { userId: author.id, isBanned, ...(isBanned ? { banDurationSeconds: 60 } : {}) },
+      });
+      expect(res.status).toBe(200);
+      await checkCounts(!isBanned);
+    };
+    await checkCounts(true);
+    await ban(true);
+    await ban(false);
+    await ban(true);
+    h.advanceMs(61_000);
+    await clearExpiredBans(h.db, new Date(h.nowMs()), h.kv);
+    await checkCounts(true);
+  });
+
+  it('keeps nested replies on legacy threads and refuses replies after the root is hidden', async () => {
+    const h = await createHarness();
+    const parentId = '601001';
+    const rootId = 'c_00000000000000000011';
+    const replyToId = 'c_00000000000000000012';
+    const common = { authorId: h.ownerId, blockId: 'blk_pub', title: '', status: 'published' as const };
+    await h.db.insert(posts).values([
+      { ...common, id: parentId, title: 'Thread', content: 'body', commentCount: 2 },
+      { ...common, id: rootId, parentId, content: 'root' },
+      { ...common, id: replyToId, parentId, replyToId: rootId, content: 'legacy' },
+    ]);
+    const reply = (content: string) => h.req('/api/post/comments', {
+      cookie: h.ownerCookie, body: { postId: parentId, replyToId, content },
+    });
+    const sent = await reply('新的楼中楼回复');
+    expect(sent.status).toBe(200);
+    const list = await h.req('/api/post/comments?postId=' + parentId);
+    expect(list.data.items[0].replies.map((r: { id: string }) => r.id)).toContain(sent.data.id);
+    await h.db.update(posts).set({ status: 'folded' }).where(eq(posts.id, rootId));
+    expect((await reply('另一条嵌套回复')).status).toBe(404);
+  });
+
   it('cascades root comment delete to child replies and excludes hidden/folded/banned root replies from counts', async () => {
     const h = await createHarness();
     const u1 = await h.addUser('c_u1');
@@ -1027,17 +1125,22 @@ describe('BC-8 (context.ts) & FC-6 (drafts search)', () => {
     expect(parent?.commentCount).toBe(1);
   });
 
-  it('filters drafts by query q when drafts=1', async () => {
+  it('filters and sorts drafts before pagination', async () => {
     const h = await createHarness();
     const author = await h.addUser('fc6_author');
 
     await h.db.insert(posts).values([
-      { id: '910001', authorId: author.id, blockId: 'blk_pub', title: 'Alpha Rust Draft', content: 'borrow checker notes', status: 'draft' },
-      { id: '910002', authorId: author.id, blockId: 'blk_pub', title: 'Beta Python Draft', content: 'asyncio guide', status: 'draft' },
+      { id: '910001', authorId: author.id, blockId: 'blk_pub', title: 'Alpha Rust Draft', content: 'borrow checker notes', status: 'draft', viewCount: 11 },
+      { id: '910002', authorId: author.id, blockId: 'blk_pub', title: 'Beta Python Draft', content: 'asyncio guide', status: 'draft', likeCount: 4 },
     ]);
 
     const res = await h.req('/api/post?drafts=1&q=Rust', { cookie: author.cookie });
     expect(res.status).toBe(200);
     expect(res.data.items.map((p: any) => p.id)).toEqual(['910001']);
+    const firstDraft = async (sort: string) => (await h.req('/api/post?drafts=1&limit=1&sort=' + sort, {
+      cookie: author.cookie,
+    })).data.items[0].id;
+    expect(await firstDraft('likes')).toBe('910002');
+    expect(await firstDraft('views')).toBe('910001');
   });
 });

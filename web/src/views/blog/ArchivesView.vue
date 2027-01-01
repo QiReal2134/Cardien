@@ -1,43 +1,11 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
 import { RouterLink } from 'vue-router';
-import { api, ApiError } from '@web/api/client';
+import { api } from '@web/api/client';
+import { useBlogGroups } from '@web/composables/useBlogGroups';
 
-const totalPosts = ref(0);
-const archives = ref<Array<{
-  year: number;
-  month: number;
-  key: string;
-  items: Array<{ id: string; slug?: string | null; title: string; seriesName?: string | null; createdAt: string }>;
-}>>([]);
-const loading = ref(true);
-const error = ref('');
-
-const cursor = ref<string | null>(null);
-async function load() {
-  loading.value = true;
-  error.value = '';
-  try {
-    const res = await api.listArchives(cursor.value ?? undefined);
-    totalPosts.value = res.totalPosts || 0;
-    const groups = new Map(archives.value.map(group => [group.key, group]));
-    for (const group of res.archives) {
-      const existing = groups.get(group.key);
-      if (!existing) groups.set(group.key, group);
-      else {
-        const seen = new Set(existing.items.map(item => item.id));
-        existing.items.push(...group.items.filter(item => !seen.has(item.id)));
-      }
-    }
-    archives.value = [...groups.values()];
-    cursor.value = res.nextCursor ?? null;
-  } catch (err) {
-    error.value = err instanceof ApiError ? err.message : '加载失败';
-  } finally {
-    loading.value = false;
-  }
-}
-onMounted(load);
+const { groups: archives, totalPosts, loading, error, cursor, load } = useBlogGroups(
+  api.listArchives, page => page.archives, group => group.key,
+);
 </script>
 
 <template>

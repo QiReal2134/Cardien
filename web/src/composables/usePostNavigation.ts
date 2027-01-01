@@ -1,5 +1,5 @@
 import { computed, inject, type InjectionKey, type Ref } from 'vue';
-import { useRoute, useRouter } from 'vue-router';
+import { useRoute, useRouter, type LocationQuery } from 'vue-router';
 import { isPluginEnabled } from '@shared/plugins';
 import { useSiteStore } from '@web/stores/site';
 
@@ -10,6 +10,12 @@ export const searchFocusKey: InjectionKey<{
 
 function text(value: unknown) {
   return typeof value === 'string' ? value.trim() : '';
+}
+
+// Remounting the editor and checking for unsaved work must use the same key.
+export function composeRouteKey(query: LocationQuery) {
+  const edit = text(query.edit);
+  return edit ? 'edit:' + edit : 'compose:' + JSON.stringify([query.topic, text(query.block)]);
 }
 
 // The rail, mobile filters, post bylines and search field share the same URL rules.

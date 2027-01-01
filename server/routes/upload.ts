@@ -880,16 +880,19 @@ export function createUploadRoutes(deps: AppDeps) {
         try {
           await storage.completeMultipartUpload(asset.r2Key, multipartState.uploadId, normalizedParts);
         } catch (err) {
-          if (isMultipartNotFoundError(err)) {
-            await discardUpload().catch(() => {});
-            return fail(c, ERROR_CODES.MEDIA_NOT_READY, '上传会话已过期或不存在，请重新上传', 400);
-          }
           if (isInvalidPartError(err)) {
             await releaseProcessingLock();
             return fail(c, ERROR_CODES.MEDIA_NOT_READY, '分片校验失败或有分片未上传完成，请重试', 400);
           }
-          await releaseProcessingLock();
-          throw err;
+          // A lost completion response consumes the upload ID even though the
+          // assembled object exists. Run the normal object checks below on retry.
+          if (!isMultipartNotFoundError(err)) {
+            const head = await storage.getObjectBytes(asset.r2Key, 64).catch(() => null);
+            if (!head?.byteLength) {
+              await releaseProcessingLock();
+              throw err;
+            }
+          }
         }
         /* 分片已合并为完整对象：清除 modDetail.multipart，防止后续转正临时失败重试时重复调用 CompleteMultipartUpload */
         await db

@@ -209,39 +209,17 @@ let scrollRafId = 0;
 
 const postId = computed(() => String(route.params.id || '').trim());
 
-const MAX_COMMENT_HTML_CACHE_ENTRIES = 200;
-const commentHtmlCache = new Map<string, { content: string; html: string }>();
+// v-memo skips unchanged threads. Keep rendered HTML only while its comment is live.
+const commentHtmlCache = new WeakMap<CommentItem, { content: string; html: string }>();
 
-function getCachedCommentHtml(id: string, content: string): string {
-  const hit = commentHtmlCache.get(id);
-  if (hit && hit.content === content) {
-    commentHtmlCache.delete(id);
-    commentHtmlCache.set(id, hit);
-    return hit.html;
-  }
+function commentHtml(comment: CommentItem): string {
+  const { content } = comment;
+  const hit = commentHtmlCache.get(comment);
+  if (hit && hit.content === content) return hit.html;
   const html = renderSafeMarkdown(content);
-  if (commentHtmlCache.has(id)) {
-    commentHtmlCache.delete(id);
-  } else if (commentHtmlCache.size >= MAX_COMMENT_HTML_CACHE_ENTRIES) {
-    const oldest = commentHtmlCache.keys().next().value;
-    if (oldest !== undefined) commentHtmlCache.delete(oldest);
-  }
-  commentHtmlCache.set(id, { content, html });
+  commentHtmlCache.set(comment, { content, html });
   return html;
 }
-
-const renderedCommentHtml = computed<Record<string, string>>(() => {
-  const map: Record<string, string> = {};
-  for (const c of comments.value) {
-    map[c.id] = getCachedCommentHtml(c.id, c.content);
-    if (c.replies?.length) {
-      for (const r of c.replies) {
-        map[r.id] = getCachedCommentHtml(r.id, r.content);
-      }
-    }
-  }
-  return map;
-});
 
 const activeReplyRootId = computed<string | null>(() => {
   const tid = replyTarget.value?.id;
@@ -529,16 +507,12 @@ async function submitComment() {
   }
 }
 
-function commentDisplayName(c: CommentItem): string {
-  return displayAuthorName(c);
-}
-
 function openReply(c: CommentItem) {
   if (!auth.isLoggedIn) {
     auth.openAuthModal('login', '请先登录');
     return;
   }
-  replyTarget.value = { id: c.id, name: commentDisplayName(c) };
+  replyTarget.value = { id: c.id, name: displayAuthorName(c) };
   if (!replyDrafts.value.has(c.id)) {
     replyDrafts.value.set(c.id, { text: '', anonymous: false });
   }
@@ -548,12 +522,6 @@ function openReply(c: CommentItem) {
 function cancelReply() {
   if (replyTarget.value) replyDrafts.value.delete(replyTarget.value.id);
   replyTarget.value = null;
-}
-
-function isReplyingTo(c: CommentItem): boolean {
-  if (!replyTarget.value) return false;
-  if (replyTarget.value.id === c.id) return true;
-  return (c.replies ?? []).some((r) => r.id === replyTarget.value?.id);
 }
 
 function appendReplyToTree(comment: CommentItem) {
@@ -1270,12 +1238,12 @@ onUnmounted(() => {
                         class="cursor-pointer text-left [overflow-wrap:anywhere] hover:underline"
                         @click="openUserProfile(c.authorId, c.isAnonymous)"
                       >
-                        {{ commentDisplayName(c) }}
+                        {{ displayAuthorName(c) }}
                       </button>
-                      <span v-else class="[overflow-wrap:anywhere]">{{ commentDisplayName(c) }}</span>
+                      <span v-else class="[overflow-wrap:anywhere]">{{ displayAuthorName(c) }}</span>
                       <VerifiedBadges v-if="!c.isAnonymous" :role="c.authorRole" :is-verified="c.authorIsVerified" size="xs" />
                     </div>
-                    <div class="md-prose !text-base" v-html="renderedCommentHtml[c.id] || ''" />
+                    <div class="md-prose !text-base" v-html="commentHtml(c)" />
                     <div class="comment-actions">
                       <time :datetime="c.createdAt">{{ formatRelativeTime(c.createdAt) }}</time>
                       <button type="button" class="post-action" @click="openReply(c)">回复</button>
@@ -1305,13 +1273,13 @@ onUnmounted(() => {
                           class="font-semibold cursor-pointer text-left hover:underline"
                           @click="openUserProfile(r.authorId, r.isAnonymous)"
                         >
-                          {{ commentDisplayName(r) }}
+                          {{ displayAuthorName(r) }}
                         </button>
-                        <span v-else class="font-semibold">{{ commentDisplayName(r) }}</span>
+                        <span v-else class="font-semibold">{{ displayAuthorName(r) }}</span>
                         <VerifiedBadges v-if="!r.isAnonymous" :role="r.authorRole" :is-verified="r.authorIsVerified" size="xs" />
                         <span v-if="r.replyToName" class="text-[var(--ds-color-text-3)]">回复 @{{ r.replyToName }}</span>
                       </div>
-                      <div class="md-prose !text-[0.9375rem]" v-html="renderedCommentHtml[r.id] || ''" />
+                      <div class="md-prose !text-[0.9375rem]" v-html="commentHtml(r)" />
                       <div class="comment-actions">
                         <time :datetime="r.createdAt">{{ formatRelativeTime(r.createdAt) }}</time>
                         <button type="button" class="post-action" @click="openReply(r)">回复</button>
@@ -1331,7 +1299,7 @@ onUnmounted(() => {
 
                 <!-- Reply Composer -->
                 <form
-                  v-if="isReplyingTo(c) && replyDraft"
+                  v-if="activeReplyRootId === c.id && replyDraft"
                   class="sm:ml-11 flex flex-col gap-2"
                   @submit.prevent="submitReply"
                 >

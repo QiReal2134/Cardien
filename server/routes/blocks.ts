@@ -22,7 +22,7 @@ export function createBlockRoutes(deps: AppDeps) {
       const memberPermsByBlock = new Map<string, bigint>();
 
       const [rows, bmRows, { config }] = await Promise.all([
-        loadBlocksWithPostCounts(db, kv),
+        loadBlocksWithPostCounts(db, kv, new Date(deps.now?.() ?? Date.now())),
         user && !canManageAll
           ? db
               .select({ blockId: blockMembers.blockId, permissions: blockMembers.permissions })
@@ -70,7 +70,7 @@ export function createBlockRoutes(deps: AppDeps) {
       if (!parsed.ok) return parsed.response;
       const key = (parsed.data.id || parsed.data.slug || '').trim();
 
-      const allBlocks = await loadBlocksWithPostCounts(db, kv);
+      const allBlocks = await loadBlocksWithPostCounts(db, kv, new Date(deps.now?.() ?? Date.now()));
       let row = allBlocks.find((b) => b.id === key || b.slug === key);
       if (!row) {
         const rows = await db

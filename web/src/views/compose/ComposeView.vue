@@ -29,6 +29,7 @@ import { computeAttachmentSha256 } from '@web/utils/attachment-hash';
 import { compressImageForUpload, formatBytes } from '@web/utils/image-compress';
 import { formatShanghaiTime } from '@web/utils/format';
 import { useFieldError } from '@web/composables/useFieldError';
+import { composeRouteKey } from '@web/composables/usePostNavigation';
 import { useUnsavedChanges } from '@web/composables/useUnsavedChanges';
 import { confirmAction } from '@web/composables/useConfirm';
 import { campusBoard, campusTopic, type CampusTopic } from '@web/utils/campus-topics';
@@ -74,7 +75,7 @@ const allowUserPlaceholder = computed(() =>
 );
 const blogReadOnly = computed(() => blog.value && (!auth.isLoggedIn || !isSiteOwner.value));
 
-// App keys the editor by edit ID. Keep the outgoing editor's mode stable
+// App keys the editor by edit ID or template and board. Keep the outgoing editor's mode stable
 // during the leave transition so it never writes a post into the new draft.
 const editPostId = typeof route.query.edit === 'string' ? route.query.edit.trim() : '';
 const isEditMode = Boolean(editPostId);
@@ -111,6 +112,7 @@ const pollEnabled = ref(false);
 const pollMultiple = ref(false);
 const pollExpireHours = ref('');
 const pollOptions = ref<string[]>(['', '']);
+const hasPollContent = computed(() => pollEnabled.value && pollOptions.value.some(option => option.trim()));
 const editorSession = ref(0);
 const fileInputEl = ref<HTMLInputElement | null>(null);
 const attachInputEl = ref<HTMLInputElement | null>(null);
@@ -305,7 +307,9 @@ function loadDraftForCurrentUser() {
   const saved = prefs.readComposeDraft(uid);
   const topic = campusTopic(requestedTopic, !blog.value && site.config.campusTopicsEnabled,
     site.config.allowAnonymous, pollsAvailable.value);
-  if (topic) {
+  if (topic && !topic.anonymous && saved?.topicId === topic.id) {
+    activeTopic.value = topic;
+  } else if (topic) {
     // Keep a separate unfinished draft intact, including on publish, discard or account switch.
     preserveDraft.value = Boolean(saved);
     activeTopic.value = topic;
@@ -321,8 +325,7 @@ function loadDraftForCurrentUser() {
     }
     starterSnapshot = JSON.stringify(draftFields());
     return;
-  }
-  if (requestedTopic === 'anonymous' || requestedTopic === 'poll') {
+  } else if (requestedTopic === 'anonymous' || requestedTopic === 'poll') {
     // A bookmark can outlive a site setting. Never substitute an ordinary signed post.
     preserveDraft.value = Boolean(saved);
     unavailableTopic.value = requestedTopic === 'anonymous' ? '匿名投稿未开启' : '投票未开启';
@@ -368,7 +371,7 @@ function hasDraftContent(): boolean {
       allowedUserIdsText.value.trim() || seriesName.value.trim() || slug.value.trim() ||
       tagsText.value.trim() || scheduledAtLocal.value || !tocEnabled.value ||
       seoMetaTitle.value.trim() || seoMetaDescription.value.trim() || seoKeywords.value.trim() ||
-      (pollEnabled.value && pollOptions.value.some((o) => o.trim().length > 0))
+      hasPollContent.value
   );
 }
 
@@ -382,7 +385,7 @@ function saveDraftNow() {
     draftSavedAt.value = null;
     return;
   }
-  const saved = prefs.saveComposeDraft(ownerUid, draftFields());
+  const saved = prefs.saveComposeDraft(ownerUid, { ...draftFields(), topicId: activeTopic.value?.id });
   draftSavedAt.value = saved?.updatedAt ?? null;
   saveFailed.value = !saved;
 }
@@ -472,7 +475,7 @@ async function discardDraft() {
 
 useUnsavedChanges(hasUnsavedChanges, '离开后未保存的内容将丢失。', {
   flush: () => { if (draftTimer !== null) saveDraftNow(); },
-  guardEditId: true,
+  queryKey: composeRouteKey,
 });
 
 function cancelCompose() {
@@ -833,7 +836,8 @@ async function submitPost(submitAsDraft = false) {
     submitError.value = '匿名发布已关闭，帖子未发布';
     return;
   }
-  if (activeTopic.value?.options && pollEnabled.value && !pollsAvailable.value) {
+  // Empty poll controls can disappear when the plugin is disabled. Never discard filled options.
+  if (!isEditMode && hasPollContent.value && !pollsAvailable.value) {
     submitError.value = '投票已关闭，帖子未发布';
     return;
   }
@@ -1380,9 +1384,9 @@ onUnmounted(() => {
                 </button>
                 <span id="compose-attachment-limit" class="text-xs text-[var(--ds-color-text-3)]">单文件 ≤ {{ attachmentLimitText }}</span>
               </div>
-              <label v-if="!isEditMode && pollsAvailable" class="compose-choice">
+              <label v-if="!isEditMode && (pollsAvailable || hasPollContent)" class="compose-choice">
                 <input v-model="pollEnabled" type="checkbox" />
-                <IconSvg name="poll" :size="17" /> 添加投票
+                <IconSvg name="poll" :size="17" /> {{ pollsAvailable ? '添加投票' : '投票已关闭' }}
               </label>
             </div>
 

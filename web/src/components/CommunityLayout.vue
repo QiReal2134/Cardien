@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRoute } from 'vue-router';
 import { isPluginEnabled } from '@shared/plugins';
 import { api, ApiError } from '@web/api/client';
@@ -9,7 +9,6 @@ import { useMediaQuery } from '@web/composables/useMediaQuery';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { CheckinHeroWidget, extensionRoutes, getVisiblePlayLinks } from '@web/installed';
-import MarkdownBody from './MarkdownBody.vue';
 import PosterCarousel from './PosterCarousel.vue';
 import IconSvg, { type IconName } from './IconSvg.vue';
 
@@ -21,6 +20,7 @@ function tryUseAuthStore(): { isLoggedIn: boolean } {
   }
 }
 
+const MarkdownBody = defineAsyncComponent(() => import('./MarkdownBody.vue'));
 const auth = tryUseAuthStore();
 const site = useSiteStore();
 const route = useRoute();

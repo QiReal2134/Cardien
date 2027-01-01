@@ -1,4 +1,5 @@
 import { fileURLToPath, URL } from 'node:url';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -89,21 +90,33 @@ const baseTDesignResolver = TDesignResolver({
 });
 
 // TDesign 的图标入口会让 Rollup 先解析 2300+ 个组件再做 tree-shaking。
-// 仅改写组件库自身的静态引用，保留图标样式和未识别的导入。
-function tdesignIconImports(): Plugin {
+// lodash-es 同样是汇总入口。只改写组件库中能匹配实际导出表的引用。
+function tdesignImports(): Plugin {
+  const require = createRequire(import.meta.url);
+  const lodash = fs.readFileSync(require.resolve('lodash-es'), 'utf8');
+  const modules = new Map(Array.from(
+    lodash.matchAll(/^export \{ default as (\w+) \} from '\.\/(\w+\.js)';/gm),
+    ([, name, file]) => [name, file] as const,
+  ));
   const pkg = 'tdesign-icons-vue-next/esm';
   return {
-    name: 'cardien-tdesign-icon-imports',
+    name: 'cardien-tdesign-imports',
     apply: 'build',
     transform(code, id) {
-      if (!id.includes('/tdesign-vue-next/es/') || !code.includes('tdesign-icons-vue-next')) return;
+      if (!id.includes('/tdesign-vue-next/es/')) return;
       return code
+        // lodash-es declares sideEffects: false.
+        .replace(/^import 'lodash-es';/gm, '')
         .replace(/^import 'tdesign-icons-vue-next';/gm, `import '${pkg}/style/css.js';`)
-        .replace(/^(import|export) \{ ([\w$, ]+) \} from 'tdesign-icons-vue-next';/gm, (line, kind, names: string) => {
+        .replace(/^(import|export) \{ ([\w$, ]+) \} from '(tdesign-icons-vue-next|lodash-es)';/gm, (line, kind, names: string, library) => {
           const statements = [];
           for (const item of names.split(',')) {
             const [name, alias = name] = item.trim().split(/\s+as\s+/);
-            if (name === 'Icon') {
+            if (library === 'lodash-es') {
+              const file = modules.get(name);
+              if (!file) return line;
+              statements.push(`${kind} { default as ${alias} } from 'lodash-es/${file}';`);
+            } else if (name === 'Icon') {
               statements.push(`${kind} { ${item.trim()} } from '${pkg}/svg-sprite/index.js';`);
             } else if (name.endsWith('Icon')) {
               const file = toKebabCase(name.slice(0, -4)).replace(/([a-z])(\d+)/g, '$1-$2');
@@ -129,7 +142,7 @@ function gzipStaticPlugin(): Plugin {
     configResolved(config) {
       outDir = path.resolve(config.root, config.build.outDir);
     },
-    async writeBundle() {
+    async writeBundle(_, bundle) {
       const files: string[] = [];
       const walk = (dir: string) => {
         for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -146,7 +159,10 @@ function gzipStaticPlugin(): Plugin {
       async function compress() {
         let file: string | undefined;
         while ((file = files.pop())) {
-          const raw = await fs.promises.readFile(file);
+          // Rollup outputs are still in memory. Only copied public files need a disk read.
+          const item = bundle[path.relative(outDir, file).split(path.sep).join('/')];
+          const data = item?.type === 'chunk' ? item.code : item?.source;
+          const raw = typeof data === 'string' ? Buffer.from(data) : data ?? await fs.promises.readFile(file);
           if (raw.byteLength < 256) continue;
           const gz = await gzipAsync(raw, { level: 9 });
           if (gz.byteLength < raw.byteLength) await fs.promises.writeFile(`${file}.gz`, gz);
@@ -167,7 +183,7 @@ export default defineConfig({
     installedExtensionAssets(),
     vue(),
     tailwindcss(),
-    tdesignIconImports(),
+    tdesignImports(),
     gzipStaticPlugin(),
     Components({
       dirs: [],

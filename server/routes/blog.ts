@@ -4,7 +4,7 @@
    ========================================================================== */
 
 import { Hono } from 'hono';
-import { and, asc, desc, eq, gt, isNotNull, isNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
 import { ERROR_CODES, isValidPostId, type PostStatus } from '../../shared/constants';
 import { canAdminCap, PERM, hasPerm, isSiteOwner } from '../../shared/permissions';
 import {
@@ -72,6 +72,29 @@ function extractMetaTag(html: string, attrName: string, attrValue: string): stri
 
 // Use the database timestamp including microseconds, then the id as a tie-breaker.
 const publicationCursor = sql<string>`(${publicationTime})::text`;
+
+const publicationFields = {
+  id: posts.id,
+  slug: posts.slug,
+  pubTime: publicationCursor,
+  title: posts.title,
+  seriesName: posts.seriesName,
+  publishedAt: posts.publishedAt,
+  createdAt: posts.createdAt,
+};
+
+function listingFilter(now: Date, blog: boolean) {
+  return and(
+    isNull(posts.parentId),
+    eq(posts.isDeleted, false),
+    eq(posts.isArchived, false),
+    eq(posts.status, 'published'),
+    eq(posts.visibility, 'public'),
+    sql`(${blocks.isPrivate} IS NULL OR ${blocks.isPrivate} = FALSE)`,
+    isNotEffectivelyBannedOrNullSql(now),
+    blog ? and(eq(users.role, 'super_admin'), eq(posts.isAnonymous, false)) : undefined,
+  );
+}
 
 function parsePage(query: Record<string, string>) {
   const limit = Number(query.limit ?? 100);
@@ -205,29 +228,14 @@ export function createBlogRoutes(deps: AppDeps) {
       const now = new Date(deps.now ? deps.now() : Date.now());
       const page = parsePage(c.req.query());
       if (!page) return fail(c, ERROR_CODES.VALIDATION_ERROR, '分页参数无效', 400);
-      const base = and(
-        isNull(posts.parentId),
-        eq(posts.isDeleted, false),
-        eq(posts.isArchived, false),
-        eq(posts.status, 'published'),
-        eq(posts.visibility, 'public'),
-        sql`(${blocks.isPrivate} IS NULL OR ${blocks.isPrivate} = FALSE)`,
-        isNotEffectivelyBannedOrNullSql(now),
-        config.siteMode === 'blog' ? and(eq(users.role, 'super_admin'), eq(posts.isAnonymous, false)) : undefined,
-      );
+      const base = listingFilter(now, config.siteMode === 'blog');
 
       const [total] = await db.select({ count: sql<number>`COUNT(*)::int` })
         .from(posts).leftJoin(users, eq(users.id, posts.authorId)).leftJoin(blocks, eq(blocks.id, posts.blockId))
         .where(base);
       const rows = await db
         .select({
-          id: posts.id,
-          slug: posts.slug,
-          pubTime: publicationCursor,
-          title: posts.title,
-          seriesName: posts.seriesName,
-          publishedAt: posts.publishedAt,
-          createdAt: posts.createdAt,
+          ...publicationFields,
           viewCount: posts.viewCount,
           likeCount: posts.likeCount,
           commentCount: posts.commentCount,
@@ -275,32 +283,10 @@ export function createBlogRoutes(deps: AppDeps) {
       const now = new Date(deps.now ? deps.now() : Date.now());
       const page = parsePage(c.req.query());
       if (!page) return fail(c, ERROR_CODES.VALIDATION_ERROR, '分页参数无效', 400);
-      const base = and(
-        isNull(posts.parentId),
-        isNotNull(posts.seriesName),
-        eq(posts.isDeleted, false),
-        eq(posts.isArchived, false),
-        eq(posts.status, 'published'),
-        eq(posts.visibility, 'public'),
-        sql`(${blocks.isPrivate} IS NULL OR ${blocks.isPrivate} = FALSE)`,
-        isNotEffectivelyBannedOrNullSql(now),
-        config.siteMode === 'blog' ? and(eq(users.role, 'super_admin'), eq(posts.isAnonymous, false)) : undefined,
-      );
+      const base = and(listingFilter(now, config.siteMode === 'blog'), isNotNull(posts.seriesName));
 
-      const counts = await db.select({ name: posts.seriesName, count: sql<number>`COUNT(*)::int` })
-        .from(posts).leftJoin(users, eq(users.id, posts.authorId)).leftJoin(blocks, eq(blocks.id, posts.blockId))
-        .where(base).groupBy(posts.seriesName);
-      const totals = new Map(counts.map(item => [item.name, item.count]));
       const rows = await db
-        .select({
-          id: posts.id,
-          slug: posts.slug,
-          pubTime: publicationCursor,
-          title: posts.title,
-          seriesName: posts.seriesName,
-          publishedAt: posts.publishedAt,
-          createdAt: posts.createdAt,
-        })
+        .select(publicationFields)
         .from(posts)
         .leftJoin(users, eq(users.id, posts.authorId))
         .leftJoin(blocks, eq(blocks.id, posts.blockId))
@@ -315,7 +301,6 @@ export function createBlogRoutes(deps: AppDeps) {
         const name = (r.seriesName || '').trim();
         if (!name) continue;
         const entry = map.get(name) ?? { name, count: 0, items: [] };
-        entry.count = totals.get(name) ?? 0;
         entry.items.push({
           id: r.id,
           slug: r.slug,
@@ -325,6 +310,16 @@ export function createBlogRoutes(deps: AppDeps) {
         map.set(name, entry);
       }
 
+      // Display names are trimmed, but totals count exact stored names across all pages.
+      if (map.size) {
+        const counts = await db.select({ name: posts.seriesName, count: sql<number>`COUNT(*)::int` })
+          .from(posts).leftJoin(users, eq(users.id, posts.authorId)).leftJoin(blocks, eq(blocks.id, posts.blockId))
+          .where(and(base, inArray(posts.seriesName, [...map.keys()]))).groupBy(posts.seriesName);
+        for (const { name, count } of counts) {
+          const group = name && map.get(name);
+          if (group) group.count = count;
+        }
+      }
       return ok(c, { series: [...map.values()], nextCursor: nextPage(rows, page.limit) });
     })
 

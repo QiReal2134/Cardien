@@ -12,6 +12,7 @@ import {
 } from '../../shared/constants';
 import { computeNameColor, DEFAULT_USER_PERMISSIONS } from '../../shared/permissions';
 import { isEffectivelyBanned } from '../../shared/ban';
+import { clearExpiredBans } from '../services/ban-counts';
 import { emailAddressSchema } from '../../shared/schemas/blog';
 import { getCachedSiteConfigRow } from '../db/queries/config';
 import { sessions, userOauthAccounts, users } from '../db/schema';
@@ -538,10 +539,7 @@ export function createOAuthRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.USER_BANNED, '该账号已被限制登录', 403);
       }
       if (targetUser.isBanned) {
-        await db
-          .update(users)
-          .set({ isBanned: false, bannedUntil: null, updatedAt: now })
-          .where(eq(users.id, targetUser.id));
+        await clearExpiredBans(db, now, kv, targetUser.id);
         targetUser.isBanned = false;
         targetUser.bannedUntil = null;
       }

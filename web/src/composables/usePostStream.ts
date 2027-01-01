@@ -41,6 +41,7 @@ export function usePostStream(filter: Readonly<StreamFilter>) {
   const site = useSiteStore();
   const auth = useAuthStore();
   const items = ref<PostItem[]>([]);
+  const seen = new Set<string>();
   const total = ref<number>();
   const loading = ref(false);
   const loadingMore = ref(false);
@@ -75,14 +76,14 @@ export function usePostStream(filter: Readonly<StreamFilter>) {
     try {
       const page = await fetchPage(filter, site.config.perPage || 20, cursor, offset);
       if (seq !== generation) return;
-      const existing = reset ? [] : items.value;
-      const seen = new Set(existing.map(post => post.id));
+      if (reset) seen.clear();
       const added = page.items.filter(post => {
         if (seen.has(post.id)) return false;
         seen.add(post.id);
         return true;
       });
-      items.value = [...existing, ...added];
+      if (reset) items.value = added;
+      else items.value.push(...added);
       if (page.total != null) total.value = page.total;
       hasMore.value = added.length > 0 && Boolean(
         (page.cursor && page.cursor !== cursor) || (page.offset != null && page.offset > offset)
@@ -104,6 +105,7 @@ export function usePostStream(filter: Readonly<StreamFilter>) {
 
   function removeSaved(post: PostItem) {
     if (filter.mode !== 'saved' || !items.value.includes(post)) return;
+    seen.delete(post.id);
     items.value = items.value.filter(item => item.id !== post.id);
     // Bookmark order is offset-based. Removing a row shifts every later page.
     offset = Math.max(0, offset - 1);
@@ -122,6 +124,7 @@ export function usePostStream(filter: Readonly<StreamFilter>) {
   ], () => {
     if (waiting.value || (filter.mode === 'saved' && !auth.isLoggedIn)) {
       ++generation;
+      seen.clear();
       items.value = [];
       loading.value = false;
       loadingMore.value = false;

@@ -293,6 +293,7 @@ export const useSiteStore = defineStore('site', () => {
   function invalidateBootstrap(): void {
     bootstrapEpoch += 1;
     bootstrapPromise = null;
+    loading.value = false;
   }
 
   /**
@@ -311,7 +312,7 @@ export const useSiteStore = defineStore('site', () => {
     let promise!: Promise<void>;
     promise = (async () => {
       try {
-        const data = await api.bootstrap();
+        const data = await api.bootstrap({ fresh: opts?.force });
         if (epoch !== bootstrapEpoch) return;
         if (data.config) {
           applyConfig(data.config as PartialSiteConfigInput, { fromServer: true });

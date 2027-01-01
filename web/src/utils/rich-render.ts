@@ -29,9 +29,6 @@ export function highlightCodeElement(codeEl: HTMLElement, lang: string): void {
   let m: RegExpExecArray | null;
 
   while ((m = TOKEN_RE.exec(src)) !== null) {
-    if (m.index > lastIndex) {
-      frag.appendChild(document.createTextNode(src.slice(lastIndex, m.index)));
-    }
     const tok = m[0]!;
     let cls = '';
     if (tok.startsWith('//') || tok.startsWith('/*') || (tok.startsWith('#') && !['css', 'html'].includes(lang))) {
@@ -44,20 +41,17 @@ export function highlightCodeElement(codeEl: HTMLElement, lang: string): void {
       cls = 'hl-kw';
     }
 
-    if (cls) {
-      const span = document.createElement('span');
-      span.className = cls;
-      span.textContent = tok;
-      frag.appendChild(span);
-    } else {
-      frag.appendChild(document.createTextNode(tok));
-    }
+    // Leave unstyled identifiers in the surrounding text run.
+    if (!cls) continue;
+    if (m.index > lastIndex) frag.append(src.slice(lastIndex, m.index));
+    const span = document.createElement('span');
+    span.className = cls;
+    span.textContent = tok;
+    frag.appendChild(span);
     lastIndex = m.index + tok.length;
   }
 
-  if (lastIndex < src.length) {
-    frag.appendChild(document.createTextNode(src.slice(lastIndex)));
-  }
+  if (lastIndex < src.length) frag.append(src.slice(lastIndex));
 
   codeEl.replaceChildren(frag);
 }
@@ -76,26 +70,29 @@ const GREEK_MAP: Record<string, string> = {
   forall: '∀', exists: '∃', empty: '∅', ldots: '…', cdots: '⋯',
 };
 
-function readBracedGroup(src: string, start: number): { content: string; next: number } {
-  if (src[start] !== '{') {
-    return { content: src[start] || '', next: Math.min(src.length, start + 1) };
-  }
-  let depth = 0;
-  for (let i = start; i < src.length; i++) {
-    if (src[i] === '{') depth++;
-    else if (src[i] === '}') {
-      depth--;
-      if (depth === 0) {
-        return { content: src.slice(start + 1, i), next: i + 1 };
-      }
-    }
-  }
-  return { content: src.slice(start + 1), next: src.length };
+function texSpan(cls: string, ...children: (Node | string)[]) {
+  const span = document.createElement('span');
+  if (cls) span.className = cls;
+  span.append(...children);
+  return span;
 }
 
 function buildTexNodes(tex: string): DocumentFragment {
   const frag = document.createDocumentFragment();
   let i = 0;
+  function group() {
+    while (tex[i] === ' ') i++;
+    if (i === tex.length) return '';
+    if (tex[i] !== '{') return tex[i++];
+    const start = ++i;
+    let depth = 1;
+    while (i < tex.length) {
+      const ch = tex[i++];
+      if (ch === '{') depth++;
+      else if (ch === '}' && --depth === 0) return tex.slice(start, i - 1);
+    }
+    return tex.slice(start);
+  }
   while (i < tex.length) {
     const ch = tex[i]!;
     if (ch === '\\') {
@@ -104,70 +101,31 @@ function buildTexNodes(tex: string): DocumentFragment {
         const cmd = cmdMatch[1]!;
         i += cmdMatch[0]!.length;
         if (cmd === 'frac') {
-          while (tex[i] === ' ') i++;
-          const num = readBracedGroup(tex, i);
-          i = num.next;
-          while (tex[i] === ' ') i++;
-          const den = readBracedGroup(tex, i);
-          i = den.next;
-          const wrap = document.createElement('span');
-          wrap.className = 'md-tex-frac';
-          const numEl = document.createElement('span');
-          numEl.className = 'md-tex-num';
-          numEl.appendChild(buildTexNodes(num.content));
-          const denEl = document.createElement('span');
-          denEl.className = 'md-tex-den';
-          denEl.appendChild(buildTexNodes(den.content));
-          wrap.append(numEl, denEl);
-          frag.appendChild(wrap);
-          continue;
+          frag.appendChild(texSpan('md-tex-frac',
+            texSpan('md-tex-num', buildTexNodes(group())),
+            texSpan('md-tex-den', buildTexNodes(group())),
+          ));
+        } else if (cmd === 'sqrt') {
+          frag.appendChild(texSpan('md-tex-sqrt',
+            texSpan('', '√'), texSpan('md-tex-sqrt-body', buildTexNodes(group())),
+          ));
+        } else if (cmd === 'text' || cmd === 'mathrm') {
+          frag.appendChild(texSpan('md-tex-text', group()));
+        } else {
+          frag.append(GREEK_MAP[cmd] || cmd);
         }
-        if (cmd === 'sqrt') {
-          while (tex[i] === ' ') i++;
-          const inner = readBracedGroup(tex, i);
-          i = inner.next;
-          const wrap = document.createElement('span');
-          wrap.className = 'md-tex-sqrt';
-          const sym = document.createElement('span');
-          sym.textContent = '√';
-          const body = document.createElement('span');
-          body.className = 'md-tex-sqrt-body';
-          body.appendChild(buildTexNodes(inner.content));
-          wrap.append(sym, body);
-          frag.appendChild(wrap);
-          continue;
-        }
-        if (cmd === 'text' || cmd === 'mathrm') {
-          while (tex[i] === ' ') i++;
-          const inner = readBracedGroup(tex, i);
-          i = inner.next;
-          const span = document.createElement('span');
-          span.className = 'md-tex-text';
-          span.textContent = inner.content;
-          frag.appendChild(span);
-          continue;
-        }
-        if (GREEK_MAP[cmd]) {
-          frag.appendChild(document.createTextNode(GREEK_MAP[cmd]!));
-          continue;
-        }
-        frag.appendChild(document.createTextNode(cmd));
         continue;
       }
       if (tex[i + 1]) {
-        frag.appendChild(document.createTextNode(tex[i + 1]!));
+        frag.append(tex[i + 1]);
         i += 2;
         continue;
       }
     }
     if (ch === '^' || ch === '_') {
-      const tag = ch === '^' ? 'sup' : 'sub';
       i++;
-      while (tex[i] === ' ') i++;
-      const grp = readBracedGroup(tex, i);
-      i = grp.next;
-      const el = document.createElement(tag);
-      el.appendChild(buildTexNodes(grp.content));
+      const el = document.createElement(ch === '^' ? 'sup' : 'sub');
+      el.appendChild(buildTexNodes(group()));
       frag.appendChild(el);
       continue;
     }
@@ -175,8 +133,9 @@ function buildTexNodes(tex: string): DocumentFragment {
       i++;
       continue;
     }
-    frag.appendChild(document.createTextNode(ch));
-    i++;
+    const start = i++;
+    while (i < tex.length && !'\\^_{}'.includes(tex[i])) i++;
+    frag.append(tex.slice(start, i));
   }
   return frag;
 }
@@ -186,6 +145,7 @@ const MATH_RE = /(\$\$[\s\S]+?\$\$|\$(?!\s)([^$\n]+?)(?<!\s)\$)/g;
 export function renderMathInContainer(root: HTMLElement): void {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode(node) {
+      if (!node.nodeValue?.includes('$')) return NodeFilter.FILTER_REJECT;
       let cur = node.parentElement;
       while (cur && cur !== root) {
         if (cur.tagName === 'CODE' || cur.tagName === 'PRE' || cur.tagName === 'A' || cur.classList.contains('md-tex')) {
@@ -193,9 +153,7 @@ export function renderMathInContainer(root: HTMLElement): void {
         }
         cur = cur.parentElement;
       }
-      return node.nodeValue && node.nodeValue.includes('$')
-        ? NodeFilter.FILTER_ACCEPT
-        : NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
     },
   });
 
@@ -210,14 +168,10 @@ export function renderMathInContainer(root: HTMLElement): void {
     MATH_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
     let last = 0;
-    let matched = false;
     const frag = document.createDocumentFragment();
 
     while ((m = MATH_RE.exec(val)) !== null) {
-      matched = true;
-      if (m.index > last) {
-        frag.appendChild(document.createTextNode(val.slice(last, m.index)));
-      }
+      if (m.index > last) frag.append(val.slice(last, m.index));
       const raw = m[0]!;
       const isBlock = raw.startsWith('$$');
       const inner = isBlock ? raw.slice(2, -2).trim() : raw.slice(1, -1).trim();
@@ -229,8 +183,8 @@ export function renderMathInContainer(root: HTMLElement): void {
       last = m.index + raw.length;
     }
 
-    if (matched) {
-      if (last < val.length) frag.appendChild(document.createTextNode(val.slice(last)));
+    if (last > 0) {
+      if (last < val.length) frag.append(val.slice(last));
       textNode.replaceWith(frag);
     }
   }
@@ -246,6 +200,22 @@ function svgEl<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<strin
     el.setAttribute(k, String(v));
   }
   return el;
+}
+
+function diagramSvg(width: number, height: number, markerId: string) {
+  const svg = svgEl('svg', { viewBox: `0 0 ${width} ${height}`, width: '100%', class: 'md-mermaid-svg' });
+  const defs = svgEl('defs', {});
+  const marker = svgEl('marker', { id: markerId, markerWidth: 8, markerHeight: 8, refX: 6, refY: 4, orient: 'auto' });
+  marker.appendChild(svgEl('path', { d: 'M0,1 L7,4 L0,7 Z', fill: 'currentColor' }));
+  defs.appendChild(marker);
+  svg.appendChild(defs);
+  return svg;
+}
+
+function svgLabel(x: number, y: number, text: string, cls = 'mm-text') {
+  const label = svgEl('text', { x, y, 'text-anchor': 'middle', class: cls });
+  label.textContent = text;
+  return label;
 }
 
 function parseNodeToken(raw: string): { id: string; label: string; shape: 'rect' | 'round' | 'diamond' } {
@@ -273,59 +243,44 @@ export function renderMermaidToSvgElement(code: string): SVGSVGElement | null {
 
   // 1. Sequence Diagram
   if (/^sequenceDiagram\b/i.test(header)) {
-    const actors: string[] = [];
-    const ensureActor = (name: string) => {
-      if (!actors.includes(name)) actors.push(name);
-      return actors.indexOf(name);
+    const colW = 140;
+    const actors = new Map<string, number>();
+    const actorX = (name: string) => {
+      if (!actors.has(name)) actors.set(name, 20 + colW * actors.size + colW / 2);
+      return actors.get(name)!;
     };
-    const msgs: Array<{ from: string; to: string; text: string; dashed: boolean }> = [];
+    const msgs: Array<{ x1: number; x2: number; text: string; dashed: boolean }> = [];
     for (const line of lines.slice(1)) {
       const partM = /^participant\s+([A-Za-z0-9_\u4e00-\u9fa5-]+)/i.exec(line);
       if (partM) {
-        ensureActor(partM[1]!);
+        actorX(partM[1]!);
         continue;
       }
       const msgM = /^([A-Za-z0-9_\u4e00-\u9fa5-]+)\s*(--?>?>)\s*([A-Za-z0-9_\u4e00-\u9fa5-]+)\s*:\s*(.+)$/.exec(line);
       if (msgM) {
-        ensureActor(msgM[1]!);
-        ensureActor(msgM[3]!);
-        msgs.push({ from: msgM[1]!, to: msgM[3]!, dashed: msgM[2]!.startsWith('--'), text: msgM[4]!.trim() });
+        msgs.push({ x1: actorX(msgM[1]!), x2: actorX(msgM[3]!), dashed: msgM[2]!.startsWith('--'), text: msgM[4]!.trim() });
       }
     }
-    if (actors.length === 0) return null;
-    const colW = 140;
-    const width = Math.max(320, actors.length * colW + 40);
+    if (actors.size === 0) return null;
+    const width = Math.max(320, actors.size * colW + 40);
     const height = Math.max(160, 80 + msgs.length * 46 + 30);
-    const svg = svgEl('svg', { viewBox: `0 0 ${width} ${height}`, width: '100%', class: 'md-mermaid-svg' });
+    const svg = diagramSvg(width, height, 'mm-arrow');
 
-    const defs = svgEl('defs', {});
-    const marker = svgEl('marker', { id: 'mm-arrow', markerWidth: 8, markerHeight: 8, refX: 6, refY: 4, orient: 'auto' });
-    marker.appendChild(svgEl('path', { d: 'M0,1 L7,4 L0,7 Z', fill: 'currentColor' }));
-    defs.appendChild(marker);
-    svg.appendChild(defs);
-
-    actors.forEach((act, idx) => {
-      const cx = 20 + colW * idx + colW / 2;
+    actors.forEach((cx, act) => {
       svg.appendChild(svgEl('rect', { x: cx - 48, y: 12, width: 96, height: 32, rx: 6, class: 'mm-node' }));
-      const txt = svgEl('text', { x: cx, y: 32, 'text-anchor': 'middle', class: 'mm-text' });
-      txt.textContent = act;
-      svg.appendChild(txt);
+      svg.appendChild(svgLabel(cx, 32, act));
       svg.appendChild(svgEl('line', { x1: cx, y1: 44, x2: cx, y2: height - 16, class: 'mm-lifeline' }));
     });
 
-    msgs.forEach((msg, idx) => {
+    msgs.forEach(({ x1, x2, text, dashed }, idx) => {
       const y = 76 + idx * 46;
-      const x1 = 20 + colW * actors.indexOf(msg.from) + colW / 2;
-      const x2 = 20 + colW * actors.indexOf(msg.to) + colW / 2;
       const lineAttrs: Record<string, string | number> = {
         x1, y1: y, x2: x2 + (x2 >= x1 ? -4 : 4), y2: y,
         class: 'mm-edge', 'marker-end': 'url(#mm-arrow)',
       };
-      if (msg.dashed) lineAttrs['stroke-dasharray'] = '5 4';
+      if (dashed) lineAttrs['stroke-dasharray'] = '5 4';
       svg.appendChild(svgEl('line', lineAttrs));
-      const lbl = svgEl('text', { x: (x1 + x2) / 2, y: y - 6, 'text-anchor': 'middle', class: 'mm-edge-label' });
-      lbl.textContent = msg.text;
-      svg.appendChild(lbl);
+      svg.appendChild(svgLabel((x1 + x2) / 2, y - 6, text, 'mm-edge-label'));
     });
     return svg;
   }
@@ -335,7 +290,7 @@ export function renderMermaidToSvgElement(code: string): SVGSVGElement | null {
   if (!flowM) return null;
   const horizontal = /^L|^R/i.test(flowM[1]!);
 
-  const nodes = new Map<string, { id: string; label: string; shape: 'rect' | 'round' | 'diamond' }>();
+  const nodes = new Map<string, ReturnType<typeof parseNodeToken>>();
   const edges: Array<{ from: string; to: string; label?: string }> = [];
 
   for (const line of lines.slice(1)) {
@@ -343,10 +298,8 @@ export function renderMermaidToSvgElement(code: string): SVGSVGElement | null {
     if (edgeM) {
       const a = parseNodeToken(edgeM[1]!);
       const b = parseNodeToken(edgeM[3]!);
-      if (!nodes.has(a.id)) nodes.set(a.id, a);
-      else if (a.label !== a.id) nodes.set(a.id, a);
-      if (!nodes.has(b.id)) nodes.set(b.id, b);
-      else if (b.label !== b.id) nodes.set(b.id, b);
+      if (!nodes.has(a.id) || a.label !== a.id) nodes.set(a.id, a);
+      if (!nodes.has(b.id) || b.label !== b.id) nodes.set(b.id, b);
       edges.push({ from: a.id, to: b.id, label: edgeM[2]?.trim() });
     } else {
       const single = parseNodeToken(line);
@@ -355,30 +308,23 @@ export function renderMermaidToSvgElement(code: string): SVGSVGElement | null {
   }
 
   if (nodes.size === 0) return null;
-  const nodeList = [...nodes.values()];
   const pos = new Map<string, { x: number; y: number }>();
   const nodeW = 132;
   const nodeH = 42;
   const gap = 52;
 
-  nodeList.forEach((nd, i) => {
-    const row = horizontal ? Math.floor(i / 4) : i;
-    const col = horizontal ? i % 4 : 0;
-    pos.set(nd.id, {
-      x: 24 + col * (nodeW + gap),
-      y: 24 + row * (nodeH + gap),
+  const columns = horizontal ? Math.min(4, nodes.size) : 1;
+  for (const id of nodes.keys()) {
+    const i = pos.size;
+    pos.set(id, {
+      x: 24 + (i % columns) * (nodeW + gap),
+      y: 24 + Math.floor(i / columns) * (nodeH + gap),
     });
-  });
-
-  const maxX = Math.max(...[...pos.values()].map((p) => p.x)) + nodeW + 24;
-  const maxY = Math.max(...[...pos.values()].map((p) => p.y)) + nodeH + 24;
-  const svg = svgEl('svg', { viewBox: `0 0 ${maxX} ${maxY}`, width: '100%', class: 'md-mermaid-svg' });
-
-  const defs = svgEl('defs', {});
-  const marker = svgEl('marker', { id: 'mm-flow-arrow', markerWidth: 8, markerHeight: 8, refX: 6, refY: 4, orient: 'auto' });
-  marker.appendChild(svgEl('path', { d: 'M0,1 L7,4 L0,7 Z', fill: 'currentColor' }));
-  defs.appendChild(marker);
-  svg.appendChild(defs);
+  }
+  const width = 48 + columns * nodeW + (columns - 1) * gap;
+  const rows = Math.ceil(nodes.size / columns);
+  const height = 48 + rows * nodeH + (rows - 1) * gap;
+  const svg = diagramSvg(width, height, 'mm-flow-arrow');
 
   for (const edge of edges) {
     const p1 = pos.get(edge.from);
@@ -392,20 +338,14 @@ export function renderMermaidToSvgElement(code: string): SVGSVGElement | null {
     const midY = (y1 + y2) / 2;
     const pathD = `M ${x1} ${y1} Q ${midX} ${y1}, ${x2} ${y2}`;
     svg.appendChild(svgEl('path', { d: pathD, fill: 'none', class: 'mm-edge', 'marker-end': 'url(#mm-flow-arrow)' }));
-    if (edge.label) {
-      const lbl = svgEl('text', { x: midX, y: midY - 4, 'text-anchor': 'middle', class: 'mm-edge-label' });
-      lbl.textContent = edge.label;
-      svg.appendChild(lbl);
-    }
+    if (edge.label) svg.appendChild(svgLabel(midX, midY - 4, edge.label, 'mm-edge-label'));
   }
 
-  for (const nd of nodeList) {
+  for (const nd of nodes.values()) {
     const p = pos.get(nd.id)!;
     const rx = nd.shape === 'round' ? 20 : nd.shape === 'diamond' ? 12 : 6;
     svg.appendChild(svgEl('rect', { x: p.x, y: p.y, width: nodeW, height: nodeH, rx, class: 'mm-node' }));
-    const txt = svgEl('text', { x: p.x + nodeW / 2, y: p.y + nodeH / 2 + 5, 'text-anchor': 'middle', class: 'mm-text' });
-    txt.textContent = nd.label.slice(0, 18);
-    svg.appendChild(txt);
+    svg.appendChild(svgLabel(p.x + nodeW / 2, p.y + nodeH / 2 + 5, nd.label.slice(0, 18)));
   }
 
   return svg;

@@ -103,15 +103,32 @@ let convReqSeq = 0;
 let threadReqSeq = 0;
 let isUnmounted = false;
 
+// Opening a thread marks its delivered messages read. The concurrent list
+// request may still carry the old count, even when its response arrives last.
+const readsDuringList = new Map<string, { unread: number; lastAt: number }>();
+function updateUnread(peerId: string, unread: number) {
+  const target = conversations.value.find(c => c.peerId === peerId);
+  if (target) target.unreadCount = unread;
+  const newest = messages.value.at(-1);
+  if (loadingList.value && newest) {
+    readsDuringList.set(peerId, { unread, lastAt: Date.parse(newest.createdAt) });
+  }
+}
+
 async function loadConversations() {
   if (!auth.isLoggedIn) return;
   const seq = ++convReqSeq;
+  readsDuringList.clear();
   loadingList.value = true;
   listError.value = '';
   try {
     const res = await api.listConversations();
     if (isUnmounted || seq !== convReqSeq || !auth.isLoggedIn) return;
     conversations.value = res.items || [];
+    for (const item of conversations.value) {
+      const read = readsDuringList.get(item.peerId);
+      if (read && Date.parse(item.lastAt) <= read.lastAt) item.unreadCount = read.unread;
+    }
   } catch (err) {
     if (isUnmounted || seq !== convReqSeq) return;
     const msg = err instanceof ApiError ? err.message : '加载私信列表失败';
@@ -119,6 +136,7 @@ async function loadConversations() {
     site.notify(msg, 'error');
   } finally {
     if (!isUnmounted && seq === convReqSeq) {
+      readsDuringList.clear();
       loadingList.value = false;
     }
   }
@@ -143,8 +161,7 @@ async function loadThread(peerId: string) {
     messages.value = res.items || [];
     syncCursor = pageCursor(messages.value);
     hasOlder.value = res.hasMore;
-    const target = conversations.value.find((c) => c.peerId === peerId);
-    if (target) target.unreadCount = res.remainingUnread;
+    updateUnread(peerId, res.remainingUnread);
     loadingThread.value = false;
     void site.refreshUnread(true);
     await nextTick();
@@ -180,8 +197,7 @@ async function loadOlder() {
     const height = el?.scrollHeight ?? 0;
     messages.value = mergeMessages(messages.value, res.items);
     hasOlder.value = res.hasMore;
-    const target = conversations.value.find(c => c.peerId === peerId);
-    if (target) target.unreadCount = res.remainingUnread;
+    updateUnread(peerId, res.remainingUnread);
     void site.refreshUnread(true);
     await nextTick();
     if (el && gen === threadGeneration) el.scrollTop += el.scrollHeight - height;
@@ -372,13 +388,12 @@ async function pollActiveThread() {
         messages.value = mergeMessages(messages.value, fresh);
         if (nearBottom) {
           await nextTick();
-          if (!isUnmounted && seq === threadReqSeq && threadEl.value) {
-            threadEl.value.scrollTop = threadEl.value.scrollHeight;
-          }
+          if (isUnmounted || seq !== threadReqSeq || activePeerId.value !== peerId || !auth.isLoggedIn) return;
+          if (threadEl.value) threadEl.value.scrollTop = threadEl.value.scrollHeight;
         }
+        updateUnread(peerId, res.remainingUnread);
         const target = conversations.value.find((c) => c.peerId === peerId);
         if (target) {
-          target.unreadCount = res.remainingUnread;
           const newest = messages.value[messages.value.length - 1]!;
           target.lastMessage = newest.content;
           target.lastAt = newest.createdAt;
@@ -479,6 +494,7 @@ watch(
     const oldPeer = activePeerId.value;
     if (previous) {
       convReqSeq += 1;
+      readsDuringList.clear();
       threadReqSeq += 1;
       stopThreadPoll();
       conversations.value = [];

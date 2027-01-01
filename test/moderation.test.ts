@@ -132,6 +132,27 @@ describe('Aho-Corasick automaton correctness', () => {
 describe('UTF-16 emoji-safe replace', () => {
   const ac = new AcAutomaton(RULES);
 
+  it('merges overlapping and adjacent spans from all three passes in original order', () => {
+    const rules = ['课堂', '学习', '堂学', '教学', '习题'].map(word => ({ word, action: 'replace' }));
+    const r = new AcAutomaton(rules).scan('Ａ課堂，學習\n題教学。', 'text', { collapseNewlines: true });
+    expect(r.words).toEqual(['课堂', '学习', '教学', '堂学', '习题']);
+    expect(r.sanitizedText).toBe('Ａ***。');
+  });
+
+  it('keeps single-character and punctuation rules distinct from collapsed matches', () => {
+    const mixed = new AcAutomaton(['课', '学-习', '习题'].map(word => ({ word, action: 'replace' })));
+    expect(mixed.ruleCount).toBe(3);
+    const r = mixed.scan('课程学习题');
+    expect(r.words).toEqual(['课', '习题', '学-习']);
+    expect(r.sanitizedText).toBe('***程***');
+  });
+
+  it('maps expanded ligatures and newline-only separators back to the original text', () => {
+    const words = new AcAutomaton([{ word: 'office', action: 'replace' }]);
+    expect(words.scan('☺oﬃce!').sanitizedText).toBe('☺***!');
+    expect(words.scan('好off\nice好', 'text', { collapseNewlines: true }).sanitizedText).toBe('好***好');
+  });
+
   it('replaces only the matched span and preserves ZWJ family emoji', () => {
     const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}\u200D\u{1F466}';
     const text = `${family}你这个傻瓜${family}`;
