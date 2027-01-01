@@ -13,6 +13,7 @@ const { runChecks, pairBudget, runPair } = await vi.importActual<{
 }>('../scripts/run-checks.mjs');
 
 beforeEach(() => {
+  vi.stubEnv('CARDIEN_MAX_WORKERS', undefined);
   vi.stubEnv('UV_THREADPOOL_SIZE', undefined);
   vi.stubEnv('NODE_COMPILE_CACHE', undefined);
   vi.spyOn(process, 'availableMemory').mockReturnValue(8 * 2 ** 30);
@@ -103,6 +104,15 @@ it('forwards testFiles, uses threads pool, sets UV_THREADPOOL_SIZE, and honors m
   finish(0, 0);
   finish(1, 0);
   finish(2, 0);
+  expect(await checks).toBe(0);
+});
+
+it.each([['2', 2], ['9', 3], ['0', 3], ['1.5', 3]] as const)('limits workers for CARDIEN_MAX_WORKERS=%s', async (value, expected) => {
+  vi.stubEnv('CARDIEN_MAX_WORKERS', value);
+  const checks = runChecks({ cwd: 'worktree', maxWorkers: 3, build: false });
+  expect(spawn).toHaveBeenNthCalledWith(2, process.execPath, expect.arrayContaining(['--maxWorkers=' + expected]), expect.anything());
+  finish(0, 0);
+  finish(1, 0);
   expect(await checks).toBe(0);
 });
 

@@ -83,7 +83,10 @@ export async function runChecks({
   const cpuBudget = cores - (parallel ? 2 : 1);
   const memoryBudget = memoryGiB - (parallel ? 3 : 1);
   const autoWorkers = Math.max(1, Math.min(15, cpuBudget, memoryBudget));
-  const workers = Math.max(1, Math.min(autoWorkers, maxWorkersOverride ?? Infinity));
+  // A busy host can lower the Vitest limit for check and release without changing timeouts.
+  const cap = Number(process.env.CARDIEN_MAX_WORKERS);
+  const workers = Math.max(1, Math.min(autoWorkers, maxWorkersOverride ?? Infinity,
+    Number.isSafeInteger(cap) && cap > 0 ? cap : Infinity));
   const uvPool = String(Math.max(4, Math.min(16, cores)));
   // Relative paths in tsbuildinfo stay valid across disposable checkouts. Each
   // variant needs its own file because both worktrees can share node_modules.
