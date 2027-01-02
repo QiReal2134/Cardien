@@ -182,6 +182,14 @@ it('renders long untitled messages once, including matches beyond the short acti
   expect(document.querySelector('article p')).toBeNull();
 });
 
+it('preserves underscores in mentioned names in article and inline comment excerpts', async () => {
+  const content = '请 @小_方 和 @_同学_ 查看 **通知** 与 _说明_';
+  const expected = '请 @小_方 和 @_同学_ 查看 通知 与 说明';
+  expect(extractPlainExcerpt(content, 120)).toBe(expected);
+  await mountRow({ title: '下课后', postKind: 'article', content });
+  expect(document.querySelector('article p')?.textContent).toBe(expected);
+});
+
 it('keeps intentional line breaks in a message without affecting one-line excerpts', async () => {
   const content = '西馆三号场  \r\n\r\n**七点**  还差一人\n带拍子来';
   const summary = '西馆三号场 七点 还差一人 带拍子来';

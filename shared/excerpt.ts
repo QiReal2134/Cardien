@@ -21,7 +21,8 @@ export function extractPlainExcerpt(markdown: string, maxLen = 180, layout: 'inl
     .replace(/!\[([^\[\]]*)\]\([^)]*\)/g, (_, alt: string) => (alt ? `[图片:${alt}]` : '[图片]'))
     .replace(/\[([^\[\]]+)\]\([^)]*\)/g, '$1')
     .replace(/^[#>*\-\s]+/gm, '')
-    .replace(/[`*_~]/g, '')
+    // A stripped underscore can turn a mention into a different member's name.
+    .replace(/@[\p{L}\p{N}_][\p{L}\p{M}\p{N}_·-]{0,31}|[`*_~]/gu, part => part.startsWith('@') ? part : '')
     .trim();
   const text = layout === 'multiline'
     ? plain.replace(/\s+/g, space => /[\r\n]/.test(space) ? '\n' : ' ')
