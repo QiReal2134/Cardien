@@ -52,7 +52,8 @@ const visibleTools = computed<Array<{ to: string; icon: IconName; label: string 
       { to: '/toys/quiz', icon: 'users', label: '默契考验' },
       { to: '/toys/ama', icon: 'comment', label: '真心话挑战' },
     );
-    if (extensionRoutes.some(record => record.name === 'toys-christmas')) {
+    const christmas = extensionRoutes.find(record => record.name === 'toys-christmas');
+    if (christmas && christmas.meta?.showInTools !== false) {
       list.push({ to: '/toys/christmas', icon: 'comment', label: '圣诞树留言箱' });
     }
   }
@@ -117,6 +118,25 @@ const showAside = computed(() =>
   (ranking.value.length > 0 || checkinEnabled.value || showTools.value || showPoster.value || sidebarWidgets.value.length > 0)
 );
 
+// Pin only when the whole sidebar fits, so reverse tabbing can reveal every link.
+const aside = ref<HTMLElement | null>(null);
+const pinAside = ref(false);
+watch([aside, desktop], ([el, isDesktop], _, cleanup) => {
+  pinAside.value = false;
+  if (!el || !isDesktop || typeof ResizeObserver === 'undefined') return;
+  const measure = () => {
+    const style = getComputedStyle(el);
+    pinAside.value = parseFloat(style.top) + el.offsetHeight + parseFloat(style.marginBottom) <= window.innerHeight;
+  };
+  const observer = new ResizeObserver(measure);
+  observer.observe(el);
+  window.addEventListener('resize', measure);
+  cleanup(() => {
+    observer.disconnect();
+    window.removeEventListener('resize', measure);
+  });
+}, { flush: 'post' });
+
 const { articles, activeBlock } = usePostNavigation();
 const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site.config));
 </script>
@@ -168,7 +188,7 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
       <slot />
     </div>
 
-    <aside v-if="showAside" class="side flex flex-col gap-4">
+    <aside v-if="showAside" ref="aside" class="side flex flex-col gap-3" :class="{ 'side--pinned': pinAside }">
       <PosterCarousel v-if="showPoster" :slides="posters" />
       <CheckinHeroWidget v-if="checkinEnabled" class="checkin-strip" />
       <section v-if="ranking.length" class="wall-ranking" aria-label="校园热榜">
@@ -183,11 +203,14 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
           <li v-for="(post, index) in ranking" :key="post.id">
             <RouterLink :to="'/post/' + post.id">
               <span class="rank-number">{{ index + 1 }}</span>
-              <span class="min-w-0">
-                <span class="line-clamp-2">{{ postHeading(post) }}</span>
+              <span class="rank-body">
+                <span class="rank-title">{{ postHeading(post) }}</span>
                 <span class="rank-meta">
-                  <span class="truncate">{{ post.blockName || (post.postKind === 'moment' ? '说说' : '长文') }}</span>
-                  <span>{{ post.likeCount }} 赞</span>
+                  <span>{{ post.blockName || (post.postKind === 'moment' ? '说说' : '长文') }}</span>
+                  <span class="rank-likes">
+                    <IconSvg name="heart" :size="14" />
+                    {{ post.likeCount }}<span class="sr-only"> 赞</span>
+                  </span>
                 </span>
               </span>
             </RouterLink>
@@ -286,30 +309,32 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
 .nav-legal a:hover { color: var(--ds-color-brand-text); }
 .nav-legal a[aria-current="page"] { color: var(--ds-color-brand-strong); font-weight: var(--td-font-weight-semibold); }
 .side { min-width: 0; }
-.side > * { flex-shrink: 0; }
 .wall-ranking {
-  padding: 8px 4px;
+  padding: 12px 6px 6px;
   border-radius: var(--ds-radius-lg);
   background: var(--ds-color-surface);
+  font-variant-numeric: tabular-nums;
 }
 .wall-ranking h2 {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-weight: 600;
+  padding-inline: 8px;
+  font-weight: var(--td-font-weight-semibold);
   font-size: var(--ds-text-md);
   margin-bottom: 4px;
 }
-.wall-ranking svg { color: var(--ds-color-post-pin); }
+.wall-ranking h2 svg { color: var(--ds-color-post-pin); }
 .wall-ranking a {
   display: grid;
-  grid-template-columns: 20px 1fr;
+  grid-template-columns: 20px minmax(0, 1fr);
+  align-items: start;
   gap: 8px;
-  margin-inline: -8px;
+  min-height: var(--ds-control-touch);
   padding: 11px 8px;
   border-radius: var(--ds-radius-control);
   font-size: var(--ds-text-sm);
-  line-height: 1.55;
+  line-height: 1.5;
   text-decoration: none;
   overflow-wrap: anywhere;
 }
@@ -317,11 +342,40 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
   color: var(--ds-color-brand-text);
   background: var(--ds-color-surface-soft);
 }
-.wall-ranking a:focus-visible { outline-offset: -4px; }
-.rank-number { text-align: center; font-weight: 600; color: var(--ds-color-muted); }
-.wall-ranking li:nth-child(-n+3) .rank-number { color: var(--ds-color-accent-text); }
-.rank-meta { display: flex; gap: 12px; margin-top: 4px; font-size: var(--ds-text-xs); color: var(--ds-color-muted); }
-.rank-meta > :last-child { flex: none; }
+.wall-ranking a:focus-visible { outline-offset: -2px; }
+.rank-number {
+  display: grid;
+  place-items: center;
+  min-height: 20px;
+  border-radius: var(--ds-radius-sm);
+  font-size: var(--ds-text-xs);
+  font-weight: var(--td-font-weight-semibold);
+  color: var(--ds-color-muted);
+}
+.wall-ranking li:nth-child(-n+3) .rank-number {
+  background: var(--ds-color-accent-soft);
+  color: var(--ds-color-post-pin);
+}
+.wall-ranking li:first-child .rank-number {
+  background: var(--ds-color-accent);
+  color: var(--ds-color-on-accent);
+}
+.rank-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+}
+.rank-title { flex: 1 1 auto; font-weight: var(--td-font-weight-medium); }
+.rank-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-inline-start: auto;
+  font-size: var(--ds-text-xs);
+  color: var(--ds-color-muted);
+}
+.rank-likes { display: inline-flex; align-items: center; gap: 4px; flex: none; }
 
 .tools { padding: 6px; }
 .sidebar-widget { overflow-wrap: anywhere; }
@@ -329,7 +383,7 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
   background: var(--ds-color-surface);
   border-radius: var(--ds-radius-lg);
 }
-.sidebar-widget, .side .checkin-strip { padding: 12px 16px; }
+.sidebar-widget, .side .checkin-strip { padding: 12px 14px; }
 .tools .entry:hover { background: var(--ds-color-surface-soft); }
 .side .checkin-strip { border: 0; }
 @media (min-width: 48rem) {
@@ -346,12 +400,10 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
     max-width: calc(var(--reading-width) + var(--aside-width) + var(--workspace-gap));
   }
   .community--with-aside .side {
-    position: sticky;
+    margin-block: var(--ds-space-4);
     top: calc(var(--ds-topbar) + var(--ds-space-4));
-    max-height: calc(100dvh - var(--ds-topbar) - 2 * var(--workspace-gap));
-    overflow-y: auto;
-    scrollbar-width: thin;
   }
+  .side--pinned { position: sticky; }
 }
 @media (min-width: 1280px) {
   .community {

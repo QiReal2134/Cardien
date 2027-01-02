@@ -130,6 +130,32 @@ it('requests latest on the homepage and reuses only a published public discussio
   expect(document.querySelector('.starters')?.textContent).not.toContain('匿名投稿');
 });
 
+it('collapses quick templates on Escape and opens a template after expanding again', async () => {
+  vi.spyOn(api, 'listPosts').mockResolvedValue({ items: [] });
+  const router = await mount('/');
+  const toggle = document.querySelector<HTMLButtonElement>('.starter-toggle')!;
+  const starters = document.getElementById(toggle.getAttribute('aria-controls')!)!;
+  expect(toggle.ariaExpanded).toBe('false');
+  expect(getComputedStyle(starters).display).toBe('none');
+  toggle.click();
+  await nextTick();
+  expect(toggle.ariaExpanded).toBe('true');
+  expect(getComputedStyle(starters).display).not.toBe('none');
+  const lost = Array.from(starters.querySelectorAll('button')).find(b => b.textContent?.trim() === '失物招领')!;
+  lost.focus();
+  lost.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  await nextTick();
+  expect(toggle.ariaExpanded).toBe('false');
+  expect(getComputedStyle(starters).display).toBe('none');
+  expect(document.activeElement).toBe(toggle);
+  toggle.click();
+  await nextTick();
+  lost.click();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(router.currentRoute.value.fullPath).toBe('/compose?topic=lost');
+  expect(document.querySelector<HTMLSelectElement>('#compose-block')?.value).toBe('lost');
+});
+
 it('resumes a guest answer after login and keeps the question text out of the URL', async () => {
   const auth = useAuthStore();
   auth.applySessionUser(null);

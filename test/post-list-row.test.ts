@@ -8,7 +8,7 @@ import PostListRow from '@web/components/PostListRow.vue';
 
 let app: App | undefined;
 
-async function mountRow(overrides: Partial<PostItem> = {}, showPoll = true) {
+async function mountRow(overrides: Partial<PostItem> = {}, showPoll = true, feed = false) {
   const post = reactive<PostItem>({
     id: '123', title: '今天的晚霞', content: '学校操场', createdAt: new Date().toISOString(),
     authorId: '7', authorName: '小林', authorAvatarUrl: '/avatar.png', authorIsVerified: true,
@@ -26,7 +26,7 @@ async function mountRow(overrides: Partial<PostItem> = {}, showPoll = true) {
   });
   await router.push('/articles');
   app = createApp({
-    render: () => h(PostListRow, { post, query: '晚霞', showPoll, onAuthor, onBlock, onLike, onBookmark, onReport, onPreview }),
+    render: () => h(PostListRow, { post, query: feed ? '' : '晚霞', feed, showPoll, onAuthor, onBlock, onLike, onBookmark, onReport, onPreview }),
   });
   app.use(router);
   app.mount(document.body.appendChild(document.createElement('div')));
@@ -154,6 +154,60 @@ it('keeps single-photo dimensions and places the preview between text and action
   expect(photo.compareDocumentPosition(document.querySelector('article footer')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   photo.click();
   expect(onPreview).toHaveBeenCalledExactlyOnceWith('/pic.jpg');
+});
+
+it('keeps the feed cover, board and inline expansion independent from opening the post', async () => {
+  const content = '傍晚的操场很热闹。'.repeat(10) + '明天见！';
+  const { onBlock, onPreview, router } = await mountRow({
+    postKind: 'article', blockName: '日常', content, media: [{ id: '1', url: '/sky.jpg' }],
+  }, true, true);
+  const row = document.querySelector('article')!;
+  const button = row.querySelector<HTMLButtonElement>('footer .read-toggle')!;
+  expect(row.querySelector('.post-summary')?.textContent).not.toContain('明天见');
+  row.querySelector<HTMLButtonElement>('.post-meta .post-board')!.click();
+  row.querySelector<HTMLButtonElement>('.post-body--cover .post-images button')!.click();
+  expect(onBlock).toHaveBeenCalledOnce();
+  expect(onPreview).toHaveBeenCalledExactlyOnceWith('/sky.jpg');
+  button.click();
+  await vi.dynamicImportSettled();
+  await nextTick();
+  expect(row.querySelector('.expanded-content')?.textContent).toContain('明天见');
+  expect(row.querySelector('.post-body--cover')).toBeNull();
+  button.click();
+  await nextTick();
+  expect(row.querySelector('.post-body--cover')).toBeTruthy();
+  expect(router.currentRoute.value.path).toBe('/articles');
+});
+
+it('starts keyboard reading at the expanded heading without stealing focus from another control', async () => {
+  await mountRow({ postKind: 'article', content: '开幕式'.repeat(50) }, true, true);
+  const toggle = document.querySelector<HTMLButtonElement>('.read-toggle')!;
+  toggle.focus();
+  toggle.click();
+  await nextTick();
+  await nextTick();
+  expect(document.activeElement).toBe(document.querySelector('.post-title a'));
+  toggle.focus();
+  toggle.click();
+  await nextTick();
+  toggle.click();
+  const save = document.querySelector<HTMLButtonElement>('.save-action')!;
+  save.focus();
+  await nextTick();
+  await nextTick();
+  expect(document.activeElement).toBe(save);
+});
+
+it('shows an unclipped short feed message once and expands a longer one in place', async () => {
+  const { post } = await mountRow({ postKind: 'moment', content: '操场见！' }, true, true);
+  expect(document.querySelector('.post-message')?.textContent).toBe('操场见！');
+  expect(document.querySelector('.read-toggle, .post-summary')).toBeNull();
+  post.content = '一\n二\n三\n四\n五\n六';
+  await nextTick();
+  expect(document.querySelector('.post-message')?.textContent).not.toContain('六');
+  document.querySelector<HTMLButtonElement>('.read-toggle')!.click();
+  await nextTick();
+  expect(document.querySelector('.post-message')?.textContent).toBe(post.content);
 });
 
 it('keeps board and like clicks separate from opening or selecting the post text', async () => {

@@ -11,6 +11,7 @@ declare module 'vue-router' {
     layout?: 'app' | 'admin';
     adminCap?: AdminCapKey;
     plugin?: PluginId;
+    showInTools?: boolean;
     title?: string;
   }
 }

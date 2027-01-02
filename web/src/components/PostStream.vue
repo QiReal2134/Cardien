@@ -60,6 +60,8 @@ const likeInFlight = new Set<string>();
 const bookmarkInFlight = new Set<string>();
 const pollsEnabled = computed(() => site.isPluginEnabled('polls'));
 const blockSlugs = computed(() => new Map(site.blocks.map(b => [b.name, b.slug])));
+// Board links open /articles. Keep the same reading layout across filters and sorts.
+const browsing = computed(() => props.mode !== 'saved' && !props.query);
 
 const { desktop, posters } = useHomePosters();
 const inlinePoster = computed(() =>
@@ -150,10 +152,12 @@ function openReport(postId: string) {
 
 <template>
   <section ref="stream" class="ds-mobile-flat stream-surface post-stream min-w-0"
+    :class="{ 'post-stream--feed': browsing }"
     :style="{ '--stream-filters-height': filterHeight + 'px' }">
     <slot :total="total" />
     <CampusTopics v-if="mode === 'feed' && !query && !block" :posts="waiting || loading || error ? [] : items" />
-    <FeedTabs :saved="mode === 'saved'" :show-sort="mode === 'feed' || (mode === 'articles' && !block && !query)"
+    <FeedTabs :saved="mode === 'saved'" :feed="browsing"
+      :show-sort="mode === 'feed' || (mode === 'articles' && !block && !query)"
       @height="filterHeight = $event" />
     <p role="status" aria-atomic="true" class="sr-only">{{ searchStatus }}</p>
     <Transition name="ds-fade" mode="out-in">
@@ -188,7 +192,7 @@ function openReport(postId: string) {
           <template v-for="post in rows" :key="post === 'poster' ? 'home-poster' : post.id">
             <PosterCarousel v-if="post === 'poster'" :slides="posters" class="px-4 py-3 md:px-6" />
             <PostListRow
-              v-else :post="post" :show-poll="pollsEnabled" :query="query"
+              v-else :post="post" :show-poll="pollsEnabled" :query="query" :feed="browsing"
               @author="openUserProfile" @preview="openLightbox"
               @block="emit('block', post.blockSlug || blockSlugs.get(post.blockName || '') || '')"
               @commented="post.commentCount = (post.commentCount ?? 0) + 1"
@@ -227,6 +231,19 @@ function openReport(postId: string) {
   background: var(--ds-color-bg);
 }
 .stream-list > :not(.post-row, .stream-skeleton) { background: var(--ds-color-surface); }
+.post-stream--feed .stream-list {
+  gap: 0;
+  padding-top: 0;
+  background: var(--ds-color-surface);
+}
+.post-stream--feed .stream-list > :not(:last-child) {
+  border-block-end: 1px solid var(--ds-color-border);
+}
+.post-stream--feed .stream-skeleton {
+  margin-inline: 0;
+  border-radius: 0;
+  background: var(--ds-color-surface);
+}
 .stream-footer {
   display: flex;
   align-items: center;

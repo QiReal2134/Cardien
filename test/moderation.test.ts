@@ -221,6 +221,72 @@ describe('campus privacy / diversion detectors', () => {
     expect(detectCampusPatterns('编号 138123456789').some((h) => h.code === 'cn_mobile')).toBe(false);
   });
 
+  it.each([
+    '明天 13:30-15:20 在101教室上课',
+    '自习 １４：００～１６：００，３０２ 教室',
+    '13点30分到15点30分在302集合',
+  ])('keeps a time range and room number separate: %s', (text) => {
+    expect(detectCampusPatterns(text)).toEqual([]);
+  });
+
+  it.each([
+    '13:30–15:30，302 教室，电话 138-1234-5678',
+    '13:30–15:30，138.1234.5678',
+  ])('still masks a phone after a timetable: %s', (text) => {
+    expect(detectCampusPatterns(text)).toEqual([
+      { code: 'cn_mobile', category: 'privacy', action: 'review', maskedSample: '138****5678' },
+    ]);
+  });
+
+  it.each([
+    '线代考试在哪个教室？',
+    '我在线代考试前整理了笔记',
+    '明天上中国古代考试制度和现代考古学',
+    '有人一起刷單詞嗎？',
+    '打印店印刷单价是多少？',
+    '周末刷单元测试题和单选题',
+    '我在刷课程表',
+    '这套现代文学教材还有吗？',
+    '本周参加微积分竞赛',
+    '课程表里增加微机原理了',
+    '实验里添加微量元素',
+    '有人参加微信小程序开发赛吗？',
+    '参加 QQ 群里的读书活动',
+    '微信号怎么改？',
+    '这件外套不方便扣扣子',
+    '嵌入式课程要用 VxWorks 吗？',
+  ])('does not treat unrelated campus vocabulary as promotion: %s', (text) => {
+    expect(detectCampusPatterns(text)).toEqual([]);
+  });
+
+  it.each([
+    '线代考试，有人代考吗？',
+    '在线代考包过',
+    '招人刷课',
+    '套现代理',
+    '刷单词打卡。另招刷\n单兼职',
+    '参加微积分竞赛，加微详聊',
+    '参加 QQ 群里的活动，群号见下：QQ群 12345678',
+    '新微信号：wx_test_123',
+    'vxstudent99',
+    'WeChat: college',
+    '微信号私聊',
+    '请留下扣扣',
+    '加我企鹅',
+    '加我 vx：test_id',
+    '办校园贷、套现',
+  ])('still reviews contact requests and promotions: %s', (text) => {
+    expect(detectCampusPatterns(text)).toContainEqual(expect.objectContaining({
+      code: 'spam_diversion', category: 'spam', action: 'review',
+    }));
+  });
+
+  it('keeps contact details out of diversion samples', () => {
+    const hits = detectCampusPatterns('微信号：13812345678');
+    expect(hits.map(h => h.code)).toEqual(['cn_mobile', 'spam_diversion']);
+    expect(JSON.stringify(hits)).not.toContain('13812345678');
+  });
+
   it.each(['加我vx: abc_123', '私信 微信号 wxid_9988', '加v详聊', '扣扣 12345678', '招兼职刷单日结', '刷 单 兼职'])(
     'detects diversion %s',
     (text) => {
@@ -237,6 +303,22 @@ describe('campus privacy / diversion detectors', () => {
     expect(hasExternalLinks('see www.evil.cn')).toBe(true);
     expect(hasExternalLinks('see https://wall.school.edu/p/1', 'wall.school.edu')).toBe(false);
     expect(hasExternalLinks('no link here')).toBe(false);
+  });
+
+  it.each([
+    '请看 https://wall.school.edu。',
+    '报名入口 https://wall.school.edu，欢迎参加！',
+    '[公告](https://wall.school.edu)',
+    '（https://wall.school.edu）',
+  ])('external link detection excludes punctuation around the site URL: %s', (text) => {
+    expect(hasExternalLinks(text, 'wall.school.edu')).toBe(false);
+  });
+
+  it('external link detection still checks subsequent links and complete domain names', () => {
+    expect(hasExternalLinks('https://wall.school.edu/p/1，https://other.school.edu', 'wall.school.edu')).toBe(true);
+    expect(hasExternalLinks('[校内](https://wall.school.edu)[校外](https://other.school.edu)', 'wall.school.edu')).toBe(true);
+    expect(hasExternalLinks('https://wall.school.edu.cn。', 'wall.school.edu')).toBe(true);
+    expect(hasExternalLinks('https://校园。中国。', new URL('https://校园.中国').hostname)).toBe(false);
   });
 });
 
@@ -296,6 +378,17 @@ function assertNoLeak(userFacing: unknown, words: string[]) {
 }
 
 describe('pipeline: 4 site moderation modes', () => {
+  it('keeps explicit word rules and mode holds independent of built-in campus patterns', async () => {
+    const lesson = base({ title: '线代考试', content: '13:30-15:20 在101教室上课', mode: 'normal' });
+    expect((await runModerationPipeline(lesson)).postStatus).toBe('published');
+    const blocked = await runModerationPipeline({ ...lesson, forbiddenWords: RULES });
+    expect(blocked.decision).toBe('block');
+    expect(blocked.internalDetail.matchedWords).toContain('代考');
+    const held = await runModerationPipeline({ ...lesson, mode: 'strict_anon', isAnonymous: true });
+    expect(held.postStatus).toBe('pending');
+    expect(held.internalDetail.modeReason).toBe('strict_anon:anonymous');
+  });
+
   it('normal: clean -> published; anon -> still published', async () => {
     expect((await runModerationPipeline(base({ mode: 'normal' }))).postStatus).toBe('published');
     expect((await runModerationPipeline(base({ mode: 'normal', isAnonymous: true }))).postStatus).toBe('published');

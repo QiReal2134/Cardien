@@ -57,6 +57,30 @@ const fallbackRateLimitStore = new MemoryKvStore({ maxEntries: 5000 });
 const KV_FALLBACK_WARN_INTERVAL_MS = 60_000;
 let lastKvFallbackWarnAt = 0;
 
+function previousWindowWeight(windowMs: number, elapsedMs: number): number {
+  const weight = (windowMs - elapsedMs) / windowMs;
+  return weight >= 0.01 ? weight : 0;
+}
+
+// 假设期间没有新请求，按实际计数规则找最早可重试的整秒。跨窗口后，
+// 当前计数仍会衰减一个窗口，重试请求本身也占一次额度。
+function retryDelaySeconds(
+  windowMs: number, elapsedMs: number, limit: number, current: number, previous: number
+): number {
+  let low = 1;
+  let high = Math.ceil((2 * windowMs - elapsedMs) / 1000);
+  while (low < high) {
+    const seconds = Math.floor((low + high) / 2);
+    const elapsed = elapsedMs + seconds * 1000;
+    const count = elapsed < windowMs
+      ? current + 1 + previous * previousWindowWeight(windowMs, elapsed)
+      : 1 + current * previousWindowWeight(windowMs, elapsed - windowMs);
+    if (count <= limit) high = seconds;
+    else low = seconds + 1;
+  }
+  return low;
+}
+
 /**
  * KV 滑动窗口限流器：合并当前窗口与上一窗口按剩余时间加权的计数。
  * 当远端 KV（如 Redis）短暂异常时自动降级到本地内存限流器并节流告警，避免全站 500。
@@ -75,7 +99,7 @@ export async function checkSlidingWindowLimit(
   const safeWindowMs = Math.max(100, Math.floor(windowMs));
   const bucket = Math.floor(nowMs / safeWindowMs);
   const elapsedMs = nowMs % safeWindowMs;
-  const prevWeight = Math.max(0, (safeWindowMs - elapsedMs) / safeWindowMs);
+  const prevWeight = previousWindowWeight(safeWindowMs, elapsedMs);
   const ttlSec = Math.max(2, Math.ceil(safeWindowMs / 1000) * 2);
 
   const curKey = `rl:${keyBase}:${bucket}`;
@@ -86,7 +110,7 @@ export async function checkSlidingWindowLimit(
   try {
     [curCount, prevRaw] = await Promise.all([
       kv.incrWithTtl(curKey, ttlSec, 1),
-      prevWeight >= 0.01 ? kv.get(prevKey) : Promise.resolve(null),
+      prevWeight > 0 ? kv.get(prevKey) : Promise.resolve(null),
     ]);
   } catch (err) {
     if (
@@ -102,7 +126,7 @@ export async function checkSlidingWindowLimit(
     try {
       [curCount, prevRaw] = await Promise.all([
         fallbackRateLimitStore.incrWithTtl(curKey, ttlSec, 1),
-        prevWeight >= 0.01 ? fallbackRateLimitStore.get(prevKey) : Promise.resolve(null),
+        prevWeight > 0 ? fallbackRateLimitStore.get(prevKey) : Promise.resolve(null),
       ]);
     } catch {
       return { allowed: true, count: 0, limit, retryAfterSec: 0 };
@@ -112,7 +136,7 @@ export async function checkSlidingWindowLimit(
   const prevCount = parseKvCounter(prevRaw);
   const effectiveCount = prevCount * prevWeight + curCount;
   const allowed = effectiveCount <= limit;
-  const retryAfterSec = allowed ? 0 : Math.max(1, Math.ceil((safeWindowMs - elapsedMs) / 1000));
+  const retryAfterSec = allowed ? 0 : retryDelaySeconds(safeWindowMs, elapsedMs, limit, curCount, prevCount);
 
   return {
     allowed,

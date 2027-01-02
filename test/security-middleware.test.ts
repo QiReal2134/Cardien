@@ -16,6 +16,8 @@ import {
   sanitizeNickname,
 } from '@server/middleware/security';
 import { checkCsrfOrigin, createCsrfMiddleware, hasStrictJsonContentType } from '@server/middleware/csrf';
+import { checkSlidingWindowLimit } from '@server/middleware/rate-limit';
+import { MemoryKvStore } from '@server/services/cache-kv';
 
 const prod = parseEnv({ NODE_ENV: 'production', SETUP_TOKEN: 'x'.repeat(48), SITE_ORIGIN: 'https://wall.test' });
 const dev = parseEnv({ NODE_ENV: 'development' });
@@ -240,6 +242,29 @@ describe('security headers & body cap', () => {
   it('exposes trusted IP in context', async () => {
     const r = await app.request('https://wall.test/x', { headers: { 'EO-Connecting-IP': '203.0.113.9', 'x-forwarded-for': '1.1.1.1' } });
     expect(((await r.json()) as { ip: string }).ip).toBe('203.0.113.9');
+  });
+});
+
+describe('sliding window Retry-After', () => {
+  it.each([
+    { limit: 10, windowMs: 1_000, elapsed: 0, delay: 2 },
+    { limit: 5, windowMs: 60_000, elapsed: 59_500, delay: 21 },
+    { limit: 5, windowMs: 60_000, elapsed: 60_000, delay: 24 },
+    { limit: 1, windowMs: 500, elapsed: 100, delay: 1 },
+  ])('allows a quiet retry at the advertised delay ($limit per $windowMs ms, +$elapsed ms)', async ({
+    limit, windowMs, elapsed, delay,
+  }) => {
+    let now = 2 * windowMs;
+    const kv = new MemoryKvStore({ now: () => now });
+    const attempt = () => checkSlidingWindowLimit(kv, 'test', limit, windowMs, now);
+    for (let i = 0; i < limit; i++) {
+      expect(await attempt()).toMatchObject({ allowed: true, retryAfterSec: 0 });
+    }
+    now += elapsed;
+    const denied = await attempt();
+    expect(denied).toMatchObject({ allowed: false, retryAfterSec: delay });
+    now += denied.retryAfterSec * 1000;
+    expect(await attempt()).toMatchObject({ allowed: true, retryAfterSec: 0 });
   });
 });
 

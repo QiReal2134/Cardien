@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import type { PosterSlide } from '@shared/constants';
 import { sanitizeUrl } from '@web/utils/text';
 import { usePrefsStore } from '@web/stores/prefs';
+import { useMediaQuery } from '@web/composables/useMediaQuery';
 import IconSvg from './IconSvg.vue';
 
 const props = defineProps<{
@@ -31,6 +32,7 @@ const safeSlides = computed<SafeSlide[]>(() =>
 );
 
 const activeIndex = ref(0);
+const carousel = ref<HTMLElement>();
 const prefs = usePrefsStore();
 const hovering = ref(false);
 const focused = ref(false);
@@ -43,6 +45,7 @@ let timerId: number | null = null;
 let touchStart: Touch | undefined;
 
 const multi = computed(() => safeSlides.value.length > 1);
+const touchControls = useMediaQuery('(pointer: coarse), (max-width: 767px)');
 const slidesSignature = computed(() => JSON.stringify(safeSlides.value));
 
 function go(nextIdx: number) {
@@ -82,7 +85,7 @@ function onNext() {
   if (!isPaused.value) startTimer();
 }
 
-function onSelectDot(idx: number) {
+function onSelectSlide(idx: number) {
   go(idx);
   if (!isPaused.value) startTimer();
 }
@@ -124,6 +127,16 @@ function onVisibilityChange() {
 }
 
 watch(isPaused, startTimer);
+watch(activeIndex, async () => {
+  const root = carousel.value;
+  if (!root?.querySelector('.poster-track')?.contains(document.activeElement)) return;
+  // Move focus before the old slide becomes hidden. Some slides have no link.
+  root.focus({ preventScroll: true });
+  await nextTick();
+  if (document.activeElement === root) {
+    root.querySelector<HTMLAnchorElement>('a[tabindex="0"]')?.focus({ preventScroll: true });
+  }
+});
 watch(slidesSignature, () => {
   activeIndex.value = 0;
   startTimer();
@@ -143,6 +156,7 @@ onUnmounted(() => {
 <template>
   <div
     v-if="safeSlides.length"
+    ref="carousel"
     :tabindex="multi ? 0 : undefined"
     role="region" aria-roledescription="轮播"
     aria-label="精选海报"
@@ -157,8 +171,7 @@ onUnmounted(() => {
     @touchend.passive="onTouchEnd"
     @touchcancel.passive="onTouchCancel"
   >
-    <!-- Poster Viewport -->
-    <div class="relative rounded-[var(--ds-radius-md)] overflow-hidden bg-[var(--ds-color-surface-soft)]">
+    <div class="poster-viewport" :class="{ 'has-controls': multi }">
       <div
         class="poster-track flex transition-transform duration-300 ease-out"
         :style="{ transform: `translateX(-${activeIndex * 100}%)` }"
@@ -182,12 +195,12 @@ onUnmounted(() => {
               :src="slide.url"
               alt=""
               width="1600"
-              height="600"
+              height="640"
               loading="lazy"
               decoding="async"
               fetchpriority="low"
               referrerpolicy="no-referrer"
-              class="poster-img block w-full h-auto aspect-[16/6] object-cover select-none"
+              class="poster-img block w-full h-auto aspect-[5/2] object-contain select-none"
             />
           </a>
           <img
@@ -195,101 +208,103 @@ onUnmounted(() => {
             :src="slide.url"
             alt=""
             width="1600"
-            height="600"
+            height="640"
             loading="lazy"
             decoding="async"
             fetchpriority="low"
             referrerpolicy="no-referrer"
-            class="poster-img block w-full h-auto aspect-[16/6] object-cover select-none"
+            class="poster-img block w-full h-auto aspect-[5/2] object-contain select-none"
           />
         </div>
       </div>
-
-      <template v-if="multi">
-        <button type="button" class="home-poster-nav left-0" aria-label="上一张" @click="onPrev">
-          <IconSvg name="chevron-left" :size="16" />
-        </button>
-
-        <button type="button" class="home-poster-nav right-0" aria-label="下一张" @click="onNext">
-          <IconSvg name="chevron-right" :size="16" />
-        </button>
-      </template>
     </div>
 
-    <div v-if="multi" class="flex flex-wrap items-center justify-center">
+    <div v-if="multi" class="poster-controls" :class="{ 'poster-controls--touch': touchControls }">
+      <div v-if="safeSlides.length <= (touchControls ? 2 : 4)" class="poster-pages">
+        <button
+          v-for="(_, idx) in safeSlides"
+          :key="idx"
+          type="button"
+          :aria-label="`切换到第 ${idx + 1} 张海报`"
+          :aria-current="idx === activeIndex ? 'true' : 'false'"
+          @click="onSelectSlide(idx)"
+        >
+          <span />
+        </button>
+      </div>
+      <select v-else aria-label="切换海报" :value="activeIndex"
+        @keydown.left.stop @keydown.right.stop
+        @change="onSelectSlide(($event.target as HTMLSelectElement).selectedIndex)">
+        <option v-for="(_, idx) in safeSlides" :key="idx" :value="idx">
+          {{ idx + 1 }} / {{ safeSlides.length }}
+        </option>
+      </select>
+      <button type="button" class="ml-auto" aria-label="上一张" @click="onPrev">
+        <IconSvg name="chevron-left" :size="16" />
+      </button>
       <button
         v-if="!prefs.motionReduced"
         type="button"
-        class="w-11 h-11 inline-flex items-center justify-center cursor-pointer rounded-full text-[var(--ds-color-text-2)]"
         :aria-label="pausedByUser ? '继续轮播' : '暂停轮播'"
         :title="pausedByUser ? '继续轮播' : '暂停轮播'"
         @click="pausedByUser = !pausedByUser"
       >
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
           <path :d="pausedByUser ? 'M4 2L14 8L4 14Z' : 'M3 2h3v12H3zM10 2h3v12h-3z'" />
         </svg>
       </button>
-      <button
-        v-for="(_, idx) in safeSlides"
-        :key="idx"
-        type="button"
-        class="group w-11 h-11 p-0 border-0 bg-transparent rounded-full cursor-pointer inline-flex items-center justify-center active:scale-90 transition-transform"
-        :aria-label="`切换到第 ${idx + 1} 张海报`"
-        :aria-current="idx === activeIndex ? 'true' : 'false'"
-        @click="onSelectDot(idx)"
-      >
-        <span
-          class="w-1.5 h-1.5 rounded-full transition-colors"
-          :class="idx === activeIndex ? 'opacity-100' : 'opacity-75 group-hover:opacity-100'"
-          :style="{
-            background: idx === activeIndex ? 'var(--ds-color-brand)' : 'var(--td-gray-color-5)',
-          }"
-        />
+      <button type="button" aria-label="下一张" @click="onNext">
+        <IconSvg name="chevron-right" :size="16" />
       </button>
     </div>
   </div>
 </template>
 
 <style scoped>
-.home-poster-nav {
-  position: absolute;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 44px;
-  height: 44px;
-  border-radius: 999px;
-  display: inline-flex;
+.poster-viewport {
+  overflow: hidden;
+  background: var(--ds-color-surface-soft);
+  border-radius: var(--ds-radius-md);
+}
+.poster-viewport.has-controls { border-radius: var(--ds-radius-lg) var(--ds-radius-lg) 0 0; }
+.poster-viewport a:focus-visible { outline-offset: -3px; }
+.poster-controls {
+  --target: var(--ds-control-sm);
+  display: flex;
   align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  transition: transform var(--dur-fast) var(--ease-out);
-}
-.home-poster-nav svg {
-  box-sizing: content-box;
-  padding: 6px;
+  flex-wrap: wrap;
+  padding-inline: 6px;
+  border-radius: 0 0 var(--ds-radius-lg) var(--ds-radius-lg);
   background: var(--ds-color-surface);
-  color: var(--ds-color-text);
-  border-radius: 50%;
+  color: var(--ds-color-muted);
 }
-.home-poster-nav:hover svg { background: var(--ds-color-brand); color: var(--ds-color-on-brand); }
-.home-poster-nav:focus-visible { outline-offset: -4px; }
-.home-poster-nav:active {
-  transform: translateY(-50%) scale(0.93);
+.poster-controls :is(button, select) {
+  min-height: var(--target);
+  border-radius: var(--ds-radius-control);
+  cursor: pointer;
+  font-size: var(--ds-text-xs);
+  font-variant-numeric: tabular-nums;
 }
-@media (hover: hover) {
-  .home-poster-nav:hover {
-    transform: translateY(-50%) scale(1.06);
-  }
-  .home-poster-nav:hover:active {
-    transform: translateY(-50%) scale(0.93);
-  }
+.poster-controls button { display: grid; place-items: center; width: var(--target); }
+.poster-controls :is(button, select):is(:hover, :focus-visible) {
+  color: var(--ds-color-brand-text);
+  background: var(--ds-color-surface-soft);
 }
+.poster-controls :focus-visible { outline-offset: -2px; }
+.poster-pages { display: flex; }
+.poster-pages span {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--ds-radius-pill);
+  background: currentColor;
+}
+.poster-pages [aria-current="true"] span {
+  width: 18px;
+  background: var(--ds-color-brand-text);
+}
+.poster-controls--touch { --target: var(--ds-control-touch); }
 @media (prefers-reduced-motion: reduce) {
-  .poster-track {
-    transition: none !important;
-  }
+  .poster-track { transition: none !important; }
 }
-:root[data-motion='reduce'] .poster-track {
-  transition: none !important;
-}
+:root[data-motion='reduce'] .poster-track { transition: none !important; }
 </style>

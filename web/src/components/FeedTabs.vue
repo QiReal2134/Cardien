@@ -1,18 +1,35 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { RouterLink, useRoute } from 'vue-router';
 import { POST_KIND_LABELS, type PostKind } from '@shared/post-kind';
 import { usePostNavigation } from '@web/composables/usePostNavigation';
+import { DESKTOP_QUERY, useMediaQuery } from '@web/composables/useMediaQuery';
 import { useSiteStore } from '@web/stores/site';
 import IconSvg from './IconSvg.vue';
 
-defineProps<{ showSort: boolean; saved: boolean }>();
+const props = defineProps<{ showSort: boolean; saved: boolean; feed?: boolean }>();
 const emit = defineEmits<{ height: [pixels: number] }>();
 const site = useSiteStore();
 const { postKind, activeBlock, recommendEnabled, sortBy, selectBlock } = usePostNavigation();
 const filters = ref<HTMLElement | null>(null);
 const blockListRef = ref<HTMLElement | null>(null);
 const route = useRoute();
+const desktop = useMediaQuery(DESKTOP_QUERY);
+const compact = computed(() => props.feed && !props.saved && !desktop.value && site.blocks.length > 0);
+const boardName = computed(() => site.blocks.find(b => b.slug === activeBlock.value)?.name);
+const boardToggle = ref<HTMLButtonElement>();
+const boardsOpen = ref(false);
+
+function closeBoards() {
+  if (!boardsOpen.value) return;
+  boardsOpen.value = false;
+  boardToggle.value?.focus({ preventScroll: true });
+}
+function chooseBoard(slug: string) {
+  closeBoards();
+  selectBlock(slug);
+}
+watch([compact, () => route.fullPath], () => { boardsOpen.value = false; });
 
 function tab(hot: boolean) {
   const query = { ...route.query };
@@ -37,7 +54,7 @@ function revealBlock() {
   if (left < strip.scrollLeft) strip.scrollLeft = left;
   else if (right > strip.scrollLeft + strip.clientWidth) strip.scrollLeft = right - strip.clientWidth;
 }
-watch([blockListRef, activeBlock, () => site.blocks], revealBlock, { flush: 'post' });
+watch([blockListRef, activeBlock, () => site.blocks, boardsOpen], revealBlock, { flush: 'post' });
 watch([filters, blockListRef], ([el, strip], _, cleanup) => {
   if (!el || typeof ResizeObserver === 'undefined') return;
   const observer = new ResizeObserver(() => {
@@ -51,7 +68,7 @@ watch([filters, blockListRef], ([el, strip], _, cleanup) => {
 </script>
 
 <template>
-  <div ref="filters" class="wall-filters">
+  <div ref="filters" class="wall-filters" :class="{ 'wall-filters--feed': feed }" @keydown.esc="closeBoards">
     <div class="wall-bar">
       <nav class="wall-kinds" aria-label="动态类型">
         <RouterLink :to="byKind()" :aria-current="!postKind ? 'page' : 'false'">全部</RouterLink>
@@ -67,12 +84,17 @@ watch([filters, blockListRef], ([el, strip], _, cleanup) => {
         <IconSvg :name="postKind === 'moment' ? 'comment' : 'pen'" :size="16" />
         {{ postKind === 'moment' ? '发说说' : '写长文' }}
       </RouterLink>
+      <button v-if="compact" ref="boardToggle" class="board-toggle" type="button"
+        aria-controls="feed-boards" :aria-expanded="boardsOpen" :aria-label="'板块筛选，' + (boardName || '全部板块')"
+        @click="boardsOpen = !boardsOpen">
+        <span class="truncate">{{ boardName || '板块' }}</span><IconSvg name="chevron-right" :size="14" />
+      </button>
     </div>
-    <div v-if="!saved && site.blocks.length" class="xl:hidden">
+    <div v-if="!saved && site.blocks.length" v-show="!compact || boardsOpen" id="feed-boards" class="xl:hidden">
       <div ref="blockListRef" role="group" aria-label="板块筛选" class="board-strip no-scrollbar">
-        <button type="button" :aria-pressed="!activeBlock" @click="selectBlock('')">全部板块</button>
+        <button type="button" :aria-pressed="!activeBlock" @click="chooseBoard('')">全部板块</button>
         <button v-for="b in site.blocks" :key="b.id" type="button" :aria-pressed="activeBlock === b.slug"
-          :title="b.name" @click="selectBlock(b.slug)">
+          :title="b.name" @click="chooseBoard(b.slug)">
           <IconSvg v-if="b.isPrivate" name="lock" :size="13" />
           <span class="truncate">{{ b.name }}</span>
         </button>
@@ -175,6 +197,52 @@ watch([filters, blockListRef], ([el, strip], _, cleanup) => {
   border-radius: var(--ds-radius-control);
   background: var(--ds-color-brand-soft);
   z-index: -1;
+}
+.wall-filters--feed { border-bottom: 1px solid var(--ds-color-border); }
+.wall-filters--feed .wall-bar { padding: var(--ds-space-1) var(--stream-gutter); }
+.wall-filters--feed .wall-kinds { margin-inline-end: auto; }
+.wall-filters--feed .board-strip { padding-inline: calc(var(--stream-gutter) - 10px); }
+/* Draw the selected background inside the full touch target. */
+.wall-filters--feed .feed-tabs {
+  gap: 0;
+  background: transparent;
+  padding: 0;
+}
+.wall-filters--feed .feed-tabs a {
+  position: relative;
+  min-width: var(--ds-control-touch);
+  min-height: var(--ds-control-touch);
+  padding-inline: var(--ds-space-3);
+  background: transparent;
+  text-decoration: none;
+}
+.wall-filters--feed .feed-tabs a[aria-current="page"]::before {
+  content: '';
+  position: absolute;
+  inset: 6px 0;
+  z-index: -1;
+  background: var(--ds-color-brand-soft);
+  border-radius: var(--ds-radius-control);
+}
+.wall-filters--feed .feed-tabs a:hover, .board-toggle:hover { color: var(--ds-color-brand-text); }
+.board-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-width: var(--ds-control-touch);
+  min-height: var(--ds-control-touch);
+  max-width: min(32vw, 9em);
+  color: var(--ds-color-text-2);
+  font-size: var(--ds-text-sm);
+  cursor: pointer;
+}
+.board-toggle svg { flex: none; transform: rotate(90deg); }
+.write-link + .board-toggle { margin-inline-start: var(--ds-space-2); }
+.board-toggle[aria-expanded="true"] { color: var(--ds-color-brand-text); }
+.board-toggle[aria-expanded="true"] svg { transform: rotate(-90deg); }
+@media (width < 48rem) {
+  .wall-filters--feed .feed-tabs a { padding-inline: var(--ds-space-2); }
 }
 @media (forced-colors: active) {
   .wall-kinds a[aria-current="page"], .board-strip button[aria-pressed="true"] {

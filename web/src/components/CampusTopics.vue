@@ -17,6 +17,13 @@ const showTopics = computed(() => site.config.campusTopicsEnabled &&
 const showInvite = computed(() => auth.isLoggedIn && site.isPluginEnabled('invites'));
 const starters = computed(() => campusStarters.filter(t =>
   (!t.anonymous || site.config.allowAnonymous) && (!t.options || site.isPluginEnabled('polls'))));
+const startersOpen = ref(false);
+const starterToggle = ref<HTMLButtonElement>();
+function closeStarters() {
+  if (!startersOpen.value) return;
+  startersOpen.value = false;
+  starterToggle.value?.focus();
+}
 const offset = ref(0);
 const now = ref(Date.now());
 const topic = computed(() => questionOfDay(now.value, offset.value));
@@ -61,7 +68,8 @@ watch(() => auth.authModalOpen, open => {
 </script>
 
 <template>
-  <section v-if="site.bootstrapped && (showTopics || showInvite)" aria-label="校园活动" class="campus">
+  <section v-if="site.bootstrapped && (showTopics || showInvite)" aria-label="校园活动" class="campus"
+    @keydown.esc="closeStarters">
     <CampusSkyline v-if="showTopics" class="skyline" />
     <div class="campus-bar">
       <template v-if="showTopics">
@@ -73,13 +81,17 @@ watch(() => auth.authModalOpen, open => {
           </svg>
           今日一问
         </h2>
-        <button type="button" class="shuffle" @click="offset++">
-          <IconSvg name="refresh" :size="14" /> 换一题
+        <button type="button" class="shuffle" aria-label="换一题" @click="offset++">
+          <IconSvg name="refresh" :size="14" /><span>换一题</span>
         </button>
       </template>
       <RouterLink v-if="showInvite" to="/invites" class="invite">
         <IconSvg name="users" :size="17" /> 邀请同学
       </RouterLink>
+      <button v-if="showTopics" ref="starterToggle" type="button" class="starter-toggle" :aria-expanded="startersOpen"
+        aria-controls="campus-starters" @click="startersOpen = !startersOpen">
+        快速投稿 <IconSvg name="chevron-right" :size="14" />
+      </button>
     </div>
     <template v-if="showTopics">
       <div aria-live="polite" aria-atomic="true">
@@ -90,7 +102,7 @@ watch(() => auth.authModalOpen, open => {
           {{ topic.title }}<span>我来答 <IconSvg name="pen" :size="15" /></span>
         </button>
       </div>
-      <div class="starters" role="group" aria-label="快速投稿">
+      <div v-show="startersOpen" id="campus-starters" class="starters" role="group" aria-label="快速投稿">
         <button v-for="t in starters" :key="t.id" type="button" @click="compose(t)">
           {{ t.options ? '发起投票' : t.tag }}
         </button>
@@ -138,11 +150,14 @@ h2, .invite, .question span, button:hover, a:hover { color: var(--ds-color-brand
 h2 { font-size: var(--ds-text-sm); font-weight: var(--td-font-weight-semibold); }
 .shuffle { margin-left: 4px; padding-inline: 6px; border-radius: var(--ds-radius-sm); color: var(--ds-color-text-3); font-size: var(--ds-text-xs); }
 .shuffle:hover { background: var(--ds-color-surface); color: var(--ds-color-text); }
-.invite { padding-inline: 6px; font-size: var(--ds-text-xs); }
+.invite, .starter-toggle { padding-inline: 6px; font-size: var(--ds-text-xs); }
+.starter-toggle { color: var(--ds-color-brand-text); }
+.starter-toggle svg { transform: rotate(90deg); }
+.starter-toggle[aria-expanded="true"] svg { transform: rotate(-90deg); }
 .question {
   text-align: left;
   width: min(100%, 68cqi);
-  font-size: clamp(1rem, 2.6cqi, 1.25rem);
+  font-size: clamp(1rem, 2.5cqi, 1.125rem);
   line-height: 1.45;
   font-weight: 600;
   color: var(--ds-color-text);
@@ -184,9 +199,14 @@ h2 { font-size: var(--ds-text-sm); font-weight: var(--td-font-weight-semibold); 
   .starters { width: calc(100% + 12px); gap: 4px; }
   .starters button { padding-inline: 6px; }
   .starters:has(> :nth-child(5)) button { padding-inline: clamp(1px, 10cqi - 27px, 6px); }
-  .campus-bar { flex-wrap: wrap; }
+  .campus-bar { flex-wrap: wrap; column-gap: 0; }
+  .shuffle { min-width: var(--ds-control-touch); justify-content: center; margin: 0; }
+  .shuffle span { display: none; }
+  .starter-toggle { margin-inline-start: auto; }
 }
 @container (max-width: 18rem) {
+  .invite svg { display: none; }
+  .invite, .starter-toggle { padding-inline: 2px; }
   .question { font-size: var(--ds-text-base); }
 }
 @container (max-width: 15.5rem) {

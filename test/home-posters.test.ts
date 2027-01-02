@@ -89,3 +89,46 @@ it('keeps the empty mobile homepage and its poster visible together', async () =
   expect(rows()).toEqual(['poster']);
   expect(document.querySelector('.stream-state')?.textContent).toContain('暂无动态');
 });
+
+it('keeps keyboard focus on the visible poster link or the carousel when there is no link', async () => {
+  const { site } = await mountHome(true);
+  site.config.posterSlides = [
+    { url: '/a.jpg', link: '/post/1' }, { url: '/b.jpg', link: '/post/2' }, { url: '/c.jpg', link: '' },
+  ];
+  await nextTick();
+  const poster = document.querySelector<HTMLElement>('.home-poster')!;
+  poster.querySelector('a')!.focus();
+  async function next() {
+    document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    await nextTick();
+    await nextTick();
+  }
+  await next();
+  expect(document.activeElement).toBe(poster.querySelector('a[href="/post/2"]'));
+  await next();
+  expect(document.activeElement).toBe(poster);
+});
+
+it('keeps all ten posters reachable from the compact controls and resets when the list changes', async () => {
+  const { site } = await mountHome(true);
+  const slides = Array.from({ length: 10 }, (_, idx) => ({ url: `/poster-${idx}.jpg`, link: `/post/${idx + 1}` }));
+  site.config.posterSlides = slides;
+  await nextTick();
+  const poster = document.querySelector('.home-poster')!;
+  const select = poster.querySelector('select')!;
+  expect(select.options).toHaveLength(10);
+  select.selectedIndex = 9;
+  select.dispatchEvent(new Event('change'));
+  await nextTick();
+  expect(poster.querySelector('a[tabindex="0"]')?.getAttribute('href')).toBe('/post/10');
+  poster.querySelector<HTMLButtonElement>('[aria-label="下一张"]')!.click();
+  await nextTick();
+  expect(select.selectedIndex).toBe(0);
+  poster.querySelector<HTMLButtonElement>('[aria-label="上一张"]')!.click();
+  await nextTick();
+  expect(select.selectedIndex).toBe(9);
+  site.config.posterSlides = slides.slice(0, 2);
+  await nextTick();
+  expect(poster.querySelector('select')).toBeNull();
+  expect(poster.querySelector('[aria-current="true"]')?.getAttribute('aria-label')).toBe('切换到第 1 张海报');
+});

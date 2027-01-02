@@ -1052,6 +1052,14 @@ onUnmounted(() => {
 .back-top {
   bottom: 28px;
 }
+/* Keep the floating control clear of the ranking's right-aligned counts. */
+@media (1024px <= width < 1480px) {
+  .community-shell:has(.wall-ranking) .back-top {
+    right: 4px;
+    width: var(--ds-control-sm);
+    height: var(--ds-control-sm);
+  }
+}
 .site-header:has(.ds-toptab-group) .site-identity {
   flex: none;
   max-width: min(18vw, 18rem);

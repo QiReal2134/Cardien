@@ -82,6 +82,14 @@ it.each(['default', 'editorial', 'midnight', 'forest', 'sunset'])('keeps control
         <article class="post-row" style="background:var(--ds-color-post-hover)"></article>
       </div>
     </section>
+    <section class="post-stream post-stream--feed">
+      <div class="stream-list">
+        <article class="post-row post-row--feed">
+          <span class="post-stamp"></span><p class="post-summary"></p>
+          <button class="post-board"></button><button class="post-action" aria-pressed="true"></button>
+        </article>
+      </div>
+    </section>
     <div class="admin-shell" style="background:var(--ds-color-surface)">
       <a class="admin-link" aria-current="page"></a>
       <button class="t-button--variant-base t-button--theme-primary"></button>
@@ -123,6 +131,11 @@ it.each(['default', 'editorial', 'midnight', 'forest', 'sunset'])('keeps control
       expect(contrast(control.color, control.backgroundColor, paper)).toBeGreaterThanOrEqual(4.5);
     }
     expect(style('.stream-list').backgroundColor).toBe(page);
+    expect(style('.post-stream--feed .stream-list').backgroundColor).toBe(paper);
+    expect(style('.post-row--feed').backgroundColor).toBe(paper);
+    for (const selector of ['.post-stamp', '.post-summary', '.post-board', '.post-action']) {
+      expect(contrast(style('.post-row--feed ' + selector).color, paper), `${theme} feed ${selector}`).toBeGreaterThanOrEqual(4.5);
+    }
     expect(post).not.toBe(page);
     if (theme === 'light') {
       expect(page).toBe('rgb(255, 255, 255)');

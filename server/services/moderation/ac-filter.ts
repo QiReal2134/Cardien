@@ -697,14 +697,27 @@ const CN_MOBILE_RE = /(?<![0-9])1[3-9]\d(?:[- ]?\d{4}){2}(?![0-9])/g;
 const CN_MOBILE_SEPARATED_RE =
   /(?<![0-9])1[3-9](?:[^0-9a-z\r\n]{0,3}\d){9}(?![0-9])/g;
 
+// A timetable such as "13:30–15:20 在101" also yields eleven digits when
+// collapsed. Only discount a complete pair of clock times with a separate room.
+const TIME_RANGE_PREFIX_RE =
+  /^1[3-9][:点时][0-5]\d分?\s*[-~–—至到]\s*(?:[01]\d|2[0-3])[:点时][0-5]\d\D{1,3}(?=\d{3}$)/u;
+
 const SPAM_DIVERSION_PATTERNS: ReadonlyArray<RegExp> = [
-  // Contact-add intent with WeChat/QQ/vx variants (bounded quantifiers prevent ReDoS)
-  /(?:加|联系|私信|咨询|详情|同号|主页|滴滴|戳|找)(?:\s{0,6}(?:我|个|下|一下))?\s{0,6}(?:vx|v信|微信号?|威信|薇信|wechat|qq号?|扣扣|企鹅号?)/iu,
-  /(?:vx|v信|微信号|威信|薇信|wechat|扣扣|企鹅号|qq号|qq群)\s{0,6}(?:[:：号=+]\s{0,6})?[a-z0-9_-]{4,}/iu,
-  /(?<![a-z0-9])(?:vx|v信)\s{0,6}[:：=+]\s{0,6}[a-z0-9_-]{3,}/iu,
-  /(?<![a-z0-9])(?:加v|加微|加q|v我|微信号|扣扣|企鹅号)(?![a-z0-9])/iu,
-  // Common campus spam / gray-market keywords
-  /(?:刷单|兼职日结|日结兼职|招代理|代理招募|刷课|代考|代写论文|代写作业|替课|校园贷|裸贷|套现|返现|帮点砍一刀|拉人进群|扫码领红包|高薪日结)/u,
+  // 参加 / 增加 are not requests to add a contact. A platform name alone
+  // (e.g. "微信号怎么改") needs a handle or a request to exchange details.
+  /(?:(?<![参增])加|联系|私信|咨询|详情|同号|主页|滴滴|戳|找)(?:\s{0,6}(?:我|个|下|一下))?\s{0,6}(?:vx|v信|微信号?|威信|薇信|wechat|qq号?|扣扣|企鹅号?)/iu,
+  /(?<![a-z0-9参增])加(?:[vq]|微(?!量|积分))(?![a-z0-9])|(?<![a-z0-9])v我(?![a-z0-9])/iu,
+  /(?:留[下个]?|交换|求|给我|发我)(?:微信号|扣扣|企鹅号)|(?:微信号|扣扣|企鹅号)(?:私聊|私信|联系|同号|详聊|发我)/u,
+  // Match the label only. Keep the handle out of maskedSample, and require
+  // a separator or a non-letter in a handle joined to a Latin label (VxWorks).
+  /(?:v信|微信号|威信|薇信|扣扣|企鹅号|qq号|qq群)(?=\s{0,6}(?:[:号=+]\s{0,6})?[a-z0-9_-]{4})/iu,
+  /(?<![a-z0-9])(?:vx|wechat)(?=[\s:号=+]|[a-z]*[0-9_-])(?=\s{0,6}(?:[:号=+]\s{0,6})?[a-z0-9_-]{4})/iu,
+  /(?<![a-z0-9])(?:vx|v信|微信号|扣扣|企鹅号)(?=\s{0,6}[:=+]\s{0,6}[a-z0-9_-]{3})/iu,
+  // Disambiguate individual matches only: "线代考试，找人代考" must still match.
+  /(?<!印)刷单(?!词|选题|元[测练])|刷课(?!程?表)/u,
+  /(?<![线古近])代考(?!古)|在线代考(?!试)/u,
+  /套现(?!代)|套现代[理办]/u,
+  /(?:兼职日结|日结兼职|招代理|代理招募|代写论文|代写作业|替课|校园贷|裸贷|返现|帮点砍一刀|拉人进群|扫码领红包|高薪日结)/u,
 ];
 
 function maskMobile(digits: string): string {
@@ -760,6 +773,12 @@ export function detectCampusPatterns(text: string | null | undefined): CampusPat
     let mobileMatch: RegExpExecArray | null;
     while ((mobileMatch = re.exec(norm)) !== null) {
       const start = mobileMatch.index;
+      const timetable = TIME_RANGE_PREFIX_RE.exec(mobileMatch[0]);
+      if (timetable) {
+        // The final three digits may also start a separately formatted phone.
+        re.lastIndex = start + timetable[0].length;
+        continue;
+      }
       const end = start + mobileMatch[0].length;
       const overlapsId = validIdRanges.some(([s, e]) => start < e && end > s);
       if (overlapsId) continue;
@@ -813,7 +832,11 @@ export function hasExternalLinks(
   text: string | null | undefined,
   ownSiteHostname?: string,
 ): boolean {
-  const normalized = normalizeText(text);
+  // Separate prose and Markdown delimiters before scanning, so a site URL
+  // cannot absorb the next link. Keep dots inside domain names (校园。中国).
+  const normalized = normalizeText(text)
+    .replace(/[(),;!、【】《》“”‘’]/g, ' ')
+    .replace(/[.。](?=\s|$|https?:\/\/)/g, ' ');
   if (!normalized) return false;
 
   const ownHost = ownSiteHostname?.trim().toLowerCase();

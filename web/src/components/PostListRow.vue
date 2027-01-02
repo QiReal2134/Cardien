@@ -13,7 +13,12 @@ import PostOverflow from './PostOverflow.vue';
 const InlineComments = defineAsyncComponent(() => import('./InlineComments.vue'));
 const MarkdownBody = defineAsyncComponent(() => import('./MarkdownBody.vue'));
 
-const props = withDefaults(defineProps<{ post: PostItem; query: string; showPoll?: boolean }>(), { showPoll: true });
+const props = withDefaults(defineProps<{
+  post: PostItem;
+  query: string;
+  showPoll?: boolean;
+  feed?: boolean;
+}>(), { showPoll: true });
 const emit = defineEmits<{
   author: [uid: string];
   preview: [url: string, images?: string[]];
@@ -38,23 +43,32 @@ const preview = computed(() => {
   const { content, postKind } = props.post;
   const plain = postKind === 'moment' ? content.trim()
     : extractPlainExcerpt(content, 600, message.value ? 'multiline' : 'inline');
+  const limit = props.feed ? (message.value ? 100 : 64) : 168;
+  const lineLimit = props.feed ? 5 : 6;
   const lines = plain.split('\n');
-  const characters = Array.from(lines.slice(0, 6).join('\n'));
-  const clipped = characters.length > 168 || lines.length > 6 || props.post.contentTruncated;
-  return { text: clipped ? characters.slice(0, 168).join('').trimEnd().replace(/…$/, '') + '…' : plain, clipped };
+  const characters = Array.from(lines.slice(0, lineLimit).join('\n'));
+  const clipped = characters.length > limit || lines.length > lineLimit || props.post.contentTruncated;
+  return { text: clipped ? characters.slice(0, limit).join('').trimEnd().replace(/…$/, '') + '…' : plain, clipped };
 });
 const text = computed(() => expanded.value ? fullText.value : preview.value.text);
 const title = computed(() => highlightSearchHtml(message.value ? text.value : heading.value, props.query));
 const excerpt = computed(() => message.value || text.value === heading.value ? '' : highlightSearchHtml(text.value, props.query));
+const toggleLabel = computed(() => {
+  if (fetching.value) return '加载中…';
+  if (failed.value) return '加载失败，重试';
+  return expanded.value ? '收起全文' : '展开全文';
+});
 
-async function toggleFullText() {
+async function toggleFullText(event: MouseEvent) {
   if (fetching.value) return;
   if (expanded.value) {
     expanded.value = false;
     await nextTick();
-    if (row.value && row.value.getBoundingClientRect().top < 0) row.value.scrollIntoView?.({ block: 'start' });
+    if (props.feed) row.value?.scrollIntoView?.({ block: 'nearest' });
+    else if (row.value && row.value.getBoundingClientRect().top < 0) row.value.scrollIntoView?.({ block: 'start' });
     return;
   }
+  const trigger = event.currentTarget;
   failed.value = false;
   if (!props.post.contentTruncated) fullText.value = props.post.content;
   if (!fullText.value) {
@@ -71,6 +85,13 @@ async function toggleFullText() {
     }
   }
   expanded.value = true;
+  // A keyboard reader should continue from the start, even after a network load.
+  if (event.detail === 0) {
+    await nextTick();
+    if (trigger !== document.activeElement) return;
+    row.value?.querySelector<HTMLElement>('.post-body h3 a')?.focus({ preventScroll: true });
+    row.value?.scrollIntoView?.({ block: 'start' });
+  }
 }
 
 function toggleComments(event: MouseEvent) {
@@ -115,6 +136,7 @@ function openPost(event: MouseEvent) {
   <article
     ref="row" :data-article="post.id" :data-kind="message ? 'moment' : 'article'"
     class="post-row ds-cv-row relative min-w-0 cursor-pointer"
+    :class="{ 'post-row--feed': feed }"
     @click="openPost"
   >
     <div class="post-meta flex items-center gap-3">
@@ -139,19 +161,25 @@ function openPost(event: MouseEvent) {
             </span>
             <span class="post-stamp">
               <time :datetime="post.publishedAt ?? post.createdAt" :title="formatShanghaiFull(post.publishedAt ?? post.createdAt)">{{ formatRelativeTime(post.publishedAt ?? post.createdAt) }}</time>
-              <span>{{ message ? '说说' : '长文' }}</span>
+              <span :class="{ 'sr-only': feed }">{{ message ? '说说' : '长文' }}</span>
             </span>
           </span>
         </component>
       </header>
       <span v-if="post.isPinned" class="pin-mark"><IconSvg name="pin" :size="14" />置顶</span>
-      <div class="ml-auto flex shrink-0">
+      <div class="ml-auto flex shrink-0 items-center">
+        <button v-if="feed && post.blockName" type="button" :title="post.blockName"
+          class="post-board cursor-pointer truncate" @click="emit('block')"
+        ><span aria-hidden="true"># </span>{{ post.blockName }}</button>
         <PostOverflow :post="post" :label="`更多操作，《${heading}》`" :bookmarked="post.bookmarked"
           @bookmark="emit('bookmark')" @report="emit('report')" />
       </div>
     </div>
 
-    <div class="post-body">
+    <div class="post-body" :class="{
+      'post-body--cover': feed && !message && !expanded && images.length === 1,
+      'post-body--preview': feed && !expanded && preview.clipped,
+    }">
       <h3 :class="message ? 'post-message' : 'post-title'">
         <RouterLink
           :to="`/post/${post.id}`"
@@ -168,12 +196,15 @@ function openPost(event: MouseEvent) {
         <MarkdownBody :source="fullText" />
       </div>
       <p v-else-if="excerpt" class="post-summary" v-html="excerpt" />
-      <button v-if="preview.clipped" type="button" class="read-toggle" :aria-expanded="expanded"
-        :disabled="fetching" @click="toggleFullText">
-        {{ fetching ? '加载中…' : failed ? '加载失败，重试' : expanded ? '收起全文' : '展开全文' }}
+      <button v-if="!feed && preview.clipped" type="button" class="read-toggle" :aria-expanded="expanded"
+        :aria-disabled="fetching" @click="toggleFullText">
+        {{ toggleLabel }}
         <IconSvg :name="expanded ? 'arrow-up' : 'chevron-right'" :size="14" />
       </button>
-      <div v-if="images.length" class="post-images" :class="{ 'post-gallery': images.length > 1 }">
+      <div v-if="images.length" class="post-images" :class="{
+        'post-gallery': images.length > 1,
+        'post-placeholder': feed && images.length === 1 && (!images[0]?.width || !images[0]?.height),
+      }">
         <button
           v-for="(image, index) in images.slice(0, 3)"
           :key="index"
@@ -200,7 +231,7 @@ function openPost(event: MouseEvent) {
 
     <footer class="post-actions flex items-center justify-end tabular-nums">
       <button
-        v-if="post.blockName"
+        v-if="!feed && post.blockName"
         type="button"
         :title="post.blockName"
         class="post-board mr-auto min-h-11 text-left cursor-pointer"
@@ -214,14 +245,19 @@ function openPost(event: MouseEvent) {
         @click="emit('like')"
       >
         <IconSvg :name="post.liked ? 'heart-filled' : 'heart'" :size="18" />
-        <span>{{ displayCount(post.likeCount ?? 0) }}</span>
+        <span>{{ feed && !post.likeCount ? '赞' : displayCount(post.likeCount ?? 0) }}</span>
       </button>
       <RouterLink :to="`/post/${post.id}#comments`" class="post-action"
         :aria-expanded="commentsOpen" @click.capture="toggleComments"
         :aria-label="`评论，《${heading}》，${post.commentCount ?? 0} 条评论`">
         <IconSvg name="comment" :size="18" />
-        <span>{{ displayCount(post.commentCount ?? 0) }}</span>
+        <span>{{ feed && !post.commentCount ? '评论' : displayCount(post.commentCount ?? 0) }}</span>
       </RouterLink>
+      <button v-if="feed && preview.clipped" type="button" class="read-toggle" :aria-expanded="expanded"
+        :aria-disabled="fetching" @click="toggleFullText">
+        {{ toggleLabel }}
+        <IconSvg :name="expanded ? 'arrow-up' : 'chevron-right'" :size="14" />
+      </button>
       <button type="button" class="post-action save-action" :aria-pressed="Boolean(post.bookmarked)"
         :aria-label="(post.bookmarked ? '取消收藏' : '收藏') + '，' + heading" @click="emit('bookmark')">
         <IconSvg :name="post.bookmarked ? 'bookmark-filled' : 'bookmark'" :size="18" />
@@ -354,4 +390,93 @@ function openPost(event: MouseEvent) {
 }
 .post-action[aria-pressed='true'] { color: var(--ds-color-post-liked); }
 .post-action[aria-expanded='true'], .save-action[aria-pressed='true'] { color: var(--ds-color-brand-text); }
+
+.post-row--feed {
+  margin-inline: 0;
+  border-radius: 0;
+  padding: var(--ds-space-1) var(--stream-gutter);
+  background: var(--ds-color-surface);
+  contain-intrinsic-size: auto 162px;
+}
+.post-row--feed .post-meta { margin-bottom: 2px; }
+.post-row--feed .post-title { font-size: var(--ds-text-lg); }
+.post-row--feed .post-summary { color: var(--ds-color-text-3); }
+.post-row--feed .post-board {
+  flex: none;
+  max-width: min(25cqi, 12em);
+  min-height: var(--ds-control-touch);
+  color: var(--ds-color-brand-text);
+  font-weight: var(--td-font-weight-medium);
+}
+.post-row--feed .post-actions {
+  margin-inline-end: -12px;
+  gap: clamp(8px, 3cqi, 20px);
+}
+.post-row--feed .post-action:not(.save-action) {
+  justify-content: start;
+  min-width: clamp(3.5rem, 18cqi, 5rem);
+  padding-inline: 0;
+}
+.post-row--feed .post-action[aria-expanded] { margin-inline-end: auto; }
+.post-row--feed .inline-thread {
+  margin-inline-start: calc(var(--post-avatar-size) + var(--post-avatar-gap));
+  background: var(--ds-color-surface-soft);
+}
+.post-row--feed .post-images { max-width: 27rem; }
+.post-row--feed .post-images:not(.post-gallery) img { max-height: min(18rem, 62cqi); }
+.post-placeholder button { width: 100%; aspect-ratio: 16 / 10; }
+.post-images.post-placeholder img { width: 100%; height: 100%; object-fit: contain; }
+.post-row--feed .post-gallery:has(> :nth-child(2):last-child) { max-width: 22rem; }
+.post-row--feed .post-gallery button { aspect-ratio: 5 / 4; }
+.post-row--feed .read-toggle { min-height: var(--ds-control-touch); }
+.post-row--feed .read-toggle[aria-expanded="false"] svg { transform: rotate(90deg); }
+
+/* Only clamp previews that already have an in-place expansion control. */
+.post-body--preview .post-summary:not(:has(button)), .post-body--preview .post-message {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+.post-body--preview .post-message { -webkit-line-clamp: 5; }
+.post-body--preview .post-message:has(:focus-visible) {
+  outline: 2px solid var(--ds-color-focus);
+  outline-offset: 2px;
+}
+@container (min-width: 17rem) {
+  .post-body--cover {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(5.25rem, 26cqi, 8.25rem);
+    grid-template-rows: auto 1fr;
+    column-gap: var(--ds-space-3);
+    justify-items: start;
+    align-items: start;
+  }
+  .post-body--cover > * { grid-column: 1; }
+  .post-body--cover .post-images {
+    grid-column: 2;
+    grid-row: 1 / 3;
+    margin-top: 0;
+    width: 100%;
+  }
+  .post-body--cover .post-images button { width: 100%; aspect-ratio: 4 / 3; }
+  .post-body--cover .post-images img { width: 100%; height: 100%; object-fit: cover; }
+  .post-body--cover .post-poll { grid-column: 1 / -1; }
+}
+@container (max-width: 30rem) {
+  .post-row--feed .post-author { font-size: var(--ds-text-base); }
+  .post-row--feed .inline-thread { margin-inline-start: 0; }
+}
+@container (max-width: 21rem) {
+  .post-row--feed .post-actions { gap: var(--ds-space-1); }
+}
+@container (width < 17rem) {
+  .post-row--feed .post-meta { flex-wrap: wrap; row-gap: 0; }
+  .post-row--feed .post-meta header { flex-basis: 100%; }
+  .post-row--feed .post-board { max-width: 48cqi; }
+  .post-row--feed .post-action:not(.save-action) { min-width: var(--ds-control-touch); }
+}
+@media (hover: hover) and (min-width: 48rem) {
+  .post-row--feed:hover:not(:has(.post-action[aria-expanded='true'])) { background: var(--ds-color-surface-soft); }
+}
 </style>

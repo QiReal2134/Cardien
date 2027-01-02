@@ -7,6 +7,7 @@ import { createKvStore, MemoryKvStore } from '@server/services/cache-kv';
 import { randomId, randomToken, sha256Hex } from '@server/services/password';
 import { MemoryStorageService } from '@server/services/storage-r2';
 import { createModerationService } from '@server/services/moderation';
+import { STRICT_ANON_NEW_USER_POST_THRESHOLD } from '@shared/constants';
 import { ADMIN_PERMISSIONS, DEFAULT_USER_PERMISSIONS } from '@shared/permissions';
 import { GXSC_INSTALLED } from '@shared/plugins';
 
@@ -237,6 +238,35 @@ describe('review regression fixes', () => {
     expect(storage.hasObject('quarantine/evil.webp')).toBe(false);
     const rows = await handle.db.select().from(mediaAssets).where(eq(mediaAssets.id, 'magic-svg-media'));
     expect(rows).toHaveLength(0);
+  });
+
+  it('campus moderation publishes course notices and study comments but holds mixed promotions', async () => {
+    const student = 'course-author';
+    const cookie = await addUser(student, DEFAULT_USER_PERMISSIONS);
+    // Exercise the site's default policy with a regular member past the new-user hold.
+    await handle.db.insert(posts).values(Array.from({ length: STRICT_ANON_NEW_USER_POST_THRESHOLD }, (_, i) => ({
+      id: `course-history-${i}`, authorId: student, title: '自习安排', content: '图书馆', status: 'published' as const,
+    })));
+    const post = await req('/api/post', cookie, {
+      block: 'discussion', title: '线代考试', content: '明天 13:30-15:20 在101教室考试',
+    });
+    expect(post.body.data).toMatchObject({ status: 'published', needsReview: false });
+    const comment = (content: string) => req('/api/post/comments', cookie, { postId: post.body.data.id, content });
+    expect((await comment('考完一起刷单词吗？')).body.data.status).toBe('published');
+    expect((await comment('考完一起刷单词吗？另招兼职刷单日结')).body.data.status).toBe('pending');
+  });
+
+  it('campus moderation delivers only the corrected private message after a rejected promotion', async () => {
+    const sender = 'course-sender';
+    const cookie = await addUser(sender, DEFAULT_USER_PERMISSIONS);
+    const send = (content: string) => req('/api/messages', cookie, { toUserId: authorId, content });
+    const text = '你参加微积分竞赛吗？';
+    expect(await send(text + '加我 vx：test_id')).toMatchObject({
+      status: 400, body: { error: { code: 'CONTENT_BLOCKED' } },
+    });
+    expect((await send(text)).status).toBe(201);
+    const thread = await req(`/api/messages/with/${sender}`, authorCookie);
+    expect(thread.body.data.items).toMatchObject([{ content: text }]);
   });
 
   it('lists all candidates when a private-message recipient nickname is not unique', async () => {
