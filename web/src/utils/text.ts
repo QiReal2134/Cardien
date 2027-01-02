@@ -4,8 +4,28 @@
    `marked` (~40 KB) or `dompurify` (~32 KB) into initial page bundles.
    ========================================================================== */
 
-import { escapeHtml } from '@shared/excerpt';
+import { escapeHtml, extractPlainExcerpt } from '@shared/excerpt';
+import type { PostItem } from '@web/api/client';
 export { extractPlainExcerpt, escapeHtml } from '@shared/excerpt';
+
+type PreviewPost = Pick<PostItem, 'postKind' | 'title' | 'content'>;
+
+// Older lists may omit postKind on titleless short posts.
+export function isMomentPreview(post: PreviewPost) {
+  return post.postKind === 'moment' || (!post.postKind && !post.title?.trim() && !!post.content?.trim());
+}
+
+export function compactPostTitle(post: PreviewPost, limit: number) {
+  if (isMomentPreview(post)) {
+    const text = post.postKind === 'moment' ? post.content?.trim() : extractPlainExcerpt(post.content, limit);
+    if (text) {
+      if (text.length <= limit) return text;
+      const chars = Array.from(text);
+      return chars.length > limit ? chars.slice(0, limit).join('') + '…' : text;
+    }
+  }
+  return post.title?.trim() || '无标题';
+}
 
 const UNSAFE_URL_CHARS = /[\\\x00-\x20\x7F<>"'`]/;
 const SENTINEL_ORIGIN = 'https://cardien.invalid';

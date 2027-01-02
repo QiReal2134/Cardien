@@ -14,7 +14,7 @@ import { getSiteConfigRow } from '../db/queries/config';
 import { auditLogs, blocks, forbiddenWords, mediaAssets, posts, sessions, users } from '../db/schema';
 import type { KvStore } from '../services/cache-kv';
 import type { DnsLookupFn } from '../services/extensions';
-import type { ForbiddenWordRule, ModerationService } from '../services/moderation';
+import type { ForbiddenWordRule, ModerationPipelineResult, ModerationService } from '../services/moderation';
 import { randomId } from '../services/password';
 import type { StorageService } from '../services/storage-r2';
 import type { SmsSender } from '../services/sms';
@@ -90,6 +90,23 @@ export function scheduleBackground(
     return;
   }
   void safePromise;
+}
+
+// With no background runner, the caller waits for delivery before returning.
+export function notifyReview(
+  c: AppContext,
+  deps: AppDeps,
+  result: ModerationPipelineResult | null,
+  targetType: 'post' | 'comment' | 'direct_message',
+  targetId?: string,
+) {
+  if (!result?.shouldAlertAdmin) return;
+  const alert = deps.moderation.notifyHighRisk({
+    result, targetType, ...(targetId === undefined ? {} : { targetId }),
+    adminUrl: resolveAdminUrl(deps.env),
+  });
+  if (hasExecutionCtx(c) || deps.waitUntil) return scheduleBackground(c, deps, alert);
+  return alert.catch((err) => console.error('[webhook]', err));
 }
 
 export function ok<T>(c: Context, data: T, status: ContentfulStatusCode = 200) {

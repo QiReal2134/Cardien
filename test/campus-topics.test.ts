@@ -165,7 +165,7 @@ it('keeps a separate unfinished draft intact through template edits and unmount'
 });
 
 it('restores edits after reloading the same public template and keeps autosave active', async () => {
-  await mount('/compose?topic=lost');
+  await mount('/compose?topic=lost&postKind=article');
   typeInto('#compose-title', '捡到钥匙');
   typeInto('#compose-body', '操场东侧');
   await vi.advanceTimersByTimeAsync(600);
@@ -215,7 +215,7 @@ it('never saves anonymous text locally or submits it under a name when anonymity
   const create = vi.spyOn(api, 'createPost');
   await mount('/compose?topic=anonymous');
   expect(document.querySelector<HTMLSelectElement>('#compose-block')?.value).toBe('anon');
-  typeInto('#compose-title', '树洞');
+  expect(document.querySelector('#compose-title')).toBeNull();
   const body = typeInto('#compose-body', '匿名内容');
   await vi.advanceTimersByTimeAsync(800);
   expect(usePrefsStore().readComposeDraft(reader.id)).toBeNull();

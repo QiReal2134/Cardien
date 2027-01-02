@@ -382,6 +382,7 @@ export function createAdminRoutes(deps: AppDeps) {
           ? db
               .select({
                 id: posts.id,
+                postKind: posts.postKind,
                 title: posts.title,
                 authorId: posts.authorId,
                 isAnonymous: posts.isAnonymous,
@@ -535,6 +536,7 @@ export function createAdminRoutes(deps: AppDeps) {
         ipLogs: ipData.items,
         queue: queueRows.map((p) => ({
           id: p.id,
+          postKind: p.postKind,
           title: p.title,
           authorName: p.isAnonymous ? '匿名用户' : p.authorName || '未知',
           authorColor: p.isAnonymous ? null : p.authorColor || '#8A5A00',
@@ -592,6 +594,7 @@ export function createAdminRoutes(deps: AppDeps) {
         .select({
           id: posts.id,
           parentId: posts.parentId,
+          postKind: posts.postKind,
           title: posts.title,
           content: posts.content,
           mediaIds: posts.mediaIds,
@@ -742,6 +745,7 @@ export function createAdminRoutes(deps: AppDeps) {
           id: p.id,
           parentId: p.parentId ?? null,
           targetType: p.parentId ? ('comment' as const) : ('post' as const),
+          postKind: p.parentId ? undefined : p.postKind,
           title: p.title,
           content: p.content,
           blockName: p.blockName || '未分类',
@@ -1471,7 +1475,6 @@ export function createAdminRoutes(deps: AppDeps) {
         throw err;
       }
       await invalidateLoginWallCache(kv);
-      if (parsed.data.siteMode === 'blog') await invalidateBlocksCache(kv);
       await writeAudit(
         db,
         { id: user.id, name: user.name },
@@ -1603,7 +1606,7 @@ export function createAdminRoutes(deps: AppDeps) {
       return ok(c, { added: uniqueWords.length, words: uniqueWords });
     })
 
-    .patch('/forbidden-words', async (c) => {
+    .on(['PATCH', 'PUT'], '/forbidden-words', async (c) => {
       const gate = requireAdminCap(c, 'forbiddenWords');
       if (!gate.ok) return gate.response;
       const { user } = gate;
@@ -1612,109 +1615,38 @@ export function createAdminRoutes(deps: AppDeps) {
       if (!parsed.ok) return parsed.response;
       const { id, isEnabled, category, action } = parsed.data;
 
-      const existingRows = await db
-        .select()
-        .from(forbiddenWords)
-        .where(eq(forbiddenWords.id, id))
-        .limit(1);
-      const existing = existingRows[0];
+      const [existing] = await db.select({
+        word: forbiddenWords.word,
+        category: forbiddenWords.category,
+        action: forbiddenWords.action,
+        isEnabled: forbiddenWords.isEnabled,
+      }).from(forbiddenWords).where(eq(forbiddenWords.id, id)).limit(1);
       if (!existing) return fail(c, ERROR_CODES.NOT_FOUND, '违禁词不存在', 404);
 
-      const nextEnabled = typeof isEnabled === 'boolean' ? isEnabled : existing.isEnabled;
-      const nextCategory = category ?? existing.category;
-      const nextAction = action ?? existing.action;
-      const nowMs = deps.now ? deps.now() : Date.now();
-  const now = new Date(nowMs);
+      const next = {
+        category: category ?? existing.category,
+        action: action ?? existing.action,
+        isEnabled: isEnabled ?? existing.isEnabled,
+      };
+      const now = new Date(deps.now ? deps.now() : Date.now());
+      const detail = c.req.method === 'PATCH'
+        ? `（${next.isEnabled ? '启用' : '停用'} / ${next.action}）` : '';
 
       await db.transaction(async (tx) => {
-        await tx
-          .update(forbiddenWords)
-          .set({
-            isEnabled: nextEnabled,
-            category: nextCategory,
-            action: nextAction,
-            updatedAt: now,
-          })
-          .where(eq(forbiddenWords.id, id));
-
+        await tx.update(forbiddenWords).set({ ...next, updatedAt: now }).where(eq(forbiddenWords.id, id));
         await writeAudit(
           tx,
           { id: user.id, name: user.name },
           'update_forbidden_word',
           'forbidden_word',
           id,
-          { message: `调整违禁词「${existing.word}」（${nextEnabled ? '启用' : '停用'} / ${nextAction}）` },
+          { message: `调整违禁词「${existing.word}」${detail}` },
           now
         );
       });
 
       await invalidateForbiddenWordsCache(kv);
-      return ok(c, {
-        id,
-        word: existing.word,
-        category: nextCategory,
-        action: nextAction,
-        isEnabled: nextEnabled,
-        updated: true,
-        updatedAt: now.toISOString(),
-      });
-    })
-
-    .put('/forbidden-words', async (c) => {
-      const gate = requireAdminCap(c, 'forbiddenWords');
-      if (!gate.ok) return gate.response;
-      const { user } = gate;
-
-      const parsed = await parseJsonBody(c, adminForbiddenWordsUpdateSchema);
-      if (!parsed.ok) return parsed.response;
-      const { id, isEnabled, category, action } = parsed.data;
-
-      const existingRows = await db
-        .select()
-        .from(forbiddenWords)
-        .where(eq(forbiddenWords.id, id))
-        .limit(1);
-      const existing = existingRows[0];
-      if (!existing) return fail(c, ERROR_CODES.NOT_FOUND, '违禁词不存在', 404);
-
-      const nextEnabled = typeof isEnabled === 'boolean' ? isEnabled : existing.isEnabled;
-      const nextCategory = category ?? existing.category;
-      const nextAction = action ?? existing.action;
-      const nowMs = deps.now ? deps.now() : Date.now();
-  const now = new Date(nowMs);
-
-      await db.transaction(async (tx) => {
-        await tx
-          .update(forbiddenWords)
-          .set({
-            isEnabled: nextEnabled,
-            category: nextCategory,
-            action: nextAction,
-            updatedAt: now,
-          })
-          .where(eq(forbiddenWords.id, id));
-
-        await writeAudit(
-          tx,
-          { id: user.id, name: user.name },
-          'update_forbidden_word',
-          'forbidden_word',
-          id,
-          { message: `调整违禁词「${existing.word}」` },
-          now
-        );
-      });
-
-      await invalidateForbiddenWordsCache(kv);
-      return ok(c, {
-        id,
-        word: existing.word,
-        category: nextCategory,
-        action: nextAction,
-        isEnabled: nextEnabled,
-        updated: true,
-        updatedAt: now.toISOString(),
-      });
+      return ok(c, { id, word: existing.word, ...next, updated: true, updatedAt: now.toISOString() });
     })
 
     .delete('/forbidden-words', async (c) => {

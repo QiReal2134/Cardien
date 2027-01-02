@@ -39,14 +39,12 @@ import { refreshPostTagCounts, savePostRevision, resolvePostTag } from '../servi
 import { isNotEffectivelyBannedOrNullSql } from './ban-filter';
 import {
   fail,
-  hasExecutionCtx,
   invalidateBlocksCache,
   loadEnabledForbiddenWords,
   ok,
   parseJsonBody,
-  resolveAdminUrl,
+  notifyReview,
   resolveOwnSiteHostname,
-  scheduleBackground,
   writeAudit,
   type AppDeps,
   type AppHonoEnv,
@@ -75,6 +73,7 @@ const publicationCursor = sql<string>`(${publicationTime})::text`;
 
 const publicationFields = {
   id: posts.id,
+  postKind: posts.postKind,
   slug: posts.slug,
   pubTime: publicationCursor,
   title: posts.title,
@@ -83,7 +82,7 @@ const publicationFields = {
   createdAt: posts.createdAt,
 };
 
-function listingFilter(now: Date, blog: boolean) {
+function listingFilter(now: Date) {
   return and(
     isNull(posts.parentId),
     eq(posts.isDeleted, false),
@@ -92,7 +91,6 @@ function listingFilter(now: Date, blog: boolean) {
     eq(posts.visibility, 'public'),
     sql`(${blocks.isPrivate} IS NULL OR ${blocks.isPrivate} = FALSE)`,
     isNotEffectivelyBannedOrNullSql(now),
-    blog ? and(eq(users.role, 'super_admin'), eq(posts.isAnonymous, false)) : undefined,
   );
 }
 
@@ -224,11 +222,10 @@ export function createBlogRoutes(deps: AppDeps) {
 
     /* ---------- 归档（按年月聚合） ---------- */
     .get('/archives', async (c) => {
-      const { config } = await getCachedSiteConfigRow(db, kv);
       const now = new Date(deps.now ? deps.now() : Date.now());
       const page = parsePage(c.req.query());
       if (!page) return fail(c, ERROR_CODES.VALIDATION_ERROR, '分页参数无效', 400);
-      const base = listingFilter(now, config.siteMode === 'blog');
+      const base = listingFilter(now);
 
       const [total] = await db.select({ count: sql<number>`COUNT(*)::int` })
         .from(posts).leftJoin(users, eq(users.id, posts.authorId)).leftJoin(blocks, eq(blocks.id, posts.blockId))
@@ -259,6 +256,7 @@ export function createBlogRoutes(deps: AppDeps) {
         const bucket = groups.get(key) ?? { year, month, key, items: [] };
         bucket.items.push({
           id: r.id,
+          postKind: r.postKind,
           slug: r.slug,
           title: r.title || '无标题',
           seriesName: r.seriesName,
@@ -279,11 +277,10 @@ export function createBlogRoutes(deps: AppDeps) {
 
     /* ---------- 专题合集 ---------- */
     .get('/series', async (c) => {
-      const { config } = await getCachedSiteConfigRow(db, kv);
       const now = new Date(deps.now ? deps.now() : Date.now());
       const page = parsePage(c.req.query());
       if (!page) return fail(c, ERROR_CODES.VALIDATION_ERROR, '分页参数无效', 400);
-      const base = and(listingFilter(now, config.siteMode === 'blog'), isNotNull(posts.seriesName));
+      const base = and(listingFilter(now), isNotNull(posts.seriesName));
 
       const rows = await db
         .select(publicationFields)
@@ -303,6 +300,7 @@ export function createBlogRoutes(deps: AppDeps) {
         const entry = map.get(name) ?? { name, count: 0, items: [] };
         entry.items.push({
           id: r.id,
+          postKind: r.postKind,
           slug: r.slug,
           title: r.title || '无标题',
           createdAt: (r.publishedAt ?? r.createdAt).toISOString(),
@@ -551,7 +549,7 @@ export function createBlogRoutes(deps: AppDeps) {
           role: user.role,
         });
         if (!canSee) return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在', 404);
-        return fail(c, ERROR_CODES.FORBIDDEN, '仅作者可回滚自己的文章版本', 403);
+        return fail(c, ERROR_CODES.FORBIDDEN, '仅作者可回滚自己的帖子版本', 403);
       }
       if (postRow.isArchived) {
         return fail(c, ERROR_CODES.FORBIDDEN, '已归档的帖子不可回滚', 403);
@@ -648,19 +646,8 @@ export function createBlogRoutes(deps: AppDeps) {
             now
           );
         });
-        if (modResult.shouldAlertAdmin) {
-          const alertPromise = moderation.notifyHighRisk({
-            result: modResult,
-            targetType: 'post',
-            targetId: postId,
-            adminUrl: resolveAdminUrl(env, '/admin/review'),
-          });
-          if (hasExecutionCtx(c) || deps.waitUntil) {
-            scheduleBackground(c, deps, alertPromise);
-          } else {
-            await alertPromise.catch((err) => console.error('[webhook]', err));
-          }
-        }
+        const pendingAlert = notifyReview(c, deps, modResult, 'post', postId);
+        if (pendingAlert) await pendingAlert;
         return fail(
           c,
           ERROR_CODES.CONTENT_BLOCKED,
@@ -777,19 +764,8 @@ export function createBlogRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.CONFLICT, '帖子状态已变更，请刷新后重试', 409);
       }
 
-      if (modResult.shouldAlertAdmin) {
-        const alertPromise = moderation.notifyHighRisk({
-          result: modResult,
-          targetType: 'post',
-          targetId: postId,
-          adminUrl: resolveAdminUrl(env, '/admin/review'),
-        });
-        if (hasExecutionCtx(c) || deps.waitUntil) {
-          scheduleBackground(c, deps, alertPromise);
-        } else {
-          await alertPromise.catch((err) => console.error('[webhook]', err));
-        }
-      }
+      const pendingAlert = notifyReview(c, deps, modResult, 'post', postId);
+      if (pendingAlert) await pendingAlert;
       if (nextStatus !== postRow.status) {
         await invalidateBlocksCache(kv);
       }

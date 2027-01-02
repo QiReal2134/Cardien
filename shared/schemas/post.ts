@@ -19,6 +19,9 @@ import {
   POST_VISIBILITIES,
 } from '../constants';
 import { optionalIntParam } from './params';
+import { POST_KINDS } from '../post-kind';
+
+const postKindSchema = z.enum(POST_KINDS);
 
 export const postIdSchema = z
   .string()
@@ -36,8 +39,8 @@ export const postSlugSchema = z
   .string()
   .trim()
   .toLowerCase()
-  .min(1, '文章 Slug 不能为空')
-  .max(120, '文章 Slug 最多 120 个字符')
+  .min(1, 'Slug 不能为空')
+  .max(120, 'Slug 最多 120 个字符')
   .regex(POST_SLUG_PATTERN, 'Slug 仅支持小写字母、数字和连字符')
   .refine((s) => !/^\d+$/.test(s), 'Slug 不能为纯数字');
 
@@ -75,7 +78,7 @@ export const getPostQuerySchema = z.object({
   mine: z.enum(['0', '1']).optional(),
   drafts: z.enum(['0', '1']).optional(),
   liked: z.enum(['0', '1']).optional(),
-  ownerOnly: z.enum(['0', '1']).optional(),
+  postKind: postKindSchema.optional(),
   block: z.string().trim().max(64).optional(),
   tag: z.string().trim().max(64).optional(),
   series: z.string().trim().max(MAX_SERIES_NAME_LENGTH).optional(),
@@ -89,7 +92,6 @@ const postText = {
   title: z
     .string()
     .trim()
-    .min(1, '标题不能为空')
     .max(MAX_POST_TITLE_LENGTH, `标题最多 ${MAX_POST_TITLE_LENGTH} 个字符`),
   content: z
     .string()
@@ -124,6 +126,8 @@ function validateVisibility(
 export const createPostSchema = z
   .object({
     ...postText,
+    postKind: postKindSchema.default('article'),
+    title: postText.title.optional(),
     block: z.string().trim().min(1).max(64).optional(),
     blockId: z.string().trim().min(1).max(64).optional(),
     isAnonymous: z.boolean().optional(),
@@ -144,6 +148,9 @@ export const createPostSchema = z
       .datetime({ offset: true, message: '投票截止时间需为合法 ISO 时间' })
       .nullable()
       .optional(),
+  })
+  .refine(data => data.postKind === 'moment' || Boolean(data.title), {
+    message: '长文标题不能为空', path: ['title'],
   })
   .refine(
     data => !data.pollDurationHours || !data.pollExpiresAt,
@@ -199,7 +206,8 @@ export const updatePostVisibilitySchema = z
 export const updatePostSchema = z
   .object({
     id: postIdSchema,
-    title: postText.title.optional(),
+    postKind: postKindSchema.optional(),
+    title: postText.title.min(1, '长文标题不能为空').optional(),
     content: postText.content.optional(),
     mediaIds: postDetails.mediaIds,
     visibility: z.enum(POST_VISIBILITIES).optional(),
@@ -285,6 +293,7 @@ export const castVoteSchema = z
   });
 
 export const searchPostsQuerySchema = z.object({
+  postKind: postKindSchema.optional(),
   sort: z.enum(['latest', 'hot']).optional(),
   q: z.string().trim().max(100, '搜索关键词最多 100 字').default(''),
   block: z.string().trim().max(64).optional(),
@@ -295,6 +304,7 @@ export const searchPostsQuerySchema = z.object({
 });
 
 export const recommendQuerySchema = z.object({
+  postKind: postKindSchema.optional(),
   cursor: z.string().trim().max(256).optional(),
   limit: optionalIntParam(1, 50),
   block: z.string().trim().max(64).optional(),

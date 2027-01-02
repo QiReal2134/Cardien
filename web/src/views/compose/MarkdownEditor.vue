@@ -58,19 +58,20 @@ function clearWysiwygTimer() {
   }
 }
 
+function wysiwygSnapshot(): Snapshot {
+  const value = text.value;
+  return {
+    field: 'body', title: title.value, text: value,
+    start: value.length, end: value.length, scrollTop: body.value?.scrollTop ?? 0,
+  };
+}
+
 function commitWysiwygHistory() {
   clearWysiwygTimer();
   if (!wysiwygBefore) return;
   const before = wysiwygBefore;
   wysiwygBefore = undefined;
-  const after: Snapshot = {
-    field: 'body',
-    title: title.value,
-    text: text.value,
-    start: text.value.length,
-    end: text.value.length,
-    scrollTop: body.value?.scrollTop ?? 0,
-  };
+  const after = wysiwygSnapshot();
   if (before.text !== after.text || before.title !== after.title) {
     history.record(after, '', before);
   }
@@ -78,16 +79,7 @@ function commitWysiwygHistory() {
 
 function onWysiwygUpdate(next: string) {
   if (next === text.value) return;
-  if (!wysiwygBefore) {
-    wysiwygBefore = {
-      field: 'body',
-      title: title.value,
-      text: text.value,
-      start: text.value.length,
-      end: text.value.length,
-      scrollTop: body.value?.scrollTop ?? 0,
-    };
-  }
+  wysiwygBefore ??= wysiwygSnapshot();
   revision++;
   props.field('compose-body').onInput();
   text.value = next;
@@ -275,6 +267,7 @@ function insert(edit: Edit) {
 }
 
 function continueLine(event: Event) {
+  if (!props.article) return;
   const edit = continueMarkdown(snapshot());
   if (!edit) return;
   event.preventDefault();
@@ -306,7 +299,7 @@ function keydown(e: KeyboardEvent) {
   let action: Command | undefined;
   if (key === 'z') action = e.shiftKey ? 'redo' : 'undo';
   else if (key === 'y' && !e.shiftKey) action = 'redo';
-  else if (inBody && !e.shiftKey) action = shortcuts[key];
+  else if (props.article && inBody && !e.shiftKey) action = shortcuts[key];
   if (!action) return;
   if (mode.value === 'wysiwyg' && (action === 'undo' || action === 'redo')) return;
   e.preventDefault();
@@ -384,13 +377,13 @@ function pickFile(e: Event) {
 
 function transfer(files: FileList) {
   const items = Array.from(files);
-  if (items.length === 1 && markdownExtension.test(items[0].name)) {
+  if (props.article && items.length === 1 && markdownExtension.test(items[0].name)) {
     void importFile(items[0]);
     return;
   }
   const images = items.filter(file => /^image\/(?:jpeg|png|webp|gif)$/i.test(file.type));
   if (images.length) emit('images', images);
-  else site.notify('仅支持 Markdown 或图片', 'warning');
+  else site.notify(props.article ? '仅支持 Markdown 或图片' : '仅支持图片', 'warning');
 }
 
 function paste(e: ClipboardEvent) {
@@ -404,7 +397,7 @@ function paste(e: ClipboardEvent) {
   const value = data.getData('text/plain');
   const before = snapshot();
   const selected = before.text.slice(before.start, before.end);
-  if (selected && !selected.includes('\n') && /^https?:\/\//i.test(value.trim())) {
+  if (props.article && selected && !selected.includes('\n') && /^https?:\/\//i.test(value.trim())) {
     const link = linkAt(before);
     const edit = link ? insertLink(link.range, link.label, value) : insertLink(before, selected, value);
     if (edit) {
@@ -433,22 +426,23 @@ function drop(e: DragEvent) {
 <template>
   <div class="editor" @beforeinput="beforeInput" @input="onInput" @keyup="onKeyup"
     @compositionstart="compositionStart" @compositionend="compositionEnd">
-    <div class="title-row">
+    <div v-if="article" class="title-row">
       <input ref="titleEl" v-bind="field('compose-title')" v-model="title" class="compose-title"
-        type="text" :maxlength="MAX_POST_TITLE_LENGTH" :aria-label="article ? '文章标题' : '帖子标题'"
-        enterkeyhint="next" placeholder="标题" @keydown="keydown" />
+        type="text" :maxlength="MAX_POST_TITLE_LENGTH" aria-label="长文标题"
+        enterkeyhint="next" placeholder="长文标题" @keydown="keydown" />
       <span v-if="title.length" class="count">{{ title.length }}/{{ MAX_POST_TITLE_LENGTH }}</span>
     </div>
     <p v-if="invalidId === 'compose-title' || invalidId === 'compose-body'" id="compose-error"
       role="alert" class="ds-field-error mb-2">{{ error }}</p>
 
-    <EditorToolbar :mode="mode" :can-split="canSplit" :can-undo="history.canUndo.value"
+    <EditorToolbar v-if="article" :mode="mode" :can-split="canSplit" :can-undo="history.canUndo.value"
       :can-redo="history.canRedo.value" :can-upload="canUpload" @switch="switchMode" @command="run" />
 
-    <div class="editor-pages" :class="{ 'is-split': mode === 'split' }" @dragover="dragOver" @drop="drop">
+    <div class="editor-pages" :class="{ 'is-split': mode === 'split', 'is-moment': !article }" @dragover="dragOver" @drop="drop">
       <textarea v-show="mode === 'write' || mode === 'split'" ref="body" v-bind="field('compose-body')" v-model="text"
-        :maxlength="MAX_POST_CONTENT_LENGTH" class="compose-body" :aria-label="article ? '文章正文' : '帖子正文'"
-        :placeholder="bodyPlaceholder || '正文…'" @keydown="keydown" @paste="paste" @scroll="syncScroll" @select="selectionChanged"
+        :maxlength="MAX_POST_CONTENT_LENGTH" class="compose-body" :aria-label="article ? '长文正文' : '说说内容'"
+        :placeholder="bodyPlaceholder || (article ? '正文…' : '今天想和同学们聊点什么？')"
+        @keydown="keydown" @paste="paste" @scroll="syncScroll" @select="selectionChanged"
         @keyup="selectionChanged" @pointerup="selectionChanged" />
       <WysiwygEditor
         v-if="mode === 'wysiwyg'"
@@ -465,14 +459,14 @@ function drop(e: DragEvent) {
       </div>
     </div>
 
-    <div class="editor-status">
+    <div v-if="article || text.length >= MAX_POST_CONTENT_LENGTH - 100" class="editor-status">
       <span class="count">
         <span v-if="selectionLength && mode !== 'preview'">已选 {{ selectionLength }} 字</span>
-        <span v-else>Markdown</span>
+        <span v-else-if="article">Markdown</span>
         <span :class="{ limit: text.length >= MAX_POST_CONTENT_LENGTH }">{{ text.length }} / {{ MAX_POST_CONTENT_LENGTH }} 字</span>
       </span>
-      <div class="flex items-center">
-        <button v-if="hasOutline" type="button" aria-haspopup="dialog" aria-label="文章大纲"
+      <div v-if="article" class="flex items-center">
+        <button v-if="hasOutline" type="button" aria-haspopup="dialog" aria-label="长文大纲"
           class="outline-tool" @click="outlineOpen = true"><IconSvg name="article" :size="16" />大纲</button>
         <input ref="picker" type="file" accept=".md,.markdown" aria-label="Markdown 文件" hidden @change="pickFile" />
         <button type="button" aria-label="导入 Markdown" title="导入 Markdown" :disabled="importing"
@@ -486,8 +480,8 @@ function drop(e: DragEvent) {
       </div>
     </div>
 
-    <EditorModal v-if="outlineOpen" title="文章大纲" @close="outlineOpen = false">
-      <nav aria-label="文章大纲" class="outline-list">
+    <EditorModal v-if="outlineOpen" title="长文大纲" @close="outlineOpen = false">
+      <nav aria-label="长文大纲" class="outline-list">
         <button v-for="(section, i) in headings" :key="section.offset" type="button"
           :style="{ paddingLeft: 8 + (section.level - 1) * 12 + 'px' }"
           :data-initial="i === 0 ? '' : undefined" @click="jumpToSection(i)">
@@ -511,45 +505,48 @@ function drop(e: DragEvent) {
 .title-row { margin-bottom: 8px; }
 .compose-title, .compose-body {
   min-width: 0;
-  color: var(--ds-color-text);
-  background: transparent;
-  border: 0;
+  caret-color: var(--ds-color-brand-text);
+  border-radius: var(--ds-radius-control);
+  outline-offset: -2px;
 }
 .compose-title {
   min-height: 48px;
   flex: 1;
+  padding-inline: 12px;
   font-weight: 600;
   font-size: var(--ds-text-2xl);
 }
 .compose-title::placeholder, .compose-body::placeholder { color: var(--ds-color-muted); }
-.compose-title:focus:not([aria-invalid]), .compose-body:focus:not([aria-invalid]) {
-  outline: 2px solid transparent;
-  box-shadow: inset 0 -2px var(--ds-color-brand);
-}
+:is(.compose-title, .compose-body):focus:not([aria-invalid="true"]) { background: var(--ds-color-brand-soft); }
 .editor-pages {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
+  margin-top: 8px;
+  gap: 12px;
   height: clamp(300px, 100dvh - 425px, 680px);
   min-height: 240px;
   overflow: hidden;
   resize: vertical;
-  border-bottom: 1px solid var(--ds-color-border);
 }
 .editor-pages.is-split { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.editor-pages.is-moment {
+  margin-top: 0;
+  height: clamp(156px, 26dvh, 248px);
+  min-height: 140px;
+}
 .compose-body, .compose-preview {
   width: 100%;
   height: 100%;
   font-size: var(--ds-text-md);
   line-height: var(--ds-leading-reading);
-  padding: 16px 2px;
+  padding: 16px 12px;
   overflow: auto;
   scrollbar-width: thin;
 }
-.compose-body { resize: none; caret-color: var(--ds-color-brand-text); tab-size: 4; }
+.compose-body { resize: none; tab-size: 4; }
+.compose-body:not([aria-invalid="true"]) { background: var(--ds-color-surface-soft); }
 .compose-preview:focus-visible { outline-offset: -2px; }
-.is-split .compose-body { padding-right: 18px; }
-.is-split .compose-preview { border-left: 1px solid var(--ds-color-border); padding-left: 18px; }
 .editor-status { justify-content: space-between; min-height: 44px; }
 .editor-status button, .count {
   color: var(--ds-color-text-3);
@@ -586,7 +583,6 @@ function drop(e: DragEvent) {
 .outline-list button:active, .editor-status button:enabled:active { background: var(--ds-color-surface-sink); }
 @media (max-width: 1023px) {
   .editor-pages { height: clamp(280px, 45dvh, 480px); }
-  .editor-status { border-bottom: 1px solid var(--ds-color-border); }
 }
 @media (max-width: 767px) {
   .title-row { margin-bottom: 4px; }

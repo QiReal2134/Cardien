@@ -170,36 +170,36 @@ export function formatMarkdown(edit: Edit, style: Format): Edit {
   }
 }
 
-function nextFence(line: string, fence: string) {
-  const match = /^(`{3,}|~{3,})(.*)$/.exec(line.replace(/^[ \t>]+/, ''));
-  if (!match) return fence;
-  if (!fence) return match[1];
-  return match[1].startsWith(fence) && !match[2].trim() ? '' : fence;
-}
-
-function insideFence(before: string) {
-  let fence = '';
-  for (const line of before.split('\n')) fence = nextFence(line, fence);
-  return !!fence;
-}
-
-/** Top-level ATX headings; never treat a code example as an outline entry. */
-export function markdownHeadings(text: string, limit = Infinity) {
+// Scan only possible fences and headings, stopping at the requested limit.
+function scanMarkdown(text: string, limit?: number) {
   const headings: Array<{ level: number; title: string; offset: number }> = [];
   let fence = '';
-  if (!text.includes('#')) return headings;
-  let offset = 0;
-  for (const line of text.split('\n')) {
-    fence = nextFence(line, fence);
-    const match = !fence && /^ {0,3}(#{1,6})[ \t]+(.+)$/.exec(line);
-    if (match) {
-      const title = extractPlainExcerpt(match[2].replace(/[ \t]+#+[ \t]*$/, ''), 80);
-      if (title) headings.push({ title, level: match[1].length, offset });
-      if (headings.length >= limit) break;
+  const lines = /(?:^|\n)([ \t>]*[#~`][^\n]*)/g;
+  let row;
+  while ((row = lines.exec(text))) {
+    const line = row[1];
+    const marker = /^[ \t>]*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (marker) {
+      if (!fence) fence = marker[1];
+      else if (marker[1].startsWith(fence) && !marker[2].trim()) fence = '';
+      continue;
     }
-    offset += line.length + 1;
+    if (fence || limit === undefined) continue;
+    const match = /^ {0,3}(#{1,6})[ \t]+(.+)$/.exec(line);
+    if (!match) continue;
+    const title = extractPlainExcerpt(match[2].replace(/[ \t]+#+[ \t]*$/, ''), 80);
+    if (title) headings.push({ title, level: match[1].length, offset: lines.lastIndex - line.length });
+    if (headings.length >= limit) break;
   }
-  return headings;
+  return { fence, headings };
+}
+
+function insideFence(text: string) {
+  return !!scanMarkdown(text).fence;
+}
+
+export function markdownHeadings(text: string, limit = Infinity) {
+  return text.includes('#') ? scanMarkdown(text, limit).headings : [];
 }
 
 /** Enter continues a list or quote. A second Enter removes the empty marker. */

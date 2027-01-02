@@ -347,7 +347,7 @@ onUnmounted(() => {
       </t-alert>
     </Transition>
 
-    <t-card :bordered="true">
+    <t-card :bordered="false">
       <dl class="metrics">
         <div>
           <dt>用户总数</dt>
@@ -404,9 +404,9 @@ onUnmounted(() => {
     <div class="overview-pair">
       <PostingTrend :overview="overview" :loading="loading" />
 
-      <t-card title="审计日志" :bordered="true" :loading="loading">
+      <t-card title="审计日志" :bordered="false" :loading="loading">
         <Transition name="ds-fade" mode="out-in">
-          <div v-if="overview?.auditLogs?.length" key="audit-list" class="flex flex-col divide-y divide-[var(--ds-color-border)] max-h-[212px] overflow-y-auto">
+          <div v-if="overview?.auditLogs?.length" key="audit-list" class="flex flex-col max-h-[212px] overflow-y-auto">
             <div v-for="log in overview.auditLogs.slice(0, 12)" :key="log.id" class="audit-entry">
               <div class="min-w-0">
                 <div class="font-medium truncate" :title="log.action">{{ auditActionLabel(log.action) }}</div>
@@ -427,7 +427,7 @@ onUnmounted(() => {
 
     <div v-if="canCheckUpdate" class="overview-pair">
       <!-- 系统更新（站长专属） -->
-      <t-card title="系统更新" :bordered="true">
+      <t-card title="系统更新" :bordered="false">
         <div v-for="component in components" :key="component" class="flex flex-wrap items-center justify-between gap-2 py-2">
           <div class="min-w-0">
             <strong>{{ labels[component] }}</strong>
@@ -479,7 +479,7 @@ onUnmounted(() => {
       </t-card>
 
       <!-- 数据备份（站长专属） -->
-      <t-card title="部分数据导出" :bordered="true">
+      <t-card title="部分数据导出" :bordered="false">
         <template #actions>
           <t-button v-if="backupController" size="small" variant="text" @click="backupController.abort()">
             取消
@@ -516,7 +516,7 @@ onUnmounted(() => {
     </div>
 
     <!-- IP Access Logs Table (Strictly Gated by canAdmin('ipLogs')) -->
-    <t-card v-if="canViewIpLogs" title="IP 访问日志" :bordered="true">
+    <t-card v-if="canViewIpLogs" title="IP 访问日志" :bordered="false">
       <template #actions>
         <t-button size="small" variant="text" :loading="ipLoading" @click="refreshIpLogs">刷新</t-button>
       </template>
@@ -569,10 +569,12 @@ onUnmounted(() => {
   gap: 16px;
 }
 .overview-pair > * { min-width: 0; }
+.metrics:has(+ .weekly) { padding-inline: 12px; }
 .weekly {
   margin-top: 18px;
-  border-top: 1px solid var(--ds-color-border);
-  padding-top: 14px;
+  padding: 14px 12px;
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-color-surface-soft);
 }
 .weekly h3 { margin: 0 0 12px; font-size: 0.875rem; font-weight: 600; }
 .weekly h3 span {
@@ -585,12 +587,8 @@ onUnmounted(() => {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   margin: 0;
-  row-gap: 18px;
+  gap: 18px 16px;
   font-variant-numeric: tabular-nums;
-}
-.metrics > div + div {
-  padding-inline-start: clamp(16px, 3cqi, 48px);
-  border-inline-start: 1px solid var(--ds-color-border);
 }
 @container (width > 660px) {
   .weekly .metrics:has(> :nth-child(3):last-child) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -623,13 +621,13 @@ onUnmounted(() => {
   justify-content: space-between;
   align-items: center;
   gap: 2px 8px;
-  padding-block: 8px;
+  padding: 8px 10px;
+  border-radius: var(--ds-radius-sm);
   font-size: 0.8125rem;
 }
-.audit-entry:first-child { padding-top: 0; }
+.audit-entry:nth-child(odd) { background: var(--ds-color-surface-soft); }
 @container (max-width: 660px) {
   .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .metrics > div:nth-child(odd) { padding-inline-start: 0; border: none; }
 }
 @container (max-width: 420px) {
   .audit-entry { display: grid; grid-template-columns: minmax(0, 1fr); }

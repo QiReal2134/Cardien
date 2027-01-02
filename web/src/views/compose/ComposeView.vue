@@ -1,12 +1,64 @@
-<script setup lang="ts">
-import { PollEditor } from '@web/installed';
-import { computed, onUnmounted, reactive, ref, watch } from 'vue';
-import { RouterLink, useRoute, useRouter } from 'vue-router';
+<script lang="ts">
+import { UPLOAD_MIME_TO_EXT } from '@shared/upload-extensions';
 import {
   ALLOWED_AUDIO_MIME_TYPES,
   ALLOWED_FILE_MIME_TYPES,
   ALLOWED_UPLOAD_MIME_SET,
   ALLOWED_VIDEO_MIME_TYPES,
+} from '@shared/constants';
+
+const MIME_ALIASES: Readonly<Record<string, string>> = {
+  'application/x-zip-compressed': 'application/zip',
+  'application/x-zip': 'application/zip',
+  'multipart/x-zip': 'application/zip',
+  'audio/x-m4a': 'audio/mp4',
+  'audio/m4a': 'audio/mp4',
+  'audio/x-wav': 'audio/wav',
+  'audio/wave': 'audio/wav',
+  'audio/vnd.wave': 'audio/wav',
+  'audio/mp3': 'audio/mpeg',
+  'audio/x-mpeg': 'audio/mpeg',
+  'application/ogg': 'audio/ogg',
+  'text/x-markdown': 'text/markdown',
+  'image/jpg': 'image/jpeg',
+};
+
+// Keep alternate extensions in addition to each upload format's canonical extension.
+const EXT_TO_UPLOAD_MIME: Readonly<Record<string, string>> = {
+  ...Object.fromEntries(Object.entries(UPLOAD_MIME_TO_EXT).map(([mime, ext]) => [ext, mime])),
+  jpeg: 'image/jpeg',
+  oga: 'audio/ogg',
+  markdown: 'text/markdown',
+};
+
+function resolveAttachmentMime(file: Pick<File, 'name' | 'type'>): string | null {
+  const raw = (file.type || '').split(';')[0]!.trim().toLowerCase();
+  if (raw && raw !== 'application/octet-stream') {
+    const mapped = MIME_ALIASES[raw] ?? raw;
+    return ALLOWED_UPLOAD_MIME_SET.has(mapped) ? mapped : null;
+  }
+  const dot = file.name.lastIndexOf('.');
+  if (dot > 0 && dot < file.name.length - 1) {
+    const ext = file.name.slice(dot + 1).toLowerCase();
+    const mapped = EXT_TO_UPLOAD_MIME[ext];
+    if (mapped && ALLOWED_UPLOAD_MIME_SET.has(mapped)) return mapped;
+  }
+  return null;
+}
+
+const attachmentAccept = [
+  ...ALLOWED_AUDIO_MIME_TYPES,
+  ...ALLOWED_VIDEO_MIME_TYPES,
+  ...ALLOWED_FILE_MIME_TYPES,
+  '.mp3,.ogg,.wav,.weba,.m4a,.mp4,.webm,.md,.markdown,.txt,.pdf,.zip',
+].join(',');
+</script>
+
+<script setup lang="ts">
+import { PollEditor } from '@web/installed';
+import { computed, onUnmounted, reactive, ref, watch, type Ref } from 'vue';
+import { RouterLink, useRoute, useRouter } from 'vue-router';
+import {
   ATTACHMENT_VERIFY_TIMEOUT_MS,
   MAX_IMAGE_SIZE_BYTES,
   MAX_IMAGES_PER_POST,
@@ -19,8 +71,9 @@ import {
   type PostVisibility,
   type PostStatus,
 } from '@shared/constants';
+import { POST_KIND_LABELS, type PostKind } from '@shared/post-kind';
 import { formatAttachmentSizeLimit, formatUploadSizeError, getAttachmentSizeLimit } from '@shared/levels';
-import { api, ApiError, uploadFileToPresignedUrl, uploadMultipartFile, type UploadCompletedPart } from '@web/api/client';
+import { api, ApiError, uploadFileToPresignedUrl, uploadMultipartFile, type UploadCompletedPart, type UploadCompleteResult } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
@@ -35,11 +88,10 @@ import { confirmAction } from '@web/composables/useConfirm';
 import { campusBoard, campusTopic, type CampusTopic } from '@web/utils/campus-topics';
 import IconSvg from '@web/components/IconSvg.vue';
 
-interface UploadedImageEntry {
+interface UploadEntry {
   localId: string;
   order: number;
   mediaId?: string;
-  previewUrl: string;
   visibility: MediaVisibility;
   status: 'compressing' | 'uploading' | 'checking' | 'approved' | 'review' | 'error';
   cancel?: () => void;
@@ -48,19 +100,15 @@ interface UploadedImageEntry {
   errorText?: string;
 }
 
-interface UploadedAttachmentEntry {
-  localId: string;
-  order: number;
-  mediaId?: string;
+interface UploadedImageEntry extends UploadEntry {
+  previewUrl: string;
+}
+
+interface UploadedAttachmentEntry extends UploadEntry {
   name: string;
   mimeType: string;
   mediaKind: 'audio' | 'video' | 'file';
-  visibility: MediaVisibility;
-  status: 'uploading' | 'checking' | 'approved' | 'review' | 'error';
-  cancel?: () => void;
-  progress: number;
-  sizeText: string;
-  errorText?: string;
+  status: Exclude<UploadEntry['status'], 'compressing'>;
 }
 
 const route = useRoute();
@@ -68,17 +116,20 @@ const router = useRouter();
 const auth = useAuthStore();
 const prefs = usePrefsStore();
 const site = useSiteStore();
-const blog = computed(() => site.config.siteMode === 'blog');
 const isSiteOwner = computed(() => auth.user?.role === 'super_admin');
 const allowUserPlaceholder = computed(() =>
   isSiteOwner.value ? '用户名 / 昵称 / 手机号 / 用户 ID' : '用户名 / 昵称 / 用户 ID'
 );
-const blogReadOnly = computed(() => blog.value && (!auth.isLoggedIn || !isSiteOwner.value));
 
 // App keys the editor by edit ID or template and board. Keep the outgoing editor's mode stable
 // during the leave transition so it never writes a post into the new draft.
 const editPostId = typeof route.query.edit === 'string' ? route.query.edit.trim() : '';
 const isEditMode = Boolean(editPostId);
+const requestedKind = route.query.postKind === 'article' || route.query.postKind === 'moment'
+  ? route.query.postKind : undefined;
+const postKind = ref<PostKind>(requestedKind ?? 'moment');
+const isArticle = computed(() => postKind.value === 'article');
+const kindLabel = computed(() => POST_KIND_LABELS[postKind.value]);
 const originalStatus = ref<PostStatus>();
 let originalFields: ReturnType<typeof draftFields> | undefined;
 let originalMediaIds: string[] = [];
@@ -118,76 +169,6 @@ const fileInputEl = ref<HTMLInputElement | null>(null);
 const attachInputEl = ref<HTMLInputElement | null>(null);
 const attachmentLimit = computed(() => getAttachmentSizeLimit(auth.user));
 const attachmentLimitText = computed(() => formatAttachmentSizeLimit(attachmentLimit.value));
-const MIME_ALIASES: Readonly<Record<string, string>> = {
-  'application/x-zip-compressed': 'application/zip',
-  'application/x-zip': 'application/zip',
-  'multipart/x-zip': 'application/zip',
-  'audio/x-m4a': 'audio/mp4',
-  'audio/m4a': 'audio/mp4',
-  'audio/x-wav': 'audio/wav',
-  'audio/wave': 'audio/wav',
-  'audio/vnd.wave': 'audio/wav',
-  'audio/mp3': 'audio/mpeg',
-  'audio/x-mpeg': 'audio/mpeg',
-  'application/ogg': 'audio/ogg',
-  'text/x-markdown': 'text/markdown',
-  'image/jpg': 'image/jpeg',
-};
-
-const EXT_TO_UPLOAD_MIME: Readonly<Record<string, string>> = {
-  webp: 'image/webp',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  png: 'image/png',
-  gif: 'image/gif',
-  mp3: 'audio/mpeg',
-  ogg: 'audio/ogg',
-  oga: 'audio/ogg',
-  wav: 'audio/wav',
-  weba: 'audio/webm',
-  m4a: 'audio/mp4',
-  mp4: 'video/mp4',
-  webm: 'video/webm',
-  pdf: 'application/pdf',
-  zip: 'application/zip',
-  txt: 'text/plain',
-  md: 'text/markdown',
-  markdown: 'text/markdown',
-};
-
-function resolveAttachmentMime(file: Pick<File, 'name' | 'type'>): string | null {
-  const raw = (file.type || '').split(';')[0]!.trim().toLowerCase();
-  if (raw && raw !== 'application/octet-stream') {
-    const mapped = MIME_ALIASES[raw] ?? raw;
-    return ALLOWED_UPLOAD_MIME_SET.has(mapped) ? mapped : null;
-  }
-  const dot = file.name.lastIndexOf('.');
-  if (dot > 0 && dot < file.name.length - 1) {
-    const ext = file.name.slice(dot + 1).toLowerCase();
-    const mapped = EXT_TO_UPLOAD_MIME[ext];
-    if (mapped && ALLOWED_UPLOAD_MIME_SET.has(mapped)) return mapped;
-  }
-  return null;
-}
-
-const attachmentAccept = [
-  ...ALLOWED_AUDIO_MIME_TYPES,
-  ...ALLOWED_VIDEO_MIME_TYPES,
-  ...ALLOWED_FILE_MIME_TYPES,
-  '.mp3',
-  '.ogg',
-  '.wav',
-  '.weba',
-  '.m4a',
-  '.mp4',
-  '.webm',
-  '.md',
-  '.markdown',
-  '.txt',
-  '.pdf',
-  '.zip',
-].join(',');
-
 const images = ref<UploadedImageEntry[]>([]);
 const attachments = ref<UploadedAttachmentEntry[]>([]);
 const draftSavedAt = ref<number | null>(null);
@@ -207,7 +188,7 @@ const remainingAttachments = computed(() => Math.min(remainingMedia.value, Math.
 
 function draftFields() {
   return {
-    blockId: blockId.value, title: title.value, content: content.value,
+    postKind: postKind.value, blockId: blockId.value, title: title.value, content: content.value,
     isAnonymous: isAnonymous.value, visibility: visibility.value, allowedUserIdsText: allowedUserIdsText.value,
     pollEnabled: pollEnabled.value, pollMultiple: pollMultiple.value, pollExpiresHours: Number(pollExpireHours.value),
     pollOptions: [...pollOptions.value], slug: slug.value, seriesName: seriesName.value,
@@ -236,9 +217,7 @@ const draftStatus = computed(() => {
 });
 let isUnmounted = false;
 
-const postableBlocks = computed(() =>
-  site.blocks.filter((b) => b.canPost !== false && (!blog.value || !b.isPrivate))
-);
+const postableBlocks = computed(() => site.blocks.filter((b) => b.canPost !== false));
 
 // A draft or an existing post takes precedence over the board we arrived from.
 const requestedBlock = typeof route.query.block === 'string' ? route.query.block.trim() : '';
@@ -249,7 +228,7 @@ const preserveDraft = ref(false);
 let starterSnapshot = '';
 function defaultBlockId() {
   const list = postableBlocks.value;
-  const requested = !blog.value && !isEditMode && requestedBlock
+  const requested = !isEditMode && requestedBlock
     ? list.find(b => b.slug === requestedBlock)
     : undefined;
   return (requested ?? list[0])?.id || '';
@@ -286,7 +265,7 @@ const hasFailedImage = computed(() =>
 );
 
 const blocksKnown = computed(() =>
-  !isEditMode || Boolean(selectedBlock.value) || site.blocks.length > 0 || blog.value
+  !isEditMode || Boolean(selectedBlock.value) || site.blocks.length > 0
 );
 
 const hasVisibilityMismatchMedia = computed(() => {
@@ -305,17 +284,21 @@ function loadDraftForCurrentUser() {
   const uid = auth.currentUid;
   if (!uid) return;
   const saved = prefs.readComposeDraft(uid);
-  const topic = campusTopic(requestedTopic, !blog.value && site.config.campusTopicsEnabled,
+  const topic = campusTopic(requestedTopic, site.config.campusTopicsEnabled,
     site.config.allowAnonymous, pollsAvailable.value);
-  if (topic && !topic.anonymous && saved?.topicId === topic.id) {
+  // Drafts predating postKind were written in the full editor, even before a title was typed.
+  const draftKind = saved?.postKind ?? 'article';
+  const differentKind = Boolean(saved && requestedKind && draftKind !== requestedKind);
+  if (topic && !topic.anonymous && saved?.topicId === topic.id && !differentKind) {
     activeTopic.value = topic;
   } else if (topic) {
     // Keep a separate unfinished draft intact, including on publish, discard or account switch.
     preserveDraft.value = Boolean(saved);
     activeTopic.value = topic;
     blockId.value = campusBoard(postableBlocks.value, topic)?.id ?? '';
-    title.value = topic.title;
-    content.value = topic.body ?? '';
+    postKind.value = requestedKind ?? (topic.title ? 'article' : 'moment');
+    title.value = isArticle.value ? topic.title : '';
+    content.value = isArticle.value ? topic.body ?? '' : [topic.title, topic.body].filter(Boolean).join('\n\n');
     tagsText.value = topic.tag;
     isAnonymous.value = Boolean(topic.anonymous);
     if (topic.options) {
@@ -332,6 +315,11 @@ function loadDraftForCurrentUser() {
     return;
   }
   if (!saved) return;
+  if (differentKind) {
+    preserveDraft.value = true;
+    return;
+  }
+  postKind.value = draftKind;
 
   if (saved.blockId) {
     // A removed or read-only board must not silently redirect a saved draft.
@@ -414,9 +402,7 @@ function resetComposeFields() {
   unavailableTopic.value = '';
   for (const img of images.value) {
     img.cancel?.();
-    if (img.previewUrl.startsWith('blob:')) {
-      URL.revokeObjectURL(img.previewUrl);
-    }
+    releasePreview(img.previewUrl);
   }
   images.value = [];
   for (const entry of attachments.value) entry.cancel?.();
@@ -484,18 +470,50 @@ function cancelCompose() {
     router.back();
   } else if (isEditMode) {
     void router.replace('/post/' + encodeURIComponent(editPostId));
-  } else if (!blog.value && requestedBlock && postableBlocks.value.some(b => b.slug === requestedBlock)) {
+  } else if (requestedBlock && postableBlocks.value.some(b => b.slug === requestedBlock)) {
     void router.replace({ path: '/articles', query: { block: requestedBlock } });
   } else {
     void router.replace('/');
   }
 }
 
-function handleFilesSelected(evt: Event) {
+function enqueueUpload<T extends UploadEntry>(list: Ref<T[]>, entry: T, signal: AbortSignal) {
+  const index = list.value.push(entry) - 1;
+  return () => {
+    if (signal.aborted || isUnmounted) return true;
+    // Appends leave the slot stable. Removing an earlier file can shift the entry.
+    const items = list.value;
+    return items[index]?.localId !== entry.localId && !items.some(item => item.localId === entry.localId);
+  };
+}
+
+function markUploaded(entry: UploadEntry, status: string) {
+  entry.status = status === 'review' ? 'review' : 'approved';
+  entry.progress = 100;
+}
+
+function finishUpload(entry: UploadEntry, done: UploadCompleteResult, blocked: string) {
+  if (done.status === 'blocked') {
+    entry.status = 'error';
+    entry.errorText = done.message || blocked;
+  } else {
+    markUploaded(entry, done.status);
+  }
+}
+
+function releasePreview(url: string) {
+  if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+}
+
+function takeFiles(evt: Event) {
   const input = evt.target as HTMLInputElement;
   const files = Array.from(input.files || []);
   input.value = '';
-  void addImages(files);
+  return files;
+}
+
+function handleFilesSelected(evt: Event) {
+  void addImages(takeFiles(evt));
 }
 
 async function addImages(files: File[]) {
@@ -525,7 +543,7 @@ async function addImages(files: File[]) {
       progress: 5,
       sizeText: formatBytes(file.size),
     });
-    images.value.push(entry);
+    const inactive = enqueueUpload(images, entry, controller.signal);
 
     try {
       const compressed = await compressImageForUpload(file, {
@@ -535,10 +553,8 @@ async function addImages(files: File[]) {
           entry.progress = Math.round(p.percent * 0.35);
         },
       });
-      if (controller.signal.aborted || isUnmounted || !images.value.some((i) => i.localId === entry.localId)) {
-        if (compressed.previewUrl.startsWith('blob:')) {
-          URL.revokeObjectURL(compressed.previewUrl);
-        }
+      if (inactive()) {
+        releasePreview(compressed.previewUrl);
         if (isUnmounted) return;
         continue;
       }
@@ -556,16 +572,12 @@ async function addImages(files: File[]) {
         visibility: currentMediaVisibility,
         filename: `${compressed.sha256.slice(0, 12)}.${compressed.extension}`,
       }, { signal: controller.signal });
-      if (controller.signal.aborted || isUnmounted || !images.value.some((i) => i.localId === entry.localId)) {
-        if (isUnmounted) return;
-        continue;
-      }
+      if (inactive()) continue;
 
       entry.mediaId = presign.mediaId;
 
       if (presign.deduplicated) {
-        entry.status = presign.status === 'review' ? 'review' : 'approved';
-        entry.progress = 100;
+        markUploaded(entry, presign.status);
         continue;
       }
 
@@ -583,31 +595,16 @@ async function addImages(files: File[]) {
         presign.requiredHeaders,
         controller.signal
       );
-      if (controller.signal.aborted || isUnmounted || !images.value.some((i) => i.localId === entry.localId)) {
-        if (isUnmounted) return;
-        continue;
-      }
+      if (inactive()) continue;
 
       entry.status = 'checking';
       entry.progress = 90;
 
       const done = await api.completeUpload({ mediaId: presign.mediaId }, { signal: controller.signal });
-      if (controller.signal.aborted || isUnmounted || !images.value.some((i) => i.localId === entry.localId)) {
-        if (isUnmounted) return;
-        continue;
-      }
-      if (done.status === 'blocked') {
-        entry.status = 'error';
-        entry.errorText = done.message || '图片未通过安全审核';
-      } else {
-        entry.status = done.status === 'review' ? 'review' : 'approved';
-        entry.progress = 100;
-      }
+      if (inactive()) continue;
+      finishUpload(entry, done, '图片未通过安全审核');
     } catch (err) {
-      if (controller.signal.aborted || isUnmounted || !images.value.some((i) => i.localId === entry.localId)) {
-        if (isUnmounted) return;
-        continue;
-      }
+      if (inactive()) continue;
       entry.status = 'error';
       entry.errorText = err instanceof Error ? err.message : '图片处理或上传失败';
     } finally {
@@ -621,17 +618,12 @@ function removeImage(localId: string) {
   if (idx !== -1) {
     const [removed] = images.value.splice(idx, 1);
     removed?.cancel?.();
-    if (removed?.previewUrl.startsWith('blob:')) {
-      URL.revokeObjectURL(removed.previewUrl);
-    }
+    if (removed) releasePreview(removed.previewUrl);
   }
 }
 
 function handleAttachSelected(evt: Event) {
-  const input = evt.target as HTMLInputElement;
-  const files = Array.from(input.files || []);
-  input.value = '';
-  void addAttachments(files);
+  void addAttachments(takeFiles(evt));
 }
 
 async function addAttachments(files: File[]) {
@@ -687,8 +679,13 @@ async function addAttachments(files: File[]) {
       cancel: () => controller.abort(),
       sizeText: formatBytes(file.size),
     });
-    attachments.value.push(entry);
+    const inactive = enqueueUpload(attachments, entry, controller.signal);
     let activeMultipartMediaId: string | undefined;
+    function abortActiveUpload() {
+      const mediaId = activeMultipartMediaId;
+      activeMultipartMediaId = undefined;
+      if (mediaId) void api.abortMultipartUpload({ mediaId }).catch(() => {});
+    }
     try {
       const sha256 = await computeAttachmentSha256(file, controller.signal, fraction => {
         entry.progress = Math.round(fraction * 20);
@@ -705,7 +702,7 @@ async function addAttachments(files: File[]) {
         filename: file.name,
         allowMultipart: true,
       }, { signal: controller.signal });
-      if (controller.signal.aborted || isUnmounted || !attachments.value.some((a) => a.localId === entry.localId)) {
+      if (inactive()) {
         if (presign.multipart) {
           void api.abortMultipartUpload({ mediaId: presign.mediaId }).catch(() => {});
         }
@@ -713,8 +710,7 @@ async function addAttachments(files: File[]) {
       }
       entry.mediaId = presign.mediaId;
       if (presign.deduplicated) {
-        entry.status = presign.status === 'review' ? 'review' : 'approved';
-        entry.progress = 100;
+        markUploaded(entry, presign.status);
         continue;
       }
       let completedParts: UploadCompletedPart[] | undefined;
@@ -739,12 +735,8 @@ async function addAttachments(files: File[]) {
           controller.signal,
         );
       }
-      if (controller.signal.aborted || isUnmounted || !attachments.value.some((a) => a.localId === entry.localId)) {
-        if (activeMultipartMediaId) {
-          const abortId = activeMultipartMediaId;
-          activeMultipartMediaId = undefined;
-          void api.abortMultipartUpload({ mediaId: abortId }).catch(() => {});
-        }
+      if (inactive()) {
+        abortActiveUpload();
         continue;
       }
       entry.status = 'checking';
@@ -753,21 +745,11 @@ async function addAttachments(files: File[]) {
         completedParts ? { mediaId: presign.mediaId, parts: completedParts } : { mediaId: presign.mediaId },
         { timeoutMs: ATTACHMENT_VERIFY_TIMEOUT_MS, signal: controller.signal },
       );
-      if (controller.signal.aborted || isUnmounted || !attachments.value.some((a) => a.localId === entry.localId)) continue;
-      if (done.status === 'blocked') {
-        entry.status = 'error';
-        entry.errorText = done.message || '附件未通过审核';
-      } else {
-        entry.status = done.status === 'review' ? 'review' : 'approved';
-        entry.progress = 100;
-      }
+      if (inactive()) continue;
+      finishUpload(entry, done, '附件未通过审核');
     } catch (err) {
-      if (activeMultipartMediaId) {
-        const abortId = activeMultipartMediaId;
-        activeMultipartMediaId = undefined;
-        void api.abortMultipartUpload({ mediaId: abortId }).catch(() => {});
-      }
-      if (controller.signal.aborted || isUnmounted || !attachments.value.some((a) => a.localId === entry.localId)) continue;
+      abortActiveUpload();
+      if (inactive()) continue;
       entry.status = 'error';
       entry.errorText = err instanceof Error ? err.message : '附件上传失败';
     } finally {
@@ -812,7 +794,7 @@ async function saveDraft() {
   if (canWithdraw.value) {
     const session = editorSession.value;
     const ok = await confirmAction({
-      title: '撤回为草稿？', message: title.value, confirmText: '撤回', danger: true,
+      title: '撤回为草稿？', message: isArticle.value ? title.value : content.value.slice(0, 60), confirmText: '撤回', danger: true,
     });
     if (!ok || isUnmounted || session !== editorSession.value) return;
   }
@@ -820,7 +802,7 @@ async function saveDraft() {
 }
 
 async function submitPost(submitAsDraft = false) {
-  if (blogReadOnly.value || submitting.value || !editReady.value || loadingEdit.value) return;
+  if (submitting.value || !editReady.value || loadingEdit.value) return;
   clearError();
   careNotice.value = '';
   pendingSubmittedWithCare.value = false;
@@ -832,21 +814,21 @@ async function submitPost(submitAsDraft = false) {
 
   const trimmedTitle = title.value.trim();
   const trimmedContent = content.value.trim();
-  if (!isEditMode && isAnonymous.value && (!site.config.allowAnonymous || blog.value)) {
-    submitError.value = '匿名发布已关闭，帖子未发布';
+  if (!isEditMode && isAnonymous.value && !site.config.allowAnonymous) {
+    submitError.value = '匿名发布已关闭';
     return;
   }
   // Empty poll controls can disappear when the plugin is disabled. Never discard filled options.
   if (!isEditMode && hasPollContent.value && !pollsAvailable.value) {
-    submitError.value = '投票已关闭，帖子未发布';
+    submitError.value = '投票已关闭';
     return;
   }
-  if (!trimmedTitle) {
-    fail('compose-title', blog.value ? '请填写文章标题' : '请填写帖子标题');
+  if (isArticle.value && !trimmedTitle) {
+    fail('compose-title', '请填写长文标题');
     return;
   }
   if (!trimmedContent) {
-    fail('compose-body', '请填写正文');
+    fail('compose-body', isArticle.value ? '请填写正文' : '请填写说说内容');
     return;
   }
   if (hasUploadingImage.value) {
@@ -861,15 +843,15 @@ async function submitPost(submitAsDraft = false) {
     submitError.value = '可见性不匹配，请移除重传';
     return;
   }
-  if (!blog.value && !isEditMode && !postableBlocks.value.some(b => b.id === blockId.value)) {
+  if (!isEditMode && !postableBlocks.value.some(b => b.id === blockId.value)) {
     fail('compose-block', postableBlocks.value.length ? '请选择板块' : '暂无可用板块');
     return;
   }
 
-  const cleanSlug = slug.value.trim().toLowerCase() || undefined;
-  const cleanSeries = seriesName.value.trim() || undefined;
+  const cleanSlug = isArticle.value ? slug.value.trim().toLowerCase() || undefined : undefined;
+  const cleanSeries = isArticle.value ? seriesName.value.trim() || undefined : undefined;
   const parsedTags = parseTagList();
-  const customSeo = buildCustomSeoPayload();
+  const customSeo = isArticle.value ? buildCustomSeoPayload() : undefined;
   let targetStatus: 'published' | 'draft' | 'scheduled' = submitAsDraft ? 'draft' : 'published';
   let scheduledIso: string | undefined;
   if (!submitAsDraft && editableSchedule.value && scheduledAtLocal.value) {
@@ -926,7 +908,7 @@ async function submitPost(submitAsDraft = false) {
       const before = originalFields;
       if (!before) return;
       const patch: Parameters<typeof api.updatePost>[0] = { id: editPostId };
-      if (title.value !== before.title) patch.title = trimmedTitle;
+      if (isArticle.value && title.value !== before.title) patch.title = trimmedTitle;
       if (content.value !== before.content) patch.content = trimmedContent;
       if (slug.value !== before.slug) patch.slug = cleanSlug ?? null;
       if (seriesName.value !== before.seriesName) patch.seriesName = cleanSeries ?? null;
@@ -961,7 +943,7 @@ async function submitPost(submitAsDraft = false) {
           ? '发布成功' : '已保存修改', 'success');
       const target = status === 'draft' || status === 'scheduled' || status === 'pending'
         ? '/me' : '/post/' + encodeURIComponent(res.post?.slug || editPostId);
-      if (!blog.value) void site.refreshBlocks(true);
+      void site.refreshBlocks(true);
       if (!submitAsDraft && window.history.state?.back?.split(/[?#]/)[0] === target) router.back();
       else void router.replace(target);
       return;
@@ -969,18 +951,19 @@ async function submitPost(submitAsDraft = false) {
 
     const blk = selectedBlock.value;
     const res = await api.createPost({
-      blockId: blog.value ? undefined : blk?.id || blockId.value || undefined,
-      block: blog.value ? undefined : blk?.slug || undefined,
-      title: trimmedTitle,
+      blockId: blk?.id || blockId.value || undefined,
+      block: blk?.slug || undefined,
+      postKind: postKind.value,
+      ...(isArticle.value ? { title: trimmedTitle } : {}),
       content: trimmedContent,
       ...(cleanSlug ? { slug: cleanSlug } : {}),
       ...(cleanSeries ? { seriesName: cleanSeries } : {}),
       ...(parsedTags.length ? { tags: parsedTags } : {}),
       status: targetStatus,
       ...(scheduledIso ? { scheduledAt: scheduledIso } : {}),
-      tocEnabled: tocEnabled.value,
+      tocEnabled: isArticle.value && tocEnabled.value,
       ...(customSeo ? { customSeo } : {}),
-      isAnonymous: !blog.value && isAnonymous.value,
+      isAnonymous: isAnonymous.value,
       visibility: visibility.value,
       allowedUserIds,
       mediaIds: readyMediaIds.value.length ? readyMediaIds.value : undefined,
@@ -999,12 +982,12 @@ async function submitPost(submitAsDraft = false) {
       careNotice.value = res.careNotice;
     }
 
-    if (res.status === 'published' && !blog.value && visibility.value === 'public') void site.refreshBlocks(true);
+    if (res.status === 'published' && visibility.value === 'public') void site.refreshBlocks(true);
     if (res.status === 'draft' || res.status === 'scheduled') {
       site.notify(res.status === 'draft' ? '已存为草稿' : '已设定时发布', 'success');
       void router.replace('/me');
     } else if (res.status === 'pending') {
-      site.notify(res.message || '帖子已提交，等待审核', 'info', 4500);
+      site.notify(res.message || '已提交，等待审核', 'info', 4500);
       if (res.careNotice) {
         clearCurrentDraft();
         pendingSubmittedWithCare.value = true;
@@ -1050,6 +1033,7 @@ watch(
     restoring = true;
     try {
       preserveDraft.value = false;
+      postKind.value = requestedKind ?? 'moment';
       submitted.value = false;
       saveFailed.value = false;
       pendingSubmittedWithCare.value = false;
@@ -1077,7 +1061,7 @@ watch(postableBlocks, list => {
   }
 });
 
-watch([visibility, pollEnabled, pollsAvailable], clearError);
+watch([postKind, visibility, pollEnabled, pollsAvailable], clearError);
 
 async function loadEditPost() {
   if (!editPostId) return;
@@ -1089,12 +1073,13 @@ async function loadEditPost() {
     if (seq !== editSeq || isUnmounted) return;
     const p = res.post;
     if (!p || !res.isOwner) {
-      submitError.value = '帖子不存在';
+      submitError.value = '动态不存在';
       return;
     }
     if (p.blockId) blockId.value = p.blockId;
     editBlockIsPrivate.value = Boolean((p as { blockIsPrivate?: boolean }).blockIsPrivate);
-    title.value = p.title || '';
+    postKind.value = p.postKind ?? 'article';
+    title.value = isArticle.value ? p.title || '' : '';
     content.value = p.content || '';
     slug.value = p.slug || '';
     seriesName.value = p.seriesName || '';
@@ -1133,6 +1118,7 @@ async function loadEditPost() {
     nextMediaOrder = allMediaIds.length;
     images.value = [];
     attachments.value = [];
+    const privateImageIds = new Set<string>();
     allMediaIds.forEach((id, i) => {
       const m = previews.get(id);
       if (m && m.mediaKind && m.mediaKind !== 'image') {
@@ -1149,6 +1135,7 @@ async function loadEditPost() {
           sizeText: m.sizeBytes ? formatBytes(m.sizeBytes) : '',
         });
       } else {
+        if (id) privateImageIds.add(id);
         images.value.push({
           order: i,
           localId: `existing-${id}-${i}`,
@@ -1165,9 +1152,6 @@ async function loadEditPost() {
     originalMediaIds = readyMediaIds.value;
     initialEdit = editSnapshot();
     editReady.value = true;
-    const privateImageIds = new Set(
-      images.value.map((entry) => entry.mediaId).filter((id): id is string => Boolean(id))
-    );
     const privateItems = (p.media || []).filter(
       (m) =>
         !m.url &&
@@ -1192,7 +1176,7 @@ async function loadEditPost() {
       );
     }
   } catch (err) {
-    if (seq === editSeq) submitError.value = err instanceof ApiError ? err.message : '加载帖子失败';
+    if (seq === editSeq) submitError.value = err instanceof ApiError ? err.message : '加载动态失败';
   } finally {
     if (seq === editSeq) loadingEdit.value = false;
   }
@@ -1203,35 +1187,40 @@ onUnmounted(() => {
   for (const entry of attachments.value) entry.cancel?.();
   for (const img of images.value) img.cancel?.();
   if (draftTimer !== null) saveDraftNow();
-  for (const img of images.value) {
-    if (img.previewUrl.startsWith('blob:')) URL.revokeObjectURL(img.previewUrl);
-  }
+  for (const img of images.value) releasePreview(img.previewUrl);
 });
 </script>
 
 <template>
-  <div v-if="blogReadOnly" class="ds-card ds-mobile-flat max-w-[800px] mx-auto p-8 text-center">
-    <p class="mb-3">仅站长可写文章</p><RouterLink to="/" class="ds-btn">返回首页</RouterLink>
-  </div>
-  <div v-else-if="!auth.currentUid" class="ds-card ds-mobile-flat max-w-[800px] mx-auto p-8 text-center">
+  <div v-if="!auth.currentUid" class="ds-card ds-mobile-flat max-w-[800px] mx-auto p-8 text-center">
     <p v-if="!auth.initialized && site.loading" role="status">加载中…</p>
     <button v-else-if="!auth.initialized && !site.bootstrapped" type="button" class="ds-btn" @click="site.loadBootstrap()">重试</button>
-    <button v-else type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">登录后发帖</button>
+    <button v-else type="button" class="ds-btn ds-btn--primary" @click="auth.openAuthModal('login')">登录后发布</button>
   </div>
   <div v-else-if="unavailableTopic" class="ds-card ds-mobile-flat max-w-[800px] mx-auto p-8 text-center">
     <p role="status" class="mb-3">{{ unavailableTopic }}</p>
     <RouterLink to="/" class="ds-btn">返回首页</RouterLink>
   </div>
-  <div v-else class="max-w-[900px] lg:max-w-[var(--ds-workspace-width)] mx-auto">
+  <div v-else class="max-w-[900px] mx-auto" :class="isArticle ? 'lg:max-w-[var(--ds-workspace-width)]' : 'lg:max-w-[1100px]'">
     <div class="ds-card ds-mobile-flat px-4 pb-5 md:px-8 md:py-6 flex flex-col gap-3">
-      <header class="flex flex-wrap justify-between gap-1 items-center min-h-14 border-b border-[var(--ds-color-border)] max-md:sticky max-md:top-0 max-md:z-10 max-md:-mx-4 max-md:px-4 max-md:bg-[var(--ds-color-surface)] md:pb-4">
-        <button type="button" class="compose-tool justify-self-start" :disabled="submitting" @click="cancelCompose">
+      <header class="compose-header max-md:sticky max-md:top-0 max-md:z-10 max-md:-mx-4 max-md:px-4 max-md:bg-[var(--ds-color-surface-soft)]">
+        <button type="button" class="compose-tool" :disabled="submitting" @click="cancelCompose">
           取消
         </button>
-        <h1 class="text-lg font-semibold max-[380px]:sr-only">{{ blog ? (isEditMode ? '编辑文章' : '写文章') : (isEditMode ? '编辑帖子' : '发帖') }}</h1>
-        <div class="justify-self-end flex items-center gap-2">
+        <h1 class="text-lg font-semibold max-[380px]:sr-only" :class="{ 'sr-only': !isEditMode }">
+          {{ isEditMode ? (editReady ? '编辑' + kindLabel : '编辑') : '发布' + kindLabel }}
+        </h1>
+        <div v-if="!isEditMode" class="kind-options ds-segment" role="group" aria-label="发布类型">
+          <button type="button" :aria-pressed="!isArticle" :disabled="submitting" @click="postKind = 'moment'">
+            <IconSvg name="chat" :size="18" />说说
+          </button>
+          <button type="button" :aria-pressed="isArticle" :disabled="submitting" @click="postKind = 'article'">
+            <IconSvg name="article" :size="18" />长文
+          </button>
+        </div>
+        <div class="compose-actions">
           <button
-            type="button" class="ds-btn min-h-11 md:min-h-10"
+            type="button" class="ds-btn ds-btn--ghost min-h-11 md:min-h-10"
             :disabled="submitting || hasUploadingImage || loadingEdit || !editReady"
             v-if="!isEditMode || originalStatus === 'draft' || canWithdraw"
             @click="saveDraft"
@@ -1262,8 +1251,7 @@ onUnmounted(() => {
       <Transition name="ds-expand">
         <div
           v-if="!auth.isLoggedIn"
-          class="px-4 py-3 rounded-[var(--ds-radius-md)] border flex items-center justify-between gap-3 flex-wrap text-[0.8125rem]"
-          style="background: var(--ds-color-brand-soft); border-color: color-mix(in srgb, var(--ds-color-brand) 30%, transparent)"
+          class="px-4 py-3 rounded-[var(--ds-radius-md)] bg-[var(--ds-color-brand-soft)] flex items-center justify-between gap-3 flex-wrap text-[0.8125rem]"
         >
           <span>{{ auth.sessionExpired ? '登录已过期，请重新登录' : '请先登录' }}</span>
           <button type="button" class="ds-btn ds-btn--primary ds-btn--sm" @click="auth.openAuthModal('login')">
@@ -1285,7 +1273,7 @@ onUnmounted(() => {
             to="/me"
             class="ds-btn ds-btn--sm no-underline shrink-0"
           >
-            我的帖子
+            我的动态
           </RouterLink>
         </div>
       </Transition>
@@ -1296,23 +1284,116 @@ onUnmounted(() => {
           <span v-if="activeTopic" class="font-semibold text-[var(--ds-color-brand-text)]">{{ activeTopic.tag }}</span>
           <span v-if="isAnonymous" role="status">对同学匿名，站长可查看账号昵称。请勿透露个人信息。</span>
           <span v-if="preserveDraft" class="text-[var(--ds-color-text-3)]">原草稿已保留，本次不自动保存</span>
+          <RouterLink v-if="preserveDraft" to="/compose" class="text-[var(--ds-color-brand-text)]">继续原稿</RouterLink>
         </div>
         <div class="compose-grid">
-          <MarkdownEditor
-            :key="editorSession" v-model="content" v-model:title="title"
-            :body-placeholder="activeTopic?.placeholder"
-            :article="blog" :disabled="submitting" :can-upload="remainingMedia > 0"
-            :field="field" :invalid-id="invalidId" :error="submitError"
-            @invalid="fail('compose-body', $event)" @submit="submitPost(originalStatus === 'draft')"
-            @upload="fileInputEl?.click()" @images="addImages"
-          />
+          <div class="min-w-0">
+            <MarkdownEditor
+              :key="editorSession + postKind" v-model="content" v-model:title="title"
+              :body-placeholder="activeTopic?.placeholder"
+              :article="isArticle" :disabled="submitting" :can-upload="remainingMedia > 0"
+              :field="field" :invalid-id="invalidId" :error="submitError"
+              @invalid="fail('compose-body', $event)" @submit="submitPost(originalStatus === 'draft')"
+              @upload="fileInputEl?.click()" @images="addImages"
+            />
 
-          <section aria-label="发布设置" class="min-w-0 lg:border-l lg:border-[var(--ds-color-border)] lg:pl-6">
+            <input
+              ref="fileInputEl"
+              type="file"
+              accept="image/jpeg,image/png,image/webp,image/gif"
+              multiple
+              class="hidden"
+              @change="handleFilesSelected"
+            />
+            <input
+              ref="attachInputEl"
+              type="file"
+              :accept="attachmentAccept"
+              multiple
+              class="hidden"
+              @change="handleAttachSelected"
+            />
+
+            <div class="flex flex-wrap gap-x-5 items-center mt-2 py-1">
+              <button type="button" class="compose-tool" :disabled="!remainingMedia" @click="fileInputEl?.click()">
+                <IconSvg name="image" :size="18" /> 添加图片
+                <span v-if="mediaCount" class="tabular-nums text-[0.8125rem]">{{ mediaCount }}/{{ MAX_IMAGES_PER_POST }}</span>
+              </button>
+              <div class="inline-flex items-center gap-1.5">
+                <button type="button" class="compose-tool" :disabled="!remainingAttachments"
+                  aria-describedby="compose-attachment-limit" @click="attachInputEl?.click()">
+                  <IconSvg name="upload" :size="17" /> 附件/音视频
+                </button>
+                <span id="compose-attachment-limit" class="text-xs text-[var(--ds-color-text-3)]">单文件 ≤ {{ attachmentLimitText }}</span>
+              </div>
+              <label v-if="!isEditMode && (pollsAvailable || hasPollContent)" class="compose-choice">
+                <input v-model="pollEnabled" type="checkbox" />
+                <IconSvg name="poll" :size="17" /> {{ pollsAvailable ? '添加投票' : '投票已关闭' }}
+              </label>
+            </div>
+
+            <div v-if="attachments.length" class="flex flex-col gap-1.5 pb-2">
+              <div
+                v-for="att in attachments"
+                :key="att.localId"
+                class="flex items-center justify-between gap-2 px-3 py-2 rounded-[var(--ds-radius-sm)] bg-[var(--ds-color-surface-soft)] text-xs"
+              >
+                <span class="truncate">{{ att.name }} <span class="text-[var(--ds-color-text-3)]">{{ att.sizeText }}</span></span>
+                <span v-if="att.status === 'uploading'" class="text-[var(--ds-color-text-3)] shrink-0">{{ att.progress }}%</span>
+                <span v-else-if="att.status === 'checking'" class="text-[var(--ds-color-text-3)] shrink-0" role="status">校验中…</span>
+                <span v-else-if="att.status === 'error'" class="text-[var(--ds-color-danger)]">{{ att.errorText }}</span>
+                <span v-else-if="att.visibility !== requiredMediaVisibility" class="text-[var(--ds-color-danger)]">可见性不匹配</span>
+                <button type="button" class="text-[var(--ds-color-danger)] shrink-0 cursor-pointer min-h-11 min-w-11"
+                  :aria-label="'移除附件 ' + att.name" @click="removeAttachment(att.localId)">移除</button>
+              </div>
+            </div>
+
+            <TransitionGroup v-if="images.length" name="ds-list" tag="div" class="compose-photos relative pb-3">
+              <div
+                v-for="img in images"
+                :key="img.localId"
+                class="relative aspect-square rounded-[var(--ds-radius-md)] overflow-hidden flex flex-col items-center justify-center text-center"
+                style="background: var(--ds-color-surface-soft)"
+              >
+                <img v-if="img.previewUrl" :src="img.previewUrl" alt="待上传图片" class="w-full h-full object-cover" />
+                <Transition name="ds-fade">
+                  <div
+                    v-if="img.status !== 'approved' || isImageVisibilityMismatch(img)"
+                    class="absolute inset-0 bg-black/55 text-white p-1.5 flex flex-col items-center justify-center gap-1 text-[0.6875rem]"
+                  >
+                    <Transition name="ds-fade" mode="out-in">
+                      <span v-if="img.status === 'compressing'" key="compressing">压缩中 {{ img.progress }}%</span>
+                      <span v-else-if="img.status === 'uploading'" key="uploading">上传中 {{ img.progress }}%</span>
+                      <span v-else-if="img.status === 'checking'" key="checking">审核中…</span>
+                      <span v-else-if="img.status === 'error'" key="error" class="text-red-300 leading-tight">{{ img.errorText }}</span>
+                      <span v-else-if="isImageVisibilityMismatch(img)" key="mismatch" class="text-amber-300 font-semibold leading-tight">可见性不匹配，请移除重传</span>
+                      <span v-else-if="img.status === 'review'" key="review" class="text-amber-300 font-semibold">待人工审核</span>
+                    </Transition>
+                  </div>
+                </Transition>
+                <button
+                  type="button"
+                  class="absolute top-1.5 right-1.5 w-8 h-8 rounded-full bg-black/65 text-white border-0 flex items-center justify-center cursor-pointer transition-transform hover:scale-105 active:scale-95 after:absolute after:-inset-1.5"
+                  aria-label="移除图片"
+                  @click="removeImage(img.localId)"
+                >
+                  <IconSvg name="x" :size="13" />
+                </button>
+              </div>
+
+            </TransitionGroup>
+
+            <PollEditor v-if="!isEditMode && pollsAvailable && pollEnabled"
+              v-model:options="pollOptions" v-model:multiple="pollMultiple" v-model:hours="pollExpireHours"
+              :field="field" :invalid-id="invalidId" :submit-error="submitError" />
+          </div>
+
+          <section aria-label="发布设置" class="min-w-0 max-lg:mt-3">
             <h2 class="hidden lg:block font-semibold pt-2">发布设置</h2>
-            <div v-if="!blog" class="flex flex-wrap gap-x-3 items-center justify-between pt-2">
+            <div class="flex flex-wrap gap-x-3 items-center justify-between pt-2">
               <div class="flex min-w-0 flex-1 gap-3 items-center">
                 <label for="compose-block" class="shrink-0 text-sm text-[var(--ds-color-text-3)]">板块</label>
-                <select v-bind="field('compose-block')" v-model="blockId" class="compose-board" :disabled="isEditMode">
+                <select v-bind="field('compose-block')" v-model="blockId" class="ds-select compose-board" :disabled="isEditMode">
                   <option v-if="!postableBlocks.some(b => b.id === blockId)" :value="blockId" disabled>
                     {{ isEditMode && selectedBlock ? selectedBlock.name : postableBlocks.length ? '请选择板块' : '暂无可用板块' }}
                   </option>
@@ -1355,66 +1436,15 @@ onUnmounted(() => {
               </div>
             </Transition>
 
-            <input
-              ref="fileInputEl"
-              type="file"
-              accept="image/jpeg,image/png,image/webp,image/gif"
-              multiple
-              class="hidden"
-              @change="handleFilesSelected"
-            />
-            <input
-              ref="attachInputEl"
-              type="file"
-              :accept="attachmentAccept"
-              multiple
-              class="hidden"
-              @change="handleAttachSelected"
-            />
-
-            <div class="flex flex-wrap gap-x-5 items-center border-t border-[var(--ds-color-border)] mt-2 py-1">
-              <button type="button" class="compose-tool" :disabled="!remainingMedia" @click="fileInputEl?.click()">
-                <IconSvg name="image" :size="18" /> 添加图片
-                <span v-if="mediaCount" class="tabular-nums text-[0.8125rem]">{{ mediaCount }}/{{ MAX_IMAGES_PER_POST }}</span>
-              </button>
-              <div class="inline-flex items-center gap-1.5">
-                <button type="button" class="compose-tool" :disabled="!remainingAttachments"
-                  aria-describedby="compose-attachment-limit" @click="attachInputEl?.click()">
-                  <IconSvg name="upload" :size="17" /> 附件/音视频
-                </button>
-                <span id="compose-attachment-limit" class="text-xs text-[var(--ds-color-text-3)]">单文件 ≤ {{ attachmentLimitText }}</span>
-              </div>
-              <label v-if="!isEditMode && (pollsAvailable || hasPollContent)" class="compose-choice">
-                <input v-model="pollEnabled" type="checkbox" />
-                <IconSvg name="poll" :size="17" /> {{ pollsAvailable ? '添加投票' : '投票已关闭' }}
-              </label>
-            </div>
-
-            <div v-if="attachments.length" class="flex flex-col gap-1.5 pb-2">
-              <div
-                v-for="att in attachments"
-                :key="att.localId"
-                class="flex items-center justify-between gap-2 px-3 py-2 rounded-[var(--ds-radius-sm)] border border-[var(--ds-color-border)] text-xs"
-              >
-                <span class="truncate">{{ att.name }} <span class="text-[var(--ds-color-text-3)]">{{ att.sizeText }}</span></span>
-                <span v-if="att.status === 'uploading'" class="text-[var(--ds-color-text-3)] shrink-0">{{ att.progress }}%</span>
-                <span v-else-if="att.status === 'checking'" class="text-[var(--ds-color-text-3)] shrink-0" role="status">校验中…</span>
-                <span v-else-if="att.status === 'error'" class="text-[var(--ds-color-danger)]">{{ att.errorText }}</span>
-                <span v-else-if="att.visibility !== requiredMediaVisibility" class="text-[var(--ds-color-danger)]">可见性不匹配</span>
-                <button type="button" class="text-[var(--ds-color-danger)] shrink-0 cursor-pointer min-h-11 min-w-11"
-                  :aria-label="'移除附件 ' + att.name" @click="removeAttachment(att.localId)">移除</button>
-              </div>
-            </div>
-
-            <div class="flex flex-col gap-2.5 pt-3 mt-2 border-t border-[var(--ds-color-border)]">
+            <div class="flex flex-col gap-2.5 pt-3 mt-2">
               <input
                 v-model="tagsText"
                 type="text"
                 class="ds-input"
                 :placeholder="commaSeparatedTags ? '标签，逗号分隔' : '标签，空格或逗号分隔'"
-                aria-label="文章标签"
+                aria-label="标签"
               />
-              <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2">
+              <div v-if="isArticle" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2">
                 <input
                   v-model="seriesName"
                   type="text"
@@ -1433,20 +1463,17 @@ onUnmounted(() => {
                 />
               </div>
               <div class="flex flex-wrap items-center justify-between gap-2">
-                <select v-model="tocEnabled" aria-label="目录大纲" class="ds-input !w-auto min-w-0 max-w-full text-xs">
+                <select v-if="isArticle" v-model="tocEnabled" aria-label="目录大纲" class="ds-input !w-auto min-w-0 max-w-full text-xs">
                   <option :value="true">目录：自动</option>
                   <option :value="false">目录：关闭</option>
                 </select>
-                <input
-                  v-if="editableSchedule"
-                  v-model="scheduledAtLocal"
-                  type="datetime-local"
-                  class="ds-input !w-auto min-w-0 max-w-full text-xs"
-                  aria-label="定时发布时间"
-                />
+                <label v-if="editableSchedule" class="flex items-center flex-wrap gap-2 text-sm text-[var(--ds-color-text-2)]">
+                  定时发布
+                  <input v-model="scheduledAtLocal" type="datetime-local" class="ds-input !w-auto min-w-0 max-w-full text-xs" aria-label="定时发布时间" />
+                </label>
               </div>
-              <details class="text-xs text-[var(--ds-color-text-3)]">
-                <summary class="cursor-pointer select-none py-1">SEO 设置</summary>
+              <details v-if="isArticle" class="text-xs text-[var(--ds-color-text-3)]">
+                <summary class="cursor-pointer select-none py-3">SEO 设置</summary>
                 <div class="flex flex-col gap-2 pt-2">
                   <label class="flex flex-col gap-1 text-[var(--ds-color-text-2)]">SEO 标题
                     <input id="seo-title" v-model="seoMetaTitle" type="text" maxlength="120" class="ds-input" />
@@ -1460,44 +1487,6 @@ onUnmounted(() => {
                 </div>
               </details>
             </div>
-            <TransitionGroup v-if="images.length" name="ds-list" tag="div" class="flex flex-wrap gap-3 relative pb-3">
-              <div
-                v-for="img in images"
-                :key="img.localId"
-                class="relative w-28 h-28 rounded-[var(--ds-radius-md)] overflow-hidden border border-[var(--ds-color-border)] flex flex-col items-center justify-center text-center"
-                style="background: var(--ds-color-surface-soft)"
-              >
-                <img v-if="img.previewUrl" :src="img.previewUrl" alt="待上传图片" class="w-full h-full object-cover" />
-                <Transition name="ds-fade">
-                  <div
-                    v-if="img.status !== 'approved' || isImageVisibilityMismatch(img)"
-                    class="absolute inset-0 bg-black/55 text-white p-1.5 flex flex-col items-center justify-center gap-1 text-[0.6875rem]"
-                  >
-                    <Transition name="ds-fade" mode="out-in">
-                      <span v-if="img.status === 'compressing'" key="compressing">压缩中 {{ img.progress }}%</span>
-                      <span v-else-if="img.status === 'uploading'" key="uploading">上传中 {{ img.progress }}%</span>
-                      <span v-else-if="img.status === 'checking'" key="checking">审核中…</span>
-                      <span v-else-if="img.status === 'error'" key="error" class="text-red-300 leading-tight">{{ img.errorText }}</span>
-                      <span v-else-if="isImageVisibilityMismatch(img)" key="mismatch" class="text-amber-300 font-semibold leading-tight">可见性不匹配，请移除重传</span>
-                      <span v-else-if="img.status === 'review'" key="review" class="text-amber-300 font-semibold">待人工审核</span>
-                    </Transition>
-                  </div>
-                </Transition>
-                <button
-                  type="button"
-                  class="absolute top-1 right-1 w-8 h-8 rounded-full bg-black/65 text-white border-0 flex items-center justify-center cursor-pointer transition-transform hover:scale-105 active:scale-95"
-                  aria-label="移除图片"
-                  @click="removeImage(img.localId)"
-                >
-                  <IconSvg name="x" :size="13" />
-                </button>
-              </div>
-
-            </TransitionGroup>
-
-            <PollEditor v-if="!isEditMode && pollsAvailable && pollEnabled"
-              v-model:options="pollOptions" v-model:multiple="pollMultiple" v-model:hours="pollExpireHours"
-              :field="field" :invalid-id="invalidId" :submit-error="submitError" />
           </section>
         </div>
       </fieldset>
@@ -1518,18 +1507,48 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.compose-header, .compose-actions {
+  display: flex;
+  align-items: center;
+}
+.compose-header {
+  min-height: 56px;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px;
+}
+.compose-actions { gap: 8px; }
+.compose-photos {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 96px), 1fr));
+  gap: 8px;
+}
+.kind-options button {
+  min-width: 64px;
+  min-height: var(--ds-control-touch);
+  font-size: var(--ds-text-md);
+}
+@media (max-width: 480px) {
+  .compose-photos { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .compose-actions { gap: 2px; }
+  .kind-options button { min-width: 44px; padding-inline: 4px; }
+  .kind-options button :deep(svg) { display: none; }
+  .compose-actions .ds-btn { padding-inline: 8px; }
+}
+@media (max-width: 359px) {
+  .kind-options { order: 1; flex-basis: 100%; }
+  .kind-options button { flex: 1; }
+}
 @media (min-width: 1024px) {
   .compose-grid {
     display: grid;
     grid-template-columns: minmax(0, 1fr) clamp(320px, 29%, 400px);
-    gap: 24px;
+    gap: 32px;
   }
 }
 
 .compose-board {
-  background: transparent;
-  color: var(--ds-color-text);
-  border: 0;
+  width: auto;
   min-width: 0;
   max-width: min(70%, 240px);
   min-height: 44px;
@@ -1552,7 +1571,6 @@ onUnmounted(() => {
 .compose-choice input {
   width: 16px;
   height: 16px;
-  accent-color: var(--ds-color-brand);
 }
 .compose-tool:disabled { opacity: 0.5; cursor: default; }
 @media (hover: hover) {

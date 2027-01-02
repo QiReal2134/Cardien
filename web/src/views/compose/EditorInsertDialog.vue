@@ -149,15 +149,14 @@ label { display: grid; gap: 5px; color: var(--ds-color-text-2); font-size: .875r
   display: grid;
   max-height: clamp(88px, 100dvh - 250px, 44dvh);
   overflow: auto;
-  border: 1px solid var(--ds-color-border);
-  border-radius: var(--ds-radius-sm);
+  gap: 4px;
   overscroll-behavior: contain;
 }
 .table-grid input {
   min-width: 0;
   height: 44px;
-  border: solid var(--ds-color-border);
-  border-width: 0 1px 1px 0;
+  background: var(--ds-color-field);
+  border-radius: var(--ds-radius-sm);
   padding: 0 9px;
   font-size: 1rem;
   color: var(--ds-color-text);
@@ -165,9 +164,9 @@ label { display: grid; gap: 5px; color: var(--ds-color-text-2); font-size: .875r
 .table-grid .heading {
   position: sticky; top: 0;
   font-weight: 600;
-  background: var(--ds-color-surface-soft);
+  background: var(--ds-color-surface-sink);
 }
-.table-grid input:focus { outline: 2px solid var(--ds-color-focus); outline-offset: -2px; }
+.table-grid input:focus { background: var(--ds-color-brand-soft); outline-offset: -2px; }
 @media (max-width: 767px) {
   .actions button, .dimensions select, .ds-input { min-height: 44px; }
 }

@@ -26,14 +26,18 @@ function contrast(fg: string, bg: string, under = 'rgb(255, 255, 255)') {
   const background = rgb(bg);
   const alpha = background[3] ?? 1;
   const base = rgb(under);
-  const a = luminance(rgb(fg)) + 0.05;
-  const b = luminance(background.slice(0, 3).map((v, i) => v * alpha + base[i]! * (1 - alpha))) + 0.05;
+  const canvas = background.slice(0, 3).map((v, i) => v * alpha + base[i]! * (1 - alpha));
+  const foreground = rgb(fg);
+  const opacity = foreground[3] ?? 1;
+  const a = luminance(foreground.slice(0, 3).map((v, i) => v * opacity + canvas[i]! * (1 - opacity))) + 0.05;
+  const b = luminance(canvas) + 0.05;
   return Math.max(a, b) / Math.min(a, b);
 }
 
 beforeAll(() => {
   const read = (path: string) => readFileSync(`web/src/${path}`, 'utf8');
-  const sheets = ['components/CommunityLayout', 'views/admin/AdminLayout', 'views/admin/AdminSwitch']
+  const sheets = ['components/CommunityLayout', 'components/FeedTabs', 'components/PostStream', 'components/PostListRow',
+    'views/admin/AdminLayout', 'views/admin/AdminSwitch']
     .flatMap(file => parse(read(`${file}.vue`)).descriptor.styles.map(s => s.content));
   // Compile scoped selectors so a misplaced :global() can't silently target the theme root.
   for (const filename of ['components/MarkdownBody.vue', 'views/me/MeView.vue']) {
@@ -66,12 +70,31 @@ it.each(['default', 'editorial', 'midnight', 'forest', 'sunset'])('keeps control
     </div>
     <div class="me-hero-scrim" data-v-audit></div>
     <a class="entry" aria-current="page"></a>
+    <nav class="wall-kinds"><a></a><a aria-current="page"></a></nav>
+    <div class="ds-form-error"></div>
+    <div class="ds-state"></div>
+    <section class="post-stream">
+      <div class="stream-list">
+        <article class="post-row">
+          <span class="post-stamp"></span><span class="pin-mark"></span>
+          <button class="post-action" aria-pressed="true"></button>
+        </article>
+        <article class="post-row" style="background:var(--ds-color-post-hover)"></article>
+      </div>
+    </section>
     <div class="admin-shell" style="background:var(--ds-color-surface)">
       <a class="admin-link" aria-current="page"></a>
       <button class="t-button--variant-base t-button--theme-primary"></button>
       <button class="admin-switch" aria-checked="true"><span><i></i></span></button>
     </div>
-    <div style="background:var(--ds-color-surface)">
+    <div class="ds-card">
+      <input class="ds-input">
+      <input class="ds-input hover">
+      <textarea class="ds-textarea"></textarea>
+      <select class="ds-select"></select>
+      <span class="ds-badge"></span>
+      <button class="ds-btn"></button>
+      <div class="ds-popover"></div>
       <button class="ds-btn ds-btn--primary"></button>
       <button class="ds-btn ds-btn--primary hover"></button>
       <button class="ds-btn ds-btn--soft"></button>
@@ -89,6 +112,44 @@ it.each(['default', 'editorial', 'midnight', 'forest', 'sunset'])('keeps control
     Object.assign(document.documentElement.dataset, { theme, themePreset: preset });
     document.documentElement.classList.toggle('dark', theme === 'dark');
     expect(style('html').backgroundImage).toBe('none');
+    const paper = style('.ds-card').backgroundColor;
+    const page = style('body').backgroundColor;
+    const post = style('.post-row').backgroundColor;
+    const activeKind = style('.wall-kinds [aria-current]');
+    const idleKind = style('.wall-kinds a');
+    expect(activeKind.fontSize).toBe(idleKind.fontSize);
+    expect(activeKind.color).toBe(style('.entry').color);
+    for (const control of [activeKind, idleKind, style('.ds-form-error'), style('.ds-state')]) {
+      expect(contrast(control.color, control.backgroundColor, paper)).toBeGreaterThanOrEqual(4.5);
+    }
+    expect(style('.stream-list').backgroundColor).toBe(page);
+    expect(post).not.toBe(page);
+    if (theme === 'light') {
+      expect(page).toBe('rgb(255, 255, 255)');
+      expect(new Set(rgb(post)).size).toBe(1);
+      expect(luminance(rgb(post))).toBeGreaterThan(0.85);
+      expect(luminance(rgb(post))).toBeLessThan(0.9);
+      expect(contrast(style('body').color, post)).toBeGreaterThanOrEqual(12);
+    }
+    for (const bg of [post, style('.post-row:last-child').backgroundColor]) {
+      for (const selector of ['.post-stamp', '.pin-mark', '.post-action']) {
+        expect(contrast(style(selector).color, bg), `${theme} ${selector} on ${bg}`).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+    expect(style('.ds-popover').backgroundColor).not.toBe(paper);
+    expect(style('.ds-input.hover').backgroundColor).not.toBe(style('.ds-input').backgroundColor);
+    for (const el of document.querySelectorAll('.post-row, .ds-card, .ds-card > *, .ds-segment > button, .ds-btn--danger')) {
+      const css = getComputedStyle(el);
+      // jsdom may include the implicit shadow color when serializing "none".
+      expect(css.boxShadow, el.className).toMatch(/^(?:currentcolor )?none$/);
+      for (const side of ['top', 'right', 'bottom', 'left']) {
+        expect(parseFloat(css.getPropertyValue(`border-${side}-width`)) || 0, el.className).toBe(0);
+      }
+      if (el.matches('input, textarea, select, .ds-badge')) {
+        expect(css.backgroundColor).not.toBe(paper);
+        expect(contrast(css.color, css.backgroundColor, paper), `${theme} ${el.className}`).toBeGreaterThanOrEqual(4.5);
+      }
+    }
     scrims.add(style('.me-hero-scrim').backgroundImage);
     for (const el of document.querySelectorAll('.md-code-wrap span')) {
       expect(contrast(getComputedStyle(el).color, style('.md-code-wrap').backgroundColor),

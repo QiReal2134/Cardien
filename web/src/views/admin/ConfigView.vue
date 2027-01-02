@@ -2,8 +2,9 @@
 import AdminSwitch from './AdminSwitch.vue';
 import { hasGamePlugin, hasGxscPlugin } from '@web/installed';
 import { confirmAction } from '@web/composables/useConfirm';
+import { useFieldError } from '@web/composables/useFieldError';
 import { useUnsavedChanges } from '@web/composables/useUnsavedChanges';
-import { computed, onMounted, onUnmounted, ref, toRaw } from 'vue';
+import { computed, onMounted, onUnmounted, ref, toRaw, type Directive } from 'vue';
 import { RouterLink } from 'vue-router';
 import {
   DEFAULT_NIGHT_GUARD_WINDOW,
@@ -68,6 +69,20 @@ const form = ref<ConfigFormState>(hydrateFormConfig(DEFAULT_SITE_CONFIG as Parti
 
 const loading = ref(false);
 const saving = ref(false);
+const { error, invalidId, field, fail, clearError } = useFieldError('config-error');
+
+// TDesign forwards arbitrary attributes to its wrapper, not the native control.
+const vConfigField: Directive<HTMLLabelElement, ReturnType<typeof field>> = (label, { value }) => {
+  const input = label.querySelector('input');
+  if (!input) return;
+  input.id = value.id;
+  label.oninput = value.onInput;
+  for (const key of ['aria-invalid', 'aria-describedby'] as const) {
+    const attr = value[key];
+    if (attr) input.setAttribute(key, attr);
+    else input.removeAttribute(key);
+  }
+};
 
 const LOGIN_WALL_OPTIONS: Array<{ value: LoginWallMode; label: string }> = [
   { value: 'none', label: '开放浏览' },
@@ -189,6 +204,7 @@ function addPosterSlide() {
 }
 
 function removePosterSlide(idx: number) {
+  clearError();
   form.value.posterSlides.splice(idx, 1);
 }
 
@@ -212,6 +228,7 @@ function addCredit() {
 }
 
 function removeCredit(idx: number) {
+  clearError();
   form.value.credits.splice(idx, 1);
 }
 
@@ -225,6 +242,7 @@ function addNavLink() {
 }
 
 function removeNavLink(idx: number) {
+  clearError();
   form.value.customNavLinks?.splice(idx, 1);
 }
 
@@ -297,7 +315,10 @@ async function uploadPosterSlide(slide: PosterSlide, file: File) {
     });
     if (isUnmounted) return;
     const target = form.value.posterSlides.find((s) => getSlideKey(s) === uid);
-    if (target) target.url = url;
+    if (target) {
+      target.url = url;
+      if (invalidId.value === `poster-url-${form.value.posterSlides.indexOf(target)}`) clearError();
+    }
     site.notify('海报已上传', 'success');
   } catch (err) {
     if (!isUnmounted) site.notify(err instanceof Error ? err.message : '海报上传失败', 'error');
@@ -336,7 +357,10 @@ async function uploadCreditAvatar(credit: CreditEntry, file: File) {
     });
     if (isUnmounted) return;
     const target = form.value.credits.find((c) => getCreditKey(c) === uid);
-    if (target) target.avatarUrl = url;
+    if (target) {
+      target.avatarUrl = url;
+      if (invalidId.value === `credit-avatar-${form.value.credits.indexOf(target)}`) clearError();
+    }
     site.notify('头像已上传', 'success');
   } catch (err) {
     if (!isUnmounted) site.notify(err instanceof Error ? err.message : '头像上传失败', 'error');
@@ -363,6 +387,7 @@ useUnsavedChanges(() => dirty.value, '离开后未保存的配置将丢失。');
 async function resetConfig() {
   if (!dirty.value || busy.value) return;
   if (await confirmAction({ title: '重置配置？', message: '未保存的更改将丢失。', confirmText: '重置', danger: true })) {
+    clearError();
     form.value = JSON.parse(original.value);
   }
 }
@@ -389,66 +414,56 @@ async function loadConfig() {
 
 async function saveConfig() {
   if (busy.value || !dirty.value) return;
+  clearError();
   const win = form.value.nightGuardWindow.trim();
   if (!/^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/.test(win)) {
-    site.notify('时段格式须为 HH:MM-HH:MM', 'warning');
-    return;
+    return fail('night-guard-window', '时段格式须为 HH:MM-HH:MM');
   }
 
-  const cleanedSlides: PosterSlide[] = form.value.posterSlides
-    .map((s) => ({ url: s.url.trim(), link: s.link.trim() }))
-    .filter((s) => s.url.length > 0)
-    .slice(0, MAX_POSTER_SLIDES);
-
-  for (const slide of cleanedSlides) {
-    if (!isSafePosterUrl(slide.url)) {
-      site.notify('海报图片地址须为 https:// 或站内相对路径', 'warning');
-      return;
-    }
-    if (slide.link && !isSafePosterLink(slide.link)) {
-      site.notify('海报跳转链接须为 https:// 或站内相对路径', 'warning');
-      return;
-    }
+  // Validate by original index so blank rows never shift focus to another row.
+  const cleanedSlides: PosterSlide[] = [];
+  for (const [i, slide] of form.value.posterSlides.entries()) {
+    const url = slide.url.trim();
+    const link = slide.link.trim();
+    if (!url && !link) continue;
+    if (!url) return fail(`poster-url-${i}`, '请填写海报图片地址');
+    if (!isSafePosterUrl(url)) return fail(`poster-url-${i}`, '海报图片地址须为 https:// 或站内相对路径');
+    if (link && !isSafePosterLink(link)) return fail(`poster-link-${i}`, '海报跳转链接须为 https:// 或站内相对路径');
+    cleanedSlides.push({ url, link });
+    if (cleanedSlides.length === MAX_POSTER_SLIDES) break;
   }
 
-  const cleanedCredits: CreditEntry[] = form.value.credits
-    .map((c) => ({
-      name: c.name.trim().slice(0, MAX_CREDIT_NAME_LENGTH),
-      description: c.description.trim().slice(0, MAX_CREDIT_DESCRIPTION_LENGTH),
-      avatarUrl: c.avatarUrl.trim(),
-    }))
-    .filter((c) => c.name.length > 0)
-    .slice(0, MAX_CREDIT_ENTRIES);
-
-  for (const credit of cleanedCredits) {
-    if (credit.avatarUrl && !isSafePosterUrl(credit.avatarUrl)) {
-      site.notify('鸣谢头像地址须为 https:// 或站内相对路径', 'warning');
-      return;
+  const cleanedCredits: CreditEntry[] = [];
+  for (const [i, credit] of form.value.credits.entries()) {
+    const name = credit.name.trim().slice(0, MAX_CREDIT_NAME_LENGTH);
+    const description = credit.description.trim().slice(0, MAX_CREDIT_DESCRIPTION_LENGTH);
+    const avatarUrl = credit.avatarUrl.trim();
+    if (!name && !description && !avatarUrl) continue;
+    if (!name) return fail(`credit-name-${i}`, '请填写鸣谢姓名');
+    if (avatarUrl && !isSafePosterUrl(avatarUrl)) {
+      return fail(`credit-avatar-${i}`, '鸣谢头像地址须为 https:// 或站内相对路径');
     }
+    cleanedCredits.push({ name, description, avatarUrl });
+    if (cleanedCredits.length === MAX_CREDIT_ENTRIES) break;
   }
 
-  const cleanedNavLinks: CustomNavLink[] = (form.value.customNavLinks || [])
-    .map((n) => ({
-      id: n.id.trim() || `nav_${Math.random().toString(36).slice(2, 8)}`,
-      label: n.label.trim().slice(0, 24),
-      url: n.url.trim(),
-      newTab: Boolean(n.newTab),
-    }))
-    .filter((n) => n.label.length > 0 && n.url.length > 0)
-    .slice(0, MAX_CUSTOM_NAV_LINKS);
-
-  for (const nav of cleanedNavLinks) {
-    if (!isSafePosterLink(nav.url)) {
-      site.notify('自定义导航链接须为 https:// 或站内相对路径', 'warning');
-      return;
-    }
+  const cleanedNavLinks: CustomNavLink[] = [];
+  for (const [i, nav] of (form.value.customNavLinks ?? []).entries()) {
+    const label = nav.label.trim().slice(0, 24);
+    const url = nav.url.trim();
+    if (!label && !url) continue;
+    if (!label) return fail(`nav-label-${i}`, '请填写导航标题');
+    if (!url) return fail(`nav-url-${i}`, '请填写导航链接');
+    if (!isSafePosterLink(url)) return fail(`nav-url-${i}`, '自定义导航链接须为 https:// 或站内相对路径');
+    const id = nav.id.trim() || `nav_${Math.random().toString(36).slice(2, 8)}`;
+    cleanedNavLinks.push({ id, label, url, newTab: Boolean(nav.newTab) });
+    if (cleanedNavLinks.length === MAX_CUSTOM_NAV_LINKS) break;
   }
 
   saving.value = true;
   try {
     const payload: PartialSiteConfigInput = {
       siteName: form.value.siteName,
-      siteMode: form.value.siteMode,
       siteIntro: form.value.siteIntro,
       siteTheme: form.value.siteTheme,
       themePreset: form.value.themePreset,
@@ -511,18 +526,11 @@ onUnmounted(() => {
     </Transition>
 
     <div class="flex flex-col gap-4" :inert="saving || loading || !configLoaded">
-      <t-card :bordered="true" :loading="loading">
+      <t-card :bordered="false" :loading="loading">
         <div class="settings-pair">
           <section>
             <h2>基础信息</h2>
             <div class="site-fields">
-              <div class="col-span-full">
-                <span class="field-label">站点模式</span>
-                <t-radio-group v-model="form.siteMode" variant="default-filled" aria-label="站点模式">
-                  <t-radio-button value="forum">社区论坛</t-radio-button>
-                  <t-radio-button value="blog">个人博客</t-radio-button>
-                </t-radio-group>
-              </div>
               <label :class="{ 'col-span-full': !chatEnabled }">
                 <span class="field-label">站点名称</span>
                 <t-input v-model="form.siteName" :maxlength="40" />
@@ -589,15 +597,16 @@ onUnmounted(() => {
                   </t-radio>
                 </t-radio-group>
               </div>
-              <label>
+              <label v-config-field="field('night-guard-window')">
                 <span class="field-label">夜间时段</span>
                 <t-input v-model="form.nightGuardWindow" :placeholder="DEFAULT_NIGHT_GUARD_WINDOW" />
+                <span v-if="invalidId === 'night-guard-window'" id="config-error" role="alert" class="ds-field-error">{{ error }}</span>
               </label>
             </div>
           </section>
         </div>
         <div class="switches">
-          <div v-if="form.siteMode === 'forum'">
+          <div>
             <span>首页校园话题</span>
             <AdminSwitch v-model="form.campusTopicsEnabled" aria-label="首页校园话题" />
           </div>
@@ -612,20 +621,20 @@ onUnmounted(() => {
         </div>
       </t-card>
 
-      <t-card v-if="hasGamePlugin && !hasGxscPlugin" :bordered="true">
+      <t-card v-if="hasGamePlugin && !hasGxscPlugin" :bordered="false">
         <div class="flex items-center justify-between gap-3">
           <span>游戏</span>
           <AdminSwitch v-model="form.gameEnabled" aria-label="游戏" />
         </div>
       </t-card>
-      <t-card v-if="hasGxscPlugin" :bordered="true">
+      <t-card v-if="hasGxscPlugin" :bordered="false">
         <div class="flex items-center justify-between gap-3">
           <span class="text-sm font-medium text-[var(--ds-color-text)]">GXSC 扩展</span>
           <RouterLink to="/admin/plugins" class="ds-btn ds-btn--sm ds-btn--soft">前往配置</RouterLink>
         </div>
       </t-card>
 
-      <t-card :bordered="true" :loading="loading">
+      <t-card :bordered="false" :loading="loading">
         <div class="settings-pair">
           <section>
             <header>
@@ -663,7 +672,7 @@ onUnmounted(() => {
                   </div>
                   <div class="poster-fields">
                     <div class="flex items-center gap-1.5 min-w-0">
-                      <label class="block min-w-0 flex-1">
+                      <label v-config-field="field(`poster-url-${idx}`)" class="block min-w-0 flex-1">
                         <span class="sr-only">海报 {{ idx + 1 }} 图片地址</span>
                         <t-input
                           v-model="slide.url"
@@ -690,7 +699,8 @@ onUnmounted(() => {
                         />
                       </label>
                     </div>
-                    <label class="block min-w-0 flex-1">
+                    <span v-if="invalidId === `poster-url-${idx}`" id="config-error" role="alert" class="ds-field-error">{{ error }}</span>
+                    <label v-config-field="field(`poster-link-${idx}`)" class="block min-w-0 flex-1">
                       <span class="sr-only">海报 {{ idx + 1 }} 跳转链接</span>
                       <t-input
                         v-model="slide.link"
@@ -698,6 +708,7 @@ onUnmounted(() => {
                         placeholder="跳转链接"
                       />
                     </label>
+                    <span v-if="invalidId === `poster-link-${idx}`" id="config-error" role="alert" class="ds-field-error">{{ error }}</span>
                   </div>
                   <t-button
                     size="small"
@@ -763,7 +774,7 @@ onUnmounted(() => {
                   class="credit-row"
                 >
                   <div class="flex-1 min-w-0 flex flex-col gap-2">
-                    <label class="block min-w-0 flex-1">
+                    <label v-config-field="field(`credit-name-${idx}`)" class="block min-w-0 flex-1">
                       <span class="sr-only">鸣谢 {{ idx + 1 }} 姓名</span>
                       <t-input
                         v-model="credit.name"
@@ -771,6 +782,7 @@ onUnmounted(() => {
                         placeholder="姓名"
                       />
                     </label>
+                    <span v-if="invalidId === `credit-name-${idx}`" id="config-error" role="alert" class="ds-field-error">{{ error }}</span>
                     <label class="block min-w-0 flex-1">
                       <span class="sr-only">鸣谢 {{ idx + 1 }} 说明</span>
                       <t-textarea
@@ -781,7 +793,7 @@ onUnmounted(() => {
                       />
                     </label>
                     <div class="flex items-center gap-2">
-                      <label class="block min-w-0 flex-1">
+                      <label v-config-field="field(`credit-avatar-${idx}`)" class="block min-w-0 flex-1">
                         <span class="sr-only">鸣谢 {{ idx + 1 }} 头像地址</span>
                         <t-input
                           v-model="credit.avatarUrl"
@@ -801,6 +813,7 @@ onUnmounted(() => {
                         />
                       </label>
                     </div>
+                    <span v-if="invalidId === `credit-avatar-${idx}`" id="config-error" role="alert" class="ds-field-error">{{ error }}</span>
                   </div>
 
                   <div class="credit-avatar">
@@ -839,7 +852,7 @@ onUnmounted(() => {
         </div>
       </t-card>
 
-      <t-card title="自定义导航链接" :bordered="true" :loading="loading">
+      <t-card title="自定义导航链接" :bordered="false" :loading="loading">
         <template #actions>
           <t-button
             size="small"
@@ -857,8 +870,16 @@ onUnmounted(() => {
             :key="nav.id"
             class="nav-fields"
           >
-            <t-input v-model="nav.label" :maxlength="24" placeholder="导航标题" />
-            <t-input v-model="nav.url" :maxlength="500" placeholder="/page/about 或 https://..." />
+            <label v-config-field="field(`nav-label-${idx}`)">
+              <span class="sr-only">导航 {{ idx + 1 }} 标题</span>
+              <t-input v-model="nav.label" :maxlength="24" placeholder="导航标题" />
+              <span v-if="invalidId === `nav-label-${idx}`" id="config-error" role="alert" class="ds-field-error">{{ error }}</span>
+            </label>
+            <label v-config-field="field(`nav-url-${idx}`)">
+              <span class="sr-only">导航 {{ idx + 1 }} 链接</span>
+              <t-input v-model="nav.url" :maxlength="500" placeholder="/page/about 或 https://..." />
+              <span v-if="invalidId === `nav-url-${idx}`" id="config-error" role="alert" class="ds-field-error">{{ error }}</span>
+            </label>
             <label class="inline-flex items-center gap-1.5 text-sm">
               <AdminSwitch v-model="nav.newTab" /> 新标签页
             </label>
@@ -867,7 +888,7 @@ onUnmounted(() => {
         </div>
       </t-card>
 
-      <t-card title="文案" :bordered="true" :loading="loading">
+      <t-card title="文案" :bordered="false" :loading="loading">
         <div class="flex flex-col gap-5">
           <div>
             <div class="field-label">举报理由</div>
@@ -918,13 +939,6 @@ onUnmounted(() => {
   min-width: 0;
   container-type: inline-size;
 }
-.settings-pair { position: relative; }
-.settings-pair::before {
-  content: '';
-  position: absolute;
-  inset: 0 auto 0 50%;
-  border-left: 1px solid var(--ds-color-border);
-}
 .settings-pair header, .switches > div, .save-bar {
   display: flex;
   align-items: center;
@@ -964,16 +978,13 @@ onUnmounted(() => {
 .options { gap: 8px 16px; }
 .options :deep(.t-radio) { margin: 0; }
 .switches {
-  padding-top: 12px;
   margin-top: 18px;
-  border-top: 1px solid var(--ds-color-border);
+  padding: 10px 14px;
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-color-surface-soft);
 }
 .media-list:empty { display: none; }
-.media-list > div + div {
-  border-top: 1px solid var(--ds-color-border);
-  margin-top: 14px;
-  padding-top: 14px;
-}
+.media-list > div + div { margin-top: 24px; }
 .poster-row, .credit-row {
   display: flex;
   align-items: center;
@@ -1007,12 +1018,9 @@ onUnmounted(() => {
   margin-top: 12px;
   padding: 12px 0 max(12px, env(safe-area-inset-bottom));
   background: var(--ds-color-bg);
-  border-top: 1px solid var(--ds-color-border);
 }
 @container (max-width: 860px) {
-  .settings-pair { grid-template-columns: minmax(0, 1fr); row-gap: 20px; }
-  .settings-pair > section + section { border-top: 1px solid var(--ds-color-border); padding-top: 20px; }
-  .settings-pair::before { display: none; }
+  .settings-pair { grid-template-columns: minmax(0, 1fr); row-gap: 32px; }
 }
 @container (max-width: 440px) {
   .site-fields, .switches { grid-template-columns: minmax(0, 1fr); }

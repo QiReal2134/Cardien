@@ -2,7 +2,8 @@
 import { computed, defineAsyncComponent, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRoute } from 'vue-router';
 import { isPluginEnabled } from '@shared/plugins';
-import { api, ApiError } from '@web/api/client';
+import { api, ApiError, type PostItem } from '@web/api/client';
+import { postHeading } from '@shared/seo';
 import { usePostNavigation } from '@web/composables/usePostNavigation';
 import { useHomePosters } from '@web/composables/useHomePosters';
 import { useMediaQuery } from '@web/composables/useMediaQuery';
@@ -12,7 +13,9 @@ import { CheckinHeroWidget, extensionRoutes, getVisiblePlayLinks } from '@web/in
 import PosterCarousel from './PosterCarousel.vue';
 import IconSvg, { type IconName } from './IconSvg.vue';
 
-function tryUseAuthStore(): { isLoggedIn: boolean } {
+const emit = defineEmits<{ 'prefetch-play': [id: string] }>();
+
+function tryUseAuthStore(): { isLoggedIn: boolean; currentUid?: string | null } {
   try {
     return useAuthStore();
   } catch {
@@ -28,6 +31,11 @@ const { desktop, posters } = useHomePosters();
 const wide = useMediaQuery('(min-width: 1280px)');
 const directory = computed(() => route.name === 'boards');
 const home = computed(() => route.name === 'feed' && !String(route.query.q ?? '').trim());
+// These views supply their own panels beside the main content.
+const expanded = computed(() => [
+  'messages', 'compose', 'me', 'game', 'privacy', 'guidelines',
+  'toys-transfer', 'toys-quiz', 'toys-ama',
+].includes(String(route.name)));
 const checkinEnabled = computed(() => isPluginEnabled(site.config, 'checkin'));
 const gameEnabled = computed(() => isPluginEnabled(site.config, 'game'));
 const toysEnabled = computed(() => isPluginEnabled(site.config, 'toys'));
@@ -57,7 +65,7 @@ let isUnmounted = false;
 
 function loadSidebarWidgets() {
   const seq = ++widgetsSeq;
-  if (site.wallBlocked || (!auth.isLoggedIn && site.config.loginWall !== 'none')) {
+  if (expanded.value || site.wallBlocked || (!auth.isLoggedIn && site.config.loginWall !== 'none')) {
     sidebarWidgets.value = [];
     return;
   }
@@ -73,7 +81,7 @@ function loadSidebarWidgets() {
 }
 
 watch(
-  [() => auth.isLoggedIn, () => site.wallBlocked, () => site.config.loginWall],
+  [expanded, () => auth.isLoggedIn, () => site.wallBlocked, () => site.config.loginWall],
   loadSidebarWidgets,
   { immediate: true }
 );
@@ -87,8 +95,26 @@ const showTools = computed(() => wide.value && directory.value && visibleTools.v
 const toolsLabel = computed(() =>
   gameEnabled.value && toysEnabled.value ? '游戏与小工具' : gameEnabled.value ? '游戏' : '小工具'
 );
+const ranking = ref<PostItem[]>([]);
+const showRanking = computed(() => desktop.value && site.bootstrapped && !site.wallBlocked
+  && (auth.isLoggedIn || site.config.loginWall === 'none') && home.value);
+watch([showRanking, () => auth.currentUid, () => site.config.loginWall, () => site.blocks], ([visible], _, cleanup) => {
+  let current = true;
+  cleanup(() => { current = false; });
+  ranking.value = [];
+  if (!visible) return;
+  // Use the same visibility-aware feed as the wall. Never rank a private post or a draft.
+  void api.listPosts({ sort: 'likes', limit: 5 }).then(({ items }) => {
+    if (!current) return;
+    ranking.value = items.filter(post => post.status === 'published' && post.visibility === 'public'
+      && post.publiclyVisible !== false && (post.likeCount ?? 0) > 0
+      && (!post.blockId || site.blocks.some(block => block.id === post.blockId && !block.isPrivate)));
+  }).catch(() => { /* An unavailable ranking should not block reading. */ });
+}, { immediate: true });
+
 const showAside = computed(() =>
-  (desktop.value || home.value) && (checkinEnabled.value || showTools.value || showPoster.value || sidebarWidgets.value.length > 0)
+  !expanded.value && (desktop.value || home.value) &&
+  (ranking.value.length > 0 || checkinEnabled.value || showTools.value || showPoster.value || sidebarWidgets.value.length > 0)
 );
 
 const { articles, activeBlock } = usePostNavigation();
@@ -96,8 +122,7 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
 </script>
 
 <template>
-  <div v-if="site.config.siteMode === 'blog'" class="blog-reading"><slot /></div>
-  <div v-else class="community" :class="{ 'community--with-aside': desktop && showAside }">
+  <div class="community" :class="{ 'community--with-aside': desktop && showAside, 'community--expanded': expanded }">
     <div v-if="wide" class="community-nav">
       <nav aria-label="主要导航" class="primary-nav">
         <RouterLink to="/" class="entry"><IconSvg name="home" :size="20" /> 首页</RouterLink>
@@ -125,13 +150,16 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
         </RouterLink>
       </nav>
       <nav v-if="shortcuts.length" :aria-label="toolsLabel" class="nav-shortcuts">
-        <RouterLink v-for="item in shortcuts" :key="item.id" :to="item.to" class="entry">
+        <RouterLink v-for="item in shortcuts" :key="item.id" :to="item.to" class="entry"
+          :aria-current="item.match(route.path) ? 'page' : undefined"
+          @pointerenter="emit('prefetch-play', item.id)" @focus="emit('prefetch-play', item.id)">
           <IconSvg :name="item.icon" :size="18" /> {{ item.label }}
         </RouterLink>
       </nav>
       <footer class="nav-legal">
         <RouterLink to="/privacy">隐私政策</RouterLink>
         <RouterLink to="/guidelines">社区规则</RouterLink>
+        <a v-if="site.config.loginWall === 'none'" href="/rss.xml" target="_blank" rel="noopener">RSS</a>
       </footer>
     </div>
 
@@ -143,6 +171,29 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
     <aside v-if="showAside" class="side flex flex-col gap-4">
       <PosterCarousel v-if="showPoster" :slides="posters" />
       <CheckinHeroWidget v-if="checkinEnabled" class="checkin-strip" />
+      <section v-if="ranking.length" class="wall-ranking" aria-label="校园热榜">
+        <h2>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M11 1c1 5-6.7 8.3-6.7 14A7.7 7.7 0 0 0 12 22.7a7.7 7.7 0 0 0 7.7-7.7c0-3.3-1.4-6.4-3.9-9.2.2 2-.6 3.6-1.7 4.6C14.5 7.2 13.7 3.7 11 1Z"/>
+            <path fill="var(--ds-color-surface)" d="M11.9 12.7c.1 2.7-3 3.7-3 6a3.2 3.2 0 0 0 6.4 0c0-2-1-3.7-3.4-6Z"/>
+          </svg>
+          校园热榜
+        </h2>
+        <ol>
+          <li v-for="(post, index) in ranking" :key="post.id">
+            <RouterLink :to="'/post/' + post.id">
+              <span class="rank-number">{{ index + 1 }}</span>
+              <span class="min-w-0">
+                <span class="line-clamp-2">{{ postHeading(post) }}</span>
+                <span class="rank-meta">
+                  <span class="truncate">{{ post.blockName || (post.postKind === 'moment' ? '说说' : '长文') }}</span>
+                  <span>{{ post.likeCount }} 赞</span>
+                </span>
+              </span>
+            </RouterLink>
+          </li>
+        </ol>
+      </section>
       <nav v-if="showTools" :aria-label="toolsLabel" class="tools">
         <RouterLink v-if="toysEnabled" to="/toys" class="entry font-semibold">
           {{ toolsLabel }} <IconSvg name="chevron-right" :size="15" class="ml-auto" />
@@ -161,7 +212,6 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
 </template>
 
 <style scoped>
-.blog-reading { max-width: 46rem; margin-inline: auto; }
 #community-content:focus { outline: 2px solid var(--ds-color-focus); outline-offset: -2px; }
 .community {
   display: grid;
@@ -174,6 +224,7 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
 .community-nav {
   position: sticky;
   top: calc(var(--ds-topbar) + 16px);
+  margin-top: 16px;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -196,7 +247,7 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
   transition: color var(--dur-fast) var(--ds-ease), background-color var(--dur-fast) var(--ds-ease);
 }
 .entry > svg { flex: none; }
-.entry:hover { background: var(--ds-color-surface); color: var(--ds-color-brand-text); }
+.entry:hover { background: var(--ds-color-surface-soft); color: var(--ds-color-brand-text); }
 .entry:focus-visible { outline-offset: -2px; }
 .primary-nav .entry {
   color: var(--ds-color-text);
@@ -216,56 +267,100 @@ const shortcuts = computed(() => showTools.value ? [] : getVisiblePlayLinks(site
   padding-inline-start: 42px;
   font-size: var(--ds-text-sm);
 }
-.board > svg { position: absolute; inset-inline-start: 12px; color: var(--ds-color-muted); }
+.board > svg { position: absolute; inset-inline-start: 12px; color: inherit; }
 .nav-shortcuts {
   display: flex;
   flex-wrap: wrap;
-  margin-top: 16px;
-  padding-top: 8px;
-  border-top: 1px solid var(--ds-color-border);
+  margin-top: 20px;
 }
 .nav-shortcuts .entry { gap: 6px; font-size: var(--ds-text-sm); }
 .nav-legal {
   display: flex;
   flex-wrap: wrap;
   gap: 0 16px;
-  padding: 4px 10px;
+  padding: 12px 10px 4px;
   font-size: var(--ds-text-xs);
   color: var(--ds-color-muted);
 }
 .nav-legal a { display: inline-flex; align-items: center; min-height: 40px; }
 .nav-legal a:hover { color: var(--ds-color-brand-text); }
+.nav-legal a[aria-current="page"] { color: var(--ds-color-brand-strong); font-weight: var(--td-font-weight-semibold); }
 .side { min-width: 0; }
 .side > * { flex-shrink: 0; }
-.tools { margin-inline: -6px; }
-.sidebar-widget { overflow-wrap: anywhere; }
-.side > * + :is(.sidebar-widget, .tools) {
-  border-top: 1px solid var(--ds-color-border);
-  padding-top: 16px;
+.wall-ranking {
+  padding: 8px 4px;
+  border-radius: var(--ds-radius-lg);
+  background: var(--ds-color-surface);
 }
+.wall-ranking h2 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  font-size: var(--ds-text-md);
+  margin-bottom: 4px;
+}
+.wall-ranking svg { color: var(--ds-color-post-pin); }
+.wall-ranking a {
+  display: grid;
+  grid-template-columns: 20px 1fr;
+  gap: 8px;
+  margin-inline: -8px;
+  padding: 11px 8px;
+  border-radius: var(--ds-radius-control);
+  font-size: var(--ds-text-sm);
+  line-height: 1.55;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.wall-ranking a:hover, .wall-ranking a:focus-visible {
+  color: var(--ds-color-brand-text);
+  background: var(--ds-color-surface-soft);
+}
+.wall-ranking a:focus-visible { outline-offset: -4px; }
+.rank-number { text-align: center; font-weight: 600; color: var(--ds-color-muted); }
+.wall-ranking li:nth-child(-n+3) .rank-number { color: var(--ds-color-accent-text); }
+.rank-meta { display: flex; gap: 12px; margin-top: 4px; font-size: var(--ds-text-xs); color: var(--ds-color-muted); }
+.rank-meta > :last-child { flex: none; }
+
+.tools { padding: 6px; }
+.sidebar-widget { overflow-wrap: anywhere; }
+.sidebar-widget, .tools, .side .checkin-strip {
+  background: var(--ds-color-surface);
+  border-radius: var(--ds-radius-lg);
+}
+.sidebar-widget, .side .checkin-strip { padding: 12px 16px; }
+.tools .entry:hover { background: var(--ds-color-surface-soft); }
+.side .checkin-strip { border: 0; }
 @media (min-width: 48rem) {
   .reading-pane {
     background: var(--ds-color-surface);
-    border-inline: 1px solid var(--ds-color-border);
+    border-radius: var(--ds-radius-lg);
     padding: 4px var(--stream-gutter) 12px;
   }
-  .side .checkin-strip { border: 0; padding: 0; }
 }
 @media (min-width: 1024px) {
+  .community--expanded { max-width: none; }
   .community--with-aside {
     grid-template-columns: minmax(0, 1fr) var(--aside-width);
     max-width: calc(var(--reading-width) + var(--aside-width) + var(--workspace-gap));
   }
   .community--with-aside .side {
     position: sticky;
-    top: calc(var(--ds-topbar) + 22px);
+    top: calc(var(--ds-topbar) + var(--ds-space-4));
     max-height: calc(100dvh - var(--ds-topbar) - 2 * var(--workspace-gap));
     overflow-y: auto;
     scrollbar-width: thin;
   }
 }
 @media (min-width: 1280px) {
-  .community { grid-template-columns: var(--nav-width) minmax(0, 1fr); max-width: none; }
+  .community {
+    grid-template-columns: var(--nav-width) minmax(0, var(--reading-width));
+    max-width: none;
+    min-height: calc(100dvh - var(--ds-topbar));
+  }
+  #community-content:not(:has(.stream-surface)) { margin-block: 20px; }
+  .community--expanded { grid-template-columns: var(--nav-width) minmax(0, 1fr); }
   .community--with-aside { grid-template-columns: var(--nav-width) minmax(0, 1fr) var(--aside-width); }
 }
 </style>

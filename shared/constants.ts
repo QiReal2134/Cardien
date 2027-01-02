@@ -14,8 +14,6 @@ export type RegistrationMode = (typeof REGISTRATION_MODES)[number];
 
 export const SETUP_PRESETS = ['forum', 'legacy'] as const;
 export type SetupPreset = (typeof SETUP_PRESETS)[number];
-export const SITE_MODES = ['forum', 'blog'] as const;
-export type SiteMode = (typeof SITE_MODES)[number];
 
 export const SITE_THEMES = ['light', 'dark'] as const;
 export type SiteTheme = (typeof SITE_THEMES)[number];
@@ -331,23 +329,7 @@ export const ALLOWED_UPLOAD_MIME_TYPES = [
 export type AllowedUploadMimeType = (typeof ALLOWED_UPLOAD_MIME_TYPES)[number];
 export const ALLOWED_UPLOAD_MIME_SET: ReadonlySet<string> = new Set<string>(ALLOWED_UPLOAD_MIME_TYPES);
 
-export const UPLOAD_MIME_TO_EXT: Readonly<Record<AllowedUploadMimeType, string>> = {
-  'image/webp': 'webp',
-  'image/jpeg': 'jpg',
-  'image/png': 'png',
-  'image/gif': 'gif',
-  'audio/mpeg': 'mp3',
-  'audio/ogg': 'ogg',
-  'audio/wav': 'wav',
-  'audio/webm': 'weba',
-  'audio/mp4': 'm4a',
-  'video/mp4': 'mp4',
-  'video/webm': 'webm',
-  'application/pdf': 'pdf',
-  'application/zip': 'zip',
-  'text/plain': 'txt',
-  'text/markdown': 'md',
-};
+export { UPLOAD_MIME_TO_EXT } from './upload-extensions';
 
 /** 存储与传输的硬上限。用户实际可上传的音视频和附件大小由 getAttachmentSizeLimit 决定。 */
 export const MAX_ATTACHMENT_SIZE_BYTES = 1024 ** 3;
@@ -414,7 +396,8 @@ export const MAX_CREDIT_NAME_LENGTH = 24;
 export const MAX_CREDIT_DESCRIPTION_LENGTH = 300;
 
 export interface SiteConfig {
-  siteMode: SiteMode;
+  /** 兼容旧客户端。站点统一使用校园墙。 */
+  readonly siteMode: 'forum';
   siteName: string;
   siteIntro: string;
   siteTheme: SiteTheme;
@@ -476,7 +459,7 @@ export const DEFAULT_RECOMMEND_TYPE_BONUS: Readonly<RecommendTypeBonus> = {
 export const DEFAULT_SITE_CONFIG: Readonly<SiteConfig> = {
   siteMode: 'forum',
   siteName: 'Cardien',
-  siteIntro: '分享与讨论的社区',
+  siteIntro: '校园墙',
   siteTheme: 'light',
   loginWall: 'none',
   allowAnonymous: false,

@@ -5,6 +5,7 @@
    ========================================================================== */
 
 import { sql, type InferInsertModel, type InferSelectModel } from 'drizzle-orm';
+import type { PostKind } from '../../shared/post-kind';
 import {
   bigint,
   boolean,
@@ -249,6 +250,7 @@ export const posts = pgTable(
     replyToId: varchar('reply_to_id', { length: 64 }),
     /* 评论回复所属顶层根评论 ID（仅楼中楼回复有值），避免中间回复删除后子树失联 */
     rootCommentId: varchar('root_comment_id', { length: 64 }),
+    postKind: varchar('post_kind', { length: 16 }).$type<PostKind>().notNull().default('article'),
     title: varchar('title', { length: 255 }).notNull().default(''),
     slug: varchar('slug', { length: 120 }),
     seriesName: varchar('series_name', { length: 80 }),
@@ -291,6 +293,8 @@ export const posts = pgTable(
     }).onDelete('cascade'),
     index('idx_posts_publication_feed').on(t.isPinned.desc(), sql`COALESCE(${t.publishedAt}, ${t.createdAt}) DESC`, t.id.asc())
       .where(sql`${t.parentId} IS NULL AND ${t.isDeleted} = FALSE AND ${t.isArchived} = FALSE AND ${t.status} = 'published'`),
+    index('idx_posts_kind_feed').on(t.postKind, sql`COALESCE(${t.publishedAt}, ${t.createdAt}) DESC`, t.id.asc())
+      .where(sql`${t.parentId} IS NULL AND ${t.isDeleted} = FALSE AND ${t.isArchived} = FALSE AND ${t.status} = 'published'`),
     index('idx_posts_feed').on(t.parentId, t.isDeleted, t.isArchived, t.status, t.createdAt),
     index('idx_posts_block_feed').on(t.blockId, t.parentId, t.isDeleted, t.isArchived, t.status, t.isPinned, t.createdAt),
     index('idx_posts_pinned').on(t.isPinned, t.createdAt),
@@ -323,6 +327,7 @@ export const posts = pgTable(
       .on(t.parentId, t.createdAt)
       .where(sql`${t.parentId} IS NOT NULL AND ${t.isDeleted} = FALSE AND ${t.status} = 'published'`),
     check('chk_posts_visibility', sql`${t.visibility} IN ('public', 'private', 'selected')`),
+    check('chk_posts_kind', sql`${t.postKind} IN ('moment', 'article')`),
     check('chk_posts_status', sql`${t.status} IN ('published', 'pending', 'rejected', 'folded', 'draft', 'scheduled')`),
     check('chk_posts_counts_nonneg', sql`${t.likeCount} >= 0 AND ${t.commentCount} >= 0 AND ${t.reportCount} >= 0`),
     check('chk_posts_view_count_nonneg', sql`${t.viewCount} >= 0`),

@@ -31,7 +31,7 @@ onUnmounted(() => observer?.disconnect());
 <template>
   <div ref="container" class="w-full min-w-0">
     <t-table v-if="!compact" row-key="id" :data="data" :columns="columns" :loading="loading"
-      hover :empty="empty">
+      stripe hover :empty="empty">
       <template v-for="(_, name) in $slots" #[name]="cell">
         <slot :name="name" v-bind="cell" />
       </template>
@@ -39,8 +39,8 @@ onUnmounted(() => observer?.disconnect());
     <div v-else-if="loading || !data.length" class="py-8 text-center text-sm text-[var(--ds-color-text-3)]" role="status">
       {{ loading ? '加载中…' : empty }}
     </div>
-    <div v-else class="divide-y divide-[var(--ds-color-border)]">
-      <article v-for="row in data" :key="row.id" class="py-4 first:pt-0 last:pb-0">
+    <div v-else>
+      <article v-for="row in data" :key="row.id" class="p-3 rounded-[var(--ds-radius-control)] odd:bg-[var(--ds-color-surface-soft)]">
         <div class="flex flex-wrap gap-2 justify-between items-center">
           <div class="min-w-0 font-semibold wrap-anywhere">
             <slot :name="columns[0]!.colKey" :row="row">{{ valueOf(row, columns[0]!.colKey) }}</slot>

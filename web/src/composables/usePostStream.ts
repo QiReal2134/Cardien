@@ -1,11 +1,13 @@
 import { computed, onScopeDispose, ref, watch } from 'vue';
+import type { PostKind } from '@shared/post-kind';
 import { api, ApiError, type PostItem } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { usePageEnd } from './usePageEnd';
 
 export interface StreamFilter {
-  mode: 'feed' | 'articles' | 'saved' | 'blog';
+  mode: 'feed' | 'articles' | 'saved';
+  postKind?: PostKind;
   sort: 'latest' | 'hot';
   block: string;
   query: string;
@@ -19,21 +21,24 @@ interface Page {
 }
 
 async function fetchPage(filter: StreamFilter, limit: number, cursor: string | null, offset: number): Promise<Page> {
-  const { mode, query, sort } = filter;
+  const { mode, query, sort, postKind } = filter;
   const block = filter.block || undefined;
-  if (mode !== 'saved' && mode !== 'blog' && query) {
-    const res = await api.search({ q: query, sort, block, offset, limit: 30 });
+  if (mode !== 'saved' && query) {
+    const res = await api.search({ q: query, sort, block, postKind, offset, limit: 30 });
     return { items: res.items || res.posts || [], total: res.total, offset: res.hasMore ? res.nextOffset : null };
   }
-  if (mode !== 'saved' && mode !== 'blog' && sort === 'hot') {
-    const res = await api.getRecommend({ block, cursor: cursor || undefined, limit, includePinned: 0 });
-    return { items: res.items || [], cursor: res.hasMore ? res.nextCursor : null };
+  const hot = mode !== 'saved' && sort === 'hot';
+  if (hot && !offset) {
+    const res = await api.getRecommend({ block, postKind, cursor: cursor || undefined, limit, includePinned: 0 });
+    // Older recommendation plugins omit the type. Fall back to the core ranked list
+    // for mixed and filtered pages, including subsequent pages (identified by their offset).
+    if (!res.items?.some(item => !item.postKind)) {
+      return { items: res.items || [], cursor: res.hasMore ? res.nextCursor : null };
+    }
   }
   const res = await api.listPosts(mode === 'saved'
-    ? { saved: 1, offset, limit: 30 }
-    : mode === 'blog'
-      ? { ownerOnly: 1, sort: 'latest', q: query || undefined, offset, limit }
-      : { block, sort: 'latest', offset, limit });
+    ? { saved: 1, postKind, offset, limit: 30 }
+    : { block, postKind, sort: hot ? 'likes' : 'latest', offset, limit });
   return { items: res.items || res.posts || [], offset: res.hasMore ? res.nextOffset : null };
 }
 
@@ -119,7 +124,7 @@ export function usePostStream(filter: Readonly<StreamFilter>) {
   }
 
   watch([
-    () => filter.mode, () => filter.block, () => filter.query, () => filter.sort,
+    () => filter.mode, () => filter.postKind, () => filter.block, () => filter.query, () => filter.sort,
     () => auth.isLoggedIn ? auth.currentUid : null, () => site.isPluginEnabled('polls'), waiting,
   ], () => {
     if (waiting.value || (filter.mode === 'saved' && !auth.isLoggedIn)) {

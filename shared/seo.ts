@@ -1,14 +1,14 @@
 import type { LoginWallMode, PostCustomSeo, SiteConfig } from './constants';
+import type { PostKind } from './post-kind';
 import { escapeHtml, extractPlainExcerpt } from './excerpt';
 import { isPluginEnabled, type PluginFlags } from './plugins';
 
-type Brand = Pick<SiteConfig, 'siteName' | 'siteIntro'> & Partial<Pick<SiteConfig, 'siteMode'>>;
+type Brand = Pick<SiteConfig, 'siteName' | 'siteIntro'>;
 type SeoSite = Brand & { plugins?: Partial<PluginFlags> };
-
-const DEFAULT_SITE_INTRO = '分享与讨论的社区';
 
 export interface PublicPost {
   id: string;
+  postKind?: PostKind;
   slug?: string | null;
   seriesName?: string | null;
   tags?: Array<{ slug: string; name: string }>;
@@ -34,7 +34,7 @@ export function boardPath(slug: string) {
 }
 
 export function siteDescription(site: Brand): string {
-  return site.siteIntro.trim() || `${site.siteName} · ${site.siteMode === 'blog' ? '个人博客' : DEFAULT_SITE_INTRO}`;
+  return site.siteIntro.trim() || `${site.siteName} · 校园墙`;
 }
 
 // These are the only static routes eligible for discovery. A soft wall allows
@@ -43,13 +43,9 @@ export function publicPages(site: SeoSite, wall: LoginWallMode) {
   const pages = [{ path: '/', title: site.siteName, description: siteDescription(site) }];
   if (wall === 'hard') return pages;
   if (wall === 'none') {
-    if (site.siteMode !== 'blog') {
-      pages.push(
-        { path: '/articles', title: '全部帖子', description: `${site.siteName}的最新帖子、热门讨论与板块动态。` },
-        { path: '/boards', title: '板块', description: `${site.siteName}的公开板块、板块简介与帖子数量。` },
-      );
-    }
     pages.push(
+      { path: '/articles', title: '全部帖子', description: `${site.siteName}的说说、长文与热门讨论。` },
+      { path: '/boards', title: '板块', description: `${site.siteName}的公开板块、板块简介与帖子数量。` },
       { path: '/tags', title: '标签', description: `${site.siteName}的话题标签索引。` },
       { path: '/archives', title: '归档', description: `${site.siteName}的时间归档目录。` },
       { path: '/series', title: '专题', description: `${site.siteName}的系列专题合集。` },
@@ -99,18 +95,18 @@ export function pageMetadata(
   const detail = site.loginWall === 'none' && postMatchesPath ? post : undefined;
   const customPage = site.loginWall === 'none' && extra?.customPage && path === `/page/${extra.customPage.slug}` ? extra.customPage : undefined;
   const tagPage = site.loginWall === 'none' && extra?.tag && path === `/tags/${extra.tag.slug}` ? extra.tag : undefined;
-  const topic = site.siteMode !== 'blog' && site.loginWall === 'none' && path === '/articles' && board?.isPrivate === false &&
+  const topic = site.loginWall === 'none' && path === '/articles' && board?.isPrivate === false &&
     board.slug !== 'all' && url.searchParams.getAll('block').length === 1 &&
     url.searchParams.get('block') === board.slug ? board : undefined;
   const filtered = (path === '/' || path === '/articles') &&
-    (url.searchParams.has('q') || (url.searchParams.has('block') && !topic));
+    (url.searchParams.has('q') || url.searchParams.has('postKind') || (url.searchParams.has('block') && !topic));
   const indexable = !filtered && Boolean(entry || detail || customPage || tagPage);
   const heading = detail
     ? (detail.customSeo?.metaTitle?.trim() || postHeading(detail))
     : customPage?.title || (tagPage ? `#${tagPage.name}` : '') || topic?.name || entry?.title || fallbackTitle || site.siteName;
   const title = heading === site.siteName ? heading : `${heading} · ${site.siteName}`;
   const description = detail
-    ? (detail.customSeo?.metaDescription?.trim() || extractPlainExcerpt(detail.content, 150) || heading)
+    ? (detail.customSeo?.metaDescription?.trim() || postExcerpt(detail, 150) || heading)
     : customPage ? (customPage.summary || customPage.title)
     : tagPage ? (tagPage.description || `${site.siteName}标签「${tagPage.name}」下的公开内容。`)
     : topic ? topic.description || `${site.siteName}「${topic.name}」板块的最新帖子。`
@@ -153,7 +149,7 @@ export function pageMetadata(
     const siteId = origin + '/#website';
     const pageId = canonical + '#page';
     const website = {
-      '@type': site.siteMode === 'blog' ? ['WebSite', 'Blog'] : 'WebSite', '@id': siteId, url: origin + '/', name: site.siteName,
+      '@type': 'WebSite', '@id': siteId, url: origin + '/', name: site.siteName,
       description: siteDescription(site), inLanguage: 'zh-CN', image,
     };
     const page = {
@@ -166,7 +162,7 @@ export function pageMetadata(
     const graph: object[] = [website, page];
     if (path !== '/') {
       const links = [{ name: site.siteName, item: origin + '/' }];
-      if (detail && site.siteMode !== 'blog') links.push({ name: '全部帖子', item: origin + '/articles' });
+      if (detail) links.push({ name: '全部帖子', item: origin + '/articles' });
       if (topic) links.push({ name: '板块', item: origin + '/boards' });
       links.push({ name: heading, item: canonical });
       graph.push({
@@ -178,7 +174,7 @@ export function pageMetadata(
       meta('article:published_time', detail.publishedAt ?? detail.createdAt);
       if (detail.updatedAt) meta('article:modified_time', detail.updatedAt);
       graph.push({
-        '@type': site.siteMode === 'blog' ? 'BlogPosting' : 'DiscussionForumPosting', '@id': canonical + '#post', url: canonical,
+        '@type': 'DiscussionForumPosting', '@id': canonical + '#post', url: canonical,
         mainEntityOfPage: { '@id': pageId }, headline: heading, inLanguage: 'zh-CN',
         author: { '@type': 'Person', name: publicAuthor(detail) },
         datePublished: detail.publishedAt ?? detail.createdAt, dateModified: detail.updatedAt,
@@ -195,6 +191,14 @@ export function publicAuthor(post: PublicPost) {
   return post.isAnonymous ? '匿名用户' : post.authorName || '用户';
 }
 
+export function postExcerpt(post: Pick<PublicPost, 'postKind' | 'content'>, limit: number) {
+  if (post.postKind !== 'moment') return extractPlainExcerpt(post.content, limit);
+  const text = post.content.trim().replace(/\s+/g, ' ');
+  if (text.length <= limit) return text;
+  const chars = Array.from(text);
+  return chars.length > limit ? chars.slice(0, limit).join('').trimEnd() + '…' : text;
+}
+
 export function postText(post: PublicPost) {
-  return extractPlainExcerpt(post.content, Infinity) || postHeading(post);
+  return postExcerpt(post, Infinity) || postHeading(post);
 }

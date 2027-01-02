@@ -1,3 +1,4 @@
+import type { PostKind } from '@shared/post-kind';
 import {
   ATTACHMENT_VERIFY_TIMEOUT_MS,
   DEFAULT_CHAT_ROOM_ID,
@@ -189,6 +190,8 @@ export interface PostCustomSeoMeta {
 }
 
 export interface PostItem {
+  postKind?: PostKind;
+  contentTruncated?: boolean;
   id: string;
   slug?: string | null;
   seriesName?: string | null;
@@ -463,6 +466,7 @@ export interface UpdateStatusResponse {
 }
 
 export interface ReviewQueueItem {
+  postKind?: PostKind;
   id: string;
   targetType?: 'post' | 'comment';
   parentId?: string | null;
@@ -1503,7 +1507,6 @@ export const api = {
   setupInitialize: (payload: {
     setupToken?: string;
     siteName?: string;
-    siteMode?: SiteConfig['siteMode'];
     siteIntro?: string;
     siteTheme?: SiteTheme;
     adminUsername: string;
@@ -1513,7 +1516,8 @@ export const api = {
   }) =>
     apiRequest<{ initialized: boolean; config?: SiteConfig }>('/api/setup/initialize', {
       method: 'POST',
-      body: payload,
+      // The wizard always needs a writing board. Legacy importers omit this marker.
+      body: { ...payload, siteMode: 'forum' },
       silentAuth: true,
     }),
   bootstrap: (opts: Pick<RequestOptions, 'fresh'> = {}) =>
@@ -1667,7 +1671,7 @@ export const api = {
     apiRequest<{ blocks: BlockItem[] }>('/api/block/list', { cacheTtlMs: 15_000, fresh: opts.fresh }),
   getBlock: (params: { id?: string; slug?: string }) =>
     apiRequest<{ block: BlockItem }>('/api/block', { query: params, cacheTtlMs: 15_000 }),
-  getRecommend: (params: { cursor?: string; limit?: number; block?: string; includePinned?: 0 | 1 } = {}) =>
+  getRecommend: (params: { postKind?: PostKind; cursor?: string; limit?: number; block?: string; includePinned?: 0 | 1 } = {}) =>
     apiRequest<{ items: PostItem[]; nextCursor?: string | null; hasMore?: boolean; pinned?: PinnedItem[] }>(
       '/api/recommend',
       { query: params, cacheTtlMs: 10_000 }
@@ -1684,7 +1688,7 @@ export const api = {
     mine?: number;
     drafts?: number;
     liked?: number;
-    ownerOnly?: 1;
+    postKind?: PostKind;
     offset?: number;
     limit?: number;
   } = {}) =>
@@ -1703,7 +1707,8 @@ export const api = {
   createPost: (payload: {
     blockId?: string;
     block?: string;
-    title: string;
+    postKind?: PostKind;
+    title?: string;
     content: string;
     slug?: string | null;
     tags?: string[];
@@ -1730,6 +1735,7 @@ export const api = {
     }>('/api/post', { method: 'POST', body: payload }),
   updatePost: (payload: {
     id: string;
+    postKind?: PostKind;
     title?: string;
     content?: string;
     slug?: string | null;
@@ -1791,10 +1797,10 @@ export const api = {
       method: 'POST',
       body: payload,
     }),
-  search: (params: { q: string; sort?: 'latest' | 'hot'; block?: string; tag?: string; series?: string; limit?: number; offset?: number }) =>
+  search: (params: { q: string; postKind?: PostKind; sort?: 'latest' | 'hot'; block?: string; tag?: string; series?: string; limit?: number; offset?: number }) =>
     apiRequest<{ items: PostItem[]; posts?: PostItem[]; total?: number; hasMore: boolean; nextOffset: number | null }>('/api/search', { query: params }),
 
-  /* ── Blog IA (Tags, Archives, Series, Custom Pages, Revisions, Extensions) ── */
+  /* ── Collections (Tags, Archives, Series, Custom Pages, Revisions, Extensions) ── */
   listTags: () => apiRequest<{ tags: TagItem[] }>('/api/tags', { cacheTtlMs: 20_000 }),
   createTag: (payload: { name: string; slug?: string; description?: string; color?: string }) =>
     apiRequest<{ tag: TagItem }>('/api/tags', { method: 'POST', body: payload }),
@@ -1807,7 +1813,7 @@ export const api = {
         year: number;
         month: number;
         key: string;
-        items: Array<{ id: string; slug?: string | null; title: string; seriesName?: string | null; createdAt: string; viewCount?: number; likeCount?: number; commentCount?: number }>;
+        items: Array<{ id: string; postKind?: PostKind; slug?: string | null; title: string; seriesName?: string | null; createdAt: string; viewCount?: number; likeCount?: number; commentCount?: number }>;
       }>;
     }>('/api/archives', { query: { cursor, limit: 100 }, cacheTtlMs: 20_000 }),
   listSeries: (cursor?: string) =>
@@ -1816,7 +1822,7 @@ export const api = {
       series: Array<{
         name: string;
         count: number;
-        items: Array<{ id: string; slug?: string | null; title: string; createdAt: string }>;
+        items: Array<{ id: string; postKind?: PostKind; slug?: string | null; title: string; createdAt: string }>;
       }>;
     }>('/api/series', { query: { cursor, limit: 100 }, cacheTtlMs: 20_000 }),
   listPages: () => apiRequest<{ pages: CustomPageItem[] }>('/api/pages', { cacheTtlMs: 30_000 }),

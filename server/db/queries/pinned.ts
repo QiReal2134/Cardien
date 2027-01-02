@@ -6,6 +6,7 @@
 
 import { and, desc, eq, gt, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import { isEffectivelyBanned } from '@shared/ban';
+import type { PostKind } from '@shared/post-kind';
 import { resolveUserTitles, type CustomTitleBadge } from '@shared/levels';
 import { BLOCK_PERM, PERM, canManageAllBlocks, hasBlockPerm, hasPerm, type PermInput } from '@shared/permissions';
 import type { DbExecutor } from '../client.js';
@@ -52,6 +53,7 @@ export interface PostVisibilityRow {
 
 export interface FeedPostQueryRow extends PostVisibilityRow {
   parentId: string | null;
+  postKind?: PostKind;
   title: string;
   slug?: string | null;
   seriesName?: string | null;
@@ -112,6 +114,7 @@ export interface SerializedPostTag {
 
 export interface SerializedPostItem {
   type: 'post';
+  postKind?: PostKind;
   targetType: 'post';
   targetId: string;
   id: string;
@@ -421,6 +424,9 @@ export function serializePostItem(
     targetType: 'post',
     targetId: row.id,
     id: row.id,
+    // Legacy recommendation extensions may omit this column. An absent
+    // value lets clients fall back to the core feed instead of mislabeling it.
+    postKind: row.postKind,
     slug: row.slug ?? null,
     seriesName: row.seriesName ?? null,
     tags: Array.isArray(userState.tags) ? userState.tags : [],
@@ -542,6 +548,7 @@ export async function listActivePinned(
         authorId: posts.authorId,
         blockId: posts.blockId,
         parentId: posts.parentId,
+        postKind: posts.postKind,
         title: posts.title,
         slug: posts.slug,
         seriesName: posts.seriesName,

@@ -15,12 +15,6 @@
 # 依赖调用方变量：APP_DIR、STEPS_FILE、STEPS_STATE_FILE、STEPS_FORCE
 # =============================================================================
 
-# ---- 声明式更新步骤（deploy/update-steps.json）-------------------------------
-# 设计约束（安全）：
-#   - 步骤命令一律以当前身份（cardien）在 $APP_DIR 下执行，绝不由 root 执行仓库内命令；
-#   - 需要 root 的步骤用 requiresRoot 声明，update.sh 只提示、绝不执行；
-#   - 每个步骤按 id 记录已执行状态，重复更新不会重跑（幂等由框架保证，命令自身仍应可重入）；
-#   - 状态文件损坏时直接失败，避免非幂等步骤被静默重跑。
 # ---- 变量兜底：调用方（update.sh）已初始化时保持原值，缺失时补默认值 ----------
 STEPS_FILE="${STEPS_FILE:-}"
 STEPS_STATE_FILE="${STEPS_STATE_FILE:-}"
@@ -97,24 +91,12 @@ steps_restore_state() {
   steps_discard_snapshot
 }
 
-read_pkg_version() {
-  PKG_FILE="$APP_DIR/package.json" node -e '
-    const fs = require("fs");
-    try {
-      const pkg = JSON.parse(fs.readFileSync(process.env.PKG_FILE, "utf8"));
-      if (pkg && typeof pkg.version === "string") process.stdout.write(pkg.version);
-    } catch {}
-  ' 2>/dev/null || true
-}
-
 # 校验清单并输出指定 phase 下尚未执行的步骤 id（每行一个）
 steps_list_pending() {
   local phase="$1"
-  STEPS_PATH="$STEPS_PATH" STATE_PATH="$STEPS_STATE" PHASE="$phase" FORCE="$STEPS_FORCE" node -e '
+  STEPS_PATH="$STEPS_PATH" STATE_PATH="$STEPS_STATE" PHASE="$phase" FORCE="$STEPS_FORCE" PKG_FILE="${2:-}" node -e '
     const fs = require("fs");
-    const STEPS = process.env.STEPS_PATH;
-    const STATE = process.env.STATE_PATH;
-    const PHASE = process.env.PHASE || "";
+    const { STEPS_PATH: STEPS, STATE_PATH: STATE, PHASE, PKG_FILE } = process.env;
     const FORCE = process.env.FORCE === "1";
 
     function fail(msg) {
@@ -167,10 +149,7 @@ steps_list_pending() {
       }
     }
 
-    if (!PHASE) {
-      process.stdout.write("");
-      process.exit(0);
-    }
+    if (!PHASE) process.exit(0);
 
     let applied = {};
     if (!FORCE && STATE && fs.existsSync(STATE)) {
@@ -190,11 +169,15 @@ steps_list_pending() {
 
     const pending = [];
     for (const step of doc.steps) {
-      if ((step.phase || "post") !== PHASE) continue;
-      if (applied[step.id]) continue;
-      pending.push(step.id);
+      if ((step.phase || "post") === PHASE && !applied[step.id]) pending.push(step.id);
     }
-    process.stdout.write(pending.join("\n"));
+    let ids = pending.join("\n");
+    if (ids && PKG_FILE) {
+      let version;
+      try { version = JSON.parse(fs.readFileSync(PKG_FILE, "utf8"))?.version; } catch {}
+      ids += ":" + (typeof version === "string" ? version : "");
+    }
+    process.stdout.write(ids);
   '
 }
 
@@ -274,14 +257,15 @@ run_update_steps() {
   [ -f "$STEPS_PATH" ] || return 0
 
   local ids=""
-  if ! ids="$(steps_list_pending "$phase")"; then
+  if ! ids="$(steps_list_pending "$phase" "$APP_DIR/package.json")"; then
     fail "更新步骤清单校验失败：$STEPS_PATH"
   fi
   [ -n "$ids" ] || return 0
 
-  local total version
-  total="$(printf '%s\n' "$ids" | grep -c .)"
-  version="$(read_pkg_version)"
+  # 执行时按第一个冒号拆分，id 不含冒号。
+  local total=0 version="${ids#*:}"
+  ids="${ids%%:*}"
+  while IFS= read -r _; do ((total+=1)); done <<< "$ids"
   log "执行更新步骤（$phase）：共 $total 条"
   start_heartbeat "steps" "执行更新步骤（$phase，$total 条）"
 

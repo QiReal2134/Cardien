@@ -9,9 +9,11 @@
 
 ## 组件边界与站点模式
 
-Cardien 核心独立提供论坛与博客、内容存储、评论、账号及审核。GXSC-plugin 是编译时可选的本地源码组件，不是独立服务。主工作区包含两者；`npm run components:pack` 产出独立的 `dist/Cardien` 和 `dist/GXSC-plugin`。核心通过共享、服务端、前端的 installed 入口接入扩展；无扩展时由空实现接替。新能力不应从核心直接静态导入扩展目录。
+Cardien 核心独立提供校园墙、内容存储、评论、账号及审核。GXSC-plugin 是编译时可选的本地源码组件。主工作区包含两者，`npm run components:pack` 产出独立的 `dist/Cardien` 和 `dist/GXSC-plugin`。核心通过共享、服务端、前端的 installed 入口接入扩展，无扩展时由空实现接替。新能力不应从核心直接静态导入扩展目录。
 
-站点模式持久化在 `site_config.siteMode`（缺失为 `forum`）。博客的根帖写入要求原发帖权限与 `super_admin` 身份；访问与评论沿用原权限。首页按文章时间请求 `/api/post?ownerOnly=1&sort=latest`，复用帖子详情与评论，不复制内容表；SEO 对应 Blog/BlogPosting，公开目录不收录论坛板块。切换模式不会重新发布旧帖或改变私密板块。
+校园墙使用 `posts.post_kind` 区分说说（`moment`）和长文（`article`）。迁移 `0026_post_kind.sql` 将历史帖子归为长文。创建说说时，服务端从正文生成兼容标题。长文需要用户填写标题。编辑沿用原类型。列表、搜索和推荐接口按可选的 `postKind` 参数在分页前筛选内容。
+
+配置接口为旧客户端固定返回 `siteMode: "forum"`。权限由全站发帖权限与板块权限共同决定。公开页面、RSS 和站点地图按原有登录墙与可见范围收录各成员的内容。详情页结构化数据使用 `DiscussionForumPosting`。
 
 ## 1. 总体架构
 
@@ -165,8 +167,8 @@ flowchart TB
 
 ### 4.3 站点默认配置、注册模式与扩展
 
-- **新建站点默认（通用论坛预设）**：初始化默认公开浏览（`loginWall: "none"`）、昵称与密码注册（`registrationMode: "account"`），关闭匿名发帖与轮播海报。已安装 GXSC 时，8 个开关中，`game`、`toys`、`chat`、`checkin` 关闭；`levels`、`invites`、`polls`、`recommend` 开启。可切换为短信验证码注册，仅绑定手机号的账号可通过手机号找回密码。
-- **存量站点兼容**：安装 GXSC 后，无 `plugins` 字段的老站点及显式选择 legacy 预设的站点，8 个插件默认全开。已有开关对象保留显式值；缺失键按通用论坛预设补齐。无 `registrationMode` 字段时保持短信注册（`sms`）；不改变已有 `loginWall`。
+- **校园墙预设**默认公开浏览（`loginWall: "none"`），使用昵称与密码注册（`registrationMode: "account"`），关闭匿名发帖与轮播海报。初始化时若没有公开板块，会创建「综合讨论」。已安装 GXSC 时，8 个开关中，`game`、`toys`、`chat`、`checkin` 关闭，`levels`、`invites`、`polls`、`recommend` 开启。可切换为短信验证码注册，仅绑定手机号的账号可通过手机号找回密码。
+- **存量站点**安装 GXSC 后，无 `plugins` 字段的老站点及显式选择 legacy 预设的站点，8 个插件默认全开。已有开关对象保留显式值，缺失键按校园墙预设补齐。无 `registrationMode` 字段时保持短信注册（`sms`），不改变已有 `loginWall`。
 - **内置插件管理**：`/admin/plugins`（`manageConfig`）保存局部开关。插件专属 API 由统一中间件返回 `404`；混合路由仅禁止插件操作，不阻断普通发帖、搜索、置顶或私信。注册强制邀请码与停用邀请码插件不可并存。暂停等级奖励、投票交互或推荐排序均不删除历史数据。详见 [内置插件说明](plugins.md)。
 - 生产环境通过 `STORAGE_DRIVER` 选择 R2、兼容 S3 的对象存储或本地磁盘。插件开关不改变存储后端。
 

@@ -86,7 +86,7 @@ function navigate(event: KeyboardEvent) {
       </button>
     </div>
     <span v-else class="preview-label"><IconSvg name="eye" :size="16" />正文预览</span>
-    <div class="mode-switch" role="group" aria-label="编辑模式">
+    <div class="mode-switch ds-segment" role="group" aria-label="编辑模式">
       <button v-for="item in modes" v-show="item.key !== 'split' || canSplit" :key="item.key" type="button"
         :aria-pressed="mode === item.key" @click="emit('switch', item.key)">{{ item.label }}</button>
     </div>
@@ -110,7 +110,7 @@ function navigate(event: KeyboardEvent) {
   justify-content: space-between;
   flex-wrap: wrap;
   padding: 4px 6px;
-  background: var(--ds-color-surface-soft);
+  background: var(--ds-color-field);
   border-radius: var(--ds-radius-md);
   font-size: var(--ds-text-sm);
 }
@@ -124,7 +124,7 @@ button {
 }
 button:disabled { opacity: .45; cursor: not-allowed; }
 .editor-tools { flex-wrap: wrap; }
-.editor-tools button { width: var(--ds-control-md); position: relative; }
+.editor-tools button { width: var(--ds-control-md); }
 .editor-tools svg, .tool-grid svg {
   width: 19px;
   height: 19px;
@@ -136,28 +136,19 @@ button:disabled { opacity: .45; cursor: not-allowed; }
   stroke-width: 1.9;
 }
 [data-tool="bold"] svg { stroke-width: 2.65; }
-.mode-switch { gap: 2px; }
-.mode-switch button { min-width: 48px; padding-inline: 8px; font-weight: 500; }
-.mode-switch [aria-pressed="true"] {
-  color: var(--ds-color-brand-strong);
-  background: var(--ds-color-surface);
-  box-shadow: inset 0 0 0 1px var(--ds-color-border);
-  font-weight: 600;
-}
+.mode-switch { padding: 0; }
+.mode-switch button { min-width: 48px; padding-inline: 8px; }
 .preview-label { color: var(--ds-color-text-3); gap: 7px; padding-left: 8px; }
 .tool-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
 .tool-grid button { height: 46px; justify-content: start; gap: 9px; padding: 0 8px; font-size: 0.875rem; }
 .tool-grid svg { color: var(--ds-color-brand-text); }
 .tool-grid kbd { font: .6875rem var(--ds-mono); color: var(--ds-color-text-3); margin-left: auto; }
 @media (hover: hover) {
-  button:enabled:not([aria-pressed="true"]):hover { color: var(--ds-color-text); background: var(--ds-color-brand-soft); }
+  button:enabled:not([aria-pressed="true"]):hover { color: var(--ds-color-brand-strong); background: var(--ds-color-brand-soft); }
 }
 button:enabled:active { background: var(--ds-color-surface-sink); }
 @container (min-width: 565px) {
-  .editor-tools :is([data-tool="h2"], [data-tool="quote"], [data-tool="link"]) { margin-left: 13px; }
-  .editor-tools :is([data-tool="h2"], [data-tool="quote"], [data-tool="link"])::before {
-    content: ''; position: absolute; left: -7px; height: 16px; width: 1px; background: var(--ds-color-border-hover);
-  }
+  .editor-tools :is([data-tool="h2"], [data-tool="quote"], [data-tool="link"]) { margin-left: 12px; }
 }
 @container (max-width: 750px) {
   .editor-tools :is([data-tool="strike"], [data-tool="fence"], [data-tool="code"]) { display: none; }

@@ -23,6 +23,14 @@ function legacyPosterMime(server: { middlewares: Connect.Server }) {
   });
 }
 
+function walkFiles(dir: string, visit: (name: string) => void, prefix = '') {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const name = prefix + entry.name;
+    if (entry.isDirectory()) walkFiles(path.join(dir, entry.name), visit, name + '/');
+    else if (entry.isFile()) visit(name);
+  }
+}
+
 // Assets belong to the installed extension, not to the core public directory.
 // Emit only regular files under game/, with the same URLs in dev and production.
 function installedExtensionAssets(): Plugin | false {
@@ -32,14 +40,8 @@ function installedExtensionAssets(): Plugin | false {
     .map(name => '\n@source "../../../' + name + '/web";').join('');
 
   const files = new Map<string, string>();
-  function walk(dir: string) {
-    for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
-      const file = path.join(dir, item.name);
-      if (item.isDirectory()) walk(file);
-      else if (item.isFile()) files.set('/game/' + path.relative(gameDir, file).split(path.sep).join('/'), file);
-    }
-  }
-  if (fs.existsSync(gameDir)) walk(gameDir);
+  if (fs.existsSync(gameDir)) walkFiles(gameDir, name => files.set('/game/' + name, path.join(gameDir, name)));
+  const baseCss = path.join(webDir, 'src/styles/base.css').replace(/\\/g, '/');
   const mime: Record<string, string> = {
     '.js': 'text/javascript', '.json': 'application/json', '.png': 'image/png', '.ogg': 'audio/ogg',
   };
@@ -47,7 +49,7 @@ function installedExtensionAssets(): Plugin | false {
     name: 'cardien-installed-extension-assets',
     enforce: 'pre',
     transform(code, id) {
-      if (id.split('?')[0]?.replace(/\\/g, '/') !== path.join(webDir, 'src/styles/base.css').replace(/\\/g, '/')) return;
+      if (!id.includes('base.css') || id.split('?')[0]?.replace(/\\/g, '/') !== baseCss) return;
       return {
         code: code + sources + '\n',
         map: null,
@@ -144,23 +146,16 @@ function gzipStaticPlugin(): Plugin {
     },
     async writeBundle(_, bundle) {
       const files: string[] = [];
-      const walk = (dir: string) => {
-        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-          const full = path.join(dir, entry.name);
-          if (entry.isDirectory()) {
-            walk(full);
-          } else if (entry.isFile() && GZIP_EXTS.has(path.extname(entry.name).toLowerCase())) {
-            files.push(full);
-          }
-        }
-      };
-      walk(outDir);
+      walkFiles(outDir, name => {
+        if (GZIP_EXTS.has(path.extname(name).toLowerCase())) files.push(name);
+      });
       // Limit in-flight buffers when both the core and GXSC bundles are being written.
       async function compress() {
-        let file: string | undefined;
-        while ((file = files.pop())) {
+        let name: string | undefined;
+        while ((name = files.pop())) {
+          const file = path.join(outDir, name);
           // Rollup outputs are still in memory. Only copied public files need a disk read.
-          const item = bundle[path.relative(outDir, file).split(path.sep).join('/')];
+          const item = bundle[name];
           const data = item?.type === 'chunk' ? item.code : item?.source;
           const raw = typeof data === 'string' ? Buffer.from(data) : data ?? await fs.promises.readFile(file);
           if (raw.byteLength < 256) continue;

@@ -70,7 +70,7 @@ export async function deliverPublication(db: DbClient, id: string, opts: Publica
 
   try {
     const [post] = await db.select({
-      slug: posts.slug, title: posts.title, content: posts.content,
+      slug: posts.slug, postKind: posts.postKind, title: posts.title, content: posts.content,
     }).from(posts).innerJoin(users, eq(users.id, posts.authorId)).leftJoin(blocks, eq(blocks.id, posts.blockId))
       .where(and(eq(posts.id, id), publicPostCondition(now))).limit(1);
     if (post) {
@@ -79,12 +79,12 @@ export async function deliverPublication(db: DbClient, id: string, opts: Publica
       const url = `${siteOrigin}/post/${post.slug || id}`;
       if (!progress.hooksDone) {
         await dispatchRuntimeWebhooks(db, 'post.published', {
-          postId: id, slug: post.slug, title: post.title, url,
+          postId: id, postKind: post.postKind, slug: post.slug, title: post.title, url,
         }, { fetchFn: opts.fetchFn, delivery: progress });
         await checkpoint();
       }
       await notifyNewsletterSubscribers(db, opts.mailSender, {
-        siteName: config.siteName, siteOrigin, postTitle: post.title, postUrl: url,
+        siteName: config.siteName, siteOrigin, postKind: post.postKind, postTitle: post.title, postUrl: url,
         excerpt: extractPlainExcerpt(post.content, 180), progress, checkpoint,
       });
       if (!progress.hooksDone || !progress.mailDone) throw new Error('Incomplete delivery');

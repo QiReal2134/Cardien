@@ -27,13 +27,11 @@ import { checkRouteRateLimit } from '../middleware/rate-limit';
 import { sanitizeTextInput } from '../middleware/security';
 import {
   fail as apiErr,
-  hasExecutionCtx,
   loadEnabledForbiddenWords,
   ok as apiOk,
   parseJsonBody,
   parseQuery,
-  resolveAdminUrl,
-  scheduleBackground,
+  notifyReview,
   writeAuditSafe,
   type AppDeps,
   type AppHonoEnv,
@@ -371,18 +369,8 @@ export function createMessageRoutes(deps: AppDeps) {
           },
           now
         );
-        if (mod.shouldAlertAdmin) {
-          const alertPromise = deps.moderation.notifyHighRisk({
-            result: mod,
-            targetType: 'direct_message',
-            adminUrl: resolveAdminUrl(deps.env, '/admin/review'),
-          });
-          if (hasExecutionCtx(c) || deps.waitUntil) {
-            scheduleBackground(c, deps, alertPromise);
-          } else {
-            await alertPromise.catch((err) => console.error('[webhook]', err));
-          }
-        }
+        const pendingAlert = notifyReview(c, deps, mod, 'direct_message');
+        if (pendingAlert) await pendingAlert;
         return apiErr(
           c,
           ERROR_CODES.CONTENT_BLOCKED,

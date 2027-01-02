@@ -35,7 +35,12 @@ useModalA11y(toRef(props, 'visible'), dialog, { initialFocus });
 </style>
 
 <style>
-.admin-edit-dialog.t-dialog { border-radius: var(--ds-radius-lg); }
+.admin-edit-dialog.t-dialog {
+  border: 0;
+  border-radius: var(--ds-radius-lg);
+  background: var(--ds-color-surface);
+  box-shadow: none;
+}
 .admin-edit-dialog .t-dialog__header-content {
   font-size: var(--ds-text-lg);
   font-weight: 600;
@@ -47,10 +52,7 @@ useModalA11y(toRef(props, 'visible'), dialog, { initialFocus });
   font-size: var(--ds-text-xs);
   font-weight: var(--td-font-weight-medium);
 }
-.admin-edit-dialog .t-dialog__footer {
-  border-top: 1px solid var(--ds-color-border);
-  padding-top: 16px;
-}
+.admin-edit-dialog .t-dialog__footer { padding-top: 16px; }
 @media (max-width: 767px) {
   .admin-edit-dialog.t-dialog { max-width: calc(100% - 24px); padding: 16px; }
 }

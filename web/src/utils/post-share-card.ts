@@ -69,7 +69,7 @@ export function renderPostCard(post: PostItem, site: string, url: string): Promi
   ctx.font = `bold 40px ${font}`;
   ctx.fillText(lines(ctx, site, 606, 1)[0] ?? '', 62, 104);
 
-  const title = post.title?.trim();
+  const title = post.postKind === 'moment' ? '' : post.title?.trim();
   const excerpt = extractPlainExcerpt(post.content, 240);
   const lead = title || excerpt || '查看帖子';
   ctx.font = `bold 56px ${font}`;

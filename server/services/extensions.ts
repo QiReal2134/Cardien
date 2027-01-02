@@ -8,6 +8,7 @@ import net from 'node:net';
 import { eq, and, asc, gt, inArray } from 'drizzle-orm';
 import type { DbExecutor } from '../db/client';
 import { emailSubscriptions, runtimeExtensions } from '../db/schema';
+import { POST_KIND_LABELS, type PostKind } from '../../shared/post-kind';
 import type { MailSender } from './mailer';
 
 export type WebhookEventName =
@@ -362,6 +363,7 @@ export async function notifyNewsletterSubscribers(
   opts: {
     siteName: string;
     siteOrigin: string;
+    postKind?: PostKind;
     postTitle: string;
     postUrl: string;
     excerpt: string;
@@ -395,8 +397,8 @@ export async function notifyNewsletterSubscribers(
       const unsubUrl = `${base}/api/newsletter/unsubscribe?token=${encodeURIComponent(sub.unsubscribeToken)}`;
       return mailSender.send({
         to: sub.email,
-        subject: `[${opts.siteName}] 新文章发布：${opts.postTitle}`,
-        text: `${opts.postTitle}\n\n${opts.excerpt}\n\n阅读全文：${opts.postUrl}\n\n退订链接：${unsubUrl}`,
+        subject: `[${opts.siteName}] 新${POST_KIND_LABELS[opts.postKind ?? 'article']} · ${opts.postTitle}`,
+        text: `${opts.postKind === 'moment' ? '' : opts.postTitle + '\n\n'}${opts.excerpt}\n\n阅读全文：${opts.postUrl}\n\n退订链接：${unsubUrl}`,
       });
     }));
     results.forEach((result, index) => {

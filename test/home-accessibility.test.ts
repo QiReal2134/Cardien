@@ -75,7 +75,7 @@ it('skips the side navigation, ignores slash, and still opens search with Ctrl+K
   expect(content.querySelector('.community-nav')).toBeNull();
   await vi.waitFor(() => expect(get('.post-row h3 a')).toBeTruthy());
   const title = get('.post-row h3 a');
-  expect(content.querySelector('a')?.textContent).toBe(GXSC_INSTALLED ? '最新' : post.title);
+  expect(content.querySelector('a')?.textContent).toBe('全部');
   title.focus();
   key(title, '/');
   await nextTick();
@@ -83,6 +83,24 @@ it('skips the side navigation, ignores slash, and still opens search with Ctrl+K
   key(title, 'k', true);
   await nextTick();
   expect(document.activeElement).toBe(get('input[type=search]'));
+});
+
+it('updates keyboard scroll clearance when the sticky filters change height', async () => {
+  let resizeFilters!: () => void;
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(private resize: () => void) {}
+    observe(el: HTMLElement) {
+      if (el.matches('.wall-filters')) resizeFilters = this.resize;
+    }
+    disconnect() {}
+  });
+  await mountHome('/', true);
+  for (const height of [96, 60]) {
+    Object.defineProperty(get('.wall-filters'), 'offsetHeight', { configurable: true, value: height });
+    resizeFilters();
+    await nextTick();
+    expect(get('.post-stream').style.getPropertyValue('--stream-filters-height')).toBe(height + 'px');
+  }
 });
 
 it('focuses the submitted query and reports only the current result count, including zero', async () => {
@@ -126,6 +144,14 @@ it('keeps board and sort on cancel and explicit clear, restoring the compact tri
   expect(search).toHaveBeenCalledTimes(1);
   get('.stream-query').click();
   await vi.waitFor(() => expect(router.currentRoute.value.query).toEqual({ block: 'share', sort: 'hot' }));
+  expect(document.activeElement).toBe(get('button[aria-label="搜索"]'));
+});
+
+it('clears an empty search from its result while keeping the selected board and type', async () => {
+  const { router } = await mountHome('/articles?block=share&postKind=moment&q=空结果', true);
+  await vi.waitFor(() => expect(get('.stream-state button')?.textContent).toBe('清除搜索'));
+  get('.stream-state button').click();
+  await vi.waitFor(() => expect(router.currentRoute.value.query).toEqual({ block: 'share', postKind: 'moment' }));
   expect(document.activeElement).toBe(get('button[aria-label="搜索"]'));
 });
 

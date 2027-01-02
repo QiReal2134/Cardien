@@ -762,6 +762,25 @@ describe('FC-13: extractMarkdownToc stays 100% synced with renderSafeMarkdown md
 });
 
 describe('FC-14: MeView slug links & postsFilter preserve useReadingPosition state', () => {
+  it('uses the body once for short posts, including older rows without a title or type', async () => {
+    useAuthStore().applySessionUser(baseUser);
+    vi.spyOn(api, 'getUserProfile').mockResolvedValue({ user: baseUser, stats: { posts: 2, likes: 0 } });
+    const createdAt = '2026-09-01T00:00:00Z';
+    vi.spyOn(api, 'listPosts').mockResolvedValue({ items: [
+      { id: '45', postKind: 'moment', title: '系统生成标题', content: '读书会 #1 **笔记**', createdAt },
+      { id: '46', title: '', content: '**操场见**', createdAt },
+    ] });
+    const { host } = await mountWithRouter(MeView, '/me');
+    const rows = host.querySelectorAll('[data-article]');
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.querySelector('h3')!.textContent?.trim()).toBe('读书会 #1 **笔记**');
+    expect(rows[1]!.querySelector('h3')!.textContent?.trim()).toBe('操场见');
+    for (const row of rows) {
+      expect(row.textContent).toContain('说说');
+      expect(row.querySelector('p')).toBeNull();
+    }
+  });
+
   it('distinguishes an empty drafts filter from a failed search and an empty timeline', async () => {
     useAuthStore().applySessionUser(baseUser);
     vi.spyOn(api, 'getUserProfile').mockResolvedValue({ user: baseUser, stats: { posts: 1, likes: 0 } });

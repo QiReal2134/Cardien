@@ -119,7 +119,6 @@ async function share() {
   width: min(100%, 362px, 56dvh);
   margin: auto;
   border-radius: var(--ds-radius-sm);
-  border: 1px solid var(--ds-color-border);
 }
 .post-share .ds-btn--icon { margin-right: -6px; }
 .share-actions .ds-btn { padding-inline: 10px; flex: 1; }

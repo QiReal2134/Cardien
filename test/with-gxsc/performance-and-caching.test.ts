@@ -325,13 +325,16 @@ describe('Bandwidth, Compression, ETag & Concurrency Optimizations', () => {
     const rootId = 'c_10000000000000000000';
     const other = 'c_20000000000000000000';
     const fixture = { parentId, authorId: bobId, content: 'reply', status: 'published' as const };
-    await handle.db.insert(posts).values([{ ...fixture, id: rootId }, { ...fixture, id: other }]);
+    await handle.db.insert(posts).values([{ ...fixture, id: rootId, authorId: aliceId }, { ...fixture, id: other }]);
     const replyId = (i: number) => 'c_3' + String(i).padStart(19, '0');
+    const targets: Record<number, string> = { 0: replyId(10), 10: replyId(110), 500: replyId(0) };
     await handle.db.insert(posts).values(Array.from({ length: 501 }, (_, i) => ({
-      ...fixture, id: replyId(i), rootCommentId: rootId, replyToId: rootId,
+      ...fixture, id: replyId(i), authorId: i === 110 ? adminId : bobId,
+      rootCommentId: rootId, isAnonymous: i === 10,
+      // Preview 0–9 and page 10–109 both refer to the first reply of the following page.
+      replyToId: targets[i] ?? rootId,
       createdAt: new Date(1_700_000_000_000 + i),
     })));
-    await handle.db.update(posts).set({ replyToId: replyId(0) }).where(eq(posts.id, replyId(500)));
     const get = async (query = '') => {
       const res = await req('/api/post/comments?postId=' + parentId + query, { cookie: aliceCookie });
       expect(res.status).toBe(200);
@@ -349,6 +352,8 @@ describe('Bandwidth, Compression, ETag & Concurrency Optimizations', () => {
     }
     expect(offset).toBeNull();
     expect(all.map(r => r.id)).toEqual(Array.from({ length: 501 }, (_, i) => replyId(i)));
+    expect(all[0].replyToName).toBe('匿名用户');
+    expect(all[10].replyToName).toBe(adminId);
     expect(all[500].replyToName).toBe(bobId);
   });
 

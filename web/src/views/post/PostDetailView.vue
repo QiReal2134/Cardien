@@ -3,7 +3,7 @@ import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, 
 import { useRoute, useRouter } from 'vue-router';
 import { PollPanel } from '@web/installed';
 import { api, ApiError, type CommentItem, type PostItem, type PostRevisionItem } from '@web/api/client';
-import { POST_SLUG_PATTERN, type PostVisibility } from '@shared/constants';
+import { MAX_COMMENT_LENGTH, POST_SLUG_PATTERN, type PostVisibility } from '@shared/constants';
 import { PERM } from '@shared/permissions';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
@@ -50,6 +50,7 @@ watch([commentsEl, () => route.hash], ([el]) => {
 }, { flush: 'post' });
 const loading = ref(true);
 const errorMsg = ref('');
+const canRetryPost = ref(false);
 
 const resolvedMediaUrls = ref<Record<string, string>>({});
 const lightboxSrc = ref<string | null>(null);
@@ -75,6 +76,9 @@ const replyTarget = ref<{ id: string; name: string } | null>(null);
 const replyDrafts = ref(new Map<string, { text: string; anonymous: boolean }>());
 const replyDraft = computed(() => replyDrafts.value.get(replyTarget.value?.id ?? ''));
 const replySubmitting = ref(false);
+// Keep the original choice until the reader explicitly opts out of anonymity.
+const commentAnonBlocked = computed(() => commentAnon.value && !site.config.allowAnonymous);
+const replyAnonBlocked = computed(() => replyDraft.value?.anonymous && !site.config.allowAnonymous);
 const isOwner = ref(false);
 const visPanelOpen = ref(false);
 const visDraft = ref<PostVisibility>('public');
@@ -252,7 +256,7 @@ const attachmentMediaList = computed(() =>
 );
 
 const tocItems = computed(() =>
-  post.value?.tocEnabled !== false && post.value?.content
+  post.value?.postKind !== 'moment' && post.value?.tocEnabled !== false && post.value?.content
     ? extractMarkdownToc(post.value.content)
     : []
 );
@@ -363,6 +367,7 @@ async function rollbackToRevision(revId: string) {
 
 async function loadPostAndComments() {
   const seq = ++loadSeq;
+  canRetryPost.value = false;
   const numericId = isValidPostId(postId.value);
   const validSlug = POST_SLUG_PATTERN.test(postId.value.toLowerCase());
   if (!numericId && !validSlug) {
@@ -392,6 +397,7 @@ async function loadPostAndComments() {
   } catch (err) {
     if (seq !== loadSeq) return;
     errorMsg.value = err instanceof ApiError ? err.message : '加载帖子详情失败';
+    canRetryPost.value = !(err instanceof ApiError) || [0, 408, 429].includes(err.status) || err.status >= 500;
     setPostMetadata(null);
   } finally {
     if (seq === loadSeq) {
@@ -460,7 +466,7 @@ async function onPin() {
 }
 
 async function submitComment() {
-  if (!post.value || commentSubmitting.value || commentsLoading.value) return;
+  if (!post.value || commentSubmitting.value || commentsLoading.value || commentAnonBlocked.value) return;
   if (!auth.isLoggedIn) {
     auth.openAuthModal('login', '请先登录');
     return;
@@ -542,7 +548,7 @@ function appendReplyToTree(comment: CommentItem) {
 }
 
 async function submitReply() {
-  if (!post.value || !replyTarget.value || replySubmitting.value) return;
+  if (!post.value || !replyTarget.value || replySubmitting.value || replyAnonBlocked.value) return;
   const targetId = replyTarget.value.id;
   const draft = replyDraft.value;
   if (!draft) return;
@@ -649,7 +655,7 @@ async function saveVisibility() {
     post.value.allowedUserIds = res.visibility === 'selected' ? allowedUserIds : [];
     if (res.visibility !== 'public') post.value.isPinned = false;
     visPanelOpen.value = false;
-    if (site.config.siteMode !== 'blog') void site.refreshBlocks(true);
+    void site.refreshBlocks(true);
     site.notify('可见范围已更新', 'success');
   } catch (err) {
     if (current()) visError.value = err instanceof ApiError ? err.message : '修改失败';
@@ -674,7 +680,7 @@ async function onDeletePost() {
     await api.deletePost(post.value.id);
     if (!current()) return;
     site.notify('帖子已删除', 'success');
-    if (site.config.siteMode !== 'blog') void site.refreshBlocks(true);
+    void site.refreshBlocks(true);
     const back = window.history.state?.back?.split(/[?#]/)[0];
     if (['/', '/articles', '/saved', '/me', '/boards'].includes(back)) router.back();
     else void router.replace('/');
@@ -710,7 +716,7 @@ async function onAdminHide() {
       post.value.status = res.status ?? 'pending';
       post.value.isPinned = false;
     }
-    if (site.config.siteMode !== 'blog') void site.refreshBlocks(true);
+    void site.refreshBlocks(true);
     site.notify('已隐藏并送入复审队列', 'success');
   } catch (err) {
     if (current()) site.notify(err instanceof ApiError ? err.message : '操作失败', 'error');
@@ -725,7 +731,7 @@ function goBack() {
   if (typeof window !== 'undefined' && window.history.state?.back) {
     router.back();
   } else {
-    void router.replace(site.config.siteMode === 'blog' ? '/' : '/articles');
+    void router.replace('/articles');
   }
 }
 
@@ -835,7 +841,7 @@ onUnmounted(() => {
       style="background: var(--ds-color-indicator); transform: scaleX(0)"
     />
 
-    <div class="flex min-h-12 items-center justify-between md:mb-2 max-md:sticky max-md:top-0 max-md:z-10 max-md:min-h-14 max-md:-mx-3 max-md:px-3 max-md:bg-[var(--ds-color-surface)] max-md:border-b max-md:border-[var(--ds-color-border)]">
+    <div class="flex min-h-12 items-center justify-between md:mb-2 max-md:sticky max-md:top-0 max-md:z-10 max-md:min-h-14 max-md:-mx-3 max-md:px-3 max-md:bg-[var(--ds-color-surface)]">
       <button type="button" class="post-action" @click="goBack">
         <IconSvg name="back" :size="18" /> 返回
       </button>
@@ -845,7 +851,7 @@ onUnmounted(() => {
         </button>
         <PostShareDialog v-if="sharing && canOfferShare(post)" :post-id="post.id" @close="sharing = false" />
         <PostOverflow direction="down" @report="openReport('post', post.id)">
-          <RouterLink v-if="isOwner && (site.config.siteMode !== 'blog' || auth.user?.role === 'super_admin')" :to="`/compose?edit=${encodeURIComponent(post.id)}`">
+          <RouterLink v-if="isOwner" :to="`/compose?edit=${encodeURIComponent(post.id)}`">
             <IconSvg name="pen" :size="17" /> 编辑
           </RouterLink>
           <button v-if="isOwner || canModerate" type="button" @click="openRevisionsModal">
@@ -874,7 +880,8 @@ onUnmounted(() => {
     </div>
 
     <Transition name="ds-fade" type="transition" mode="out-in">
-      <div v-if="loading" key="loading" class="ds-mobile-flat p-4 md:px-0 animate-pulse flex flex-col gap-4">
+      <div v-if="loading" key="loading" role="status" class="ds-mobile-flat p-4 md:px-0 animate-pulse flex flex-col gap-4">
+          <span class="sr-only">加载中…</span>
           <div class="flex items-center gap-3">
             <div class="w-10 h-10 rounded-full" style="background: var(--ds-color-surface-sink)" />
             <div class="flex flex-col gap-1.5 flex-1">
@@ -890,17 +897,21 @@ onUnmounted(() => {
           </div>
       </div>
 
-      <div v-else-if="errorMsg || !post" key="error" class="ds-mobile-flat p-8 text-center flex flex-col items-center gap-3">
-        <p class="text-[0.9375rem] text-[var(--ds-color-danger)]">{{ errorMsg || '帖子不存在或无权查看' }}</p>
-        <button type="button" class="ds-btn ds-btn--sm" @click="router.push('/')">返回首页</button>
+      <div v-else-if="errorMsg || !post" key="error" class="ds-mobile-flat ds-state" role="alert">
+        <IconSvg name="alert" :size="24" class="text-[var(--ds-color-danger)]" />
+        <p>{{ errorMsg || '帖子不存在或无权查看' }}</p>
+        <button v-if="canRetryPost" type="button" class="ds-btn ds-btn--sm" @click="!loading && loadPostAndComments()">
+          <IconSvg name="refresh" :size="14" /> 重试
+        </button>
+        <button v-else type="button" class="ds-btn ds-btn--sm" @click="router.push('/')">返回首页</button>
       </div>
 
       <div v-else key="content" class="ds-mobile-flat px-4 md:px-0">
-        <article class="flex min-w-0 flex-col gap-4 pt-2 md:pt-4 pb-3" :class="{ 'blog-article': site.config.siteMode === 'blog' }">
+        <article class="flex min-w-0 flex-col gap-4 -mx-1 p-4 md:-mx-[var(--stream-gutter)] md:px-[var(--stream-gutter)] rounded-[var(--ds-radius-md)] bg-[var(--ds-color-post)]">
           <!-- Visibility Editor (author only) -->
           <div
             v-if="visPanelOpen && isOwner"
-            class="p-3.5 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] flex flex-col gap-2.5"
+            class="p-3.5 rounded-[var(--ds-radius-md)] flex flex-col gap-2.5"
             style="background: var(--ds-color-surface-soft)"
           >
             <div class="flex flex-wrap items-center gap-2">
@@ -998,9 +1009,10 @@ onUnmounted(() => {
                   />
                 </div>
                 <div class="flex flex-wrap items-center gap-x-2 text-[0.8125rem] text-[var(--ds-color-text-3)]">
+                  <span>{{ post.postKind === 'moment' ? '说说' : '长文' }}</span>
                   <time :datetime="post.publishedAt ?? post.createdAt" class="tabular-nums">{{ formatShanghaiFull(post.publishedAt ?? post.createdAt) }}</time>
                   <span v-if="post.viewCount != null" class="min-[420px]:hidden tabular-nums">{{ post.viewCount }} 次浏览</span>
-                  <template v-if="post.blockName && site.config.siteMode !== 'blog'">
+                  <template v-if="post.blockName">
                     <RouterLink v-if="post.blockSlug" :to="{ path: '/articles', query: { block: post.blockSlug } }"
                       class="text-[var(--ds-color-brand-text)] hover:underline [overflow-wrap:anywhere]">{{ post.blockName }}</RouterLink>
                     <span v-else class="[overflow-wrap:anywhere]">{{ post.blockName }}</span>
@@ -1022,7 +1034,8 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <h1 class="text-[1.25rem] sm:text-[1.5rem] font-semibold leading-[1.45] text-[var(--ds-color-text)] break-words pt-1">
+          <h1 v-if="post.postKind === 'moment'" class="sr-only">说说详情</h1>
+          <h1 v-else class="text-[1.25rem] sm:text-[1.5rem] font-semibold leading-[1.45] text-[var(--ds-color-text)] break-words pt-1">
             {{ postHeading(post) }}
           </h1>
 
@@ -1039,7 +1052,7 @@ onUnmounted(() => {
             </RouterLink>
           </div>
 
-          <nav v-if="tocItems.length >= 2" aria-label="文章目录" class="post-toc">
+          <nav v-if="tocItems.length >= 2" aria-label="长文目录" class="post-toc">
             <div class="ds-label mb-1">目录</div>
             <ul class="text-sm">
               <li v-for="item in tocItems" :key="item.id" :style="{ paddingLeft: `${(item.level - 1) * 12}px` }">
@@ -1050,8 +1063,8 @@ onUnmounted(() => {
             </ul>
           </nav>
 
-          <!-- Sanitized Markdown Body (Editorial Reading Experience) -->
-          <MarkdownBody :source="post.content || ''" />
+          <p v-if="post.postKind === 'moment'" data-moment-body class="text-base leading-[1.75] whitespace-pre-wrap [overflow-wrap:anywhere]">{{ post.content }}</p>
+          <MarkdownBody v-else :source="post.content || ''" />
 
           <!-- Post Images -->
           <div
@@ -1062,7 +1075,7 @@ onUnmounted(() => {
             <div
               v-for="img in imageMediaList"
               :key="img.id"
-              class="rounded-[var(--ds-radius-md)] overflow-hidden border border-[var(--ds-color-border)] bg-[var(--ds-color-surface-soft)]"
+              class="rounded-[var(--ds-radius-md)] overflow-hidden bg-[var(--ds-color-surface-soft)]"
             >
               <button
                 v-if="resolvedMediaUrls[img.id] || img.url"
@@ -1092,7 +1105,7 @@ onUnmounted(() => {
             <div
               v-for="att in attachmentMediaList"
               :key="att.id"
-              class="p-3 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] bg-[var(--ds-color-surface-soft)]"
+              class="p-3 rounded-[var(--ds-radius-md)] bg-[var(--ds-color-surface-soft)]"
             >
               <template v-if="resolvedMediaUrls[att.id] || att.url">
                 <audio v-if="att.mediaKind === 'audio'" controls preload="metadata" :src="resolvedMediaUrls[att.id] || att.url || ''" class="w-full" />
@@ -1122,7 +1135,7 @@ onUnmounted(() => {
             </button>
             <button
               type="button" class="post-action tabular-nums"
-              :class="{ '!text-[var(--ds-color-danger)]': post.liked }"
+              :class="{ '!text-[var(--ds-color-post-liked)]': post.liked }"
               :aria-pressed="Boolean(post.liked)"
               @click="onLike"
             >
@@ -1140,7 +1153,7 @@ onUnmounted(() => {
           </div>
         </article>
 
-        <section id="comments" ref="commentsEl" class="scroll-mt-[72px] border-t border-[var(--ds-color-border)] py-5 flex flex-col gap-4">
+        <section id="comments" ref="commentsEl" class="scroll-mt-[72px] py-5 flex flex-col gap-4">
           <h2 class="text-base font-semibold">
             评论
             <span v-if="post.commentCount != null || (!commentsError && !commentsLoading)" class="ml-1 text-sm font-normal tabular-nums text-[var(--ds-color-text-3)]">{{ post.commentCount ?? comments.length }}</span>
@@ -1152,32 +1165,35 @@ onUnmounted(() => {
               ref="commentEditor"
               v-model="commentInput"
               rows="2"
-              maxlength="1000"
+              :maxlength="MAX_COMMENT_LENGTH"
               class="ds-textarea !text-base !leading-relaxed"
               aria-label="评论内容"
               :placeholder="auth.isLoggedIn ? '写评论…' : '登录后评论'"
               @keydown="onCommentKeydown"
             />
             <div class="flex items-center justify-between gap-2 flex-wrap">
-              <div class="flex items-center gap-3">
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
                 <label
-                  v-if="site.config.allowAnonymous"
+                  v-if="site.config.allowAnonymous || commentAnon"
                   class="inline-flex items-center gap-1.5 min-h-11 text-sm text-[var(--ds-color-text-3)] cursor-pointer select-none"
                 >
                   <input v-model="commentAnon" type="checkbox" class="size-4 accent-[var(--ds-color-brand)]" />
                   匿名评论
                 </label>
-                <span v-if="commentAnon" role="status" class="text-xs text-[var(--ds-color-text-2)]">站长可查看昵称</span>
+                <span v-if="commentAnon" role="status" class="text-xs"
+                  :class="commentAnonBlocked ? 'text-[var(--ds-color-danger)]' : 'text-[var(--ds-color-text-2)]'">
+                  {{ commentAnonBlocked ? '匿名评论已关闭' : '站长可查看昵称' }}
+                </span>
                 <Transition name="ds-fade">
                   <span v-if="commentInput.length > 0" class="text-[0.75rem] text-[var(--ds-color-muted)] tabular-nums">
-                    {{ commentInput.length }}/1000
+                    {{ commentInput.length }}/{{ MAX_COMMENT_LENGTH }}
                   </span>
                 </Transition>
               </div>
               <button
                 type="submit"
-                class="ds-btn ds-btn--primary ds-btn--sm"
-                :disabled="commentsLoading || commentSubmitting || !commentInput.trim()"
+                class="ds-btn ds-btn--primary ds-btn--sm ml-auto"
+                :disabled="commentsLoading || commentSubmitting || commentAnonBlocked || !commentInput.trim()"
               >
                 {{ commentSubmitting ? '发送中…' : '发送' }}
               </button>
@@ -1199,7 +1215,7 @@ onUnmounted(() => {
               key="comments-list"
               name="ds-list"
               tag="div"
-              class="flex flex-col divide-y divide-[var(--ds-color-border)]"
+              class="flex flex-col"
             >
               <div
                 v-for="c in comments"
@@ -1255,7 +1271,7 @@ onUnmounted(() => {
                 <!-- Replies -->
                 <div
                   v-if="c.replies && c.replies.length"
-                  class="ml-11 flex flex-col gap-3"
+                  class="sm:ml-11 flex flex-col gap-3 p-3 rounded-[var(--ds-radius-md)] bg-[var(--ds-color-surface-soft)]"
                 >
                   <div v-for="r in c.replies" :key="r.id" class="flex gap-2.5">
                     <AvatarBadge
@@ -1306,7 +1322,7 @@ onUnmounted(() => {
                   <textarea
                     v-model="replyDraft.text" data-reply
                     rows="2"
-                    maxlength="1000"
+                    :maxlength="MAX_COMMENT_LENGTH"
                     class="ds-textarea !text-base !leading-relaxed"
                     :aria-label="`回复 ${replyTarget?.name || ''}`"
                     :placeholder="`回复 @${replyTarget?.name || ''}…`"
@@ -1314,19 +1330,22 @@ onUnmounted(() => {
                   />
                   <div class="flex items-center justify-between gap-2 flex-wrap">
                     <label
-                      v-if="site.config.allowAnonymous"
+                      v-if="site.config.allowAnonymous || replyDraft.anonymous"
                       class="inline-flex items-center gap-1.5 min-h-11 text-sm text-[var(--ds-color-text-3)] cursor-pointer select-none"
                     >
                       <input v-model="replyDraft.anonymous" type="checkbox" class="size-4 accent-[var(--ds-color-brand)]" />
                       匿名回复
                     </label>
-                    <span v-if="replyDraft.anonymous" role="status" class="text-xs text-[var(--ds-color-text-2)]">站长可查看昵称</span>
+                    <span v-if="replyDraft.anonymous" role="status" class="text-xs"
+                      :class="replyAnonBlocked ? 'text-[var(--ds-color-danger)]' : 'text-[var(--ds-color-text-2)]'">
+                      {{ replyAnonBlocked ? '匿名回复已关闭' : '站长可查看昵称' }}
+                    </span>
                     <div class="flex items-center gap-2 ml-auto">
                       <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="cancelReply">取消</button>
                       <button
                         type="submit"
                         class="ds-btn ds-btn--primary ds-btn--sm"
-                        :disabled="replySubmitting || !replyDraft.text.trim()"
+                        :disabled="replySubmitting || replyAnonBlocked || !replyDraft.text.trim()"
                       >
                         {{ replySubmitting ? '发送中…' : '发送' }}
                       </button>
@@ -1392,8 +1411,8 @@ onUnmounted(() => {
             <button type="button" class="ds-btn ds-btn--sm" @click="loadRevisions">重试</button>
           </div>
           <p v-else-if="!revisions.length" class="py-6 text-center text-sm text-[var(--ds-color-text-3)]">暂无修订记录</p>
-          <div v-else class="max-h-[60vh] overflow-y-auto divide-y divide-[var(--ds-color-border)]">
-            <div v-for="rev in revisions" :key="rev.id" class="py-3 flex items-center justify-between gap-3">
+          <div v-else class="max-h-[60vh] overflow-y-auto">
+            <div v-for="rev in revisions" :key="rev.id" class="p-3 flex items-center justify-between gap-3 rounded-[var(--ds-radius-control)] even:bg-[var(--ds-color-surface-soft)]">
               <div class="min-w-0">
                 <div class="text-sm font-medium truncate">v{{ rev.version }} · {{ rev.title }}</div>
                 <div class="text-xs text-[var(--ds-color-text-3)]">{{ formatShanghaiFull(rev.createdAt) }} {{ rev.summary ? `· ${rev.summary}` : '' }}</div>
@@ -1416,7 +1435,6 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.blog-article h1 { font-family: var(--ds-reading-font); font-size: clamp(1.625rem, 4vw, 2.25rem); }
 .post-topics {
   display: flex;
   flex-wrap: wrap;
@@ -1438,7 +1456,7 @@ onUnmounted(() => {
   font-weight: var(--td-font-weight-medium);
 }
 .post-toc {
-  background: var(--ds-color-surface-soft);
+  background: var(--ds-color-surface);
   padding: 12px 16px;
   border-radius: var(--ds-radius-md);
 }
@@ -1457,13 +1475,13 @@ onUnmounted(() => {
   flex-wrap: wrap;
   gap: 2px;
   color: var(--ds-color-text-3);
-  background: var(--ds-color-surface-soft);
+  background: var(--ds-color-surface);
   padding: 4px;
   border-radius: var(--ds-radius-md);
 }
 .post-tools > span { padding-inline: 8px; }
 .post-tools .post-action { padding-inline: 10px; }
-.post-tools [aria-pressed="true"] { background: var(--ds-color-surface); }
+.post-tools [aria-pressed="true"] { background: var(--ds-color-brand-soft); }
 @media (max-width: 420px) {
   .post-tools .post-action { flex: auto; padding-inline: 4px; }
 }

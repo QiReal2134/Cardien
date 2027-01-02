@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp, h, nextTick, ref, type App, type Component } from 'vue';
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router';
 import { createPinia, setActivePinia } from 'pinia';
-import { MAX_POST_CONTENT_LENGTH } from '@shared/constants';
+import { DEFAULT_SITE_CONFIG, MAX_POST_CONTENT_LENGTH } from '@shared/constants';
 import {
   api,
   ApiError,
@@ -21,6 +21,7 @@ import Compose from '@web/views/compose/ComposeView.vue';
 import EditorToolbar from '@web/views/compose/EditorToolbar.vue';
 import WysiwygEditor, { nodeToMarkdown } from '@web/views/compose/WysiwygEditor.vue';
 import BlocksView from '@web/views/admin/BlocksView.vue';
+import ConfigView from '@web/views/admin/ConfigView.vue';
 import OverviewView from '@web/views/admin/OverviewView.vue';
 import PagesExtensionsView from '@web/views/admin/PagesExtensionsView.vue';
 import ReviewQueueView from '@web/views/admin/ReviewQueueView.vue';
@@ -69,6 +70,7 @@ function stubTDesign(instance: App) {
     props: ['value'],
     template: '<button type="button"><slot /></button>',
   });
+  instance.component('t-radio', { template: '<span><slot /></span>' });
   instance.component('t-table', {
     props: ['data', 'columns', 'loading', 'empty'],
     template:
@@ -136,9 +138,66 @@ afterEach(() => {
   localStorage.clear();
 });
 
+describe('admin config field validation', () => {
+  it('keeps incomplete rows, focuses each invalid control and submits only corrected changes', async () => {
+    vi.spyOn(api, 'getConfig').mockResolvedValue({});
+    const save = vi.spyOn(api, 'adminUpdateConfig').mockResolvedValue({ config: DEFAULT_SITE_CONFIG });
+    await mountRoute(ConfigView, '/admin/config', true);
+    // An empty first row should neither be submitted nor receive the second row's error.
+    getButton('添加海报')!.click();
+    getButton('添加海报')!.click();
+    getButton('添加鸣谢')!.click();
+    getButton('添加导航')!.click();
+    await nextTick();
+    fillInput('#poster-link-1', ' /page/events ');
+    fillInput('.credit-row textarea', '海报设计');
+    fillInput('#nav-label-0', ' 活动 ');
+    for (const [id, value] of [
+      ['poster-url-1', ' /event.png '],
+      ['credit-name-0', '小林'],
+      ['nav-url-0', '/page/events'],
+    ] as const) {
+      await nextTick();
+      getButton('保存')!.click();
+      await nextTick();
+      const field = document.getElementById(id)!;
+      expect(document.activeElement).toBe(field);
+      expect(field.getAttribute('aria-invalid')).toBe('true');
+      expect(field.getAttribute('aria-describedby')).toBe('config-error');
+      expect(document.getElementById('config-error')?.textContent).toContain('请填写');
+      expect(save).not.toHaveBeenCalled();
+      fillInput('#' + id, value);
+      await nextTick();
+      expect(field.hasAttribute('aria-invalid')).toBe(false);
+    }
+    getButton('保存')!.click();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledWith({
+      posterSlides: [{ url: '/event.png', link: '/page/events' }],
+      credits: [{ name: '小林', description: '海报设计', avatarUrl: '' }],
+      customNavLinks: [{ id: expect.any(String), label: '活动', url: '/page/events', newTab: false }],
+    });
+  });
+
+  it('does not silently delete an existing navigation link when its label is cleared', async () => {
+    vi.spyOn(api, 'getConfig').mockResolvedValue({
+      customNavLinks: [{ id: 'about', label: '关于', url: '/page/about', newTab: false }],
+    });
+    const save = vi.spyOn(api, 'adminUpdateConfig').mockResolvedValue({ config: DEFAULT_SITE_CONFIG });
+    await mountRoute(ConfigView, '/admin/config', true);
+    fillInput('#nav-label-0', ' ');
+    await nextTick();
+    getButton('保存')!.click();
+    await nextTick();
+    expect(document.activeElement?.id).toBe('nav-label-0');
+    expect(save).not.toHaveBeenCalled();
+    expect(document.querySelector<HTMLInputElement>('#nav-url-0')!.value).toBe('/page/about');
+  });
+});
+
 describe('FEA-1: WYSIWYG history recording and title Undo guard', () => {
   it('records WYSIWYG edits into undo/redo history across mode switches', async () => {
-    await mountRoute(Compose, '/compose');
+    await mountRoute(Compose, '/compose?postKind=article');
     const body = document.querySelector<HTMLTextAreaElement>('#compose-body')!;
     body.value = 'A';
     body.dispatchEvent(new Event('input', { bubbles: true }));
@@ -167,7 +226,7 @@ describe('FEA-1: WYSIWYG history recording and title Undo guard', () => {
   });
 
   it('guards title Ctrl+Z while in WYSIWYG mode so WYSIWYG body is never clobbered', async () => {
-    await mountRoute(Compose, '/compose');
+    await mountRoute(Compose, '/compose?postKind=article');
     fillInput('#compose-body', 'A');
     await nextTick();
 
@@ -599,7 +658,7 @@ describe('FEA-9: EditorToolbar list buttons in WYSIWYG and WYSIWYG outline jump'
   });
 
   it('scrolls the matching heading inside WysiwygEditor on outline jump', async () => {
-    await mountRoute(Compose, '/compose');
+    await mountRoute(Compose, '/compose?postKind=article');
     fillInput('#compose-body', '## 第一章\n\n段落一\n\n## 第二章\n\n段落二');
     await nextTick();
     getButton('可视化')!.click();
@@ -808,7 +867,7 @@ describe('VFE-1 & VFE-3: ComposeView allow-list copy and edit-mode private media
     expect(allowInput.placeholder).toContain('用户名');
     expect(allowInput.placeholder).not.toContain('手机号');
 
-    fillInput('#compose-title', '测试标题');
+    expect(document.querySelector('#compose-title')).toBeNull();
     fillInput('#compose-body', '测试正文');
     getButton('发布')!.click();
     await nextTick();

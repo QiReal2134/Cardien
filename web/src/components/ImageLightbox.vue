@@ -92,7 +92,7 @@ watch(
       <button
         ref="closeBtnRef"
         type="button"
-        class="ds-glass-clear fixed top-4 right-4 w-11 h-11 rounded-full flex items-center justify-center cursor-pointer transition-all active:scale-95"
+        class="ds-media-control fixed top-4 right-4 w-11 h-11 rounded-full flex items-center justify-center cursor-pointer transition-all active:scale-95"
         aria-label="关闭大图"
         @click="emit('close')"
       >
@@ -102,7 +102,7 @@ watch(
       <button
         v-if="hasMultiple"
         type="button"
-        class="ds-glass-clear fixed left-3 sm:left-5 top-1/2 -translate-y-1/2 w-11 h-11 rounded-full flex items-center justify-center cursor-pointer transition-all active:scale-95"
+        class="ds-media-control fixed left-3 sm:left-5 top-1/2 -translate-y-1/2 w-11 h-11 rounded-full flex items-center justify-center cursor-pointer transition-all active:scale-95"
         aria-label="上一张"
         @click.stop="prev"
       >
@@ -114,13 +114,13 @@ watch(
         :alt="alt || '图片预览'"
         decoding="async"
         referrerpolicy="no-referrer"
-        class="max-w-[94vw] max-h-[86dvh] object-contain rounded-[var(--ds-radius-md)] shadow-2xl select-none"
+        class="max-w-[94vw] max-h-[86dvh] object-contain rounded-[var(--ds-radius-md)] select-none"
       />
 
       <button
         v-if="hasMultiple"
         type="button"
-        class="ds-glass-clear fixed right-3 sm:right-5 top-1/2 -translate-y-1/2 w-11 h-11 rounded-full flex items-center justify-center cursor-pointer transition-all active:scale-95"
+        class="ds-media-control fixed right-3 sm:right-5 top-1/2 -translate-y-1/2 w-11 h-11 rounded-full flex items-center justify-center cursor-pointer transition-all active:scale-95"
         aria-label="下一张"
         @click.stop="next"
       >
@@ -129,7 +129,7 @@ watch(
 
       <div
         v-if="hasMultiple"
-        class="ds-glass-clear fixed bottom-5 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full text-[0.75rem] tabular-nums"
+        class="ds-media-control fixed bottom-5 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full text-[0.75rem] tabular-nums"
       >
         {{ currentIndex + 1 }} / {{ gallery.length }}
       </div>

@@ -233,7 +233,7 @@ export function copyCore(root, out) {
     'package.json','package-lock.json','tsconfig.json','vitest.config.ts','drizzle.config.ts',
     'README.md','RELEASE.md','.env.example','.gitignore','.gitattributes',
     'web/index.html','web/vite.config.ts',
-    ...['components.mjs','game-components.mjs','component-files.mjs','component-files.d.mts','check.mjs','db-dev.ts','dev.mjs','migrate-from-v1.ts','migrate-runtime.ts','release.mjs','release-inputs.mjs','run-checks.mjs'].map(n=>'scripts/'+n),
+    ...['components.mjs','game-components.mjs','component-command.mjs','component-command.d.mts','component-files.mjs','component-files.d.mts','check.mjs','db-dev.ts','dev.mjs','migrate-from-v1.ts','migrate-runtime.ts','release.mjs','release-inputs.mjs','run-checks.mjs'].map(n=>'scripts/'+n),
     ...Object.keys(entries).map(n=>'scripts/cardien-stubs/'+n+'.txt'),
     ...['nginx.conf','nginx-security-headers.conf','cardien-api.service','cardien-update.path','cardien-update.service','install-update-units.sh','update-runner.sh','update-steps.json','update-steps.sh','update.sh'].map(n=>'deploy/'+n),
     ...['architecture-v2.md','community-guidelines.md','plugins.md','privacy-policy.md','ui-guidelines.md'].map(n=>'docs/'+n),

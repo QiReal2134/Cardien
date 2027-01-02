@@ -2,6 +2,7 @@
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import type { PostStatus } from '@shared/constants';
+import { POST_KIND_LABELS } from '@shared/post-kind';
 import { api, ApiError, type PostMediaItem, type ReviewQueueItem } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
@@ -73,6 +74,10 @@ function isCommentItem(item: ReviewQueueRow): boolean {
   return item.targetType === 'comment' || Boolean(item.parentId);
 }
 
+function itemKindLabel(item: ReviewQueueRow): string {
+  return isCommentItem(item) ? '评论' : POST_KIND_LABELS[item.postKind ?? 'article'];
+}
+
 function realAuthorName(item: ReviewQueueRow): string | null {
   if (item.authorNickname) return item.authorNickname;
   if (!item.isAnonymous && item.authorName) return item.authorName;
@@ -80,11 +85,11 @@ function realAuthorName(item: ReviewQueueRow): string | null {
 }
 
 function itemSummaryTitle(item: ReviewQueueRow): string {
-  if (isCommentItem(item)) {
+  if (isCommentItem(item) || item.postKind === 'moment') {
     const snippet = (item.content || '').trim().replace(/\s+/g, ' ');
-    return snippet.length > 36 ? `${snippet.slice(0, 36)}…` : snippet || '无正文评论';
+    return snippet.length > 36 ? `${snippet.slice(0, 36)}…` : snippet || '无正文';
   }
-  return item.title || '无标题帖子';
+  return item.title || '无标题长文';
 }
 
 function openLightbox(url: string) {
@@ -192,9 +197,8 @@ async function handleAction(action: 'approve' | 'reject' | 'delete', banAuthor =
   if (banAuthor && !canBanUsers.value) return;
 
   if (action === 'delete') {
-    const isCmt = isCommentItem(item);
-    const targetNoun = isCmt ? '评论' : '帖子';
-    const targetName = isCmt ? '' : `《${item.title || '无标题'}》`;
+    const targetNoun = itemKindLabel(item);
+    const targetName = isCommentItem(item) ? '' : `「${itemSummaryTitle(item)}」`;
     const authorLabel = realAuthorName(item) || item.authorName || '匿名/未知';
     const ok = await confirmAction({
       title: banAuthor ? `删除${targetNoun}并封禁作者` : `删除${targetNoun}`,
@@ -233,7 +237,7 @@ async function handleAction(action: 'approve' | 'reject' | 'delete', banAuthor =
             ? '已删除并封禁作者'
             : '已删除';
     site.notify(label, 'success', 2000);
-    if (!isCommentItem(item) && site.config.siteMode !== 'blog') void site.refreshBlocks(true);
+    if (!isCommentItem(item)) void site.refreshBlocks(true);
     notes.value.delete(item.id);
     const idx = items.value.findIndex((x) => x.id === item.id);
     if (idx !== -1) {
@@ -347,8 +351,8 @@ onUnmounted(() => {
             >
               <div class="w-full flex items-center justify-between gap-2">
                 <div class="flex items-center gap-1.5 min-w-0">
-                  <t-tag v-if="isCommentItem(item)" size="small" variant="light" class="shrink-0">
-                    评论
+                  <t-tag size="small" variant="light" class="shrink-0">
+                    {{ itemKindLabel(item) }}
                   </t-tag>
                   <span class="text-sm font-medium truncate">{{ itemSummaryTitle(item) }}</span>
                 </div>
@@ -370,13 +374,13 @@ onUnmounted(() => {
 
         <!-- Focused Inspector -->
         <Transition name="ds-fade" mode="out-in">
-          <t-card v-if="currentItem" :key="currentItem.id" :bordered="true" class="min-w-0 wrap-anywhere">
+          <t-card v-if="currentItem" :key="currentItem.id" :bordered="false" class="min-w-0 wrap-anywhere">
             <div class="flex flex-col gap-4">
               <div class="flex items-start justify-between gap-3 flex-wrap">
                 <div class="min-w-0 flex-1">
                   <div class="flex items-center gap-2 flex-wrap">
                     <h2 class="text-[1.125rem] font-semibold">
-                      {{ isCommentItem(currentItem) ? '评论内容' : (currentItem.title || '无标题帖子') }}
+                      {{ isCommentItem(currentItem) || currentItem.postKind === 'moment' ? itemKindLabel(currentItem) : itemSummaryTitle(currentItem) }}
                     </h2>
                     <RouterLink
                       v-if="currentItem.parentId"
@@ -445,7 +449,7 @@ onUnmounted(() => {
                   v-for="m in currentImageMedia"
                   :key="m.id"
                   type="button"
-                  class="p-0 border border-[var(--ds-color-border)] bg-transparent rounded-[var(--ds-radius-md)] overflow-hidden cursor-zoom-in block w-full h-36"
+                  class="p-0 bg-[var(--ds-color-surface-soft)] rounded-[var(--ds-radius-md)] overflow-hidden cursor-zoom-in block w-full h-36"
                   aria-label="查看大图"
                   @click="openLightbox(m.url!)"
                 >
@@ -465,7 +469,7 @@ onUnmounted(() => {
                 <div
                   v-for="m in currentAttachmentMedia"
                   :key="m.id"
-                  class="p-3 rounded-[var(--ds-radius-md)] border border-[var(--ds-color-border)] bg-[var(--ds-color-surface-soft)] flex flex-col gap-2"
+                  class="p-3 rounded-[var(--ds-radius-md)] bg-[var(--ds-color-surface-soft)] flex flex-col gap-2"
                 >
                   <div class="flex items-center justify-between gap-2 text-xs">
                     <div class="min-w-0 flex items-center gap-2">
@@ -505,7 +509,7 @@ onUnmounted(() => {
               </div>
 
               <!-- Reason Input & Fast Action Buttons -->
-              <div class="pt-4 border-t border-[var(--ds-color-border)] flex flex-col gap-3">
+              <div class="pt-4 flex flex-col gap-3">
                 <input v-model="rejectReason" class="ds-input" type="text" :disabled="acting"
                   aria-label="审核备注" maxlength="120" />
                 <div class="grid grid-cols-2 sm:flex items-center gap-2 flex-wrap">

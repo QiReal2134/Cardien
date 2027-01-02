@@ -187,7 +187,7 @@ onUnmounted(() => {
 
 <template>
   <div class="flex flex-col gap-4">
-    <t-card :bordered="true">
+    <t-card :bordered="false">
       <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
         <span class="text-sm text-[var(--ds-color-text-3)] tabular-nums" role="status">
           {{ loading ? '加载中…' : `共 ${blocks.length} 个板块` }}

@@ -23,7 +23,7 @@ const { groups: series, loading, error, cursor, load } = useBlogGroups(
         <ol>
           <li v-for="(item, idx) in s.items" :key="item.id">
             <span class="idx">{{ idx + 1 }}.</span>
-            <RouterLink :to="`/post/${item.slug || item.id}`">{{ item.title }}</RouterLink>
+            <RouterLink :to="`/post/${item.slug || item.id}`"><span class="text-xs text-[var(--ds-color-text-3)] mr-2">{{ item.postKind === 'moment' ? '说说' : '长文' }}</span>{{ item.title }}</RouterLink>
           </li>
         </ol>
       </section>
@@ -40,13 +40,13 @@ const { groups: series, loading, error, cursor, load } = useBlogGroups(
 
 <style scoped>
 .blog-page { padding: 20px var(--stream-gutter); max-width: 820px; margin-inline: auto; }
-.page-head { margin-bottom: 20px; border-bottom: 1px solid var(--ds-color-border); padding-bottom: 12px; }
+.page-head { margin-bottom: 24px; }
 .page-head h1 { font-size: var(--ds-text-xl); font-weight: 600; }
 .state-msg { padding: 40px 12px; text-align: center; color: var(--ds-color-text-3); font-size: var(--ds-text-sm); }
 .series-grid { display: grid; gap: 16px; }
 .series-card {
-  padding: 18px; border: 1px solid var(--ds-color-border);
-  border-radius: var(--ds-radius-md); background: var(--ds-color-surface);
+  padding: 18px;
+  border-radius: var(--ds-radius-md); background: var(--ds-color-surface-soft);
 }
 .series-card h2 { font-size: var(--ds-text-lg); font-weight: 600; overflow-wrap: anywhere; }
 .series-card ol { display: flex; flex-direction: column; gap: 8px; }

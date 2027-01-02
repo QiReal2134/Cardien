@@ -519,7 +519,7 @@ watch(canManageTitles, loadTitleLibrary, { immediate: true });
 
 <template>
   <div class="flex flex-col gap-4">
-    <t-card :bordered="true">
+    <t-card :bordered="false">
       <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div class="flex w-full min-w-0 sm:max-w-md items-center gap-2">
           <t-input
@@ -646,7 +646,7 @@ watch(canManageTitles, loadTitleLibrary, { immediate: true });
 
       <div
         v-if="total > 0"
-        class="mt-3 pt-3 border-t border-[var(--ds-color-border)] flex items-center justify-between gap-2 flex-wrap text-[0.8125rem] text-[var(--ds-color-text-3)]"
+        class="mt-3 pt-3 flex items-center justify-between gap-2 flex-wrap text-[0.8125rem] text-[var(--ds-color-text-3)]"
       >
         <span class="tabular-nums">第 {{ currentPage }} / {{ totalPages }} 页</span>
         <div class="flex items-center gap-1">
@@ -744,7 +744,7 @@ watch(canManageTitles, loadTitleLibrary, { immediate: true });
           </div>
         </div>
 
-        <div v-if="canManageTitles" class="pt-3 border-t border-[var(--ds-color-border)]">
+        <div v-if="canManageTitles" class="pt-3">
           <div class="admin-field-label">
             自定义称号（{{ (editingUser?.customTitles?.length ?? 0) }}/{{ MAX_CUSTOM_TITLES_PER_USER }}）
           </div>

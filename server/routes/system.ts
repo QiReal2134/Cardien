@@ -179,8 +179,7 @@ export function createSystemRoutes(deps: AppDeps) {
 
       const initConfig = normalizeConfig({
         ...presetBase,
-        siteMode: body.siteMode ?? 'forum',
-        siteIntro: body.siteIntro ?? (body.siteMode === 'blog' ? '记录与随笔' : presetBase.siteIntro),
+        siteIntro: body.siteIntro ?? presetBase.siteIntro,
         siteName:
           sanitizeTextInput(body.siteName || DEFAULT_SITE_CONFIG.siteName, { singleLine: true }) ||
           DEFAULT_SITE_CONFIG.siteName,
@@ -237,7 +236,8 @@ export function createSystemRoutes(deps: AppDeps) {
             .limit(1);
 
           let adminCreated = false;
-          if (body.siteMode) await ensurePublicWritingBlock(tx, body.siteMode);
+          // Older legacy imports provision their own boards after setup.
+          if (preset !== 'legacy' || rawBody.siteMode) await ensurePublicWritingBlock(tx);
           if (existingSuperAdmin.length === 0) {
             await tx.insert(users).values({
               id: uid,
@@ -352,7 +352,7 @@ export function createSystemRoutes(deps: AppDeps) {
             )).execute());
         }
         const canManageAll = Boolean(user && canManageAllBlocks(user.permissions, user.role));
-        const canGlobalPost = canPublishRootPost(user, config.siteMode);
+        const canGlobalPost = canPublishRootPost(user);
         const memberPerms = new Map<string, bigint>();
         const memberBlockIds = new Set<string>();
 

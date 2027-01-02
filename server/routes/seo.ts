@@ -4,11 +4,12 @@ import { alias } from 'drizzle-orm/pg-core';
 import { Hono } from 'hono';
 import { Marked, marked, type Tokens } from 'marked';
 import { isValidPostId, type SiteConfig } from '../../shared/constants';
-import { escapeHtml as esc, extractPlainExcerpt } from '../../shared/excerpt';
+import { escapeHtml as esc } from '../../shared/excerpt';
 import { isPluginEnabled, type PluginFlags } from '../../shared/plugins';
 import {
   boardPath,
   pageMetadata,
+  postExcerpt,
   postHeading,
   publicAuthor,
   publicPages,
@@ -92,6 +93,12 @@ export function renderServerSafeMarkdown(markdown: string): string {
   return safeServerMarked.parse(src, { async: false }) as string;
 }
 
+function renderPostBody(post: Pick<PublicPost, 'postKind' | 'content'>) {
+  return post.postKind === 'moment'
+    ? '<p>' + esc(post.content).replace(/\r\n?|\n/g, '<br>') + '</p>'
+    : renderServerSafeMarkdown(post.content);
+}
+
 function buildSsrCsp(env: AppDeps['env']): string {
   const mediaOrigins = new Set<string>();
   const connectOrigins = new Set<string>();
@@ -130,6 +137,7 @@ async function readPublicPost(deps: AppDeps, idOrSlug: string): Promise<PublicPo
   const byId = isValidPostId(clean);
   const [row] = await deps.db.select({
     id: posts.id,
+    postKind: posts.postKind,
     slug: posts.slug,
     seriesName: posts.seriesName,
     customSeo: posts.customSeo,
@@ -202,7 +210,7 @@ function publicBoards(deps: AppDeps, slug?: string) {
     .orderBy(blocks.sortOrder);
 }
 
-async function listHtml(deps: AppDeps, path: string, slug?: string, blog = false) {
+async function listHtml(deps: AppDeps, path: string, slug?: string) {
   if (path === '/boards') {
     const rows = await publicBoards(deps);
     return `<ul>${rows.map(b =>
@@ -226,7 +234,6 @@ async function listHtml(deps: AppDeps, path: string, slug?: string, blog = false
       .leftJoin(blocks, eq(blocks.id, posts.blockId))
       .where(and(
         publicPostCondition(new Date(deps.now?.() ?? Date.now())),
-        blog ? and(eq(users.role, 'super_admin'), eq(posts.isAnonymous, false)) : undefined,
         isNotNull(posts.seriesName),
       ))
       .limit(50);
@@ -240,12 +247,12 @@ async function listHtml(deps: AppDeps, path: string, slug?: string, blog = false
   }).from(posts)
     .innerJoin(users, eq(users.id, posts.authorId))
     .leftJoin(blocks, eq(blocks.id, posts.blockId))
-    .where(and(publicPostCondition(new Date(deps.now?.() ?? Date.now())), blog ? and(eq(users.role, 'super_admin'), eq(posts.isAnonymous, false)) : undefined,
+    .where(and(publicPostCondition(new Date(deps.now?.() ?? Date.now())),
       slug ? eq(blocks.slug, slug) : undefined))
     .orderBy(desc(publicationTime), desc(posts.id)).limit(path === '/archives' ? 50 : 20);
   const items = rows.filter(p => isValidPostId(p.id)).map(p =>
     `<li><a href="/post/${esc(p.slug || p.id)}">${esc(postHeading(p))}</a> <time>${(p.publishedAt ?? p.createdAt).toISOString().slice(0, 10)}</time></li>`);
-  return items.length ? `<h2>${blog ? '最新文章' : '最新帖子'}</h2><ul>${items.join('')}</ul>` : '';
+  return items.length ? `<h2>最新动态</h2><ul>${items.join('')}</ul>` : '';
 }
 
 // Only checked-in documents are passed to marked. User content is always sanitized.
@@ -271,12 +278,17 @@ export function createSeoRoutes(deps: AppDeps, template?: string) {
     'Cache-Control': 'public, max-age=3600',
     'X-Content-Type-Options': 'nosniff',
   };
+  const feedHeaders = { ...discoveryHeaders, 'Cache-Control': 'public, max-age=1800' };
+  const rssHeaders = { ...feedHeaders, 'Content-Type': 'application/rss+xml; charset=utf-8' };
+  const atomHeaders = { ...feedHeaders, 'Content-Type': 'application/atom+xml; charset=utf-8' };
+  const sitemapHeaders = { ...discoveryHeaders, 'Content-Type': 'application/xml; charset=utf-8' };
   const ssrCsp = buildSsrCsp(deps.env);
-  const sitemapCache = new Map<string, { xml: string; expiresAt: number }>();
+  const sitemapCache = new Map<string, { xml: Uint8Array<ArrayBuffer>; expiresAt: number }>();
 
-  async function loadFeedPosts(config: SiteConfig, nowMs: number) {
+  async function loadFeedPosts(nowMs: number) {
     return db.select({
       id: posts.id,
+      postKind: posts.postKind,
       slug: posts.slug,
       title: posts.title,
       content: posts.content,
@@ -287,10 +299,7 @@ export function createSeoRoutes(deps: AppDeps, template?: string) {
     }).from(posts)
       .innerJoin(users, eq(users.id, posts.authorId))
       .leftJoin(blocks, eq(blocks.id, posts.blockId))
-      .where(and(
-        publicPostCondition(new Date(nowMs)),
-        config.siteMode === 'blog' ? and(eq(users.role, 'super_admin'), eq(posts.isAnonymous, false)) : undefined,
-      ))
+      .where(publicPostCondition(new Date(nowMs)))
       .orderBy(desc(publicationTime), desc(posts.id))
       .limit(30);
   }
@@ -315,12 +324,12 @@ export function createSeoRoutes(deps: AppDeps, template?: string) {
       const origin = siteOrigin(configuredOrigin, c.req.url);
       const { config, initialized } = await getCachedSiteConfigRow(db, kv);
       const nowMs = deps.now?.() ?? Date.now();
-      const rows = initialized && config.loginWall === 'none' ? await loadFeedPosts(config, nowMs) : [];
+      const rows = initialized && config.loginWall === 'none' ? await loadFeedPosts(nowMs) : [];
       const itemsXml = rows.map((p) => {
         const link = `${origin}/post/${esc(p.slug || p.id)}`;
         const pubDate = (p.publishedAt ?? p.createdAt).toUTCString();
-        const descText = extractPlainExcerpt(p.content, 240);
-        const fullHtml = renderServerSafeMarkdown(p.content).replace(/]]>/g, ']]]]><![CDATA[>');
+        const descText = postExcerpt(p, 240);
+        const fullHtml = renderPostBody(p).replace(/]]>/g, ']]]]><![CDATA[>');
         return `<item>
 <title>${esc(postHeading(p))}</title>
 <link>${link}</link>
@@ -343,24 +352,20 @@ export function createSeoRoutes(deps: AppDeps, template?: string) {
 ${itemsXml}
 </channel>
 </rss>\n`;
-      return c.body(xml, 200, {
-        'Cache-Control': 'public, max-age=1800',
-        'Content-Type': 'application/rss+xml; charset=utf-8',
-        'X-Content-Type-Options': 'nosniff',
-      });
+      return c.body(xml, 200, rssHeaders);
     })
     .get('/feed.xml', c => c.redirect('/rss.xml', 301))
     .get('/atom.xml', async c => {
       const origin = siteOrigin(configuredOrigin, c.req.url);
       const { config, initialized } = await getCachedSiteConfigRow(db, kv);
       const nowMs = deps.now?.() ?? Date.now();
-      const rows = initialized && config.loginWall === 'none' ? await loadFeedPosts(config, nowMs) : [];
+      const rows = initialized && config.loginWall === 'none' ? await loadFeedPosts(nowMs) : [];
       const entriesXml = rows.map((p) => {
         const link = `${origin}/post/${esc(p.slug || p.id)}`;
         const updated = (p.updatedAt ?? p.createdAt).toISOString();
         const published = (p.publishedAt ?? p.createdAt).toISOString();
-        const summary = extractPlainExcerpt(p.content, 240);
-        const fullHtml = renderServerSafeMarkdown(p.content);
+        const summary = postExcerpt(p, 240);
+        const fullHtml = renderPostBody(p);
         return `<entry>
 <id>${link}</id>
 <title>${esc(postHeading(p))}</title>
@@ -383,27 +388,21 @@ ${itemsXml}
 <updated>${new Date(nowMs).toISOString()}</updated>
 ${entriesXml}
 </feed>\n`;
-      return c.body(xml, 200, {
-        'Cache-Control': 'public, max-age=1800',
-        'Content-Type': 'application/atom+xml; charset=utf-8',
-        'X-Content-Type-Options': 'nosniff',
-      });
+      return c.body(xml, 200, atomHeaders);
     })
     .get('/sitemap.xml', async c => {
       const origin = siteOrigin(configuredOrigin, c.req.url);
       const { config, initialized } = await getCachedSiteConfigRow(db, kv);
       const wall = initialized ? config.loginWall : 'none';
       const nowMs = deps.now?.() ?? Date.now();
-      const cacheKey = `${origin}|${config.siteMode}|${wall}|${initialized ? 1 : 0}|${JSON.stringify(config.plugins)}`;
+      const cacheKey = `${origin}|${wall}|${initialized ? 1 : 0}|${JSON.stringify(config.plugins)}`;
       const cached = sitemapCache.get(cacheKey);
-      if (cached && cached.expiresAt > nowMs) {
-        return c.body(cached.xml, 200, { ...discoveryHeaders, 'Content-Type': 'application/xml; charset=utf-8' });
-      }
-      const pages = publicPages(config, wall);
-      const nodes = pages.map(p => `<url><loc>${esc(origin + p.path)}</loc></url>`);
+      if (cached && cached.expiresAt > nowMs) return c.body(cached.xml, 200, sitemapHeaders);
+      const nodes = ['<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'];
+      for (const p of publicPages(config, wall)) nodes.push(`<url><loc>${esc(origin + p.path)}</loc></url>\n`);
       if (initialized && config.loginWall === 'none') {
-        for (const board of config.siteMode === 'blog' ? [] : await publicBoards(deps)) {
-          if (board.slug !== 'all') nodes.push(`<url><loc>${esc(origin + boardPath(board.slug))}</loc></url>`);
+        for (const board of await publicBoards(deps)) {
+          if (board.slug !== 'all') nodes.push(`<url><loc>${esc(origin + boardPath(board.slug))}</loc></url>\n`);
         }
         const [tagRows, customPageRows, postRows] = await Promise.all([
           db.select({ slug: tags.slug }).from(tags).where(sql`${tags.postCount} > 0`).limit(500),
@@ -412,26 +411,27 @@ ${entriesXml}
             .from(posts)
             .innerJoin(users, eq(users.id, posts.authorId))
             .leftJoin(blocks, eq(blocks.id, posts.blockId))
-            .where(and(publicPostCondition(new Date(nowMs)),
-              config.siteMode === 'blog' ? and(eq(users.role, 'super_admin'), eq(posts.isAnonymous, false)) : undefined))
+            .where(publicPostCondition(new Date(nowMs)))
             .orderBy(desc(publicationTime), desc(posts.id))
             .limit(45_000),
         ]);
         for (const t of tagRows) {
-          nodes.push(`<url><loc>${esc(origin)}/tags/${esc(encodeURIComponent(t.slug))}</loc></url>`);
+          nodes.push(`<url><loc>${esc(origin)}/tags/${esc(encodeURIComponent(t.slug))}</loc></url>\n`);
         }
         for (const cp of customPageRows) {
-          nodes.push(`<url><loc>${esc(origin)}/page/${esc(encodeURIComponent(cp.slug))}</loc><lastmod>${cp.updatedAt.toISOString()}</lastmod></url>`);
+          nodes.push(`<url><loc>${esc(origin)}/page/${esc(encodeURIComponent(cp.slug))}</loc><lastmod>${cp.updatedAt.toISOString()}</lastmod></url>\n`);
         }
+        const postPrefix = `<url><loc>${esc(origin)}/post/`;
         for (const p of postRows) {
           if (!isValidPostId(p.id)) continue;
-          nodes.push(`<url><loc>${esc(origin)}/post/${esc(p.slug || p.id)}</loc><lastmod>${p.updatedAt.toISOString()}</lastmod></url>`);
+          nodes.push(postPrefix, p.slug ? esc(p.slug) : p.id, '</loc><lastmod>', p.updatedAt.toISOString(), '</lastmod></url>\n');
         }
       }
-      const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${nodes.join('\n')}\n</urlset>\n`;
+      nodes.push('</urlset>\n');
+      const xml = new TextEncoder().encode(nodes.join(''));
       if (sitemapCache.size >= 16) sitemapCache.clear();
       sitemapCache.set(cacheKey, { xml, expiresAt: nowMs + SITEMAP_CACHE_TTL_MS });
-      return c.body(xml, 200, { ...discoveryHeaders, 'Content-Type': 'application/xml; charset=utf-8' });
+      return c.body(xml, 200, sitemapHeaders);
     });
 
   if (!template) return app;
@@ -451,11 +451,6 @@ ${entriesXml}
       ? config
       : { ...config, loginWall: 'none' as const };
     const open = initialized && site.loginWall === 'none';
-    if (site.siteMode === 'blog' && (path === '/boards' || path === '/articles')) {
-      const query = url.searchParams.get('q');
-      c.header('Cache-Control', 'private, no-store');
-      return c.redirect(query ? '/?q=' + encodeURIComponent(query) : '/', 302);
-    }
 
     const postMatch = path.match(/^\/post\/([a-z0-9_-]{1,120})$/i);
     const idOrSlug = postMatch?.[1];
@@ -515,7 +510,7 @@ ${entriesXml}
       body = `<article><h1>${esc(customPageObj.title)}</h1><div class="ssr-prose">${renderServerSafeMarkdown(customPageObj.content)}</div></article>`;
     } else if (post) {
       const ssrComments = await readPublicCommentsForSsr(deps, post.id);
-      const renderedContent = renderServerSafeMarkdown(post.content);
+      const renderedContent = renderPostBody(post);
       const tagLinks = post.tags?.length
         ? `<p>${post.tags.map(t => `<a href="/tags/${esc(encodeURIComponent(t.slug))}">#${esc(t.name)}</a>`).join(' ')}</p>`
         : '';
@@ -523,7 +518,8 @@ ${entriesXml}
         ? `<section aria-label="评论列表"><h2>评论 (${ssrComments.length})</h2><ul>${ssrComments.map(cm => `<li><strong>${esc(cm.authorName)}</strong>: ${renderServerSafeMarkdown(cm.content)}</li>`).join('')}</ul></section>`
         : '';
       const postTime = post.publishedAt ?? post.createdAt;
-      body = `<article><h1>${esc(meta.heading)}</h1><p>${esc(publicAuthor(post))} · <time datetime="${esc(postTime)}">${esc(postTime.slice(0, 10))}</time></p>${tagLinks}<div class="ssr-prose">${renderedContent}</div>${commentsHtml}</article>`;
+      const heading = post.postKind === 'moment' ? '说说' : meta.heading;
+      body = `<article><h1>${esc(heading)}</h1><p>${esc(publicAuthor(post))} · <time datetime="${esc(postTime)}">${esc(postTime.slice(0, 10))}</time></p>${tagLinks}<div class="ssr-prose">${renderedContent}</div>${commentsHtml}</article>`;
     } else if (tagObj) {
       const tagPostRows = await db.select({ id: posts.id, slug: posts.slug, title: posts.title, content: sql<string>`left(${posts.content}, 120)` })
         .from(posts)
@@ -537,7 +533,7 @@ ${entriesXml}
       body = `<h1>#${esc(tagObj.name)}</h1><p>${esc(tagObj.description)}</p><ul>${tagPostRows.map(p => `<li><a href="/post/${esc(p.slug || p.id)}">${esc(postHeading(p))}</a></li>`).join('')}</ul>`;
     } else if (meta.indexable) {
       body = `<h1>${esc(meta.heading)}</h1><p>${esc(meta.description)}</p>`;
-      if (open) body += await listHtml(deps, path, board?.slug, site.siteMode === 'blog');
+      if (open) body += await listHtml(deps, path, board?.slug);
     }
 
     if (body) {

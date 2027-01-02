@@ -9,7 +9,7 @@ import { applyInitialSchemaToPglite, readAllMigrationSql } from './migrations.js
 
 type Snapshot = {
   path: string;
-  dir: string;
+  engineKey: string;
   blob: Blob;
   engine?: { fsBundle?: Blob; wasmModule?: WebAssembly.Module };
 };
@@ -17,23 +17,33 @@ let snapshotPromise: Promise<Snapshot> | undefined;
 
 // Vitest only. Store the checksum and tar together so a concurrent reader
 // always sees a complete generation, including during cache replacement.
-async function loadOrBuildPgliteSnapshot(): Promise<Snapshot> {
+async function loadOrBuildPgliteSnapshot(prepareEngine = false): Promise<Snapshot> {
   const ddl = await readAllMigrationSql();
   const dir = dirname(createRequire(import.meta.url).resolve('@electric-sql/pglite'));
-  const engine = JSON.parse(await readFile(resolve(dir, '../package.json'), 'utf8'));
-  const key = createHash('sha256').update('v2:' + engine.version + ':').update(ddl).digest('hex');
+  const { version } = JSON.parse(await readFile(resolve(dir, '../package.json'), 'utf8'));
+  const key = createHash('sha256').update('v2:' + version + ':').update(ddl).digest('hex');
   const path = join(tmpdir(), 'cardien-pglite-snap-' + key + '.bin');
+  // Share immutable engine assets across temporary directories, keeping each database isolated.
+  const engineKey = `cardien:pglite:${dir}:${version}`;
   const shared = getEnvironmentData(path) as Snapshot | undefined;
-  if (shared?.dir === dir && shared.blob instanceof Blob) return shared;
+  if (shared?.engineKey === engineKey && shared.blob instanceof Blob) return shared;
+  const inputs = { path, engineKey, engine: getEnvironmentData(engineKey) as Snapshot['engine'] };
+  if (prepareEngine && !inputs.engine) {
+    const [fsBundle, wasmModule] = await Promise.all([
+      readFile(join(dir, 'postgres.data')).then(bytes => new Blob([bytes])).catch(() => undefined),
+      readFile(join(dir, 'postgres.wasm')).then(bytes => WebAssembly.compile(bytes)).catch(() => undefined),
+    ]);
+    inputs.engine = { fsBundle, wasmModule };
+  }
   const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest();
   try {
     const cached = await readFile(path);
     const bytes = cached.subarray(32);
-    if (bytes.length && cached.subarray(0, 32).equals(digest(bytes))) return { path, dir, blob: new Blob([bytes]) };
+    if (bytes.length && cached.subarray(0, 32).equals(digest(bytes))) return { ...inputs, blob: new Blob([bytes]) };
   } catch { /* cache miss */ }
 
   const { PGlite } = await import('@electric-sql/pglite');
-  const seed = new PGlite();
+  const seed = new PGlite(inputs.engine);
   try {
     await applyInitialSchemaToPglite(seed);
     const blob = await seed.dumpDataDir('none');
@@ -45,7 +55,7 @@ async function loadOrBuildPgliteSnapshot(): Promise<Snapshot> {
     } catch {
       await rm(temp, { force: true }).catch(() => {});
     }
-    return { path, dir, blob };
+    return { ...inputs, blob };
   } finally {
     await seed.close().catch(() => {});
   }
@@ -54,14 +64,17 @@ async function loadOrBuildPgliteSnapshot(): Promise<Snapshot> {
 // Thread workers inherit the immutable Blob without copying its bytes. The
 // key includes the temporary directory, migration contents and engine version.
 export async function setup() {
-  const snapshot = await loadOrBuildPgliteSnapshot().catch(() => undefined);
+  const snapshot = await loadOrBuildPgliteSnapshot(true).catch(() => undefined);
   if (!snapshot) return;
-  // Share only immutable engine inputs. PGlite creates private memory, filesystem
-  // and WASM instance per client. Missing optional assets use its normal loader.
-  const fsBundle = await readFile(join(snapshot.dir, 'postgres.data')).then(bytes => new Blob([bytes])).catch(() => undefined);
-  const wasmModule = await readFile(join(snapshot.dir, 'postgres.wasm')).then(bytes => WebAssembly.compile(bytes)).catch(() => undefined);
-  setEnvironmentData(snapshot.path, { ...snapshot, engine: { fsBundle, wasmModule } });
-  return () => setEnvironmentData(snapshot.path, undefined);
+  const { path, engineKey, engine } = snapshot;
+  const previous = getEnvironmentData(path);
+  const previousEngine = getEnvironmentData(engineKey);
+  setEnvironmentData(engineKey, engine);
+  setEnvironmentData(path, snapshot);
+  return () => {
+    setEnvironmentData(path, previous);
+    setEnvironmentData(engineKey, previousEngine);
+  };
 }
 
 export async function openTestDatabase(PGliteCtor: typeof PGlite) {

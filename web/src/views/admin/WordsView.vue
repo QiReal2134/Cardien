@@ -207,7 +207,7 @@ onUnmounted(() => {
 <template>
   <div class="grid min-w-0 grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_clamp(17rem,22vw,23rem)]">
     <!-- Live Tester -->
-    <t-card title="词库测试" :bordered="true" class="min-w-0 xl:col-start-2 xl:row-start-1 xl:sticky xl:top-20">
+    <t-card title="词库测试" :bordered="false" class="min-w-0 xl:col-start-2 xl:row-start-1 xl:sticky! xl:top-20">
       <div class="flex min-w-0 flex-col gap-3">
         <div class="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)_auto] xl:grid-cols-1 gap-2">
           <t-input v-model="testTitle" aria-label="测试标题" placeholder="标题" @enter="runLiveTest" />
@@ -221,7 +221,7 @@ onUnmounted(() => {
           <div
             v-if="testResult"
             role="status"
-            class="pt-3 border-t border-[var(--ds-color-border)] flex flex-col gap-2 text-[0.8125rem] max-h-[45dvh] overflow-y-auto wrap-anywhere"
+            class="pt-3 flex flex-col gap-2 text-[0.8125rem] max-h-[45dvh] overflow-y-auto wrap-anywhere"
           >
             <div class="flex items-center gap-2 flex-wrap">
               <span>结果</span>
@@ -247,7 +247,7 @@ onUnmounted(() => {
     </t-card>
 
     <!-- Forbidden Words CRUD Table -->
-    <t-card :bordered="true" class="min-w-0">
+    <t-card :bordered="false" class="min-w-0">
       <div class="grid grid-cols-2 sm:grid-cols-[7.5rem_minmax(0,1fr)_auto_auto] items-center gap-2 mb-4">
         <t-select v-model="categoryFilter" aria-label="分类" placeholder="全部分类" clearable @change="loadWords">
           <t-option v-for="c in FORBIDDEN_WORD_CATEGORIES" :key="c" :value="c" :label="CATEGORY_LABELS[c]" />

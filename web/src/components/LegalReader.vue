@@ -162,7 +162,6 @@ header {
 .legal-body :deep(blockquote) {
   margin: 0;
   padding: 0;
-  border: 0;
   background: none;
   color: var(--ds-color-text-2);
 }
@@ -178,14 +177,11 @@ header {
 .legal-body :deep(:is(th, td)) { padding: 10px 12px; vertical-align: top; min-width: 7em; }
 .legal-body :deep(:is(th, td):last-child) { width: 100%; min-width: 13em; }
 .guidelines .legal-body :deep(blockquote) {
-  border-inline-start: 3px solid var(--ds-color-indicator);
-  padding-inline-start: 16px;
+  background: var(--ds-color-brand-soft);
+  padding: 4px 16px;
   color: var(--ds-color-text);
 }
-.guidelines section + section {
-  border-top: 1px solid var(--ds-color-border);
-  margin-top: 1.5em;
-}
+.guidelines section + section { margin-top: 1.8em; }
 .guidelines section :deep(strong) { color: var(--ds-color-text); font-weight: 600; }
 .guidelines section :deep(li + li) { margin-top: .55em; }
 .guidelines section :deep(li::marker) { color: var(--ds-color-brand-text); }
@@ -195,8 +191,7 @@ header {
   position: sticky;
   top: 0;
   z-index: 1;
-  background: var(--ds-color-surface-elevated);
-  border-bottom: 1px solid var(--ds-color-border);
+  background: var(--ds-color-surface-soft);
   padding: 6px 12px 6px var(--inset);
   font-size: 1.0625rem;
 }
@@ -226,11 +221,12 @@ header {
     cursor: pointer;
     color: var(--ds-color-text-2);
   }
-  .chapters button:hover, .chapters [aria-current] {
+  .chapters button:not([aria-current]):hover { background: var(--ds-color-surface); }
+  .chapters [aria-current] {
     color: var(--ds-color-brand-strong);
     background: var(--ds-color-brand-soft);
+    font-weight: 600;
   }
-  .chapters [aria-current] { font-weight: 600; }
   .legal:not(.compact) .chapter-select { display: none; }
 }
 @media (max-width: 767px) {
@@ -239,8 +235,7 @@ header {
     position: sticky;
     top: 56px;
     z-index: 1;
-    background: var(--ds-color-surface);
-    border-bottom: 1px solid var(--ds-color-border);
+    background: var(--ds-color-surface-soft);
   }
   .legal:not(.compact) h2 { scroll-margin-top: 124px; }
   header { font-size: 1.25rem; padding-top: 8px; }

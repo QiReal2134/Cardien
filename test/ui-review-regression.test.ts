@@ -14,7 +14,9 @@ import Archives from '@web/views/blog/ArchivesView.vue';
 import Series from '@web/views/blog/SeriesView.vue';
 import Management from '@web/views/admin/PagesExtensionsView.vue';
 import ReviewQueue from '@web/views/admin/ReviewQueueView.vue';
+import AuthModal from '@web/components/AuthModal.vue';
 import FeedbackModal from '@web/components/FeedbackModal.vue';
+import ReportModal from '@web/components/ReportModal.vue';
 import { feedbackPage } from '@shared/feedback-page';
 
 let app: App | undefined;
@@ -105,6 +107,113 @@ it.each([
   expect(feedbackPage(path)).toBe(expected);
 });
 
+function expectInvalid(id: string, message: string) {
+  const control = get('#' + id);
+  expect(document.activeElement).toBe(control);
+  expect(control.getAttribute('aria-invalid')).toBe('true');
+  const error = get('#' + control.getAttribute('aria-describedby'));
+  expect(error.getAttribute('role')).toBe('alert');
+  expect(error.textContent).toContain(message);
+}
+
+it('focuses the invalid feedback field and clears only its own error on edit', async () => {
+  const send = vi.spyOn(api, 'submitFeedback');
+  await mount({ render: () => h(FeedbackModal, { open: true }) }, '/');
+  fill('#feedback-title', '短');
+  button('提交反馈').click();
+  await flush();
+  expectInvalid('feedback-title', '标题至少');
+  fill('#feedback-content', '问题');
+  await flush();
+  expectInvalid('feedback-title', '标题至少');
+  fill('#feedback-title', '标题');
+  await flush();
+  expect(get('[role=alert]')).toBeNull();
+  button('提交反馈').click();
+  await flush();
+  expectInvalid('feedback-content', '问题描述至少');
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('focuses the selected reset channel and allows a single email reset until failure or success', async () => {
+  const auth = useAuthStore();
+  auth.applySessionUser(null);
+  useSiteStore().config.registrationMode = 'email';
+  vi.spyOn(api, 'listOAuthProviders').mockResolvedValue({ providers: [] });
+  let reject!: () => void;
+  const reset = vi.spyOn(api, 'resetPasswordByEmail')
+    .mockImplementationOnce(() => new Promise((_, fail) => { reject = () => fail(new Error('offline')); }))
+    .mockResolvedValueOnce({ reset: true });
+  auth.openAuthModal('login');
+  await mount(AuthModal, '/');
+  button('忘记密码').click();
+  await flush();
+  expect(document.activeElement).toBe(get('#auth-email'));
+  button('手机验证').click();
+  await flush();
+  expect(document.activeElement).toBe(get('#auth-phone'));
+  button('获取验证码').click();
+  await flush();
+  expectInvalid('auth-phone', '11 位手机号');
+  button('邮箱验证').click();
+  await flush();
+  expect(get('[role=alert]')).toBeNull();
+  expect(document.activeElement).toBe(get('#auth-email'));
+  fill('#auth-email', 'example@school.test');
+  button('重置密码').click();
+  await flush();
+  expectInvalid('auth-email-code', '6 位邮箱验证码');
+  fill('#auth-email-code', '123456');
+  fill('#auth-password', 'example-test');
+  button('重置密码').click();
+  get('form').dispatchEvent(new Event('submit', { cancelable: true }));
+  await flush();
+  expect(reset).toHaveBeenCalledTimes(1);
+  expect(button('提交中…').disabled).toBe(true);
+  reject();
+  await flush();
+  expect(get('.ds-form-error').textContent).toContain('操作失败');
+  expect(get('#auth-email').value).toBe('example@school.test');
+  button('重置密码').click();
+  await flush();
+  expect(reset).toHaveBeenCalledTimes(2);
+  expect(auth.authModalTab).toBe('login');
+  expect(get('#auth-password').value).toBe('');
+});
+
+it.each(['success', 'failure'])('ignores a late report %s when the target changes', async result => {
+  const targetId = ref('first');
+  const close = vi.fn();
+  const submitted = vi.fn();
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  const report = vi.spyOn(api, 'submitReport').mockImplementationOnce(async () => {
+    await pending;
+    if (result === 'failure') throw new Error('offline');
+    return { reported: true };
+  }).mockResolvedValueOnce({ reported: true });
+  await mount({ render: () => h(ReportModal, {
+    open: true, targetId: targetId.value, targetType: 'post', onClose: close, onSubmitted: submitted,
+  }) }, '/');
+  fill('#report-detail', '第一条');
+  button('确认举报').click();
+  await flush();
+  expect(get('fieldset').disabled).toBe(true);
+  targetId.value = 'second';
+  await flush();
+  expect(get('#report-detail').value).toBe('');
+  fill('#report-detail', '第二条');
+  finish();
+  await flush();
+  expect(get('[role=alert]')).toBeNull();
+  expect(submitted).not.toHaveBeenCalled();
+  expect(close).not.toHaveBeenCalled();
+  button('确认举报').click();
+  await flush();
+  expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ targetId: 'second', detail: '第二条' }));
+  expect(close).toHaveBeenCalledTimes(1);
+});
+
 async function mountFeedback() {
   const open = ref(true);
   const sent = vi.fn();
@@ -193,7 +302,7 @@ it('traps edit history focus and restores the persistent menu trigger on Escape'
 
 it('keeps untouched GFM source across visual mode, paragraph edits and autosave', async () => {
   const md = '正文\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n- [x] A\n- [ ] B\n  - child\n\n~~~js\na\n\n\nb\n~~~';
-  await mount(Compose, '/compose');
+  await mount(Compose, '/compose?postKind=article');
   fill('#compose-body', md);
   button('可视化').click();
   await flush();
@@ -217,7 +326,7 @@ it('keeps untouched GFM source across visual mode, paragraph edits and autosave'
 
 it('preserves definitions, HTML and other paragraphs when a paragraph changes', async () => {
   const md = '第一段\n\n[ref]: /articles\n\n<div>原文</div>\n\n末段';
-  await mount(Compose, '/compose');
+  await mount(Compose, '/compose?postKind=article');
   fill('#compose-body', md);
   button('可视化').click();
   await flush();
@@ -231,9 +340,9 @@ it('preserves definitions, HTML and other paragraphs when a paragraph changes', 
 });
 
 it('round-trips compose metadata and clears it together', async () => {
-  await mount(Compose, '/compose');
+  await mount(Compose, '/compose?postKind=article');
   fill('#compose-body', '正文');
-  fill('[aria-label="文章标签"]', 'ABC');
+  fill('[aria-label="标签"]', 'ABC');
   fill('[aria-label="专题合集"]', '专题1');
   fill('[id="seo-title"]', '搜索标题');
   fill('[type="datetime-local"]', '2099-05-01T01:00');
@@ -261,7 +370,7 @@ it.each(['pending','published','folded'] as const)('retains %s on ordinary save 
   const send = await edit({ status, slug: 'slug', seriesName: '专题', customSeo: { metaTitle: 'old' },
     tags: [{ id: 'ml', slug: 'machine-learning', name: 'Machine Learning', color: '#376bb3' }],
     scheduledAt: '2020-01-01T00:00:00Z' });
-  fill('[aria-label="文章标签"]', '');
+  fill('[aria-label="标签"]', '');
   fill('[aria-label="专题合集"]', '');
   fill('[aria-label="自定义链接 slug"]', '');
   fill('[id="seo-title"]', '');
@@ -416,7 +525,7 @@ it('preserves the original canonical URL when editing SEO and adding a tag', asy
   const send = await edit({ status: 'published', customSeo: { canonicalUrl },
     tags: [{ id: 'ml', slug: 'machine-learning', name: 'Machine Learning', color: '#376bb3' }] });
   fill('[id="seo-title"]', 'Updated');
-  fill('[aria-label="文章标签"]', 'Machine Learning, Vue');
+  fill('[aria-label="标签"]', 'Machine Learning, Vue');
   button('保存修改').click();
   expect(send.mock.calls[0]![0]).toMatchObject({ customSeo: { canonicalUrl, metaTitle: 'Updated' }, tags: ['Machine Learning', 'Vue'] });
 });

@@ -235,6 +235,10 @@ export async function isKnownMigrationApplied(db: DbExecutor, tag: string): Prom
       );
       return extractRows<{ is_nullable?: string }>(res)[0]?.is_nullable === 'YES';
     }
+    case '0026_post_kind':
+      return (await columnExists(db, 'posts', 'post_kind')) &&
+        (await constraintExists(db, 'chk_posts_kind')) &&
+        (await indexExists(db, 'idx_posts_kind_feed'));
     case '0025_user_return_date':
       return columnExists(db, 'users', 'last_return_date');
     case '0024_publication_feed_tags':

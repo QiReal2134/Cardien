@@ -6,6 +6,7 @@ import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { useModalA11y } from '@web/composables/useModalA11y';
 import { formatRelativeTime, resolveAdaptiveNameColor } from '@web/utils/format';
+import { compactPostTitle } from '@web/utils/text';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
 import { formatBannedLabel } from '@shared/ban';
 import { CustomTitleBadges } from '@web/installed';
@@ -262,23 +263,23 @@ watch(
               </button>
             </div>
 
-            <div class="flex flex-col gap-2 pt-4 border-t border-[var(--ds-color-border)]">
+            <div class="flex flex-col gap-2 pt-1">
               <h3 class="text-sm font-semibold">近期帖子</h3>
               <div v-if="!recentPosts.length" class="py-3 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
                 暂无公开帖子
               </div>
-              <div v-else class="flex flex-col -mx-2 max-h-[220px] overflow-y-auto">
+              <div v-else class="flex flex-col gap-2 -mx-2 max-h-[220px] overflow-y-auto">
                 <button
                   v-for="p in recentPosts"
                   :key="p.id"
                   type="button"
-                  class="w-full text-left p-2 rounded-[var(--ds-radius-sm)] hover:bg-[var(--ds-color-surface-soft)] active:bg-[var(--ds-color-surface-sink)] focus-visible:-outline-offset-2 cursor-pointer transition-colors"
+                  class="w-full text-left p-2 rounded-[var(--ds-radius-sm)] bg-[var(--ds-color-post)] hover:bg-[var(--ds-color-post-hover)] active:bg-[var(--ds-color-surface-sink)] focus-visible:-outline-offset-2 cursor-pointer transition-colors"
                   @click="openPost(p.id)"
                 >
-                  <div class="text-[0.875rem] font-medium text-[var(--ds-color-text)] truncate">
-                    {{ p.title || '无标题' }}
+                  <div class="text-sm font-medium text-[var(--ds-color-text)] line-clamp-2 [overflow-wrap:anywhere]">
+                    {{ compactPostTitle(p, 90) }}
                   </div>
-                  <div class="text-[0.75rem] text-[var(--ds-color-text-3)] mt-0.5 flex items-center gap-2 tabular-nums">
+                  <div class="text-xs text-[var(--ds-color-text-3)] mt-0.5 flex flex-wrap items-center gap-2 tabular-nums [overflow-wrap:anywhere]">
                     <span v-if="p.blockName">{{ p.blockName }}</span>
                     <span>{{ formatRelativeTime(p.publishedAt ?? p.createdAt) }}</span>
                     <span>赞 {{ p.likeCount ?? 0 }}</span>

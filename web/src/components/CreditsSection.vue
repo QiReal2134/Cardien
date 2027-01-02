@@ -44,7 +44,7 @@ const safeEntries = computed<SafeCredit[]>(() =>
       </h2>
     </header>
 
-    <ul class="ds-card ds-mobile-flat flex flex-col px-4 md:px-8 divide-y divide-[var(--ds-color-border)]">
+    <ul class="ds-card ds-mobile-flat flex flex-col px-4 md:px-8">
       <li
         v-for="(credit, idx) in safeEntries"
         :key="`${credit.name}-${idx}`"
@@ -69,9 +69,8 @@ const safeEntries = computed<SafeCredit[]>(() =>
           </div>
         </div>
 
-        <!-- 头像：圆角方形；与卡片同底色，靠白/黑描边区分（亮色白边、暗色黑边） -->
         <div
-          class="order-first size-14 md:size-20 shrink-0 rounded-[var(--ds-radius-xl)] overflow-hidden border-2 border-[var(--ds-color-surface)]"
+          class="order-first size-14 md:size-20 shrink-0 rounded-[var(--ds-radius-xl)] overflow-hidden"
           style="background: var(--ds-color-surface-soft)"
         >
           <img

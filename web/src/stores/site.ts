@@ -39,7 +39,6 @@ const SITE_META_CACHE_TTL_MS = 5 * 60_000;
 interface PublicSiteMetaCache {
   expiresAt: number;
   siteName: string;
-  siteMode?: SiteConfig['siteMode'];
   siteIntro?: string;
   siteTheme: SiteConfig['siteTheme'];
   posterEnabled?: boolean;
@@ -132,7 +131,6 @@ function writeSiteMetaCache(cfg: SiteConfigState, blockList: BlockItem[]): void 
     const payload: PublicSiteMetaCache = {
       expiresAt: Date.now() + SITE_META_CACHE_TTL_MS,
       siteName: cfg.siteName,
-      siteMode: cfg.siteMode,
       siteIntro: cfg.siteIntro,
       siteTheme: cfg.siteTheme,
       posterEnabled: cfg.posterEnabled,
@@ -164,7 +162,6 @@ export const useSiteStore = defineStore('site', () => {
     ...(cachedMeta
       ? {
           siteName: cachedMeta.siteName,
-          siteMode: cachedMeta.siteMode === 'blog' ? 'blog' : 'forum',
           ...(typeof cachedMeta.siteIntro === 'string' ? { siteIntro: cachedMeta.siteIntro } : {}),
           siteTheme: cachedMeta.siteTheme,
           ...(typeof cachedMeta.posterEnabled === 'boolean'
@@ -249,6 +246,7 @@ export const useSiteStore = defineStore('site', () => {
     config.value = {
       ...config.value,
       ...partial,
+      siteMode: 'forum',
       plugins: nextPlugins,
       registrationMode: nextRegistrationMode,
       recommendWeights: {

@@ -13,7 +13,7 @@ import { GXSC_INSTALLED } from '@shared/plugins';
 let app: App | undefined;
 let scope: EffectScope;
 function post(id: string): PostItem {
-  return { id, content: id, createdAt: '2026-12-01T12:00:00Z', bookmarked: true };
+  return { id, postKind: 'article', content: id, createdAt: '2026-12-01T12:00:00Z', bookmarked: true };
 }
 function mountList(overrides: Partial<StreamFilter> = {}) {
   const filter = reactive<StreamFilter>({ mode: 'articles', sort: 'latest', query: '', block: '', ...overrides });
@@ -62,27 +62,43 @@ it('keeps the board and enabled sort on search, and removes only q on clear', as
   nav.clearSearch();
   await cleared;
   expect(router.currentRoute.value.query).toEqual({ block: 'share', sort: 'hot' });
-  useSiteStore().config.siteMode = 'blog';
-  expect(nav.articles('share', '文')).toEqual({ path: '/', query: { q: '文' } });
+  await router.push('/?postKind=moment');
+  expect(nav.articles('share', '文')).toEqual({ path: '/articles', query: { block: 'share', postKind: 'moment', q: '文' } });
 });
 
-it('waits for the site mode, then fetches only the blog owner’s posts', async () => {
+it('waits for bootstrap, then filters the feed and search before pagination', async () => {
   const site = useSiteStore();
   site.bootstrapped = false;
   site.loading = true;
-  const get = vi.spyOn(api, 'listPosts').mockResolvedValue({ items: [post('blog')] });
-  const search = vi.spyOn(api, 'search');
-  const { list, filter } = mountList({ mode: 'feed', query: '读书' });
+  const get = vi.spyOn(api, 'listPosts').mockResolvedValue({ items: [post('first')] });
+  const search = vi.spyOn(api, 'search').mockResolvedValue({ items: [post('second')], hasMore: false, nextOffset: null });
+  const { list, filter } = mountList({ mode: 'feed', postKind: 'moment' });
   expect(list.busy.value).toBe(true);
   expect(get).not.toHaveBeenCalled();
   site.bootstrapped = true;
   site.loading = false;
-  filter.mode = 'blog';
   await flush();
   expect(get).toHaveBeenCalledOnce();
-  expect(get).toHaveBeenCalledWith(expect.objectContaining({ ownerOnly: 1, q: '读书', sort: 'latest' }));
-  expect(search).not.toHaveBeenCalled();
-  expect(list.items.value.map(p => p.id)).toEqual(['blog']);
+  expect(get).toHaveBeenCalledWith(expect.objectContaining({ postKind: 'moment', sort: 'latest' }));
+  filter.postKind = 'article';
+  filter.query = '读书';
+  await flush();
+  expect(search).toHaveBeenCalledWith(expect.objectContaining({ postKind: 'article', q: '读书' }));
+  expect(list.items.value.map(p => p.id)).toEqual(['second']);
+});
+
+it('uses the core ranking for typed pages with an older recommendation plugin', async () => {
+  const recommend = vi.spyOn(api, 'getRecommend').mockResolvedValue({ items: [{ ...post('legacy'), postKind: undefined }] });
+  const get = vi.spyOn(api, 'listPosts')
+    .mockResolvedValueOnce({ items: [post('1')], hasMore: true, nextOffset: 1 })
+    .mockResolvedValueOnce({ items: [post('2')], hasMore: false });
+  const { list } = mountList({ sort: 'hot', postKind: 'moment' });
+  await flush();
+  list.loadMore();
+  await flush();
+  expect(recommend).toHaveBeenCalledOnce();
+  expect(get).toHaveBeenLastCalledWith(expect.objectContaining({ postKind: 'moment', sort: 'likes', offset: 1 }));
+  expect(list.items.value.map(p => p.id)).toEqual(['1', '2']);
 });
 
 it('does not replace newer results or counts when an old search finishes last', async () => {

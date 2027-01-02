@@ -226,10 +226,6 @@ router.beforeEach(async (to) => {
     if (!site.bootstrapped) return { name: 'admin-retry', replace: true };
   }
 
-  if (to.name === 'compose' && site.config.siteMode === 'blog' && (!auth.isLoggedIn || auth.user?.role !== 'super_admin')) {
-    return { path: '/', replace: true };
-  }
-
   if (requiredPlugin) {
     if (!isPluginEnabled(site.config, requiredPlugin)) {
       return { path: requiredCap && auth.canAdmin('overview') ? '/admin/overview' : '/', replace: true };

@@ -7,7 +7,6 @@ import { eq, or } from 'drizzle-orm';
 import { ERROR_CODES } from '../../shared/constants';
 import { BLOCK_PERM, canManageAllBlocks, canPublishRootPost, hasBlockPerm } from '../../shared/permissions';
 import { getBlockQuerySchema } from '../../shared/schemas/post';
-import { getCachedSiteConfigRow } from '../db/queries/config';
 import { canUserViewPrivateBlock } from '../db/queries/pinned';
 import { blockMembers, blocks } from '../db/schema';
 import { fail, loadBlocksWithPostCounts, ok, parseQuery, type AppDeps, type AppHonoEnv } from './context';
@@ -21,7 +20,7 @@ export function createBlockRoutes(deps: AppDeps) {
       const canManageAll = Boolean(user && canManageAllBlocks(user.permissions, user.role));
       const memberPermsByBlock = new Map<string, bigint>();
 
-      const [rows, bmRows, { config }] = await Promise.all([
+      const [rows, bmRows] = await Promise.all([
         loadBlocksWithPostCounts(db, kv, new Date(deps.now?.() ?? Date.now())),
         user && !canManageAll
           ? db
@@ -29,9 +28,8 @@ export function createBlockRoutes(deps: AppDeps) {
               .from(blockMembers)
               .where(eq(blockMembers.userId, user.id))
           : Promise.resolve([]),
-        getCachedSiteConfigRow(db, kv),
       ]);
-      const canGlobalPost = canPublishRootPost(user, config.siteMode);
+      const canGlobalPost = canPublishRootPost(user);
 
       for (const r of bmRows) {
         memberPermsByBlock.set(r.blockId, r.permissions);

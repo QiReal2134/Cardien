@@ -11,6 +11,7 @@ import type { AdminCapKey } from '@shared/permissions';
 import { useAuthStore } from '@web/stores/auth';
 import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
+import { DESKTOP_QUERY, useMediaQuery } from '@web/composables/useMediaQuery';
 import ToastHost from '@web/components/ToastHost.vue';
 import AuthModal from '@web/components/AuthModal.vue';
 import AvatarBadge from '@web/components/AvatarBadge.vue';
@@ -32,6 +33,9 @@ const site = useSiteStore();
 
 const mainContent = ref<HTMLElement | null>(null);
 const mobileMenuOpen = ref(false);
+const menuButton = ref<HTMLButtonElement | null>(null);
+const mobileMenuRef = ref<HTMLElement | null>(null);
+const desktopMenu = useMediaQuery(DESKTOP_QUERY);
 
 function skipToContent() {
   mobileMenuOpen.value = false;
@@ -42,22 +46,32 @@ function skipToContent() {
 function toggleMenu() {
   mobileMenuOpen.value = !mobileMenuOpen.value;
   if (mobileMenuOpen.value) {
-    void nextTick(() => mobileMenuRef.value?.querySelector<HTMLButtonElement>('[data-admin-menu] button')?.focus());
-  }
-}
-const mobileMenuRef = ref<HTMLElement | null>(null);
-function onAdminKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && mobileMenuOpen.value) {
-    mobileMenuOpen.value = false;
-    mobileMenuRef.value?.querySelector<HTMLButtonElement>('[aria-controls="admin-menu"]')?.focus();
+    void nextTick(() => mobileMenuRef.value?.querySelector('button')?.focus());
   }
 }
 
-function onAdminPointerDown(e: PointerEvent) {
-  if (mobileMenuOpen.value && mobileMenuRef.value && !mobileMenuRef.value.contains(e.target as Node)) {
-    mobileMenuOpen.value = false;
-  }
+function closeMenu() {
+  mobileMenuOpen.value = false;
+  menuButton.value?.focus();
 }
+
+async function selectTab(to: string) {
+  // Leave a visible return target if a navigation guard asks for confirmation.
+  closeMenu();
+  await router.push(to);
+  if (route.path === to) mainContent.value?.focus({ preventScroll: true });
+}
+
+function onAdminOutside(e: Event) {
+  if (!mobileMenuOpen.value || !(e.target instanceof Node)) return;
+  if (!menuButton.value?.contains(e.target) && !mobileMenuRef.value?.contains(e.target)) mobileMenuOpen.value = false;
+}
+
+watch(desktopMenu, (desktop) => {
+  if (!desktop || !mobileMenuOpen.value) return;
+  mobileMenuOpen.value = false;
+  mainContent.value?.focus({ preventScroll: true });
+});
 
 watch(
   () => route.fullPath,
@@ -67,13 +81,13 @@ watch(
 );
 
 onMounted(() => {
-  window.addEventListener('keydown', onAdminKeydown);
-  window.addEventListener('pointerdown', onAdminPointerDown);
+  window.addEventListener('focusin', onAdminOutside);
+  window.addEventListener('pointerdown', onAdminOutside);
 });
 
 onUnmounted(() => {
-  window.removeEventListener('keydown', onAdminKeydown);
-  window.removeEventListener('pointerdown', onAdminPointerDown);
+  window.removeEventListener('focusin', onAdminOutside);
+  window.removeEventListener('pointerdown', onAdminOutside);
 });
 
 // Keep menu visibility and route guards on the same capabilities.
@@ -124,7 +138,7 @@ watch(
 <template>
   <div class="min-h-dvh flex admin-shell" style="background: var(--ds-color-bg); color: var(--ds-color-text)">
     <a class="skip-link" href="#admin-content" @click.prevent="skipToContent">跳到正文</a>
-    <aside class="hidden md:flex w-[204px] xl:w-[224px] shrink-0 flex-col border-r border-[var(--ds-color-border)] bg-[var(--ds-color-surface)] p-4 gap-4 sticky top-0 h-dvh overflow-y-auto">
+    <aside class="hidden md:flex w-[204px] xl:w-[224px] shrink-0 flex-col bg-[var(--ds-color-surface)] p-4 gap-4 sticky top-0 h-dvh overflow-y-auto">
       <RouterLink to="/" class="flex items-center gap-2.5 px-2 py-1 no-underline text-[var(--ds-color-text)]">
         <img src="/logo.svg" alt="" width="30" height="30" class="rounded-[6px]" />
         <div class="min-w-0">
@@ -140,7 +154,7 @@ watch(
         </RouterLink>
       </nav>
 
-      <div class="pt-3 border-t border-[var(--ds-color-border)] flex flex-col gap-2">
+      <div class="pt-3 flex flex-col gap-2">
         <div v-if="auth.user" class="flex items-center gap-2 px-1">
           <AvatarBadge :name="auth.user.name" :avatar-url="auth.user.avatarUrl" :role="auth.user.role" :level="auth.user.level" size="sm" />
           <div class="min-w-0 flex-1">
@@ -153,10 +167,10 @@ watch(
 
     <!-- Main Admin Area -->
     <div class="flex-1 min-w-0 flex flex-col">
-      <div ref="mobileMenuRef" class="sticky top-0 z-20 admin-bar">
+      <div class="sticky top-0 z-20 admin-bar" @keydown.esc="mobileMenuOpen && closeMenu()">
         <header class="admin-header flex items-center justify-between gap-2">
           <div class="flex items-center gap-2.5 min-w-0">
-            <button v-if="visibleTabs.length" class="admin-action inline-flex md:hidden" type="button"
+            <button v-if="visibleTabs.length" ref="menuButton" class="admin-action inline-flex md:hidden" type="button"
               :aria-expanded="mobileMenuOpen" aria-label="切换管理菜单" aria-controls="admin-menu" @click="toggleMenu">
               <IconSvg name="grid" :size="20" />
             </button>
@@ -176,14 +190,14 @@ watch(
       <!-- Mobile Dropdown Menu -->
       <Transition name="ds-slide-down">
         <div
-          v-if="mobileMenuOpen"
+          v-if="mobileMenuOpen" ref="mobileMenuRef"
           id="admin-menu" data-admin-menu
-          class="absolute inset-x-0 top-full max-h-[calc(100dvh-5rem)] overflow-y-auto shadow-lg md:hidden border-b border-[var(--ds-color-border)] p-3 grid grid-cols-2 gap-2"
-          style="background: var(--ds-color-surface)"
+          class="absolute inset-x-0 top-full max-h-[calc(100dvh-5rem)] overflow-y-auto md:hidden rounded-b-[var(--ds-radius-lg)] p-3 grid grid-cols-2 gap-2"
+          style="background: var(--ds-color-popover)"
         >
           <button v-for="tab in visibleTabs" :key="tab.to" type="button" class="admin-link"
             :aria-current="route.path.startsWith(tab.to) ? 'page' : undefined"
-            @click="mobileMenuOpen = false; router.push(tab.to)">
+            @click="selectTab(tab.to)">
             <IconSvg :name="tab.icon" :size="18" /> {{ tab.label }}
           </button>
         </div>
@@ -247,9 +261,14 @@ watch(
 <style>
 @import "tdesign-vue-next/es/style/index.css" layer(tdesign);
 
-/* Keep text and solid-button palettes distinct, including on dark surfaces. */
-:is(.admin-shell, .admin-edit-dialog) {
-  --td-text-color-placeholder: #646872;
+/* Dialogs and select menus are teleported outside the admin shell. */
+:is(.admin-shell, .admin-edit-dialog, .t-select__dropdown) {
+  --td-bg-color-container: var(--ds-color-surface);
+  --td-bg-color-container-hover: var(--ds-color-field-hover);
+  --td-bg-color-secondarycontainer: var(--ds-color-surface-soft);
+  --td-bg-color-secondarycontainer-hover: var(--ds-color-field-hover);
+  --td-bg-color-specialcomponent: var(--ds-color-field);
+  --td-text-color-placeholder: var(--ds-color-text-3);
   --td-text-color-disabled: #686c75;
   --td-success-color: #136644;
   --td-warning-color: #914100;
@@ -264,21 +283,53 @@ watch(
   --td-font-body-medium: var(--td-font-weight-regular) var(--ds-text-sm)/var(--td-line-height-body-medium) var(--ds-font);
   font-family: var(--ds-font);
 }
-:root[data-theme="dark"] :is(.admin-shell, .admin-edit-dialog) {
+:root[data-theme="dark"] :is(.admin-shell, .admin-edit-dialog, .t-select__dropdown) {
   --td-text-color-placeholder: #bcbec8;
   --td-text-color-disabled: #adafbb;
   --td-success-color: #75dfb0;
   --td-warning-color: #ffc079;
   --td-error-color: #ff9e98;
 }
-/* Dialogs are teleported outside the admin shell. Keep the same button scale there. */
+.t-select__dropdown .t-popup__content {
+  --td-bg-color-container-hover: var(--ds-color-surface);
+  background: var(--ds-color-popover);
+  box-shadow: none;
+}
+.t-select__dropdown .t-select-option.t-is-selected:not(.t-is-disabled) {
+  background: var(--ds-color-brand);
+  color: var(--ds-color-on-brand);
+}
+:is(.admin-shell, .admin-edit-dialog) :is(.t-input, .t-textarea__inner, .t-input-number__decrease, .t-input-number__increase) {
+  border: 0;
+  box-shadow: none;
+  border-radius: var(--ds-radius-control);
+}
+:is(.admin-shell, .admin-edit-dialog) :is(.t-input-number__decrease, .t-input-number__increase):where(:not(.t-is-disabled)) {
+  background: var(--td-bg-color-specialcomponent);
+}
+:is(.admin-shell, .admin-edit-dialog) :is(.t-input, .t-textarea__inner, .t-input-number):where(:hover) {
+  --td-bg-color-specialcomponent: var(--ds-color-field-hover);
+}
+:is(.admin-shell, .admin-edit-dialog) :is(.t-input--focused, .t-textarea__inner:focus) {
+  --td-bg-color-specialcomponent: var(--ds-color-brand-soft);
+}
+:is(.admin-shell, .admin-edit-dialog) .t-input__limit-number { background: transparent; }
+:is(.admin-shell, .admin-edit-dialog) .t-input__inner:focus-visible { outline: none; }
+:is(.admin-shell, .admin-edit-dialog) :is(.t-input:has(:focus-visible), .t-textarea__inner:focus-visible) {
+  outline: 2px solid var(--ds-color-focus);
+  outline-offset: 1px;
+}
+:is(.admin-shell, .admin-edit-dialog) .t-input:has([aria-invalid="true"]) {
+  --td-bg-color-specialcomponent: var(--ds-color-danger-soft);
+  outline-color: var(--ds-color-danger);
+}
 :is(.admin-shell, .admin-edit-dialog) .t-button {
   min-height: var(--ds-control-md);
   padding-inline: 14px;
+  border: 0;
   border-radius: var(--ds-radius-control);
   font: var(--td-font-weight-medium) var(--ds-text-sm)/1.4 var(--ds-font);
-  transition: background-color var(--dur-fast) var(--ds-ease), color var(--dur-fast) var(--ds-ease),
-              border-color var(--dur-fast) var(--ds-ease);
+  transition: background-color var(--dur-fast) var(--ds-ease), color var(--dur-fast) var(--ds-ease);
 }
 :is(.admin-shell, .admin-edit-dialog) .t-button.t-size-s {
   min-height: var(--ds-control-sm);
@@ -303,15 +354,21 @@ watch(
   background: transparent;
   opacity: .75;
 }
-:is(.admin-shell, .admin-edit-dialog) .t-button--variant-outline.t-button--theme-default:not(:disabled) {
+:is(.admin-shell, .admin-edit-dialog) .t-button--variant-outline:not(:disabled) {
   color: var(--ds-color-text-2);
-  border-color: var(--ds-color-border);
-  background: var(--ds-color-surface);
+  background: var(--ds-color-field);
+}
+:is(.admin-shell, .admin-edit-dialog) .t-button--variant-outline.t-button--theme-primary:not(:disabled) {
+  color: var(--ds-color-brand-strong);
+  background: var(--ds-color-brand-soft);
+}
+:is(.admin-shell, .admin-edit-dialog) .t-button--variant-outline.t-button--theme-danger:not(:disabled) {
+  color: var(--ds-color-danger);
+  background: var(--ds-color-danger-soft);
 }
 :is(.admin-shell, .admin-edit-dialog) .t-button--variant-base:not(.t-button--theme-default):not(:disabled) {
   color: var(--action-fg, #fff);
   background: var(--action-bg);
-  border-color: var(--action-bg);
   font-weight: var(--td-font-weight-semibold);
 }
 :is(.admin-shell, .admin-edit-dialog) .t-button--theme-primary {
@@ -330,20 +387,26 @@ watch(
     --action-bg: var(--ds-color-brand-hover);
   }
   :is(.admin-shell, .admin-edit-dialog) :is(.t-button--variant-outline, .t-button--variant-text):hover:not(:disabled) {
-    background: var(--ds-color-surface-soft);
+    background: var(--ds-color-field-hover);
     color: var(--ds-color-text);
   }
   :is(.admin-shell, .admin-edit-dialog) .t-button--theme-danger:is(.t-button--variant-outline, .t-button--variant-text):hover:not(:disabled) {
-    color: var(--ds-color-danger);
-    background: var(--ds-color-danger-soft);
+    color: var(--ds-color-on-danger);
+    background: var(--ds-color-danger-solid);
   }
 }
+.admin-shell .t-radio__input {
+  border: 0;
+  background: var(--ds-color-muted);
+}
+.admin-shell .t-radio.t-is-checked .t-radio__input { background: var(--ds-color-brand); }
+.admin-shell .t-radio__input::after { background: var(--ds-color-on-brand); }
 /* Use the button itself to show selection, including when radio options wrap. */
 .admin-shell .t-radio-group.t-radio-group--filled {
   padding: 3px;
   gap: 2px;
   border-radius: var(--ds-radius-md);
-  background: var(--ds-color-surface-soft);
+  background: var(--ds-color-field);
 }
 .admin-shell .t-radio-group--filled .t-radio-group__bg-block,
 .admin-shell .t-radio-group--filled .t-radio-button::before { display: none; }
@@ -369,7 +432,6 @@ watch(
 .admin-shell .t-radio-group.t-radio-group--filled .t-radio-button.t-is-checked {
   color: var(--ds-color-brand-strong);
   background: var(--ds-color-surface);
-  box-shadow: inset 0 0 0 1px var(--ds-color-border);
   font-weight: var(--td-font-weight-semibold);
 }
 @media (forced-colors: active) {
@@ -395,7 +457,6 @@ watch(
 }
 .admin-header {
   background: var(--ds-color-surface);
-  border-bottom: 1px solid var(--ds-color-border);
   min-height: var(--admin-header-height);
   padding-inline: var(--admin-gutter);
 }
@@ -438,18 +499,18 @@ watch(
 }
 .admin-content :deep(.t-card) {
   min-width: 0;
-  border: 1px solid var(--ds-color-border);
+  border: 0;
   box-shadow: none;
   border-radius: var(--ds-radius-md);
 }
 .admin-content :deep(.t-card__title) { font-size: var(--ds-text-md); font-weight: 600; }
 .admin-content :deep(.t-table th) {
-  background: var(--ds-color-surface-soft);
+  background: var(--ds-color-surface-sink);
   color: var(--ds-color-text-2);
   font-size: var(--ds-text-xs);
   font-weight: 600;
 }
-.admin-content :deep(.t-table :is(td, th)) { padding-block: 12px; border-color: var(--ds-color-border); }
+.admin-content :deep(.t-table :is(td, th)) { padding-block: 12px; }
 @media (max-width: 767px) {
   .admin-content :deep(.t-card__header) {
     flex-wrap: wrap;

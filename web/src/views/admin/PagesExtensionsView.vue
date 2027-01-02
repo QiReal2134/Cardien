@@ -275,12 +275,12 @@ onUnmounted(() => {
 
 <template>
   <div class="flex flex-col gap-4">
-    <t-card title="独立页面" :bordered="true" :loading="loading.pages">
+    <t-card title="独立页面" :bordered="false" :loading="loading.pages">
       <template #actions>
         <t-button size="small" theme="primary" :variant="editingPage ? 'text' : 'base'" @click="openNewPage">新建页面</t-button>
       </template>
 
-      <div v-if="editingPage" class="mb-4 pb-4 border-b border-[var(--ds-color-border)] flex flex-col gap-3">
+      <div v-if="editingPage" class="mb-6 flex flex-col gap-3">
         <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
           <t-input v-model="editingPage.title" aria-label="页面标题" :maxlength="120" placeholder="页面标题" />
           <t-input v-model="editingPage.slug" aria-label="路径 slug" :maxlength="64" placeholder="路径 slug" />
@@ -303,8 +303,8 @@ onUnmounted(() => {
         <button type="button" class="ds-btn ds-btn--sm" @click="load('pages')">重试</button>
       </div>
       <div v-else-if="!pages.length" class="text-sm text-[var(--ds-color-text-3)]">暂无独立页面</div>
-      <div v-else class="flex flex-col divide-y divide-[var(--ds-color-border)]">
-        <div v-for="p in pages" :key="p.id" class="py-3 flex flex-wrap items-center gap-3">
+      <div v-else class="flex flex-col">
+        <div v-for="p in pages" :key="p.id" class="p-3 rounded-[var(--ds-radius-control)] odd:bg-[var(--ds-color-surface-soft)] flex flex-wrap items-center gap-3">
           <div class="min-w-0 grow basis-64 wrap-anywhere">
             <div class="font-medium">{{ p.title }} <code class="text-xs text-[var(--ds-color-text-3)]">/page/{{ p.slug }}</code></div>
             <div class="text-xs text-[var(--ds-color-text-3)]">{{ p.isPublished ? '已发布' : '未发布' }} · {{ p.showInNav ? '导航可见' : '隐藏导航' }}</div>
@@ -317,7 +317,7 @@ onUnmounted(() => {
       </div>
     </t-card>
 
-    <t-card title="动态扩展" :bordered="true" :loading="loading.extensions">
+    <t-card title="动态扩展" :bordered="false" :loading="loading.extensions">
       <template #actions>
         <div class="flex flex-wrap gap-1">
           <t-button size="small" variant="text" theme="primary" @click="openNewExt('widget')">新增挂件</t-button>
@@ -325,7 +325,7 @@ onUnmounted(() => {
         </div>
       </template>
 
-      <div v-if="editingExt" class="mb-4 pb-4 border-b border-[var(--ds-color-border)] flex flex-col gap-3">
+      <div v-if="editingExt" class="mb-6 flex flex-col gap-3">
         <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
           <t-input v-model="editingExt.name" aria-label="扩展名称" :maxlength="80" placeholder="扩展名称" />
           <label class="flex items-center gap-2 text-sm"><span>启用</span><AdminSwitch v-model="editingExt.enabled" /></label>
@@ -352,8 +352,8 @@ onUnmounted(() => {
         <button type="button" class="ds-btn ds-btn--sm" @click="load('extensions')">重试</button>
       </div>
       <div v-else-if="!extensions.length" class="text-sm text-[var(--ds-color-text-3)]">暂无运行时扩展</div>
-      <div v-else class="flex flex-col divide-y divide-[var(--ds-color-border)]">
-        <div v-for="ext in extensions" :key="ext.id" class="py-3 flex flex-wrap items-center gap-3">
+      <div v-else class="flex flex-col">
+        <div v-for="ext in extensions" :key="ext.id" class="p-3 rounded-[var(--ds-radius-control)] odd:bg-[var(--ds-color-surface-soft)] flex flex-wrap items-center gap-3">
           <div class="min-w-0 grow basis-64 wrap-anywhere">
             <div class="font-medium">{{ ext.name }} <t-tag size="small">{{ ext.kind }}</t-tag></div>
             <div class="text-xs text-[var(--ds-color-text-3)]">
@@ -380,7 +380,7 @@ onUnmounted(() => {
       </div>
     </t-card>
 
-    <t-card :loading="loading.mail" title="邮件订阅" :bordered="true">
+    <t-card :loading="loading.mail" title="邮件订阅" :bordered="false">
       <div v-if="errors.mail" role="alert" class="flex gap-2 items-center text-sm text-[var(--ds-color-danger)]">
         {{ errors.mail }}
         <button type="button" class="ds-btn ds-btn--sm" @click="load('mail')">重试</button>

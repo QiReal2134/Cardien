@@ -33,7 +33,7 @@ function previewDay(event: PointerEvent) {
 </script>
 
 <template>
-  <t-card title="发帖趋势" :bordered="true" :loading="loading">
+  <t-card title="发帖趋势" :bordered="false" :loading="loading">
     <!-- TCard detects named slots on mount, before the overview request resolves. -->
     <template #actions>
       <div v-if="monthly && monthly.length >= 30" role="group" aria-label="趋势周期" class="periods ds-segment">
@@ -80,16 +80,10 @@ function previewDay(event: PointerEvent) {
 .plot {
   position: relative;
   display: flex;
-  border-bottom: 1px solid var(--ds-color-border-hover);
+  background: var(--ds-color-surface-soft);
+  border-radius: var(--ds-radius-control);
 }
-.plot::before {
-  content: '';
-  position: absolute;
-  inset: 20% 0 40%;
-  border-block: 1px dashed var(--ds-color-border);
-  pointer-events: none;
-}
-.plot:focus-within { outline: 2px solid var(--ds-color-focus); outline-offset: 3px; }
+.plot:has(:focus-visible) { outline: 2px solid var(--ds-color-focus); outline-offset: 3px; }
 .plot input {
   position: absolute;
   inset: 0;

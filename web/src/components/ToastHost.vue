@@ -48,12 +48,13 @@ const site = useSiteStore();
   max-width: 100%;
   min-height: 44px;
   padding: 4px 4px 4px 14px;
-  background: var(--ds-color-surface-elevated);
-  border: 1px solid var(--ds-color-border);
+  background: var(--ds-color-popover);
   color: var(--ds-color-text);
   font-size: var(--ds-text-sm);
-  box-shadow: var(--ds-shadow-pop);
 }
+.ds-toast-item--error { background: var(--ds-color-danger-soft); }
+.ds-toast-item--success { background: var(--ds-color-success-soft); }
+.ds-toast-item--warning { background: var(--ds-color-warning-soft); }
 .ds-toast-item > svg { flex-shrink: 0; color: var(--ds-color-brand-text); }
 .ds-toast-item--error > svg { color: var(--ds-color-danger); }
 .ds-toast-item--success > svg { color: var(--ds-color-success); }
@@ -78,6 +79,11 @@ const site = useSiteStore();
   /* The message composer sits immediately above the phone navigation. */
   body:has(.message-workspace) .toast-stack {
     bottom: calc(var(--ds-tabbar) + 80px + env(safe-area-inset-bottom));
+  }
+  /* Keep the active form and its bottom actions clear of previous notifications. */
+  body:has(.ds-modal--form) .toast-stack {
+    top: calc(env(safe-area-inset-top) + var(--ds-space-1));
+    bottom: auto;
   }
   .toast-close { width: 44px; height: 44px; }
   .ds-toast-item--success:has(~ .ds-toast-item--success) { display: none; }

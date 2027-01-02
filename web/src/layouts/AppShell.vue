@@ -34,16 +34,9 @@ const auth = useAuthStore();
 const prefs = usePrefsStore();
 const site = useSiteStore();
 const dm = useDmStore();
-const blog = computed(() => site.config.siteMode === 'blog');
-watch(() => [site.bootstrapped, blog.value, route.name] as const, ([ready, active, name]) => {
-  if (ready && active && (name === 'boards' || name === 'articles')) {
-    void router.replace({ path: '/', query: route.query.q ? { q: route.query.q } : {} });
-  }
-}, { immediate: true });
-
-const { activeBlock, articles, searchQuery, clearSearch: clearSearchQuery } = usePostNavigation();
-const composeTo = computed(() => activeBlock.value
-  ? { path: '/compose', query: { block: activeBlock.value } }
+const { activeBlock, postKind, articles, searchQuery, clearSearch: clearSearchQuery } = usePostNavigation();
+const composeTo = computed(() => activeBlock.value || postKind.value
+  ? { path: '/compose', query: { block: activeBlock.value || undefined, postKind: postKind.value } }
   : '/compose');
 const searchOpen = ref(false);
 const searchTrigger = ref<HTMLButtonElement | null>(null);
@@ -221,25 +214,26 @@ const isMobile = computed(() => !desktop.value);
 function prefetchPlayLink(id: string) {
   if (id === 'game') prefetchGameEntry();
 }
-const visiblePlayLinks = computed(() => blog.value ? [] : getVisiblePlayLinks(site.config));
+const visiblePlayLinks = computed(() => getVisiblePlayLinks(site.config));
 
-const mobileTabItems: NavItem[] = [
+const navTabs: NavItem[] = [
   { id: 'feed', label: '首页', to: '/', icon: 'home', match: (p) => p === '/' || p.startsWith('/post/') || (p === '/articles' && !route.query.block) },
   { id: 'boards', label: '板块', to: '/boards', icon: 'grid', match: (p) => p === '/boards' || (p === '/articles' && Boolean(route.query.block)) },
   { id: 'messages', label: '私信', to: '/messages', icon: 'mail', match: (p) => p.startsWith('/messages') },
   { id: 'me', label: '我的', to: '/me', icon: 'user', match: (p) => p === '/me' },
 ];
 
-const navTabs = computed(() => mobileTabItems.filter(item => !blog.value || item.id !== 'boards'));
-const topLinks = computed(() => navTabs.value.filter(item => item.id !== 'me'));
+const topLinks = computed(() => navTabs.filter(item => item.id !== 'me'));
 const mobileChat = computed(() => isMobile.value && route.name === 'messages' && !shouldBlockByWall.value);
 // On phones conversation, reading and writing views own their top action bar.
 const ownHeader = computed(() => mobileChat.value || (
   isMobile.value && !shouldBlockByWall.value &&
   (route.name === 'post-detail' || (route.name === 'compose' && auth.isLoggedIn))
 ));
-const communityPage = computed(() => ['feed', 'boards', 'articles', 'post-detail', 'saved', 'credits', 'tags', 'tag-detail', 'archives', 'series', 'custom-page'].includes(String(route.name)));
-const skipTarget = computed(() => communityPage.value && !blog.value && !shouldBlockByWall.value
+const readingPage = computed(() => ['feed', 'boards', 'articles', 'post-detail', 'saved', 'credits', 'tags', 'tag-detail', 'archives', 'series', 'custom-page'].includes(String(route.name)));
+// Forum pages, including installed plugins, share the same navigation by default.
+const communityPage = computed(() => route.name !== 'setup' && route.name !== 'admin-retry');
+const skipTarget = computed(() => communityPage.value && !shouldBlockByWall.value
   ? '#community-content' : '#main-content');
 
 function skipToContent() {
@@ -249,8 +243,8 @@ function skipToContent() {
 }
 
 const wide = useMediaQuery('(min-width: 1280px)');
-const workspace = computed(() => !blog.value && wide.value && communityPage.value && !shouldBlockByWall.value);
-const flatPage = computed(() => communityPage.value || route.path.startsWith('/toys/') || ['compose', 'me', 'messages', 'toys', 'privacy', 'guidelines'].includes(String(route.name)));
+const workspace = computed(() => wide.value && communityPage.value && !shouldBlockByWall.value);
+const flatPage = computed(() => readingPage.value || route.path.startsWith('/toys/') || ['compose', 'me', 'messages', 'toys', 'privacy', 'guidelines'].includes(String(route.name)));
 
 const navCustomPages = ref<CustomPageItem[]>([]);
 let navPagesSeq = 0;
@@ -332,7 +326,7 @@ const moreLinks = computed<NavItem[]>(() => {
 const externalNavLinks = computed(() =>
   customNavLinks.value.filter((n) => !n.url.startsWith('/') || n.newTab)
 );
-const headerNavLinks = computed(() => blog.value ? customNavLinks.value : externalNavLinks.value);
+const headerNavLinks = customNavLinks;
 const customNav = ref<HTMLElement | null>(null);
 
 // Keep the unshown links measurable when fonts, search or the available width change.
@@ -556,9 +550,9 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="min-h-dvh flex flex-col" :class="{ workspace, 'community-shell': communityPage && !shouldBlockByWall, 'blog-shell': blog && communityPage }">
+  <div class="min-h-dvh flex flex-col" :class="{ workspace, 'community-shell': communityPage && !shouldBlockByWall }">
     <a :href="skipTarget" class="skip-link" @click.prevent="skipToContent">跳到正文</a>
-    <header v-if="!ownHeader" class="site-header sticky top-0 z-40 h-14 flex items-center justify-between gap-3 border-b border-[var(--ds-color-border)] bg-[var(--ds-color-surface)]">
+    <header v-if="!ownHeader" class="site-header sticky top-0 z-40 flex items-center justify-between gap-3 bg-[var(--ds-color-surface)]">
       <div class="flex items-center gap-3 lg:gap-5 min-w-0" :inert="isMobile && searchOpen">
         <RouterLink to="/" :aria-label="site.config.siteName" class="site-identity flex items-center gap-2 min-w-0 no-underline text-[var(--ds-color-text)]">
           <img src="/logo.svg" alt="" width="28" height="28" class="rounded-[7px] shrink-0" />
@@ -590,7 +584,6 @@ onUnmounted(() => {
               {{ unreadMessages > 99 ? '99+' : unreadMessages }}
             </span>
           </RouterLink>
-          <span v-if="visiblePlayLinks.length" class="play-divider" aria-hidden="true" />
           <RouterLink
             v-for="link in visiblePlayLinks"
             :key="link.id"
@@ -602,11 +595,6 @@ onUnmounted(() => {
           >
             {{ link.label }}
           </RouterLink>
-          <template v-if="blog">
-            <RouterLink to="/tags" class="ds-toptab play-tab" :aria-current="route.path.startsWith('/tags') ? 'page' : undefined">标签</RouterLink>
-            <RouterLink to="/archives" class="ds-toptab play-tab" :aria-current="route.path === '/archives' ? 'page' : undefined">归档</RouterLink>
-            <RouterLink to="/series" class="ds-toptab play-tab" :aria-current="route.path === '/series' ? 'page' : undefined">专题</RouterLink>
-          </template>
           <div v-if="headerNavLinks.length" ref="customNav" class="custom-nav">
             <template v-for="nav in headerNavLinks" :key="nav.id">
               <a
@@ -636,7 +624,7 @@ onUnmounted(() => {
         <form
           v-if="workspace || searchOpen"
           role="search"
-          class="header-search flex items-center gap-1.5 h-9 pl-3 pr-1.5 rounded-[var(--ds-radius-sm)] border border-[var(--ds-color-border)] md:w-[232px] transition-shadow"
+          class="header-search flex items-center gap-1.5 h-9 pl-3 pr-1.5 rounded-[var(--ds-radius-control)] md:w-[232px] transition-colors"
           @submit.prevent="submitSearch"
           @keydown.esc.stop="escapeSearch"
         >
@@ -646,8 +634,8 @@ onUnmounted(() => {
             v-model="searchText"
             type="search" maxlength="100" enterkeyhint="search"
             aria-keyshortcuts="Control+K Meta+K"
-            :aria-label="blog ? '搜索文章' : activeBlock ? '搜索当前板块' : '搜索帖子'"
-            :placeholder="blog ? '搜索文章' : activeBlock ? '搜索当前板块' : '搜索帖子'"
+            :aria-label="activeBlock ? '搜索当前板块' : '搜索帖子'"
+            :placeholder="activeBlock ? '搜索当前板块' : '搜索帖子'"
             class="flex-1 min-w-0 bg-transparent border-0 outline-none text-[0.8125rem] max-sm:text-[16px] text-[var(--ds-color-text)]"
           />
           <kbd v-if="workspace && !searchText && !searchQuery" aria-hidden="true" class="search-key">{{ searchShortcut }}</kbd>
@@ -705,7 +693,7 @@ onUnmounted(() => {
               aria-label="通知"
               class="ds-popover absolute right-0 mt-2 w-[310px] max-w-[calc(100vw-24px)] rounded-[var(--ds-radius-lg)] overflow-hidden z-50 max-sm:fixed max-sm:inset-x-3 max-sm:top-14 max-sm:mt-0 max-sm:w-auto max-sm:max-w-none"
             >
-            <div class="px-3.5 py-2.5 border-b border-[var(--ds-color-border)] flex items-center justify-between">
+            <div class="px-3.5 py-2.5 flex items-center justify-between">
               <span class="text-[0.875rem] font-semibold">通知</span>
               <button
                 v-if="unreadNotifications > 0"
@@ -729,7 +717,7 @@ onUnmounted(() => {
                 <div v-else-if="!notifItems.length" key="notif-empty" role="status" class="p-6 text-center text-[0.8125rem] text-[var(--ds-color-text-3)]">
                   暂无通知
                 </div>
-                <div v-else key="notif-list" class="divide-y divide-[var(--ds-color-border)]">
+                <div v-else key="notif-list">
                   <button
                     v-for="n in notifItems"
                     :key="n.id"
@@ -753,15 +741,15 @@ onUnmounted(() => {
         </div>
 
         <RouterLink
-          v-if="(!blog || (auth.isLoggedIn && auth.user?.role === 'super_admin' && (route.name !== 'feed' || !!searchQuery))) && route.name !== 'compose' && (!isMobile || (['/', '/articles', '/saved', '/boards', '/me'].includes(route.path) && !searchOpen))"
+          v-if="route.name !== 'compose' && (!isMobile || (['/', '/articles', '/saved', '/boards', '/me'].includes(route.path) && !searchOpen))"
           :to="composeTo"
           class="compose-link ds-btn no-underline"
           :class="isMobile ? 'ds-btn--ghost' : 'ds-btn--primary'"
-          :title="blog ? '写文章' : '发帖'"
-          :aria-label="blog ? '写文章' : '发帖'"
+          title="发动态"
+          aria-label="发动态"
         >
           <IconSvg name="pen" :size="isMobile ? 20 : 16" />
-          <span class="hidden md:inline">{{ blog ? '写文章' : '发帖' }}</span>
+          <span class="hidden md:inline">发动态</span>
         </RouterLink>
 
         <div ref="moreRef" class="relative" :inert="isMobile && searchOpen">
@@ -817,8 +805,6 @@ onUnmounted(() => {
                 <IconSvg name="article" :size="18" class="text-[var(--ds-color-text-3)]" />
                 <span>{{ nav.label }}</span>
               </a>
-
-              <div class="my-1 h-px" style="background: var(--ds-color-border)" aria-hidden="true" />
 
               <button
                 type="button"
@@ -905,8 +891,7 @@ onUnmounted(() => {
           class="max-w-[var(--ds-workspace-width)] mx-auto px-4 sm:px-6 pt-4"
         >
           <div
-            class="p-3.5 rounded-[var(--ds-radius-md)] border flex items-center justify-between gap-3 flex-wrap"
-            style="background: var(--ds-color-accent-soft); border-color: var(--ds-color-accent)"
+            class="p-3.5 rounded-[var(--ds-radius-md)] bg-[var(--ds-color-accent-soft)] flex items-center justify-between gap-3 flex-wrap"
           >
             <strong class="text-[0.875rem]">站点尚未初始化</strong>
             <RouterLink to="/setup" class="ds-btn ds-btn--primary ds-btn--sm no-underline">
@@ -920,8 +905,7 @@ onUnmounted(() => {
         <Transition name="ds-expand">
           <div
             v-if="softAllowedRoute && !auth.isLoggedIn && route.name !== 'messages'"
-            class="max-w-[var(--ds-workspace-width)] mx-auto mb-4 px-4 py-2.5 rounded-[var(--ds-radius-md)] border flex items-center justify-between gap-3 flex-wrap text-[0.8125rem]"
-            style="background: var(--ds-color-brand-soft); border-color: color-mix(in srgb, var(--ds-color-brand) 30%, transparent)"
+            class="max-w-[var(--ds-workspace-width)] mx-auto mb-4 px-4 py-2.5 rounded-[var(--ds-radius-md)] bg-[var(--ds-color-brand-soft)] flex items-center justify-between gap-3 flex-wrap text-[0.8125rem]"
           >
             <span>登录后可参与互动</span>
             <button type="button" class="ds-btn ds-btn--primary ds-btn--sm" @click="auth.openAuthModal('login')">
@@ -934,7 +918,7 @@ onUnmounted(() => {
           <div
             v-if="shouldBlockByWall"
             key="login-wall"
-            class="max-w-[440px] mx-auto my-10 ds-card ds-mobile-guest p-6 sm:p-8 text-center flex flex-col items-center gap-4"
+            class="max-w-[440px] mx-auto my-10 ds-card p-6 sm:p-8 text-center flex flex-col items-center gap-4"
           >
             <img src="/logo.svg" alt="" width="48" height="48" class="rounded-[10px]" />
             <h1 class="text-[1.25rem] font-semibold">{{ site.config.siteName }}</h1>
@@ -952,13 +936,13 @@ onUnmounted(() => {
           </div>
 
           <div v-else key="main-slot">
-            <CommunityLayout v-if="communityPage"><slot /></CommunityLayout>
+            <CommunityLayout v-if="communityPage" @prefetch-play="prefetchPlayLink"><slot /></CommunityLayout>
             <slot v-else />
           </div>
         </Transition>
-        <footer v-if="(route.name === 'feed' && !workspace) || route.name === 'privacy' || route.name === 'guidelines'"
+        <footer v-if="!workspace && (route.name === 'feed' || route.name === 'privacy' || route.name === 'guidelines')"
           class="py-5 text-center text-xs text-[var(--ds-color-text-3)]">
-          <p v-if="route.name === 'feed' && !blog && !shouldBlockByWall && site.config.siteIntro"
+          <p v-if="route.name === 'feed' && !shouldBlockByWall && site.config.siteIntro"
             class="mx-auto mb-2 max-w-[36rem] px-4 leading-relaxed">{{ siteDescription(site.config) }}</p>
           <RouterLink to="/privacy">隐私政策</RouterLink>
           <span aria-hidden="true"> · </span>
@@ -1000,19 +984,15 @@ onUnmounted(() => {
   --aside-width: clamp(240px, 22vw, 268px);
   --workspace-gap: clamp(20px, 2.35vw, 36px);
 }
-.blog-shell { background: var(--ds-color-surface); }
-.community-shell:not(.blog-shell) .site-identity span {
-  color: var(--ds-color-brand-text);
+.community-shell .site-identity span {
+  color: var(--ds-color-text);
   font-weight: var(--td-font-weight-semibold);
   letter-spacing: 0;
 }
 .workspace {
   --nav-width: clamp(184px, 14.5vw, 204px);
-  --shell-width: calc(var(--nav-width) + var(--workspace-gap) + var(--reading-width));
-  --page-inset: max(24px, (100% - var(--shell-width)) / 2);
-}
-.workspace:has(.community--with-aside) {
   --shell-width: min(var(--ds-workspace-width), calc(var(--nav-width) + var(--reading-width) + var(--aside-width) + 2 * var(--workspace-gap)));
+  --page-inset: max(24px, (100% - var(--shell-width)) / 2);
 }
 .workspace .site-header {
   display: grid;
@@ -1028,20 +1008,20 @@ onUnmounted(() => {
   height: var(--ds-control-md);
   margin-right: auto;
   padding-inline: 12px 8px;
-  background: var(--ds-color-surface-soft);
-  border-color: transparent;
-  border-radius: var(--ds-radius-control);
-  box-shadow: none;
 }
-.workspace .header-search:focus-within { background: var(--ds-color-surface); }
 .workspace .header-search input { font-size: var(--ds-text-sm); }
 .header-search input::placeholder { color: var(--ds-color-muted); opacity: 1; }
-.header-search { background: var(--ds-color-surface); }
+.header-search { background: var(--ds-color-field); }
+.header-search:hover { background: var(--ds-color-field-hover); }
 .header-search input:focus-visible { outline: none; }
 .header-search input::-webkit-search-cancel-button { display: none; }
-.site-header .header-search:focus-within {
-  border-color: var(--ds-color-focus);
-  box-shadow: 0 0 0 2px var(--ds-color-brand-soft);
+.header-search:focus-within {
+  background: var(--ds-color-brand-soft);
+  caret-color: var(--ds-color-brand-text);
+}
+.header-search:has(input:focus-visible) {
+  outline: 2px solid var(--ds-color-focus);
+  outline-offset: 2px;
 }
 .header-search:focus-within .search-key { visibility: hidden; }
 .search-key {
@@ -1052,15 +1032,16 @@ onUnmounted(() => {
   height: 20px;
   color: var(--ds-color-muted);
   font: 12px var(--ds-mono);
-  border: 1px solid var(--ds-color-border);
+  background: var(--ds-color-surface);
   border-radius: 4px;
 }
 .workspace .app-page > main {
-  padding-inline: var(--page-inset);
+  padding: 0 var(--page-inset);
 }
-.community-shell:not(.blog-shell) .app-page > main:has(.post-stream, .board-directory) { padding-top: 0; }
+.community-shell .app-page > main:has(.stream-surface) { padding-block: 0; }
 
 .site-header {
+  height: var(--ds-topbar);
   padding-inline: max(12px, (100% - var(--ds-workspace-width)) / 2);
 }
 @media (min-width: 640px) {
@@ -1085,11 +1066,7 @@ onUnmounted(() => {
 .custom-nav a { flex: none; }
 .custom-nav a:not([data-fits]) { visibility: hidden; }
 .custom-nav a:focus-visible { outline-offset: -3px; }
-.play-divider {
-  height: 16px;
-  margin-inline: 6px;
-  border-left: 1px solid var(--ds-color-border-hover);
-}
+.ds-toptab:not(.play-tab) + .play-tab { margin-inline-start: 12px; }
 .play-tab {
   font-size: var(--ds-text-sm);
   padding-inline: 11px;
@@ -1102,6 +1079,8 @@ onUnmounted(() => {
   overflow-y: auto;
 }
 .more-menu [role="menuitem"] > svg { flex: none; }
+.more-menu button:first-of-type { margin-block-start: 8px; }
+.more-menu [role="menuitem"]:focus-visible { outline-offset: -3px; }
 .more-menu [role="menuitem"] > span { overflow-wrap: anywhere; }
 .more-menu [aria-current="page"] {
   color: var(--ds-color-brand-strong);
@@ -1122,21 +1101,18 @@ onUnmounted(() => {
     position: absolute;
     top: calc(100% + 4px);
     right: 24px;
-    box-shadow: var(--ds-shadow-pop);
   }
 }
 @media (width < 48rem) {
-  .site-header { gap: 6px; height: 56px; padding-inline: 16px 8px; }
+  .site-header { gap: 6px; padding-inline: 16px 8px; background: var(--ds-color-bg); }
   .site-actions { gap: 0; }
-  .site-actions .header-search { border: 1px solid var(--ds-color-border); }
   .site-actions .ds-btn--ghost { color: var(--ds-color-text-2); }
-  .site-actions .compose-link { padding: 0; color: var(--ds-color-brand-text); }
+  .site-actions .compose-link { padding: 0; color: var(--ds-color-brand-text); background: transparent; }
   .site-actions .more-menu { position: fixed; top: 52px; right: 12px; }
   .site-actions .header-search { position: absolute; inset: 6px 12px; width: auto; height: 44px; z-index: 2; }
   .header-search input { font-size: 16px; }
-  .site-actions .compose-link { background: var(--ds-color-brand-soft); border-radius: var(--ds-radius-md); }
   .site-actions .compose-link:active { background: var(--ds-color-surface-sink); }
-  .site-actions > .ds-btn--ghost:not(.compose-link) { padding-inline: 4px; color: var(--ds-color-brand-text); }
+  .site-actions > .ds-btn--ghost:not(.compose-link) { padding-inline: 4px; color: var(--ds-color-text-2); }
   .site-actions :is(.ds-btn, a, button):not([role="menuitem"]) {
     min-width: 44px;
     min-height: 44px;
@@ -1144,7 +1120,7 @@ onUnmounted(() => {
     justify-content: center;
   }
   .site-actions [role="menuitem"] { min-height: 44px; }
-  .site-header > div:first-child { overflow: hidden; }
+  .site-header .site-identity:focus-visible { outline-offset: -2px; }
   .site-header > div:first-child > a { gap: 5px; min-height: 44px; min-width: 44px; }
 }
 @media (min-width: 48rem) and (max-width: 919px) {

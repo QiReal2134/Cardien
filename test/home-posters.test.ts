@@ -71,7 +71,8 @@ it('moves one poster between the sidebar and feed without refetching or reorderi
   resize(true);
   await nextTick();
   expect(document.querySelector('aside')).toBeNull();
-  expect(list).toHaveBeenCalledTimes(1);
+  // The desktop ranking uses the same endpoint as the main feed.
+  expect(list.mock.calls.filter(([query]) => query?.sort !== 'likes')).toHaveLength(1);
 });
 
 it.each([true, false])('keeps search and article lists free of posters (desktop %s)', async desktop => {
@@ -86,5 +87,5 @@ it.each([true, false])('keeps search and article lists free of posters (desktop 
 it('keeps the empty mobile homepage and its poster visible together', async () => {
   await mountHome(false, []);
   expect(rows()).toEqual(['poster']);
-  expect(document.querySelector('.stream-state')?.textContent).toContain('暂无帖子');
+  expect(document.querySelector('.stream-state')?.textContent).toContain('暂无动态');
 });

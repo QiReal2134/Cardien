@@ -120,13 +120,13 @@ it('keeps the directory available on failure and treats a successful empty resul
   expect(list).toHaveBeenCalledTimes(2);
 });
 
-it('keeps an empty bootstrap directory over stale data and rehydrates public blog metadata', async () => {
+it('keeps an empty bootstrap directory and ignores stale site modes when restoring public metadata', async () => {
   const site = useSiteStore();
   const first = pending<Awaited<ReturnType<typeof api.listBlocks>>>();
   const list = vi.spyOn(api, 'listBlocks').mockReturnValueOnce(first.promise);
   const late = site.refreshBlocks();
   vi.spyOn(api, 'bootstrap').mockResolvedValue({
-    config: { loginWall: 'none', siteMode: 'blog', siteIntro: '山水之间' },
+    config: { loginWall: 'none', siteIntro: '山水之间' },
     user: null, blocks: [],
   });
   await site.loadBootstrap();
@@ -136,6 +136,10 @@ it('keeps an empty bootstrap directory over stale data and rehydrates public blo
   expect(list).toHaveBeenCalledOnce();
   expect(site.blocks).toEqual([]);
   expect(site.blocksLoading).toBe(false);
+  const key = 'cardien.site_meta.v1';
+  const meta = JSON.parse(localStorage.getItem(key)!);
+  expect(meta).not.toHaveProperty('siteMode');
+  localStorage.setItem(key, JSON.stringify({ ...meta, siteMode: 'blog' }));
   setActivePinia(createPinia());
-  expect(useSiteStore().config).toMatchObject({ siteMode: 'blog', siteIntro: '山水之间' });
+  expect(useSiteStore().config).toMatchObject({ siteMode: 'forum', siteIntro: '山水之间' });
 });

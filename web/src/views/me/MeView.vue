@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { usePostPages } from '@web/composables/usePostPages';
 import { usePageEnd } from '@web/composables/usePageEnd';
 import { useReadingPosition } from '@web/composables/useReadingPosition';
 import { confirmAction } from '@web/composables/useConfirm';
@@ -11,7 +12,7 @@ import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
 import { computeLevelInfo } from '@shared/levels';
 import { isPluginEnabled } from '@shared/plugins';
-import { extractPlainExcerpt, sanitizeUrl } from '@web/utils/text';
+import { compactPostTitle, extractPlainExcerpt, isMomentPreview, sanitizeUrl } from '@web/utils/text';
 import { formatRelativeTime } from '@web/utils/format';
 import {
   getNotificationPermission,
@@ -44,7 +45,7 @@ const sortMode = ref<SortMode>('latest');
 const searchText = ref('');
 const visitorPreview = ref(false);
 
-const items = ref<PostItem[]>([]);
+const { items, setPage } = usePostPages();
 const nextOffset = ref<number | null>(null);
 const hasMore = ref(false);
 const loading = ref(false);
@@ -218,18 +219,6 @@ function syncProfileInputs() {
   profileError.value = '';
 }
 
-function appendUniquePosts(prev: PostItem[], incoming: PostItem[]): PostItem[] {
-  const seen = new Set(prev.map((p) => p.id));
-  const next = [...prev];
-  for (const p of incoming) {
-    if (!seen.has(p.id)) {
-      seen.add(p.id);
-      next.push(p);
-    }
-  }
-  return next;
-}
-
 async function loadStats() {
   const uid = auth.user?.id;
   if (!auth.isLoggedIn || !uid) return;
@@ -282,9 +271,7 @@ async function loadList(reset = true) {
     });
     if (seq !== loadSeq) return;
     const fetched = res.items || res.posts || [];
-    const nextItems = reset ? fetched : appendUniquePosts(items.value, fetched);
-    const added = reset ? nextItems.length : nextItems.length - items.value.length;
-    items.value = nextItems;
+    const added = setPage(fetched, reset);
     nextOffset.value = res.nextOffset ?? null;
     hasMore.value = Boolean(res.hasMore && res.nextOffset !== null && fetched.length > 0 && added > 0);
   } catch (err) {
@@ -654,7 +641,7 @@ watch(
     ++loadSeq;
     ++statsSeq;
     window.clearTimeout(searchTimer);
-    items.value = [];
+    setPage([]);
     if (loggedIn) {
       syncProfileInputs();
       void loadStats();
@@ -690,7 +677,7 @@ onUnmounted(() => {
       <section class="profile-summary ds-card ds-mobile-flat overflow-hidden">
         <!-- Hero Banner -->
         <div
-          class="me-hero-banner relative min-h-[152px] md:min-h-[184px] px-4 sm:px-6 py-4 sm:py-5 flex flex-col justify-end overflow-hidden bg-[var(--ds-color-surface-sink)] border-b border-[var(--ds-color-border)]"
+          class="me-hero-banner relative min-h-[152px] md:min-h-[184px] px-4 sm:px-6 py-4 sm:py-5 flex flex-col justify-end overflow-hidden bg-[var(--ds-color-surface-sink)]"
         >
           <img
             :src="DEFAULT_ME_BANNER_URL"
@@ -706,7 +693,7 @@ onUnmounted(() => {
             <div class="flex items-center gap-3.5 sm:gap-4 min-w-0">
               <button
                 type="button"
-                class="profile-avatar relative rounded-full p-0 border-0 bg-[var(--ds-color-surface)] cursor-pointer inline-flex shrink-0 ring-2 ring-white/85"
+                class="profile-avatar relative rounded-full p-0 bg-[var(--ds-color-surface)] cursor-pointer inline-flex shrink-0"
                 aria-label="头像设置"
                 @click="selectTab('settings')"
               >
@@ -720,14 +707,14 @@ onUnmounted(() => {
                 />
               </button>
 
-              <div class="min-w-0 text-white me-hero-text">
+              <div class="min-w-0 text-white">
                 <div class="flex items-center gap-2 flex-wrap">
                   <h1 class="text-xl sm:text-2xl font-semibold truncate text-white">
                     {{ auth.user.name }}
                   </h1>
                   <span
                     v-if="levelsEnabled"
-                    class="me-hero-pill inline-flex items-center px-2 py-0.5 rounded-[var(--ds-radius-sm)] text-[0.75rem] font-semibold leading-none tracking-wide text-white border border-white/25"
+                    class="me-hero-pill inline-flex items-center px-2 py-0.5 rounded-[var(--ds-radius-sm)] text-[0.75rem] font-semibold leading-none tracking-wide text-white"
                   >
                     Lv{{ auth.user.level ?? 1 }}
                   </span>
@@ -735,7 +722,7 @@ onUnmounted(() => {
                   <CustomTitleBadges v-if="levelsEnabled" :titles="auth.user.customTitles" />
                 </div>
 
-                <p class="mt-1 text-[0.8125rem] text-white/90 flex items-center gap-x-2.5 gap-y-0.5 flex-wrap">
+                <p class="mt-1 text-[0.8125rem] text-white flex items-center gap-x-2.5 gap-y-0.5 flex-wrap">
                   <span class="truncate max-w-full">@{{ auth.user.username || '—' }}</span>
                   <span v-if="userBio" class="truncate max-w-full sm:max-w-[360px]">· {{ userBio }}</span>
                   <button
@@ -789,7 +776,7 @@ onUnmounted(() => {
             ref="tabListRef"
             role="tablist"
             aria-label="个人空间导航"
-            class="profile-tabs ds-mobile-flat grid grid-cols-4 items-center px-1 md:flex md:gap-8 md:px-6"
+            class="profile-tabs ds-mobile-flat grid grid-cols-4 gap-1 px-3 py-2 md:flex md:px-5 md:pt-4"
             @keydown="onTabKeydown"
           >
             <button
@@ -799,7 +786,7 @@ onUnmounted(() => {
               role="tab"
               :aria-selected="activeTab === tab.key"
               :tabindex="activeTab === tab.key ? 0 : -1"
-              class="relative min-w-11 min-h-12 text-[0.9375rem] font-medium cursor-pointer transition-colors hover:text-[var(--ds-color-brand-text)]"
+              class="min-w-11 min-h-11 md:min-h-9 md:px-4 rounded-[var(--ds-radius-control)] text-[0.9375rem] font-medium cursor-pointer transition-colors hover:bg-[var(--ds-color-surface-soft)]"
               @click="selectTab(tab.key)"
             >{{ tab.label }}</button>
           </div>
@@ -863,11 +850,7 @@ onUnmounted(() => {
                     :disabled="usernameCooldownDays > 0"
                   />
                 </div>
-                <p
-                  v-if="profileError"
-                  class="sm:col-span-2 px-3 py-2 rounded-[var(--ds-radius-sm)] text-[0.8125rem]"
-                  style="background: var(--ds-color-danger-soft); color: var(--ds-color-danger)"
-                >
+                <p v-if="profileError" class="sm:col-span-2 ds-form-error" role="alert">
                   {{ profileError }}
                 </p>
                 <div class="sm:col-span-2 flex justify-end pt-1">
@@ -907,11 +890,7 @@ onUnmounted(() => {
                     required
                   />
                 </div>
-                <p
-                  v-if="pwdError"
-                  class="sm:col-span-2 px-3 py-2 rounded-[var(--ds-radius-sm)] text-[0.8125rem]"
-                  style="background: var(--ds-color-danger-soft); color: var(--ds-color-danger)"
-                >
+                <p v-if="pwdError" class="sm:col-span-2 ds-form-error" role="alert">
                   {{ pwdError }}
                 </p>
                 <div class="sm:col-span-2 flex justify-end pt-1">
@@ -922,7 +901,7 @@ onUnmounted(() => {
                 </div>
               </form>
 
-              <div class="pt-4 border-t border-[var(--ds-color-border)] flex items-center justify-between gap-3 flex-wrap">
+              <div class="pt-2 flex items-center justify-between gap-3 flex-wrap">
                 <div class="flex items-center gap-0.5 p-1 flex-wrap rounded-[var(--ds-radius-md)] bg-[var(--ds-color-surface-soft)]">
                   <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="prefs.cyclePerfMode()">
                     {{ perfLabel }}
@@ -1021,24 +1000,24 @@ onUnmounted(() => {
 
           <template v-else>
             <section class="ds-card ds-mobile-flat overflow-hidden">
-              <div class="flex flex-wrap items-center gap-x-4 mx-4 md:mx-6 py-2 border-b border-[var(--ds-color-border)]">
-                <label class="flex items-center gap-2 flex-[1_0_8rem] min-w-0 text-[var(--ds-color-muted)]">
-                  <IconSvg name="search" :size="17" class="shrink-0" />
+              <div class="flex flex-wrap items-center gap-2 mx-4 md:mx-6 py-2">
+                <label class="relative flex items-center flex-[1_0_10rem] min-w-0">
+                  <IconSvg name="search" :size="17" class="absolute left-3 text-[var(--ds-color-muted)] pointer-events-none" />
                   <input
                     v-model="searchText"
                     type="search"
                     maxlength="100"
                     placeholder="搜索当前列表"
                     aria-label="搜索当前列表"
-                    class="w-full min-w-0 h-11 md:h-9 md:text-sm text-[var(--ds-color-text)] placeholder:text-[var(--ds-color-muted)]"
+                    class="ds-input min-w-0 pl-9!"
                   />
                 </label>
-                <div class="flex flex-wrap items-center gap-x-4">
-                  <select v-if="activeTab === 'posts'" v-model="postsFilter" aria-label="状态筛选" class="text-sm text-[var(--ds-color-text-2)] bg-[var(--ds-color-surface)] h-11 md:h-9 cursor-pointer">
+                <div class="flex flex-wrap items-center gap-2">
+                  <select v-if="activeTab === 'posts'" v-model="postsFilter" aria-label="状态筛选" class="ds-select w-auto! cursor-pointer">
                     <option value="all">全部帖子</option>
                     <option value="drafts">草稿与定时</option>
                   </select>
-                  <select v-model="sortMode" aria-label="排序方式" class="text-sm text-[var(--ds-color-text-2)] bg-[var(--ds-color-surface)] h-11 md:h-9 cursor-pointer">
+                  <select v-model="sortMode" aria-label="排序方式" class="ds-select w-auto! cursor-pointer">
                     <option value="latest">最新发布</option>
                     <option value="likes">最多点赞</option>
                     <option value="views">最多浏览</option>
@@ -1047,14 +1026,16 @@ onUnmounted(() => {
               </div>
 
               <!-- Error / Loading / Empty / Grid -->
-              <div v-if="errorMsg" class="p-8 text-center flex flex-col items-center gap-3">
-                <p class="text-[0.875rem] text-[var(--ds-color-danger)]">{{ errorMsg }}</p>
+              <div v-if="errorMsg" class="ds-state" role="alert">
+                <IconSvg name="alert" :size="24" class="text-[var(--ds-color-danger)]" />
+                <p>{{ errorMsg }}</p>
                 <button type="button" class="ds-btn ds-btn--sm" @click="loadList(true)">
                   <IconSvg name="refresh" :size="14" /> 重试
                 </button>
               </div>
 
-              <div v-else-if="loading" class="px-4 md:px-6 divide-y divide-[var(--ds-color-border)]">
+              <div v-else-if="loading" class="px-4 md:px-6" role="status">
+                <span class="sr-only">加载中…</span>
                 <div
                   v-for="i in 4"
                   :key="i"
@@ -1066,10 +1047,8 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <div v-else-if="!visibleItems.length" class="p-10 text-center flex flex-col items-center gap-3">
-                <p class="text-[0.9375rem] text-[var(--ds-color-text-3)]">
-                  {{ emptyListMessage }}
-                </p>
+              <div v-else-if="!visibleItems.length" class="ds-state" role="status">
+                <p>{{ emptyListMessage }}</p>
                 <button v-if="searchText.trim()" type="button" class="ds-btn ds-btn--soft ds-btn--sm" @click="searchText = ''">
                   清除搜索
                 </button>
@@ -1077,22 +1056,22 @@ onUnmounted(() => {
                   浏览帖子
                 </RouterLink>
                 <RouterLink
-                  v-else-if="activeTab === 'posts' && (site.config.siteMode !== 'blog' || auth.user?.role === 'super_admin')"
+                  v-else-if="activeTab === 'posts'"
                   to="/compose"
                   class="ds-btn ds-btn--primary ds-btn--sm no-underline"
                 >
-                  {{ site.config.siteMode === 'blog' ? '写文章' : '发帖' }}
+                  发动态
                 </RouterLink>
               </div>
 
-              <div v-else ref="listEl" class="px-4 md:px-6 divide-y divide-[var(--ds-color-border)]">
+              <div v-else ref="listEl" class="flex flex-col gap-3 px-3 md:px-6 pb-2">
                 <article
                   v-for="post in visibleItems"
                   :key="post.id"
                   :data-article="post.id"
                   :data-article-slug="post.slug || undefined"
-                  v-memo="[post.slug, post.title, post.content, post.blockName, post.status, post.isPinned, post.likeCount, post.commentCount, post.viewCount, post.publishedAt, post.createdAt, postCoverUrl(post)]"
-                  class="ds-cv-row group relative py-4 flex items-start gap-3 focus-within:outline-2 focus-within:outline-[var(--ds-color-focus)]"
+                  v-memo="[post.slug, post.postKind, post.title, post.content, post.blockName, post.status, post.isPinned, post.likeCount, post.commentCount, post.viewCount, post.publishedAt, post.createdAt, postCoverUrl(post)]"
+                  class="ds-cv-row group relative p-4 flex items-start gap-3 rounded-[var(--ds-radius-md)] bg-[var(--ds-color-post)] hover:bg-[var(--ds-color-post-hover)] has-focus-visible:bg-[var(--ds-color-brand-soft)] has-focus-visible:outline-2 has-focus-visible:outline-[var(--ds-color-focus)]"
                 >
                   <img
                     v-if="postCoverUrl(post)"
@@ -1104,8 +1083,9 @@ onUnmounted(() => {
                     referrerpolicy="no-referrer"
                   />
                   <div class="min-w-0 flex-1 flex flex-col gap-1.5">
-                    <div v-if="post.isPinned || post.blockName || post.status === 'pending' || post.status === 'draft' || post.status === 'scheduled'" class="flex items-center gap-2 text-[0.8125rem] text-[var(--ds-color-text-3)]">
+                    <div class="flex flex-wrap items-center gap-2 text-[length:var(--ds-text-xs)] text-[var(--ds-color-text-3)]">
                       <span v-if="post.isPinned" class="text-[var(--ds-color-accent-text)]">置顶</span>
+                      <span>{{ isMomentPreview(post) ? '说说' : '长文' }}</span>
                       <span v-if="post.blockName" class="truncate">{{ post.blockName }}</span>
                       <span v-if="post.status === 'pending'" class="ds-badge ds-badge--accent shrink-0">
                         审核中
@@ -1118,10 +1098,10 @@ onUnmounted(() => {
                         :to="post.status === 'draft' || post.status === 'scheduled' ? `/compose?edit=${post.id}` : `/post/${post.slug || post.id}`"
                         class="text-inherit no-underline after:absolute after:inset-0 focus:outline-none"
                       >
-                        {{ post.title || '无标题' }}
+                        {{ compactPostTitle(post, 90) }}
                       </RouterLink>
                     </h3>
-                    <p class="text-[0.9375rem] text-[var(--ds-color-text-2)] line-clamp-2 leading-relaxed [overflow-wrap:anywhere]">
+                    <p v-if="!isMomentPreview(post)" class="text-[length:var(--ds-text-base)] text-[var(--ds-color-text-2)] line-clamp-2 leading-relaxed [overflow-wrap:anywhere]">
                       {{ extractPlainExcerpt(post.content, 90) }}
                     </p>
                     <div
@@ -1149,7 +1129,7 @@ onUnmounted(() => {
         </div>
 
         <!-- Right Sidebar -->
-        <aside class="profile-aside min-w-0 flex flex-col">
+        <aside class="profile-aside min-w-0 flex flex-col gap-4">
           <!-- Level & Check-in Card -->
           <section v-if="levelsEnabled || checkinEnabled" class="ds-card ds-mobile-flat p-4 sm:p-5 flex flex-col gap-3">
             <div class="flex items-center justify-between gap-2">
@@ -1211,57 +1191,35 @@ onUnmounted(() => {
 @container (max-width: 14rem) {
   .profile-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-.profile-tabs, .profile-main, .profile-aside { background: var(--ds-color-surface); }
 .profile-tabs {
-  border-block: 1px solid var(--ds-color-border);
+  background: var(--ds-color-surface);
   color: var(--ds-color-text-2);
+  border-radius: var(--ds-radius-md) var(--ds-radius-md) 0 0;
 }
 .profile-tabs [aria-selected="true"] {
-  color: var(--ds-color-brand-text);
+  color: var(--ds-color-brand-strong);
+  background: var(--ds-color-brand-soft);
   font-weight: 600;
 }
-.profile-tabs [aria-selected="true"]::after {
-  content: '';
-  position: absolute;
-  inset: auto 50% 0;
-  width: 2em;
-  transform: translateX(-50%);
-  height: 3px;
-  background: var(--ds-color-indicator);
-  border-radius: 2px 2px 0 0;
+.profile-tabs + .ds-card {
+  border-start-start-radius: 0;
+  border-start-end-radius: 0;
 }
+.profile-main > .ds-card ~ * { margin-top: var(--ds-space-4); }
 .profile-avatar :deep(.av) { --av-size: 56px; }
-.profile-main > .ds-card, .profile-aside > .ds-card { border: none; border-radius: 0; }
-.profile-main > .ds-card + .ds-card, .profile-aside > .ds-card + .ds-card {
-  border-top: 1px solid var(--ds-color-border);
-}
-@media (min-width: 768px) {
-  .profile-main, .profile-aside {
-    border-radius: var(--ds-radius-md);
-    border: 1px solid var(--ds-color-border);
-    overflow: hidden;
-  }
-  .profile-tabs { border-top: none; }
-}
-@media (max-width: 767px) {
-  .profile-aside { border-top: 1px solid var(--ds-color-border); }
+@media (forced-colors: active) {
+  .profile-tabs [aria-selected="true"] { text-decoration: underline; }
 }
 
 .me-hero-scrim {
   background: var(--ds-profile-scrim);
 }
-.me-hero-text {
-  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.38);
-}
 .me-hero-pill {
-  background: rgba(15, 23, 42, 0.5);
-  -webkit-backdrop-filter: blur(8px);
-  backdrop-filter: blur(8px);
+  background: var(--td-font-gray-1);
 }
-.me-hero-action, .me-hero-action:hover:not(:disabled) {
-  color: white;
-}
+.me-hero-action { color: white; }
 .me-hero-action:hover:not(:disabled), .me-hero-action:active:not(:disabled) {
-  background: rgba(15, 23, 42, 0.72);
+  background: var(--ds-color-brand);
+  color: var(--ds-color-on-brand);
 }
 </style>

@@ -10,11 +10,28 @@ import { computeLevelInfo, resolveUserTitles } from '../../shared/levels';
 import { PERM, canAdminCap, hasPerm } from '../../shared/permissions';
 import { followTargetSchema, getFollowsQuerySchema } from '../../shared/schemas/post';
 import { loadCustomTitlesForUsers } from '../db/queries/custom-titles';
+import type { DbExecutor } from '../db/client';
 import { follows, notifications, users } from '../db/schema';
 import { checkRouteRateLimit } from '../middleware/rate-limit';
 import { randomId } from '../services/password';
 import { fail, ok, parseJsonBody, parseQuery, type AppDeps, type AppHonoEnv } from './context';
 import { isNotEffectivelyBannedSql } from './ban-filter';
+
+export async function getFollowCounts(db: DbExecutor, targetId: string, nowDate: Date) {
+  const visible = isNotEffectivelyBannedSql(nowDate);
+  const outgoing = db.select({ c: sql<number>`COUNT(*)::int` })
+    .from(follows).innerJoin(users, eq(users.id, follows.followingId))
+    .where(and(eq(follows.followerId, targetId), visible));
+  const [counts] = await db.select({
+    followerCount: sql<number>`COUNT(*)::int`,
+    followingCount: sql<number>`(${outgoing})`,
+  }).from(follows).innerJoin(users, eq(users.id, follows.followerId))
+    .where(and(eq(follows.followingId, targetId), visible));
+  return {
+    followerCount: Number(counts?.followerCount ?? 0),
+    followingCount: Number(counts?.followingCount ?? 0),
+  };
+}
 
 export function createFollowRoutes(deps: AppDeps) {
   const { db, kv } = deps;
@@ -158,67 +175,42 @@ export function createFollowRoutes(deps: AppDeps) {
       const limit = parsed.data.limit ?? 20;
       const offset = parsed.data.offset ?? 0;
 
-      const [followerCountRows, followingCountRows, followerRows, followingRows] = await Promise.all([
-        db
-          .select({ c: sql<number>`COUNT(*)::int` })
-          .from(follows)
-          .innerJoin(users, eq(users.id, follows.followerId))
-          .where(and(eq(follows.followingId, targetUserId), isNotEffectivelyBannedSql(nowDate))),
-        db
-          .select({ c: sql<number>`COUNT(*)::int` })
-          .from(follows)
-          .innerJoin(users, eq(users.id, follows.followingId))
-          .where(and(eq(follows.followerId, targetUserId), isNotEffectivelyBannedSql(nowDate))),
-        type === 'all' || type === 'followers'
-          ? db
-              .select({
-                id: users.id,
-                username: users.username,
-                name: users.name,
-                role: users.role,
-                level: users.level,
-                exp: users.exp,
-                nameColor: users.nameColor,
-                avatarUrl: users.avatarUrl,
-                badge: users.badge,
-                specialTitle: users.specialTitle,
-                followedAt: follows.createdAt,
-              })
-              .from(follows)
-              .innerJoin(users, eq(users.id, follows.followerId))
-              .where(and(eq(follows.followingId, targetUserId), isNotEffectivelyBannedSql(nowDate)))
-              .orderBy(desc(follows.createdAt))
-              .limit(limit)
-              .offset(offset)
-          : Promise.resolve([]),
-        type === 'all' || type === 'following'
-          ? db
-              .select({
-                id: users.id,
-                username: users.username,
-                name: users.name,
-                role: users.role,
-                level: users.level,
-                exp: users.exp,
-                nameColor: users.nameColor,
-                avatarUrl: users.avatarUrl,
-                badge: users.badge,
-                specialTitle: users.specialTitle,
-                followedAt: follows.createdAt,
-              })
-              .from(follows)
-              .innerJoin(users, eq(users.id, follows.followingId))
-              .where(and(eq(follows.followerId, targetUserId), isNotEffectivelyBannedSql(nowDate)))
-              .orderBy(desc(follows.createdAt))
-              .limit(limit)
-              .offset(offset)
-          : Promise.resolve([]),
+      const page = (direction: 'followers' | 'following') => {
+        if (type !== 'all' && type !== direction) return [];
+        const incoming = direction === 'followers';
+        return db.select({
+          id: users.id,
+          username: users.username,
+          name: users.name,
+          role: users.role,
+          level: users.level,
+          exp: users.exp,
+          nameColor: users.nameColor,
+          avatarUrl: users.avatarUrl,
+          badge: users.badge,
+          specialTitle: users.specialTitle,
+          followedAt: follows.createdAt,
+        }).from(follows)
+          .innerJoin(users, eq(users.id, incoming ? follows.followerId : follows.followingId))
+          .where(and(
+            eq(incoming ? follows.followingId : follows.followerId, targetUserId),
+            isNotEffectivelyBannedSql(nowDate)
+          ))
+          .orderBy(desc(follows.createdAt))
+          .limit(limit)
+          .offset(offset);
+      };
+      const [counts, followerRows, followingRows] = await Promise.all([
+        getFollowCounts(db, targetUserId, nowDate),
+        page('followers'),
+        page('following'),
       ]);
 
+      const ownFollowing = type === 'following' && user?.id === targetUserId;
       const allListedIds = [...new Set([...followerRows.map((r) => r.id), ...followingRows.map((r) => r.id)])];
       const [customTitleMap, viewerFollowingRows] = await Promise.all([
         allListedIds.length > 0 ? loadCustomTitlesForUsers(db, allListedIds) : Promise.resolve(new Map()),
-        user && allListedIds.length > 0
+        user && !ownFollowing && allListedIds.length > 0
           ? db
               .select({ followingId: follows.followingId })
               .from(follows)
@@ -251,7 +243,7 @@ export function createFollowRoutes(deps: AppDeps) {
             levelTitle: titleInfo.levelTitle,
             titles: titleInfo.titles,
             customTitles: customTitleMap.get(r.id) ?? [],
-            isFollowing: viewerFollowingSet.has(r.id),
+            isFollowing: ownFollowing || viewerFollowingSet.has(r.id),
             followedAt:
               r.followedAt instanceof Date ? r.followedAt.toISOString() : String(r.followedAt),
           };
@@ -259,8 +251,7 @@ export function createFollowRoutes(deps: AppDeps) {
 
       return ok(c, {
         userId: targetUserId,
-        followerCount: Number(followerCountRows[0]?.c ?? 0),
-        followingCount: Number(followingCountRows[0]?.c ?? 0),
+        ...counts,
         followers: formatList(followerRows),
         following: formatList(followingRows),
       });

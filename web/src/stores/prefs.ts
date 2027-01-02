@@ -1,3 +1,4 @@
+import type { PostKind } from '@shared/post-kind';
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
 import type { PostVisibility, SiteTheme } from '@shared/constants';
@@ -24,6 +25,7 @@ const LEGACY_DRAFT_KEY = 'cardien.compose.draft.v1';
 const DRAFT_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 export interface ComposeDraftData {
+  postKind?: PostKind;
   uid: string;
   topicId?: string;
   blockId: string;
@@ -124,6 +126,7 @@ export function readIsolatedComposeDraft(
 
     return {
       uid: curUid,
+      postKind: parsed.postKind === 'moment' || parsed.postKind === 'article' ? parsed.postKind : undefined,
       topicId: typeof parsed.topicId === 'string' ? parsed.topicId : undefined,
       blockId: typeof parsed.blockId === 'string' ? parsed.blockId : '',
       title: typeof parsed.title === 'string' ? parsed.title : '',

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
-import { USERNAME_PATTERN, type SiteMode } from '@shared/constants';
+import { USERNAME_PATTERN } from '@shared/constants';
 import { api, ApiError } from '@web/api/client';
 import { useSiteStore } from '@web/stores/site';
 
@@ -18,7 +18,6 @@ const guidance = ref('');
 
 const setupToken = ref('');
 const siteName = ref('Cardien');
-const siteMode = ref<SiteMode>('forum');
 const siteIntro = ref('');
 const adminUsername = ref('admin');
 const adminPassword = ref('');
@@ -86,7 +85,6 @@ async function submit() {
     const payload: Parameters<typeof api.setupInitialize>[0] & { preset?: 'forum' | 'legacy' } = {
       setupToken: setupTokenRequired.value ? setupToken.value.trim() || undefined : undefined,
       siteName: siteName.value.trim() || 'Cardien',
-      siteMode: siteMode.value,
       siteIntro: siteIntro.value.trim() || undefined,
       adminUsername: normalizedUsername,
       adminPassword: adminPassword.value,
@@ -152,15 +150,9 @@ async function submit() {
             <fieldset>
               <legend>站点信息</legend>
               <div class="setup-fields">
-                <div>
+                <div class="col-span-full">
                   <label for="setup-site-name">站点名称</label>
                   <input id="setup-site-name" v-model="siteName" type="text" maxlength="40" class="ds-input" required />
-                </div>
-                <div>
-                  <label for="setup-mode">站点模式</label>
-                  <select id="setup-mode" v-model="siteMode" class="ds-select">
-                    <option value="forum">社区论坛</option><option value="blog">个人博客</option>
-                  </select>
                 </div>
                 <div class="col-span-full">
                   <label for="setup-intro">站点简介</label>
@@ -189,7 +181,7 @@ async function submit() {
                 <div>
                   <label for="setup-preset">初始预设</label>
                   <select id="setup-preset" v-model="preset" class="ds-select" @change="onPresetChange">
-                    <option value="forum">通用论坛</option>
+                    <option value="forum">校园墙</option>
                     <option value="legacy">兼容旧版</option>
                   </select>
                 </div>
@@ -231,9 +223,7 @@ async function submit() {
 <style scoped>
 fieldset { min-width: 0; }
 legend {
-  width: 100%;
-  border-top: 1px solid var(--ds-color-border);
-  padding: 16px 0 12px;
+  padding: 8px 0 12px;
   font-size: var(--ds-text-md);
   font-weight: 600;
 }

@@ -539,11 +539,14 @@ defineExpose({
 .wysiwyg-wrap { height: 100%; overflow: auto; }
 .wysiwyg-surface {
   min-height: 100%;
-  padding: 16px 6px;
-  outline: none;
+  padding: 16px 12px;
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-color-surface-soft);
+  caret-color: var(--ds-color-brand-text);
   font-size: 1rem;
   line-height: 1.8;
   color: var(--ds-color-text);
 }
-.wysiwyg-surface:focus { box-shadow: inset 0 -2px var(--ds-color-brand); }
+.wysiwyg-surface:focus { background: var(--ds-color-brand-soft); }
+.wysiwyg-surface:focus-visible { outline: 2px solid var(--ds-color-focus); outline-offset: -2px; }
 </style>

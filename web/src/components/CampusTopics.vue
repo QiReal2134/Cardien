@@ -6,6 +6,7 @@ import { useAuthStore } from '@web/stores/auth';
 import { useSiteStore } from '@web/stores/site';
 import { campusStarters, nextCampusMidnight, questionOfDay, type CampusTopic } from '@web/utils/campus-topics';
 import IconSvg from './IconSvg.vue';
+import CampusSkyline from './CampusSkyline.vue';
 
 const props = defineProps<{ posts: PostItem[] }>();
 const router = useRouter();
@@ -40,7 +41,7 @@ onUnmounted(() => {
 
 // Reuse a current public discussion on the wall instead of starting a second thread.
 const discussion = computed(() => props.posts.find(post =>
-  post.title === topic.value.title && post.status === 'published' && post.visibility === 'public'
+  post.postKind !== 'moment' && post.title === topic.value.title && post.status === 'published' && post.visibility === 'public'
     && post.publiclyVisible !== false && site.blocks.some(b => b.id === post.blockId && !b.isPrivate)));
 let pending = '';
 function compose(t: CampusTopic) {
@@ -61,6 +62,7 @@ watch(() => auth.authModalOpen, open => {
 
 <template>
   <section v-if="site.bootstrapped && (showTopics || showInvite)" aria-label="校园活动" class="campus">
+    <CampusSkyline v-if="showTopics" class="skyline" />
     <div class="campus-bar">
       <template v-if="showTopics">
         <h2>
@@ -99,11 +101,27 @@ watch(() => auth.authModalOpen, open => {
 
 <style scoped>
 .campus {
-  margin-inline: var(--stream-gutter);
-  padding-block: 4px;
-  border-bottom: 1px solid var(--ds-color-border);
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto auto;
+  isolation: isolate;
+  border-radius: var(--ds-radius-md);
+  padding: 6px var(--stream-gutter) 8px;
+  background: var(--ds-color-brand-soft);
+  overflow: clip;
   container-type: inline-size;
 }
+.skyline {
+  position: absolute;
+  bottom: 0;
+  right: 0;
+  width: min(42%, 320px);
+  height: 100%;
+  pointer-events: none;
+  z-index: -1;
+}
+:global([data-theme='dark']) .skyline { opacity: .84; }
 .campus-bar, h2, button, a, .question span, .starters {
   display: flex;
   align-items: center;
@@ -119,48 +137,63 @@ button, a {
 h2, .invite, .question span, button:hover, a:hover { color: var(--ds-color-brand-text); }
 h2 { font-size: var(--ds-text-sm); font-weight: var(--td-font-weight-semibold); }
 .shuffle { margin-left: 4px; padding-inline: 6px; border-radius: var(--ds-radius-sm); color: var(--ds-color-text-3); font-size: var(--ds-text-xs); }
-.shuffle:hover { background: var(--ds-color-surface-soft); color: var(--ds-color-text); }
-.invite { margin-left: auto; font-size: var(--ds-text-xs); }
+.shuffle:hover { background: var(--ds-color-surface); color: var(--ds-color-text); }
+.invite { padding-inline: 6px; font-size: var(--ds-text-xs); }
 .question {
   text-align: left;
-  width: 100%;
-  font-size: var(--ds-text-md);
+  width: min(100%, 68cqi);
+  font-size: clamp(1rem, 2.6cqi, 1.25rem);
+  line-height: 1.45;
   font-weight: 600;
   color: var(--ds-color-text);
-  justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 5px 14px;
   padding-block: 4px;
 }
 .question span { flex: none; font-size: var(--ds-text-sm); font-weight: 500; }
 .starters {
   width: fit-content;
-  max-width: 100%;
-  margin-block: 6px 10px;
+  max-width: 75%;
+  margin-block: 4px;
+  margin-inline-start: -8px;
   flex-wrap: wrap;
-  gap: 2px;
-  padding: 3px;
-  border-radius: var(--ds-radius-md);
-  background: var(--ds-color-surface-soft);
+  gap: 4px;
 }
 .starters button {
   flex: auto;
   justify-content: center;
   min-height: var(--ds-control-sm);
-  padding-inline: 12px;
+  padding-inline: 8px;
   white-space: nowrap;
   border-radius: var(--ds-radius-control);
   font-size: var(--ds-text-xs);
 }
 .starters button:is(:hover, :focus-visible) {
-  background: var(--ds-color-surface);
-  box-shadow: inset 0 0 0 1px var(--ds-color-border);
-  color: var(--ds-color-brand-strong);
+  background: var(--ds-color-brand);
+  color: var(--ds-color-on-brand);
+}
+@container (max-width: 580px) {
+  /* The starter links may occupy several lines when text is enlarged. */
+  .skyline { width: 34%; grid-row: 1 / 3; }
+  .question { width: 70%; display: block; padding-block: 0; }
+  .question span { display: inline-flex; margin-inline-start: 6px; font-size: var(--ds-text-xs); }
+  .starters { max-width: calc(100% + 12px); margin: 0 -6px; gap: 4px; }
+  .starters button { padding-inline: 6px; }
 }
 @container (max-width: 400px) {
-  .starters { width: 100%; }
+  .starters { width: calc(100% + 12px); gap: 4px; }
   .starters button { padding-inline: 6px; }
   .starters:has(> :nth-child(5)) button { padding-inline: clamp(1px, 10cqi - 27px, 6px); }
   .campus-bar { flex-wrap: wrap; }
+}
+@container (max-width: 18rem) {
+  .question { font-size: var(--ds-text-base); }
+}
+@container (max-width: 15.5rem) {
+  .starters:has(> :nth-child(4):last-child) button { flex-basis: calc(50% - 4px); }
+}
+@media (width < 48rem) {
+  .campus { margin-inline: var(--ds-space-3); padding-block: 0 4px; }
 }
 @media (max-width: 767px), (pointer: coarse) {
   button, a, .starters button { min-height: var(--ds-control-touch); }

@@ -229,14 +229,12 @@ watch([root, html], ([el], _, cleanup) => {
 .md-prose :deep(.md-code-wrap),
 .md-prose :deep(.md-mermaid-box) {
   margin: 1em 0;
-  border: 1px solid var(--ds-color-border);
   border-radius: var(--ds-radius-md);
   background: var(--ds-color-surface-soft);
   overflow: hidden;
 }
 .md-prose :deep(.md-code-wrap pre) {
   margin: 0;
-  border: 0;
   border-radius: 0;
   background: transparent;
 }
@@ -248,8 +246,8 @@ watch([root, html], ([el], _, cleanup) => {
   gap: 8px;
   overflow-wrap: anywhere;
   font: 600 .75rem/1 var(--ds-mono);
-  color: var(--ds-color-text-3);
-  border-bottom: 1px solid var(--ds-color-border);
+  color: var(--ds-color-text-2);
+  background: var(--ds-color-field);
   text-transform: uppercase;
 }
 .md-prose :deep(.md-code-copy) {
@@ -296,10 +294,10 @@ watch([root, html], ([el], _, cleanup) => {
 
 /* Mermaid SVG */
 .md-prose :deep(.md-mermaid-svg) { display: block; max-height: 420px; padding: 12px; color: var(--ds-color-text); }
-.md-prose :deep(.mm-node) { fill: var(--ds-color-surface); stroke: var(--ds-color-brand); stroke-width: 1.5; }
+.md-prose :deep(.mm-node) { fill: var(--ds-color-surface-sink); }
 .md-prose :deep(.mm-text) { fill: var(--ds-color-text); font-size: 13px; font-family: var(--ds-font); }
 .md-prose :deep(.mm-edge) { stroke: var(--ds-color-text-3); stroke-width: 1.5; }
-.md-prose :deep(.mm-lifeline) { stroke: var(--ds-color-border-hover); stroke-dasharray: 4 4; }
+.md-prose :deep(.mm-lifeline) { stroke: var(--ds-color-muted); stroke-dasharray: 4 4; }
 .md-prose :deep(.mm-edge-label) { fill: var(--ds-color-text-2); font-size: 11px; }
 
 /* Link Preview Card */
@@ -309,38 +307,15 @@ watch([root, html], ([el], _, cleanup) => {
   justify-content: space-between;
   gap: 12px;
   padding: 12px 14px;
-  border: 1px solid var(--ds-color-border);
   border-radius: var(--ds-radius-md);
-  background: var(--ds-color-surface);
+  background: var(--ds-color-surface-soft);
   text-decoration: none;
   color: inherit;
 }
-.md-prose :deep(.md-link-card:hover) { border-color: var(--ds-color-brand); }
+.md-prose :deep(.md-link-card:hover) { background: var(--ds-color-brand-soft); }
 .md-prose :deep(.md-link-card-body) { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
 .md-prose :deep(.md-link-card-body strong) { font-size: .9375rem; color: var(--ds-color-text); }
 .md-prose :deep(.md-link-card-desc) { font-size: .8125rem; color: var(--ds-color-text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .md-prose :deep(.md-link-card-host) { font-size: .75rem; color: var(--ds-color-brand-text); }
 .md-prose :deep(.md-link-card-thumb) { width: 88px; height: 64px; object-fit: cover; border-radius: var(--ds-radius-sm); flex: none; }
-
-@media (forced-colors: none) {
-  .md-prose :deep(input[type="checkbox"]) {
-    appearance: none;
-    border: 1.5px solid var(--ds-color-muted);
-    border-radius: 3px;
-  }
-  .md-prose :deep(input[type="checkbox"]:checked) {
-    background: var(--ds-color-brand);
-    border-color: var(--ds-color-brand);
-  }
-  .md-prose :deep(input[type="checkbox"]:checked::before) {
-    content: '';
-    display: block;
-    width: .32em;
-    height: .58em;
-    margin: .06em auto;
-    transform: rotate(45deg);
-    border: solid var(--ds-color-on-brand);
-    border-width: 0 2px 2px 0;
-  }
-}
 </style>

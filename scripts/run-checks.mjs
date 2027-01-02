@@ -1,28 +1,22 @@
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 
-function resolvePackageBin(cwd, pkgName, binName, fallbackRelPath) {
-  const pkgJsonPath = join(cwd, 'node_modules', pkgName, 'package.json');
-  if (existsSync(pkgJsonPath)) {
-    try {
-      const pkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8'));
-      const rawBin = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.[binName];
-      if (typeof rawBin === 'string' && rawBin.trim()) {
-        return join(cwd, 'node_modules', pkgName, rawBin);
-      }
-    } catch {
-      /* 回退到默认路径 */
-    }
-  }
-  return join(cwd, 'node_modules', fallbackRelPath);
+function resolvePackageBin(cwd, pkg, fallback) {
+  const dir = join(cwd, 'node_modules', pkg);
+  try {
+    const { bin } = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+    const file = typeof bin === 'string' ? bin : bin?.[pkg];
+    if (typeof file === 'string' && file.trim()) return join(dir, file);
+  } catch { /* Missing or invalid package metadata uses the default path. */ }
+  return join(dir, fallback);
 }
 
-function runStep(cwd, label, { name, pkg, binName, fallbackBin, args, env }) {
+function runStep(cwd, label, { name, pkg, fallbackBin, args, env }) {
   console.log(`\n==> ${label} Running ${name}...`);
   const start = performance.now();
-  const binPath = resolvePackageBin(cwd, pkg, binName, fallbackBin);
+  const binPath = resolvePackageBin(cwd, pkg, fallbackBin);
   return new Promise((finish) => {
     const child = spawn(process.execPath, [binPath, ...args], {
       cwd,
@@ -93,14 +87,13 @@ export async function runChecks({
   const typeArgs = ['--noEmit'];
   if (variant) typeArgs.push('--incremental', '--tsBuildInfoFile', `node_modules/.cache/cardien/release-${variant}.tsbuildinfo`);
   const steps = [
-    { name: 'typecheck', pkg: 'vue-tsc', binName: 'vue-tsc', fallbackBin: 'vue-tsc/bin/vue-tsc.js', args: typeArgs },
+    { name: 'typecheck', pkg: 'vue-tsc', fallbackBin: 'bin/vue-tsc.js', args: typeArgs },
   ];
   if (test) {
     steps.push({
       name: 'test',
       pkg: 'vitest',
-      binName: 'vitest',
-      fallbackBin: 'vitest/vitest.mjs',
+      fallbackBin: 'vitest.mjs',
       args: ['run', '--pool=threads', '--minWorkers=1', `--maxWorkers=${workers}`, ...testFiles],
       env: {
         CARDIEN_SHARE_SNAPSHOT: testFiles.length ? '0' : '1',
@@ -114,8 +107,7 @@ export async function runChecks({
     steps.push({
       name: 'build',
       pkg: 'vite',
-      binName: 'vite',
-      fallbackBin: 'vite/bin/vite.js',
+      fallbackBin: 'bin/vite.js',
       args: ['build', '--config', 'web/vite.config.ts', 'web'],
     });
   }

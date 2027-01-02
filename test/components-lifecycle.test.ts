@@ -3,6 +3,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import { runComponentCommand } from '../scripts/component-command.mjs';
 import { componentState, copyCore, digest } from '../scripts/component-files.mjs';
 
 let root: string;
@@ -11,6 +12,9 @@ function write(rel: string, content: string) {
   const path = join(root, rel);
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, content);
+}
+function command(...args: string[]) {
+  runComponentCommand(root, args, root, () => {});
 }
 function run(...args: string[]) {
   return spawnSync(process.execPath, [cli, ...args], { cwd: root, encoding: 'utf8' });
@@ -47,6 +51,9 @@ it('ships the workflow required by the packed core infrastructure tests', () => 
   const workflow = '.github/workflows/ci.yml';
   expect(readFileSync(join(packed, workflow), 'utf8')).toBe(readFileSync(workflow, 'utf8'));
   expect(componentState(packed)).toBe('core');
+  const result = spawnSync(process.execPath, [join(packed, 'scripts/components.mjs'), 'status'], { cwd: root, encoding: 'utf8' });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toContain('未安装 GXSC-plugin');
 });
 
 it('matches legacy receipts across multiple reads, a partial block and an empty file', () => {
@@ -73,18 +80,18 @@ it('agrees on core, installed, updated, relinked and uninstalled states', () => 
 });
 
 it('refuses to overwrite a modified installation, including after resetting an entry', () => {
-  expect(run('install','input').status).toBe(0);
+  command('install', 'input');
   write('GXSC-plugin/shared/index.ts', 'uncommitted');
   write('web/src/installed.ts', 'modified');
   expect(() => componentState(root)).toThrow(/web\/src\/installed.ts=modified.*摘要=不一致/);
   for (const cmd of ['status','relink','uninstall','pack','replace']) {
-    expect(run(cmd, ...(cmd === 'replace' ? ['input'] : [])).status).not.toBe(0);
+    expect(() => command(cmd, ...(cmd === 'replace' ? ['input'] : []))).toThrow('摘要=不一致');
   }
   expect(readFileSync(join(root,'GXSC-plugin/shared/index.ts'),'utf8')).toBe('uncommitted');
 });
 
 it('retains recoverable files after a second rename error during rollback', () => {
-  expect(run('install','input').status).toBe(0);
+  command('install', 'input');
   write('fault.cjs', `
     const fs = require('node:fs');
     const rename = fs.renameSync;
@@ -103,57 +110,54 @@ it('retains recoverable files after a second rename error during rollback', () =
   expect(existsSync(join(root, '.gxsc-install.json'))).toBe(true);
 });
 
-function runGame(...args: string[]) {
-  return spawnSync(process.execPath, [join(root, 'scripts/game-components.mjs'), ...args], { cwd: root, encoding: 'utf8' });
-}
-
 it.each([true, false])('installs and removes both plugins independently (game first: %s)', gameFirst => {
-  const game = () => runGame('install', 'game');
-  const gxsc = () => run('install', 'input');
-  expect((gameFirst ? game : gxsc)().status).toBe(0);
-  expect((gameFirst ? run : runGame)('uninstall').status).toBe(0);
+  const [first, second] = gameFirst ? [['--game'], []] : [[], ['--game']];
+  command(...first, 'install', gameFirst ? 'game' : 'input');
+  command(...second, 'uninstall');
   expect(componentState(root)).toBe('installed');
-  expect((gameFirst ? gxsc : game)().status).toBe(0);
+  command(...second, 'install', gameFirst ? 'input' : 'game');
   const entry = () => readFileSync(join(root, 'server/installed.ts'), 'utf8');
   expect(entry()).toContain('Game-plugin/server');
   expect(entry()).toContain('GXSC-plugin/server');
-  expect((gameFirst ? runGame : run)('uninstall').status).toBe(0);
+  command(...first, 'uninstall');
   expect(entry()).toContain(gameFirst ? 'GXSC-plugin/server' : 'Game-plugin/server');
   expect(entry()).not.toContain(gameFirst ? 'Game-plugin/server' : 'GXSC-plugin/server');
-  expect((gameFirst ? run : runGame)('uninstall').status).toBe(0);
+  command(...second, 'uninstall');
   expect(componentState(root)).toBe('core');
 });
 
 it('protects both plugins, modified entries and orphan receipts during Game operations', () => {
-  expect(runGame('install', 'game').status).toBe(0);
+  // Exercise the game-specific executable and its argument forwarding, including failure.
+  const game = (...args: string[]) => spawnSync(process.execPath, ['scripts/game-components.mjs', ...args], { cwd: root });
+  expect(game('install', 'game').status).toBe(0);
   write('game/web/views/game/gamePeer.ts', 'next');
-  expect(runGame('install', 'game').status).not.toBe(0);
-  expect(runGame('replace', 'game').status).toBe(0);
+  expect(game('install', 'game').status).toBe(1);
+  command('--game', 'replace', 'game');
   write('web/src/installed.ts', 'custom');
-  expect(runGame('relink').status).not.toBe(0);
+  expect(() => command('--game', 'relink')).toThrow('web/src/installed.ts=modified');
   expect(readFileSync(join(root, 'web/src/installed.ts'), 'utf8')).toBe('custom');
   write('web/src/installed.ts', readFileSync('scripts/cardien-stubs/web.txt', 'utf8'));
-  expect(runGame('relink').status).toBe(0);
+  command('--game', 'relink');
   write('.gxsc-install.json', '{}');
-  expect(runGame('uninstall').status).not.toBe(0);
+  expect(() => command('--game', 'uninstall')).toThrow('插件目录缺失');
   rmSync(join(root, '.gxsc-install.json'));
   write('Game-plugin/web/views/game/gamePeer.ts', 'local edits');
-  expect(runGame('replace', 'game').status).not.toBe(0);
-  expect(runGame('uninstall').status).not.toBe(0);
-  expect(run('install', 'input').status).not.toBe(0);
+  expect(() => command('--game', 'replace', 'game')).toThrow('摘要=不一致');
+  expect(() => command('--game', 'uninstall')).toThrow('摘要=不一致');
+  expect(() => command('install', 'input')).toThrow('摘要=不一致');
 });
 
 it('upgrades a verified pre-split GXSC checkout without mixing game providers', () => {
-  expect(run('install', 'input').status).toBe(0);
+  command('install', 'input');
   for (const [file, ref] of [['server/installed.ts', '../GXSC-plugin/server/index'],
     ['shared/installed.ts', '../GXSC-plugin/shared/index'], ['web/src/installed.ts', '../../GXSC-plugin/web/index']]) {
     write(file, `export * from '${ref}';\n`);
   }
   write('GXSC-plugin/public/game/js/engine.js', 'legacy');
   write('.gxsc-install.json', JSON.stringify({ digest: digest(join(root, 'GXSC-plugin')) }));
-  expect(runGame('install', 'game').status).not.toBe(0);
-  expect(run('replace', 'input').status).toBe(0);
+  expect(() => command('--game', 'install', 'game')).toThrow('旧版 GXSC');
+  command('replace', 'input');
   expect(existsSync(join(root, 'GXSC-plugin/public/game'))).toBe(false);
-  expect(runGame('install', 'game').status).toBe(0);
+  command('--game', 'install', 'game');
   expect(componentState(root)).toBe('installed');
 });

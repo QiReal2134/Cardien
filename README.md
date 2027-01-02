@@ -1,16 +1,16 @@
-# Cardien · 论坛与个人博客
+# Cardien · 校园墙
 
-> 单机部署的论坛与个人博客：**Nginx（TLS / 静态资源 / 反代）+ Node.js 22 常驻进程（Hono / Zod / Drizzle ORM）+ 自建 PostgreSQL + Cloudflare R2**，前端为 Vite 6 / Vue 3。架构说明见 [docs/architecture-v2.md](docs/architecture-v2.md)，可选扩展说明见 [docs/plugins.md](docs/plugins.md)。
+> Cardien 是单机部署的校园墙，后端使用 **Nginx（TLS / 静态资源 / 反代）+ Node.js 22 常驻进程（Hono / Zod / Drizzle ORM）+ 自建 PostgreSQL + Cloudflare R2**，前端使用 Vite 6 / Vue 3。架构说明见 [docs/architecture-v2.md](docs/architecture-v2.md)，可选扩展说明见 [docs/plugins.md](docs/plugins.md)。
 
 ## 选择交付组件
 
 | 组件 | 可独立启动 | 用途 |
 | --- | --- | --- |
-| Cardien | 是 | 社区论坛或个人博客，含账号、内容、评论、审核、媒体、私信和后台 |
+| Cardien | 是 | 校园墙，含说说、长文、评论、审核、媒体、私信和后台 |
 | GXSC-plugin | 否 | 安装到兼容的 Cardien，提供小工具、聊天室、签到、等级称号、邀请码、投票与推荐 |
 | Game-plugin | 否 | 可独立安装到 Cardien，提供游戏、云存档、排行榜、好友房、随机匹配与 P2P 联机 |
 
-核心分发包不带扩展。Cardien v2.27.0 配套 [GXSC-plugin v1.5.2](https://github.com/QiReal2134/GXSC-plugin/releases/tag/v1.5.2) 和 [Game-plugin v1.0.2](https://github.com/QiReal2134/Game-plugin/releases/tag/v1.0.2)。按需检出到同级目录，在核心目录执行以下命令。安装插件不会修改数据库。
+核心分发包不带扩展。Cardien v2.28.0 配套 [GXSC-plugin v1.6.0](https://github.com/QiReal2134/GXSC-plugin/releases/tag/v1.6.0) 和 [Game-plugin v1.0.2](https://github.com/QiReal2134/Game-plugin/releases/tag/v1.0.2)。按需检出到同级目录，在核心目录执行以下命令。安装插件不会修改数据库。
 
 ```bash
 cd Cardien
@@ -22,7 +22,7 @@ npm ci
 npm run build
 ```
 
-更换组件后，部署匹配的后端源码与新构建的 `web/dist` 并重启 API。新论坛默认关闭游戏，在后台启用后生效。详见 [组件说明](docs/plugins.md)。
+更换组件后，部署匹配的后端源码与新构建的 `web/dist` 并重启 API。新站点默认关闭游戏，在后台启用后生效。详见 [组件说明](docs/plugins.md)。
 
 ## 目录结构
 
@@ -179,7 +179,7 @@ sudo nginx -t && sudo systemctl reload nginx
 
 浏览器访问站点，按引导创建站长账号（需提供 `SETUP_TOKEN`）。初始化完成后可从环境变量中移除 `SETUP_TOKEN` 并重启服务。
 
-**站点模式**：初始化向导或后台「站点配置 → 站点模式」可选社区论坛和个人博客。存量站点缺少 `siteMode` 时保持论坛。博客首页按时间展示站长文章；只有站长（`super_admin`）能写文章，读者按原有权限评论。私密范围、登录墙和原有链接保持不变；切换模式不会搬迁或清空帖子、文章、评论。首次开设博客没有公开板块时会创建「文章」。建议公开博客选择「开放浏览」，并填写站点名称、简介。
+**校园墙**支持连续滚动浏览全部动态，也可单独查看说说或长文。说说只需填写正文，长文另需标题。成员按原有发帖权限和板块权限发布内容。
 
 **注册与扩展**：新建站点默认账号注册，无需手机号；旧站缺少 `registrationMode` 时维持短信模式。纯核心不需要 GXSC。安装后可在「GXSC 扩展」分别启停八项功能；升级与邀请码强制策略见 [组件说明](docs/plugins.md)。
 
@@ -200,7 +200,9 @@ sudo nginx -t && sudo systemctl reload nginx
 
 ### 本次迁移及恢复边界
 
-升级前备份 PostgreSQL、媒体文件、部署目录和运行配置。0023 增加首次发布事件表，清理历史已发稿件的排期，并把有未解决审核记录或未获批附件的旧定时稿移入待审。升级后请检查待审队列。生产服务定时处理到期文章、投递重试及过期快传。Webhook 按文章和订阅端标识去重，收件方应识别幂等键。SMTP 接收后、进度写入前若进程中断，可能重复投递。
+启动新版 API 前，按下方升级步骤应用数据库迁移 `0026_post_kind.sql`。原有帖子归为长文，保留链接、评论、可见范围和登录墙。原站点的 `siteMode` 设置不再限制发帖或筛选作者，公开列表会展示所有成员符合可见条件的内容。
+
+升级前备份 PostgreSQL、媒体文件、部署目录和运行配置。0023 增加首次发布事件表，清理历史已发稿件的排期，并把有未解决审核记录或未获批附件的旧定时稿移入待审。升级后请检查待审队列。生产服务定时处理到期帖子、投递重试及过期快传。Webhook 按帖子和订阅端标识去重，收件方应识别幂等键。SMTP 接收后、进度写入前若进程中断，可能重复投递。
 
 后台 JSON 仅供业务数据导出。它包含独立页、历史修订、标签、游戏记录和订阅等内容，媒体仅含元数据。密码、会话、验证码、第三方账号绑定、访客标识、订阅令牌、Webhook 地址及密钥、临时快传、访问日志和待发任务不随导出恢复。存放导出文件时请保护其中的个人信息。灾难恢复应使用完整数据库与文件备份。
 

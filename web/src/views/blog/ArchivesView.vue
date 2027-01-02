@@ -21,7 +21,7 @@ const { groups: archives, totalPosts, loading, error, cursor, load } = useBlogGr
         <ul>
           <li v-for="item in group.items" :key="item.id">
             <time>{{ item.createdAt.slice(5, 10) }}</time>
-            <RouterLink :to="`/post/${item.slug || item.id}`">{{ item.title }}</RouterLink>
+            <RouterLink :to="`/post/${item.slug || item.id}`"><span class="text-xs text-[var(--ds-color-text-3)] mr-2">{{ item.postKind === 'moment' ? '说说' : '长文' }}</span>{{ item.title }}</RouterLink>
             <span v-if="item.seriesName" class="archive-series">{{ item.seriesName }}</span>
           </li>
         </ul>
@@ -39,11 +39,11 @@ const { groups: archives, totalPosts, loading, error, cursor, load } = useBlogGr
 
 <style scoped>
 .blog-page { padding: 20px var(--stream-gutter); max-width: 820px; margin-inline: auto; }
-.page-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 20px; border-bottom: 1px solid var(--ds-color-border); padding-bottom: 12px; }
+.page-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 24px; }
 .page-head h1 { font-size: var(--ds-text-xl); font-weight: 600; }
 .state-msg { padding: 40px 12px; text-align: center; color: var(--ds-color-text-3); font-size: var(--ds-text-sm); }
 .archive-groups { display: flex; flex-direction: column; gap: 24px; }
-.archive-group h2 { font-size: var(--ds-text-md); font-weight: 600; margin-bottom: 10px; }
+.archive-group h2 { font-size: var(--ds-text-md); font-weight: 600; margin-bottom: 10px; color: var(--ds-color-brand-strong); }
 .archive-group li {
   display: grid;
   grid-template-columns: 3.25rem minmax(0, 1fr);
@@ -52,7 +52,6 @@ const { groups: archives, totalPosts, loading, error, cursor, load } = useBlogGr
   padding-block: 10px;
   overflow-wrap: anywhere;
 }
-.archive-group li + li { border-top: 1px solid var(--ds-color-border); }
 .archive-group time, .archive-series { font-size: var(--ds-text-xs); color: var(--ds-color-muted); }
 .archive-series { grid-column: 2; }
 .archive-group a { color: var(--ds-color-text); text-decoration: none; font-weight: var(--td-font-weight-medium); }

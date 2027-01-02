@@ -10,9 +10,14 @@ export function pageCursor(rows: readonly MessageCursor[]): MessageCursor | null
   return last ? { id: last.id, createdAt: last.createdAt } : null;
 }
 
-export function mergeMessages<T extends MessageCursor>(current: T[], incoming: T[]): T[] {
-  const rows = new Map(current.map(row => [row.id, row]));
-  for (const row of incoming) rows.set(row.id, row);
+export function mergeMessages<T extends MessageCursor>(current: T[], incoming: T[], onlyNew = false): T[] {
+  if (onlyNew && !incoming.length) return current;
+  const rows = new Map<string, T>();
+  for (const row of current) rows.set(row.id, row);
+  // Polls keep receipts already displayed. Repeated IDs in one page still use the last value.
+  const added = onlyNew ? incoming.filter(row => !rows.has(row.id)) : incoming;
+  if (onlyNew && !added.length) return current;
+  for (const row of added) rows.set(row.id, row);
   return [...rows.values()].sort((a, b) =>
     Date.parse(a.createdAt) - Date.parse(b.createdAt) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
   );

@@ -20,7 +20,6 @@ import {
   REGISTRATION_MODES,
   REPORT_REASON_CODES,
   SITE_THEMES,
-  SITE_MODES,
   THEME_PRESETS,
 } from '../constants';
 import { GXSC_INSTALLED, PLUGIN_DEFINITIONS, type PluginId } from '../plugins';
@@ -122,7 +121,7 @@ const appearanceFields = {
 };
 
 export const siteConfigSchema = z.object({
-  siteMode: z.enum(SITE_MODES).default('forum'),
+  siteMode: z.literal('forum').default('forum'),
   siteName: z.string().trim().min(1).max(40),
   siteIntro: z.string().trim().max(160),
   siteTheme: z.enum(SITE_THEMES),
@@ -150,7 +149,6 @@ export const siteConfigSchema = z.object({
 });
 
 export const adminUpdateConfigSchema = z.object({
-  siteMode: z.enum(SITE_MODES).optional(),
   siteName: z.string().trim().min(1).max(40).optional(),
   siteIntro: z.string().trim().max(160).optional(),
   siteTheme: z.enum(SITE_THEMES).optional(),

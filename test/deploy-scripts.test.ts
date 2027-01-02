@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, type TestContext } from 'vitest';
 import { componentState } from '../scripts/component-files.mjs';
+import { runComponentCommand } from '../scripts/component-command.mjs';
 
 const ROOT = process.cwd();
 const DEPLOY_DIR = resolve(ROOT, 'deploy');
@@ -16,10 +17,7 @@ function findBashBinary(): string | null {
       'C:\\Program Files\\Git\\bin\\bash.exe',
       'C:\\Program Files\\Git\\usr\\bin\\bash.exe',
     ];
-    for (const p of candidates) {
-      if (existsSync(p)) return p;
-    }
-    return null;
+    return candidates.find(p => existsSync(p)) ?? null;
   }
   const probe = spawnSync('bash', ['--version'], { encoding: 'utf8' });
   return probe.status === 0 ? 'bash' : null;
@@ -211,6 +209,19 @@ describe.skipIf(!BASH)('deploy/*.sh bash execution tests', () => {
     expect(existsSync(join(dir, 'trace')), result.stderr).toBe(true);
     return { dir, stderr: result.stderr, trace: readFileSync(join(dir, 'trace'), 'utf8') };
   }
+
+  it('requires the exact index.html entry before extracting a release', async ctx => {
+    const src = readFileSync(resolve(DEPLOY_DIR, 'update.sh'), 'utf8').replace(/\r/g, '');
+    const dir = makeTempDir('cardien-release-entry-');
+    write(dir, 'entries.txt', 'dist/index-html\ndist/assets/app.js\n');
+    const result = await runBash(ctx, `
+      set -eu
+      fail() { echo "$1" >&2; exit 1; }
+      ${src.slice(src.indexOf('has_index=0'), src.indexOf('tar --no-same-owner'))}
+    `, { TMP_DIR: toBashPath(dir) });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('产物缺少 dist/index.html');
+  });
 
   it('pins the release commit and avoids mutating git or node_modules when download fails', async ctx => {
     const { stderr, trace } = await failedCoreUpdate(ctx, 'download-failed');
@@ -415,7 +426,10 @@ describe.skipIf(!BASH)('deploy/update.sh with installed components', () => {
       manifest(id, version);
       for (const file of [...Object.values(entries), ...files]) write(source, `${id}/${file}`, 'old');
     }
-    cpSync('scripts', join(dir, 'scripts'), { recursive: true });
+    // Only the component CLI, its implementation and its stubs are part of this fixture.
+    for (const file of ['components.mjs', 'component-command.mjs', 'component-files.mjs', 'cardien-stubs']) {
+      cpSync(join('scripts', file), join(dir, 'scripts', file), { recursive: true });
+    }
     for (const [id, dest] of [['server', 'server'], ['shared', 'shared'], ['web', 'web/src']]) {
       write(dir, `${dest}/installed.ts`, readFileSync(`scripts/cardien-stubs/${id}.txt`, 'utf8'));
     }
@@ -430,7 +444,7 @@ describe.skipIf(!BASH)('deploy/update.sh with installed components', () => {
       ...['audio', 'engine', 'sprites-inline', 'renderer', 'worlds'].map(name => `public/game/js/${name}.js`),
       ...['ch1', 'ch2', 'ch3', 'versus'].map(name => `public/game/data/${name}.json`),
     ]);
-    const install = (...args: string[]) => execFileSync(process.execPath, ['scripts/components.mjs', ...args], { cwd: dir });
+    const install = (...args: string[]) => runComponentCommand(dir, args, dir, () => {});
     install('--game', 'install', join(source, 'Game-plugin'));
     mkdirSync(join(dir, '.git'));
     for (const f of ['fixture', 'package-lock.json', 'scripts/migrate-runtime.ts']) write(dir, f);

@@ -10,7 +10,6 @@ import {
   MIN_PASSWORD_LENGTH,
   SETUP_PRESETS,
   SITE_THEMES,
-  SITE_MODES,
   USERNAME_PATTERN,
 } from '../constants';
 
@@ -157,7 +156,6 @@ export const setupInitializeSchema = z.object({
     .min(MIN_PASSWORD_LENGTH, `管理员密码需为 ${MIN_PASSWORD_LENGTH}–${MAX_PASSWORD_LENGTH} 位`)
     .max(MAX_PASSWORD_LENGTH, `管理员密码需为 ${MIN_PASSWORD_LENGTH}–${MAX_PASSWORD_LENGTH} 位`),
   siteName: z.string().trim().min(1).max(40).optional(),
-  siteMode: z.enum(SITE_MODES).optional(),
   siteIntro: z.string().trim().max(160).optional(),
   siteTheme: z.enum(SITE_THEMES).optional(),
   loginWall: z.enum(LOGIN_WALL_MODES).optional(),

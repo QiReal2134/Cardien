@@ -11,7 +11,7 @@ import { usePostStream, type StreamFilter } from '@web/composables/usePostStream
 import PostListRow from './PostListRow.vue';
 import CampusTopics from './CampusTopics.vue';
 import PosterCarousel from './PosterCarousel.vue';
-import BlogArticleIndex from './BlogArticleIndex.vue';
+import FeedTabs from './FeedTabs.vue';
 import IconSvg from './IconSvg.vue';
 
 const ReportModal = defineAsyncComponent(() => import('@web/components/ReportModal.vue'));
@@ -28,11 +28,11 @@ const listEl = useReadingPosition({
   count: computed(() => items.value.length), busy, hasMore, moreError, loadMore,
 });
 const stream = ref<HTMLElement | null>(null);
+const filterHeight = ref(0);
 const searchFocus = inject(searchFocusKey, null);
 
 function focusResults() {
-  const root = props.mode === 'blog' ? listEl.value : stream.value;
-  const heading = root?.querySelector<HTMLElement>('[data-search-heading]');
+  const heading = stream.value?.querySelector<HTMLElement>('[data-search-heading]');
   if (!heading) return;
   heading.focus({ preventScroll: true });
   heading.scrollIntoView?.({ block: 'nearest' });
@@ -149,51 +149,49 @@ function openReport(postId: string) {
 </script>
 
 <template>
-  <div v-if="mode === 'blog'" ref="listEl">
-    <BlogArticleIndex :site-name="site.config.siteName" :intro="site.config.siteIntro"
-      :items="items" :can-write="auth.isLoggedIn && auth.user?.role === 'super_admin'"
-      :loading="waiting || loading" :error="error" :more-error="moreError" :searching="Boolean(query)"
-      :query="query" :has-more="hasMore" :loading-more="loadingMore"
-      @retry="retry" @more="loadMore" @clear="emit('clear')" />
-  </div>
-  <section v-else ref="stream" class="ds-mobile-flat post-stream min-w-0">
+  <section ref="stream" class="ds-mobile-flat stream-surface post-stream min-w-0"
+    :style="{ '--stream-filters-height': filterHeight + 'px' }">
     <slot :total="total" />
     <CampusTopics v-if="mode === 'feed' && !query && !block" :posts="waiting || loading || error ? [] : items" />
+    <FeedTabs :saved="mode === 'saved'" :show-sort="mode === 'feed' || (mode === 'articles' && !block && !query)"
+      @height="filterHeight = $event" />
     <p role="status" aria-atomic="true" class="sr-only">{{ searchStatus }}</p>
     <Transition name="ds-fade" mode="out-in">
-      <div v-if="error" key="error" class="stream-state" role="alert">
+      <div v-if="error" key="error" class="ds-state stream-state" role="alert">
         <IconSvg name="alert" :size="24" class="text-[var(--ds-color-danger)]" />
         <p>{{ error }}</p>
         <button type="button" class="ds-btn ds-btn--sm" @click="retry">
           <IconSvg name="refresh" :size="14" /> 重试
         </button>
       </div>
-      <div v-else-if="waiting || loading" key="loading" :role="query ? undefined : 'status'" class="px-4 md:px-6">
+      <div v-else-if="waiting || loading" key="loading" :role="query ? undefined : 'status'" class="stream-list">
         <span v-if="!query" class="sr-only">加载中…</span>
         <div v-for="i in 4" :key="i" aria-hidden="true" class="stream-skeleton animate-pulse">
           <span class="w-2/5" /><span class="w-4/5" /><span class="w-1/4" />
         </div>
       </div>
-      <div v-else-if="!items.length" key="empty" class="stream-state" :role="query ? undefined : 'status'">
+      <div v-else-if="!items.length" key="empty" class="ds-state stream-state" :role="query ? undefined : 'status'">
         <PosterCarousel v-if="inlinePoster" :slides="posters" />
         <IconSvg :name="query ? 'search' : mode === 'saved' ? 'bookmark' : 'article'" :size="26" />
-        <p>{{ query ? '未找到帖子' : mode === 'saved' ? '暂无收藏' : '暂无帖子' }}</p>
-        <RouterLink v-if="mode === 'saved'" :to="site.config.siteMode === 'blog' ? '/' : '/articles'" class="ds-btn ds-btn--primary ds-btn--sm">
+        <p>{{ query ? '未找到帖子' : mode === 'saved' ? '暂无收藏' : postKind === 'moment' ? '暂无说说' : postKind === 'article' ? '暂无长文' : '暂无动态' }}</p>
+        <button v-if="query" type="button" class="ds-btn ds-btn--soft ds-btn--sm" @click="emit('clear')">清除搜索</button>
+        <RouterLink v-else-if="mode === 'saved'" to="/articles" class="ds-btn ds-btn--primary ds-btn--sm">
           浏览帖子
         </RouterLink>
         <RouterLink v-else-if="!query && (!block || site.blocks.some(b => b.slug === block && b.canPost !== false))"
-          :to="block ? { path: '/compose', query: { block } } : '/compose'" class="ds-btn ds-btn--primary ds-btn--sm">
-          发帖
+          :to="{ path: '/compose', query: { block: block || undefined, postKind } }" class="ds-btn ds-btn--primary ds-btn--sm">
+          {{ postKind === 'article' ? '写长文' : '发说说' }}
         </RouterLink>
       </div>
-      <div v-else ref="listEl" key="list">
-        <TransitionGroup name="ds-list" tag="div" class="relative">
+      <div v-else ref="listEl" :key="'list:' + (auth.currentUid ?? 'guest')">
+        <TransitionGroup name="ds-list" tag="div" class="stream-list relative">
           <template v-for="post in rows" :key="post === 'poster' ? 'home-poster' : post.id">
             <PosterCarousel v-if="post === 'poster'" :slides="posters" class="px-4 py-3 md:px-6" />
             <PostListRow
               v-else :post="post" :show-poll="pollsEnabled" :query="query"
               @author="openUserProfile" @preview="openLightbox"
               @block="emit('block', post.blockSlug || blockSlugs.get(post.blockName || '') || '')"
+              @commented="post.commentCount = (post.commentCount ?? 0) + 1"
               @like="onLike(post)" @bookmark="onBookmark(post)" @report="openReport(post.id)"
             />
           </template>
@@ -216,16 +214,19 @@ function openReport(postId: string) {
 </template>
 
 <style scoped>
-.stream-state {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 12px;
-  padding: clamp(48px, 8vw, 88px) 16px;
-  text-align: center;
-  color: var(--ds-color-text-3);
-  overflow-wrap: anywhere;
+.post-stream { background: var(--ds-color-surface); }
+/* The document already reserves the header. Tab and Shift+Tab also need the sticky filters. */
+:is(.stream-list, .stream-state, .stream-footer) :deep(:is(a, button, input, textarea, select, [tabindex])) {
+  scroll-margin-block-start: var(--stream-filters-height);
 }
+.stream-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--ds-space-3);
+  padding-top: var(--ds-space-1);
+  background: var(--ds-color-bg);
+}
+.stream-list > :not(.post-row, .stream-skeleton) { background: var(--ds-color-surface); }
 .stream-footer {
   display: flex;
   align-items: center;
@@ -234,17 +235,21 @@ function openReport(postId: string) {
   gap: 10px;
   min-height: 64px;
   padding-block: 12px;
-  margin-inline: var(--stream-gutter);
-  border-top: 1px solid var(--ds-color-border);
   font-size: var(--ds-text-xs);
   color: var(--ds-color-muted);
 }
 .stream-skeleton {
-  padding-block: 24px;
+  padding: var(--ds-space-6) var(--stream-gutter);
+  min-height: 9rem;
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-color-post);
   display: grid;
-  gap: 16px;
-  border-bottom: 1px solid var(--ds-color-border);
+  align-content: center;
+  gap: var(--ds-space-4);
 }
-.stream-skeleton span { height: 14px; border-radius: 4px; background: var(--ds-color-surface-soft); }
-.stream-skeleton span:first-child { height: 20px; background: var(--ds-color-surface-sink); }
+.stream-skeleton span { height: var(--ds-text-sm); border-radius: var(--td-radius-small); background: var(--ds-color-surface-sink); }
+.stream-skeleton span:first-child { height: var(--ds-text-xl); }
+@media (width < 48rem) {
+  .stream-skeleton { margin-inline: var(--ds-space-3); }
+}
 </style>

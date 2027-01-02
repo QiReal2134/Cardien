@@ -229,7 +229,8 @@ async function runSeed(db: DbClient, options: EnsureSeededOptions): Promise<bool
           authorId: stu2Id,
           blockId: 'b_qa',
           parentId: null,
-          title: '求助：长文档写作时如何管理多版本和资料引用？',
+          postKind: 'moment',
+          title: '平时写长文和整理资料时经常堆出一堆 v1、v2、final 文件，想听听…',
           content:
             '平时写长文和整理资料时经常堆出一堆 v1、v2、final 文件，想听听大家是怎么做版本管理和参考链接归档的。',
           mediaIds: [],

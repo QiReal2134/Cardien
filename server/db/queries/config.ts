@@ -286,7 +286,7 @@ export function normalizeConfig(raw: unknown): SiteConfig {
 
   return {
     siteName: (cleanName || DEFAULT_SITE_CONFIG.siteName).slice(0, 40),
-    siteMode: src.siteMode === 'blog' ? 'blog' : 'forum',
+    siteMode: 'forum',
     siteIntro: cleanIntro.slice(0, 160),
     siteTheme,
     loginWall,
@@ -402,15 +402,14 @@ const SITE_CONFIG_ADVISORY_LOCK_ID = 72839104;
 
 export class InvitePluginConflictError extends Error {}
 
-/** Never change an existing board's visibility. Called in the setup/config transaction. */
-export async function ensurePublicWritingBlock(db: DbExecutor, mode: 'blog' | 'forum') {
+/** Never change an existing board's visibility. Called in the setup transaction. */
+export async function ensurePublicWritingBlock(db: DbExecutor) {
   const existing = await db.select({ id: blocks.id }).from(blocks).where(eq(blocks.isPrivate, false)).limit(1);
   if (existing.length) return;
-  const base = mode === 'blog' ? 'articles' : 'general';
   const id = crypto.randomUUID();
-  const values = { id, name: mode === 'blog' ? '文章' : '综合讨论', slug: base };
+  const values = { id, name: '综合讨论', slug: 'general' };
   const created = await db.insert(blocks).values(values).onConflictDoNothing().returning({ id: blocks.id });
-  if (!created.length) await db.insert(blocks).values({ ...values, slug: base + '-' + id });
+  if (!created.length) await db.insert(blocks).values({ ...values, slug: values.slug + '-' + id });
 }
 
 export async function saveSiteConfig(
@@ -480,7 +479,6 @@ export async function saveSiteConfig(
 
     const now = new Date();
     const initVal = Boolean(markInitialized || existing?.initialized);
-    if (normalizedPartial.siteMode === 'blog') await ensurePublicWritingBlock(tx, 'blog');
     const persisted: Record<string, unknown> = { ...merged };
     // Only write flags owned by installed plugins. Preserve dormant modules across a reinstall.
     const previous = existing?.value?.plugins;

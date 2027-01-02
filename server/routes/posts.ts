@@ -4,7 +4,7 @@
    ========================================================================== */
 
 import { Hono } from 'hono';
-import { and, asc, desc, eq, inArray, isNotNull, isNull, like, ne, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, isNull, like, ne, or, sql, type InferColumnsDataTypes, type SQL } from 'drizzle-orm';
 import {
   ERROR_CODES,
   isValidPostId,
@@ -21,6 +21,8 @@ import {
   type CustomTitleBadge,
 } from '../../shared/levels';
 import { isEffectivelyBanned } from '../../shared/ban';
+import { extractPlainExcerpt } from '../../shared/excerpt';
+import { POST_KIND_LABELS, type PostKind } from '../../shared/post-kind';
 import { isPluginEnabled } from '../../shared/plugins';
 import {
   BLOCK_PERM,
@@ -53,9 +55,7 @@ import { resolveUserIdentifiers } from '../db/queries/user-lookup';
 import { bumpUserExp } from '../db/queries/exp';
 import {
   canUserSeePost,
-  chunkIds,
   formatPostAuthor,
-  preloadUserPollVotes,
   preloadVisibilityContext,
   serializePostItem,
   type AuthUserContext,
@@ -107,7 +107,7 @@ import {
   parseJsonBody,
   parseQuery,
   reclaimOrphanPostMedia,
-  resolveAdminUrl,
+  notifyReview,
   resolveOwnSiteHostname,
   scheduleBackground,
   writeAudit,
@@ -117,6 +117,7 @@ import {
   type HydratedMediaItem,
 } from './context';
 import { isNotEffectivelyBannedOrNullSql, isNotEffectivelyBannedSql } from './ban-filter';
+import { getFollowCounts } from './follows';
 import { publicPostCondition, publicationTime } from '../db/queries/public-post';
 
 interface NormalizedPollOption {
@@ -142,6 +143,7 @@ export function normalizePollObject(raw: unknown): NormalizedPollData | null {
   const obj = raw as Record<string, unknown>;
   if (!Array.isArray(obj.options)) return null;
 
+  let totalVotes = 0;
   const options: NormalizedPollOption[] = obj.options.map((opt, idx) => {
     if (typeof opt === 'string') {
       return { index: idx, label: opt, text: opt, votes: 0, count: 0 };
@@ -149,10 +151,10 @@ export function normalizePollObject(raw: unknown): NormalizedPollData | null {
     const rec = (opt && typeof opt === 'object' ? opt : {}) as Record<string, unknown>;
     const label = String(rec.label ?? rec.text ?? `选项 ${idx + 1}`);
     const votes = Math.max(0, Math.floor(Number(rec.votes ?? rec.count ?? 0) || 0));
+    totalVotes += votes;
     return { index: idx, label, text: label, votes, count: votes };
   });
 
-  const totalVotes = options.reduce((sum, o) => sum + o.votes, 0);
   return {
     question: String(obj.question ?? obj.title ?? ''),
     options,
@@ -166,22 +168,30 @@ export function normalizePollObject(raw: unknown): NormalizedPollData | null {
 
 const VIEW_MILESTONES = new Set([10, 50, 100, 500, 1000, 5000, 10000]);
 
+// A moment has no user-editable title. Notifications, search and older clients
+// use a short label derived only from the moderated body.
+function momentTitle(content: string): string {
+  const chars = Array.from(extractPlainExcerpt(content, 80));
+  if (!chars.length) return POST_KIND_LABELS.moment;
+  return chars.length > 36 ? chars.slice(0, 36).join('').trimEnd() + '…' : chars.join('');
+}
+
 function toFlatPostDto(
   item: SerializedPostItem,
   mediaMap: Map<string, HydratedMediaItem>,
   authorRole?: string | null,
   viewCount?: number | null
 ) {
-  const media = item.mediaIds
-    .map((id) => mediaMap.get(id))
-    .filter((m): m is HydratedMediaItem => Boolean(m));
-  const poll = normalizePollObject(item.poll);
-
+  const media: HydratedMediaItem[] = [];
+  for (const id of item.mediaIds) {
+    const entry = mediaMap.get(id);
+    if (entry) media.push(entry);
+  }
   return {
     ...item,
     viewCount: Number(viewCount ?? 0),
     media,
-    poll,
+    poll: normalizePollObject(item.poll),
     blockId: item.block?.id ?? null,
     blockSlug: item.block?.slug ?? null,
     blockName: item.block?.name ?? null,
@@ -205,6 +215,7 @@ const POST_SELECT_FIELDS = {
   authorId: posts.authorId,
   blockId: posts.blockId,
   parentId: posts.parentId,
+  postKind: posts.postKind,
   title: posts.title,
   slug: posts.slug,
   seriesName: posts.seriesName,
@@ -252,6 +263,52 @@ function toAuthCtx(user: AuthUser | null | undefined): AuthUserContext | null {
   return user ? { id: user.id, permissions: user.permissions, role: user.role } : null;
 }
 
+function addPostFilters(conds: SQL[], filters: { block?: string; series?: string; tag?: string; postKind?: PostKind }) {
+  const block = filters.block?.trim();
+  const series = filters.series?.trim();
+  const tag = filters.tag?.trim().toLowerCase();
+  if (block && block !== 'all') conds.push(eq(blocks.slug, block));
+  if (filters.postKind) conds.push(eq(posts.postKind, filters.postKind));
+  if (series) conds.push(eq(posts.seriesName, series));
+  if (tag) {
+    conds.push(sql`EXISTS (
+      SELECT 1 FROM ${postTags}
+      JOIN ${tags} ON ${tags.id} = ${postTags.tagId}
+      WHERE ${postTags.postId} = ${posts.id} AND ${tags.slug} = ${tag}
+    )`);
+  }
+}
+
+function searchOrder(sort: string | undefined, q: string, rawTerms: string[]) {
+  if (sort === 'latest') return [];
+  if (sort === 'hot') return [desc(posts.isPinned), desc(sql`${posts.likeCount} * 2 + ${posts.commentCount}`)];
+  const searchBigrams: string[] = [];
+  for (const t of rawTerms) {
+    if (/^[\u4e00-\u9fa5]{3,}$/.test(t)) {
+      for (let i = 0; i < t.length - 1 && searchBigrams.length < 6; i += 2) {
+        searchBigrams.push(t.slice(i, i + 2));
+      }
+    }
+  }
+  const firstTerm = rawTerms[0]!;
+  const bigramBoost =
+    searchBigrams.length > 0
+      ? sql` + ${sql.join(
+          searchBigrams.map((bg) => sql`(CASE WHEN ${ilikeEscaped(posts.title, bg)} THEN 15 WHEN ${ilikeEscaped(posts.content, bg)} THEN 8 ELSE 0 END)`),
+          sql` + `,
+        )}`
+      : sql``;
+  const scoreExpr = sql<number>`(
+    (CASE WHEN ${ilikeEscaped(posts.title, q)} THEN 120 ELSE 0 END) +
+    (CASE WHEN ${ilikeEscaped(posts.seriesName, q)} THEN 70 ELSE 0 END) +
+    (CASE WHEN ${ilikeEscaped(posts.content, q)} THEN 40 ELSE 0 END) +
+    (CASE WHEN ${ilikeEscaped(posts.title, firstTerm)} THEN 25 ELSE 0 END) +
+    (CASE WHEN ${posts.isPinned} = TRUE THEN 10 ELSE 0 END)
+    ${bigramBoost}
+  )`;
+  return [desc(scoreExpr)];
+}
+
 function buildVisibilityWhereConditions(user: AuthUser | null): SQL[] {
   const conds: SQL[] = [];
   if (!user) {
@@ -292,51 +349,60 @@ function buildVisibilityWhereConditions(user: AuthUser | null): SQL[] {
   return conds;
 }
 
+interface PostUserFlags {
+  liked?: boolean;
+  bookmarked?: boolean;
+  votedIndex?: number;
+  votedIndices?: number[];
+}
+
+// Callers pass one detail row or a sliced page of at most 50 posts.
 async function preloadUserPostFlags(
   db: DbExecutor,
   rowsList: readonly FeedPostQueryRow[],
   user: AuthUser | null,
-  pollsEnabled: boolean
-): Promise<{ likedSet: Set<string>; bmSet: Set<string>; pollVoteMap: Map<string, number> }> {
-  const likedSet = new Set<string>();
-  const bmSet = new Set<string>();
-  const pollVoteMap = new Map<string, number>();
-  if (!user || rowsList.length === 0) return { likedSet, bmSet, pollVoteMap };
+  pollsEnabled: boolean,
+  detail = false,
+) {
+  const flags = new Map<string, PostUserFlags>();
+  if (!user || !rowsList.length) return flags;
+  const postIds: string[] = [];
+  const pollIds: string[] = [];
+  for (const row of rowsList) {
+    if (row.id) postIds.push(row.id);
+    if (pollsEnabled && row.pollJson) pollIds.push(row.id);
+  }
 
-  const postIds = rowsList.map((r) => r.id);
-  await Promise.all([
-    (async () => {
-      for (const chunk of chunkIds(postIds)) {
-        const rows = await db
-          .select({ targetId: postLikes.targetId })
-          .from(postLikes)
-          .where(
-            and(
-              eq(postLikes.userId, user.id),
-              eq(postLikes.targetType, 'post'),
-              inArray(postLikes.targetId, chunk)
-            )
-          );
-        for (const r of rows) likedSet.add(r.targetId);
-      }
-    })(),
-    (async () => {
-      for (const chunk of chunkIds(postIds)) {
-        const rows = await db
-          .select({ postId: bookmarks.postId })
-          .from(bookmarks)
-          .where(and(eq(bookmarks.userId, user.id), inArray(bookmarks.postId, chunk)));
-        for (const r of rows) bmSet.add(r.postId);
-      }
-    })(),
-    (async () => {
-      if (!pollsEnabled) return;
-      const voted = await preloadUserPollVotes(db, rowsList, user.id);
-      for (const [postId, optionIndex] of voted) pollVoteMap.set(postId, optionIndex);
-    })(),
-  ]);
+  const rows = await db
+    .select({ id: postLikes.targetId, kind: postLikes.targetType, option: postLikes.optionIndex })
+    .from(postLikes)
+    .where(and(eq(postLikes.userId, user.id), or(
+      and(eq(postLikes.targetType, 'post'), inArray(postLikes.targetId, postIds)),
+      pollIds.length ? and(inArray(postLikes.targetId, pollIds), or(
+        eq(postLikes.targetType, 'poll'),
+        detail ? like(postLikes.targetType, 'poll_opt_%') : undefined,
+      )) : undefined,
+    )))
+    .unionAll(db
+      .select({ id: bookmarks.postId, kind: sql<string>`'bookmark'`, option: sql<number | null>`NULL::int` })
+      .from(bookmarks)
+      .where(and(eq(bookmarks.userId, user.id), inArray(bookmarks.postId, postIds))));
 
-  return { likedSet, bmSet, pollVoteMap };
+  for (const { id, kind, option } of rows) {
+    let state = flags.get(id);
+    if (!state) {
+      state = {};
+      flags.set(id, state);
+    }
+    if (kind === 'post') state.liked = true;
+    else if (kind === 'bookmark') state.bookmarked = true;
+    else if (kind === 'poll') state.votedIndex = Number(option ?? 0);
+    else if (kind.startsWith('poll_opt_')) {
+      state.votedIndices ??= [];
+      if (option !== null && Number.isInteger(option) && option >= 0) state.votedIndices.push(option);
+    }
+  }
+  return flags;
 }
 
 async function serializeVisiblePosts(
@@ -346,9 +412,10 @@ async function serializeVisiblePosts(
   user: AuthUser | null,
   pollsEnabled: boolean
 ) {
+  if (!rowsList.length) return [];
   const authCtx = toAuthCtx(user);
   const allMediaIds = rowsList.flatMap((r) => (Array.isArray(r.mediaIds) ? r.mediaIds : []));
-  const [{ likedSet, bmSet, pollVoteMap }, visCtx, mediaMap, customTitleMap, postTagsMap] = await Promise.all([
+  const [flags, visCtx, mediaMap, customTitleMap, postTagsMap] = await Promise.all([
     preloadUserPostFlags(db, rowsList, user, pollsEnabled),
     preloadVisibilityContext(db, rowsList, authCtx),
     hydrateApprovedMediaMap(db, storage, allMediaIds),
@@ -358,20 +425,16 @@ async function serializeVisiblePosts(
 
   const includeReviewReason = Boolean(user && hasPerm(user.permissions, PERM.MODERATE_POST));
   const revealAnonymousAuthor = Boolean(user && isSiteOwner(user.role));
+  const options = { excerptLimit: 600, includeReviewReason, customTitleMap, revealAnonymousAuthor, pollsEnabled };
   const items = [];
   for (const r of rowsList) {
     if (await canUserSeePost(db, r, authCtx, visCtx)) {
       const serialized = serializePostItem(
         r,
-        {
-          liked: likedSet.has(r.id),
-          bookmarked: bmSet.has(r.id),
-          votedIndex: pollVoteMap.get(r.id) ?? null,
-          tags: postTagsMap.get(r.id) ?? [],
-        },
-        { excerptLimit: 600, includeReviewReason, customTitleMap, revealAnonymousAuthor, pollsEnabled }
+        { ...flags.get(r.id), tags: postTagsMap.get(r.id) ?? [] },
+        options
       );
-      items.push(toFlatPostDto(serialized, mediaMap, r.authorRole, (r as { viewCount?: number }).viewCount));
+      items.push(toFlatPostDto(serialized, mediaMap, r.authorRole, r.viewCount));
     }
   }
   return items;
@@ -390,6 +453,7 @@ export async function findVisiblePublishedPost(
       authorId: posts.authorId,
       blockId: posts.blockId,
       parentId: posts.parentId,
+      postKind: posts.postKind,
       title: posts.title,
       visibility: posts.visibility,
       isPinned: posts.isPinned,
@@ -515,26 +579,6 @@ async function resolveSelectedVisibilityTargets(
   return { ok: true, ids: allowedUserIds };
 }
 
-interface CommentQueryRow {
-  id: string;
-  parentId: string | null;
-  replyToId: string | null;
-  rootCommentId: string | null;
-  authorId: string;
-  content: string;
-  isAnonymous: boolean;
-  status: string;
-  createdAt: Date | string;
-  authorName: string | null;
-  authorColor: string | null;
-  authorBadge: string | null;
-  authorLevel: number | null;
-  authorRole: string | null;
-  authorSpecialTitle: string | null;
-  authorIsVerified?: boolean | null;
-  authorIsBanned: boolean | null;
-}
-
 const COMMENT_SELECT_FIELDS = {
   id: posts.id,
   parentId: posts.parentId,
@@ -555,6 +599,8 @@ const COMMENT_SELECT_FIELDS = {
   authorIsVerified: users.isVerified,
   authorIsBanned: users.isBanned,
 };
+
+type CommentQueryRow = InferColumnsDataTypes<typeof COMMENT_SELECT_FIELDS>;
 
 function toCommentDto(
   r: CommentQueryRow,
@@ -642,57 +688,14 @@ export function createPostRoutes(deps: AppDeps) {
           return fail(c, ERROR_CODES.NOT_FOUND, '帖子不存在或无权查看', 404);
         }
 
-        let liked = false;
         const { config } = await getCachedSiteConfigRow(db, kv);
         const showPoll = Boolean(row.pollJson) && isPluginEnabled(config, 'polls');
-        let bookmarked = false;
-        let hasVoted = false;
-        let votedIndex: number | null = null;
-        let votedIndices: number[] = [];
-        let canPin = false;
         const clientIp = c.get('clientIp') || 'unknown';
         const viewerKey = user ? `u:${user.id}` : `ip:${clientIp}`;
         const shouldCountView = !user || (
           row.authorId !== user.id && !canAdminCap(user.permissions, 'moderatePost', user.role)
         );
         const mediaIds = Array.isArray(row.mediaIds) ? row.mediaIds : [];
-
-        const userFlagsPromise = user
-          ? Promise.all([
-              db
-                .select({ targetId: postLikes.targetId })
-                .from(postLikes)
-                .where(
-                  and(
-                    eq(postLikes.userId, user.id),
-                    eq(postLikes.targetType, 'post'),
-                    eq(postLikes.targetId, id)
-                  )
-                )
-                .limit(1),
-              db
-                .select({ postId: bookmarks.postId })
-                .from(bookmarks)
-                .where(and(eq(bookmarks.userId, user.id), eq(bookmarks.postId, id)))
-                .limit(1),
-              showPoll
-                ? db
-                    .select({
-                      targetType: postLikes.targetType,
-                      optionIndex: postLikes.optionIndex,
-                    })
-                    .from(postLikes)
-                    .where(
-                      and(
-                        eq(postLikes.userId, user.id),
-                        eq(postLikes.targetId, id),
-                        or(eq(postLikes.targetType, 'poll'), like(postLikes.targetType, 'poll_opt_%'))
-                      )
-                    )
-                : Promise.resolve([]),
-              canPinPost(db, user, row.blockId),
-            ])
-          : Promise.resolve(null);
 
         const viewCountPromise = (async (): Promise<{ viewCount: number } | undefined> => {
           if (!shouldCountView) return undefined;
@@ -715,8 +718,9 @@ export function createPostRoutes(deps: AppDeps) {
                 .where(eq(postVisibilityAllow.postId, id))
             : Promise.resolve(null);
 
-        const [userFlags, viewUpdated, mediaMap, customTitleMap, allowRows, postTagsMap] = await Promise.all([
-          userFlagsPromise,
+        const [flags, canPin, viewUpdated, mediaMap, customTitleMap, allowRows, postTagsMap] = await Promise.all([
+          preloadUserPostFlags(db, [row], user, showPoll, true),
+          user ? canPinPost(db, user, row.blockId) : false,
           viewCountPromise,
           hydrateApprovedMediaMap(db, storage, mediaIds),
           loadCustomTitlesForUsers(db, [row.authorId]),
@@ -724,25 +728,7 @@ export function createPostRoutes(deps: AppDeps) {
           loadPostTagsMap(db, [row.id]),
         ]);
 
-        if (userFlags) {
-          const [lk, bm, vk, userCanPin] = userFlags;
-          liked = lk.length > 0;
-          bookmarked = bm.length > 0;
-          const pollMainRows = vk.filter((r) => r.targetType === 'poll');
-          const pollOptRows = vk.filter((r) => r.targetType.startsWith('poll_opt_'));
-          hasVoted = pollMainRows.length > 0;
-          votedIndex = pollMainRows.length > 0 ? Number(pollMainRows[0]?.optionIndex ?? 0) : null;
-          votedIndices =
-            pollOptRows.length > 0
-              ? pollOptRows
-                  .map((r) => Number(r.optionIndex ?? -1))
-                  .filter((n) => Number.isInteger(n) && n >= 0)
-                  .sort((a, b) => a - b)
-              : votedIndex !== null
-                ? [votedIndex]
-                : [];
-          canPin = userCanPin;
-        }
+        const { liked, bookmarked, votedIndex = null, votedIndices } = flags.get(id) ?? {};
 
         const nextViewCount = Number(viewUpdated?.viewCount ?? row.viewCount ?? 0);
         if (viewUpdated && VIEW_MILESTONES.has(nextViewCount) && row.authorId) {
@@ -753,7 +739,7 @@ export function createPostRoutes(deps: AppDeps) {
               userId: row.authorId,
               actorId: null,
               type: 'milestone',
-              title: `你的文章浏览量达到 ${nextViewCount}`,
+              title: `你的${POST_KIND_LABELS[row.postKind]}浏览量达到 ${nextViewCount}`,
               body: row.title || '无标题',
               link: `/post/${id}`,
               isRead: false,
@@ -787,9 +773,9 @@ export function createPostRoutes(deps: AppDeps) {
           post: { ...postPayload, publiclyVisible: row.publiclyVisible === true },
           ...(allowedUserIds ? { allowedUserIds } : {}),
           canPin,
-          hasVoted,
+          hasVoted: votedIndex !== null,
           votedIndex,
-          votedIndices,
+          votedIndices: votedIndices?.sort((a, b) => a - b) ?? (votedIndex !== null ? [votedIndex] : []),
           isOwner,
         });
       }
@@ -807,9 +793,6 @@ export function createPostRoutes(deps: AppDeps) {
 
       const limit = parsed.data.limit ?? 50;
       const offset = parsed.data.offset ?? 0;
-      const blockSlug = parsed.data.block?.trim();
-      const tagSlug = parsed.data.tag?.trim().toLowerCase();
-      const seriesFilter = parsed.data.series?.trim();
 
       const conds: SQL[] = [
         isNull(posts.parentId),
@@ -829,24 +812,8 @@ export function createPostRoutes(deps: AppDeps) {
       }
 
       conds.push(...buildVisibilityWhereConditions(user));
-      // Do not let the author-role filter deanonymize past forum posts.
-      if (parsed.data.ownerOnly === '1') conds.push(eq(users.role, 'super_admin'), eq(posts.isAnonymous, false));
 
-      if (blockSlug && blockSlug !== 'all') {
-        conds.push(eq(blocks.slug, blockSlug));
-      }
-      if (seriesFilter) {
-        conds.push(eq(posts.seriesName, seriesFilter));
-      }
-      if (tagSlug) {
-        conds.push(
-          sql`EXISTS (
-            SELECT 1 FROM ${postTags} pt
-            JOIN ${tags} tg ON tg.id = pt.tag_id
-            WHERE pt.post_id = ${posts.id} AND tg.slug = ${tagSlug}
-          )`,
-        );
-      }
+      addPostFilters(conds, parsed.data);
       if (parsed.data.year !== undefined) {
         const yr = parsed.data.year;
         const mo = parsed.data.month;
@@ -860,9 +827,7 @@ export function createPostRoutes(deps: AppDeps) {
 
       // Filter and rank the entire personal collection before paginating.
       const { q, sort } = parsed.data;
-      if (q && parsed.data.ownerOnly === '1') {
-        conds.push(or(ilikeEscaped(posts.title, q), ilikeEscaped(posts.content, q))!);
-      } else if (q && (mineOnly || draftsOnly || savedOnly || likedOnly)) {
+      if (q && (mineOnly || draftsOnly || savedOnly || likedOnly)) {
         conds.push(or(ilikeEscaped(posts.title, q), ilikeEscaped(posts.content, q), ilikeEscaped(blocks.name, q))!);
       }
       const chronological = [desc(draftsOnly ? posts.createdAt : publicationTime), asc(posts.id)];
@@ -870,51 +835,25 @@ export function createPostRoutes(deps: AppDeps) {
         : sort === 'views' ? [desc(posts.viewCount), ...chronological]
         : sort === 'latest' ? chronological : null;
 
-      let rawList: FeedPostQueryRow[];
+      const feed = db.select(POST_EXCERPT_SELECT_FIELDS).from(posts).$dynamic();
       if (savedOnly && user) {
-        rawList = await db
-          .select(POST_EXCERPT_SELECT_FIELDS)
-          .from(posts)
-          .innerJoin(
-            bookmarks,
-            and(eq(bookmarks.postId, posts.id), eq(bookmarks.userId, user.id))
-          )
-          .leftJoin(users, eq(users.id, posts.authorId))
-          .leftJoin(blocks, eq(blocks.id, posts.blockId))
-          .where(and(...conds))
-          .orderBy(...(personalOrder ?? [desc(bookmarks.createdAt), asc(posts.id)]))
-          .limit(limit + 1)
-          .offset(offset);
+        feed.innerJoin(bookmarks, and(eq(bookmarks.postId, posts.id), eq(bookmarks.userId, user.id)));
       } else if (likedOnly && user) {
-        rawList = await db
-          .select(POST_EXCERPT_SELECT_FIELDS)
-          .from(posts)
-          .innerJoin(
-            postLikes,
-            and(
-              eq(postLikes.targetId, posts.id),
-              eq(postLikes.targetType, 'post'),
-              eq(postLikes.userId, user.id)
-            )
-          )
-          .leftJoin(users, eq(users.id, posts.authorId))
-          .leftJoin(blocks, eq(blocks.id, posts.blockId))
-          .where(and(...conds))
-          .orderBy(...(personalOrder ?? [desc(postLikes.createdAt), asc(posts.id)]))
-          .limit(limit + 1)
-          .offset(offset);
-      } else {
-        rawList = await db
-          .select(POST_EXCERPT_SELECT_FIELDS)
-          .from(posts)
-          .leftJoin(users, eq(users.id, posts.authorId))
-          .leftJoin(blocks, eq(blocks.id, posts.blockId))
-          .where(and(...conds))
-          // Rank before slicing for every explicit sort. Unsorted feeds retain pins.
-          .orderBy(...(personalOrder ?? [desc(posts.isPinned), ...chronological]))
-          .limit(limit + 1)
-          .offset(offset);
+        feed.innerJoin(postLikes, and(
+          eq(postLikes.targetId, posts.id), eq(postLikes.targetType, 'post'), eq(postLikes.userId, user.id)
+        ));
       }
+      // Rank before slicing. Unsorted collections use the time of the save or like.
+      const order = personalOrder ?? (savedOnly ? [desc(bookmarks.createdAt), asc(posts.id)]
+        : likedOnly ? [desc(postLikes.createdAt), asc(posts.id)]
+        : [desc(posts.isPinned), ...chronological]);
+      const rawList: FeedPostQueryRow[] = await feed
+        .leftJoin(users, eq(users.id, posts.authorId))
+        .leftJoin(blocks, eq(blocks.id, posts.blockId))
+        .where(and(...conds))
+        .orderBy(...order)
+        .limit(limit + 1)
+        .offset(offset);
 
       const hasMore = rawList.length > limit;
       const sliced = hasMore ? rawList.slice(0, limit) : rawList;
@@ -931,7 +870,7 @@ export function createPostRoutes(deps: AppDeps) {
     .post('/post', async (c) => {
       const user = c.get('user');
       if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录后再发帖', 401);
-      if (!hasPerm(user.permissions, PERM.CREATE_POST)) {
+      if (!canPublishRootPost(user)) {
         return fail(c, ERROR_CODES.FORBIDDEN, '账号暂无发帖权限', 403);
       }
 
@@ -946,9 +885,10 @@ export function createPostRoutes(deps: AppDeps) {
       if (!parsed.ok) return parsed.response;
       const body = parsed.data;
 
-      const rawTitle = sanitizeTextInput(body.title, { singleLine: true });
+      const isMoment = body.postKind === 'moment';
+      const rawTitle = isMoment ? '' : sanitizeTextInput(body.title, { singleLine: true });
       const rawContent = sanitizeTextInput(body.content);
-      if (!rawTitle || rawTitle.length > 80) {
+      if (!isMoment && (!rawTitle || rawTitle.length > 80)) {
         return fail(c, ERROR_CODES.INVALID_INPUT, '标题需为 1–80 个字符', 400);
       }
       if (!rawContent || rawContent.length > 20_000) {
@@ -957,18 +897,13 @@ export function createPostRoutes(deps: AppDeps) {
 
       const blockSlugOrId = (body.block || body.blockId || '').trim();
       const { config } = await getCachedSiteConfigRow(db, kv);
-      if (!canPublishRootPost(user, config.siteMode)) {
-        return fail(c, ERROR_CODES.FORBIDDEN, '仅站长可发表博客文章', 403);
-      }
-      if (!blockSlugOrId && config.siteMode !== 'blog') {
+      if (!blockSlugOrId) {
         return fail(c, ERROR_CODES.INVALID_BLOCK, '请选择发布板块', 400);
       }
       const [block] = await db.select().from(blocks)
-        .where(blockSlugOrId
-          ? or(eq(blocks.slug, blockSlugOrId), eq(blocks.id, blockSlugOrId))
-          : eq(blocks.isPrivate, false))
+        .where(or(eq(blocks.slug, blockSlugOrId), eq(blocks.id, blockSlugOrId)))
         .orderBy(asc(blocks.sortOrder), asc(blocks.id)).limit(1);
-      if (blockSlugOrId && !block) return fail(c, ERROR_CODES.INVALID_BLOCK, '指定的板块不存在', 400);
+      if (!block) return fail(c, ERROR_CODES.INVALID_BLOCK, '指定的板块不存在', 400);
 
       if (block?.isPrivate && !canManageAllBlocks(user.permissions, user.role)) {
         const bmRows = await db
@@ -1126,18 +1061,8 @@ export function createPostRoutes(deps: AppDeps) {
           );
         });
 
-        if (modResult.shouldAlertAdmin) {
-          const alertPromise = moderation.notifyHighRisk({
-            result: modResult,
-            targetType: 'post',
-            adminUrl: resolveAdminUrl(env, '/admin/review'),
-          });
-          if (hasExecutionCtx(c) || deps.waitUntil) {
-            scheduleBackground(c, deps, alertPromise);
-          } else {
-            await alertPromise.catch((err) => console.error('[webhook]', err));
-          }
-        }
+        const pendingAlert = notifyReview(c, deps, modResult, 'post');
+        if (pendingAlert) await pendingAlert;
 
         /* 严禁向普通用户泄露具体命中词！仅返回脱敏大类提示 */
         return fail(
@@ -1149,8 +1074,8 @@ export function createPostRoutes(deps: AppDeps) {
         );
       }
 
-      const finalTitle = modResult.sanitizedTitle.trim();
       const finalContent = modResult.sanitizedContent.trim();
+      const finalTitle = isMoment ? momentTitle(finalContent) : modResult.sanitizedTitle.trim();
       if (!finalTitle || !finalContent) {
         return fail(c, ERROR_CODES.CONTENT_BLOCKED, '内容不符合社区规范，暂无法发布', 400);
       }
@@ -1238,14 +1163,15 @@ export function createPostRoutes(deps: AppDeps) {
             await tx.insert(posts).values({
               id: candidate,
               authorId: user.id,
-              blockId: block?.id ?? null,
+              blockId: block.id,
               parentId: null,
+              postKind: body.postKind,
               title: finalTitle,
               slug: cleanSlug,
               seriesName: cleanSeriesName,
               scheduledAt: scheduledAtDate,
               publishedAt: null,
-              tocEnabled: body.tocEnabled !== false,
+              tocEnabled: !isMoment && body.tocEnabled !== false,
               customSeo: body.customSeo ?? null,
               content: finalContent,
               mediaIds,
@@ -1361,19 +1287,8 @@ export function createPostRoutes(deps: AppDeps) {
         }));
       }
 
-      if (modResult.shouldAlertAdmin) {
-        const alertPromise = moderation.notifyHighRisk({
-          result: modResult,
-          targetType: 'post',
-          targetId: pid,
-          adminUrl: resolveAdminUrl(env, '/admin/review'),
-        });
-        if (hasExecutionCtx(c) || deps.waitUntil) {
-          scheduleBackground(c, deps, alertPromise);
-        } else {
-          await alertPromise.catch((err) => console.error('[webhook]', err));
-        }
-      }
+      const pendingAlert = notifyReview(c, deps, modResult, 'post', pid);
+      if (pendingAlert) await pendingAlert;
 
       const [createdRows, mediaMap, createdTagsMap] = await Promise.all([
         db
@@ -1498,6 +1413,7 @@ export function createPostRoutes(deps: AppDeps) {
           id: posts.id,
           authorId: posts.authorId,
           blockId: posts.blockId,
+          postKind: posts.postKind,
           title: posts.title,
           slug: posts.slug,
           seriesName: posts.seriesName,
@@ -1543,6 +1459,10 @@ export function createPostRoutes(deps: AppDeps) {
       if (row.status === 'rejected') {
         return fail(c, ERROR_CODES.FORBIDDEN, '已拒绝的帖子不可再编辑', 403);
       }
+      if (parsed.data.postKind !== undefined && parsed.data.postKind !== row.postKind) {
+        return fail(c, ERROR_CODES.VALIDATION_ERROR, '发布后无法更改内容类型', 400);
+      }
+      const isMoment = row.postKind === 'moment';
 
       const nextVisibility = parsed.data.visibility ?? row.visibility;
       const isContentEdit =
@@ -1573,7 +1493,7 @@ export function createPostRoutes(deps: AppDeps) {
             ? sanitizeTextInput(parsed.data.seriesName, { singleLine: true }).slice(0, 60) || null
             : null
           : row.seriesName;
-      const nextTocEnabled = parsed.data.tocEnabled !== undefined ? parsed.data.tocEnabled : row.tocEnabled;
+      const nextTocEnabled = !isMoment && (parsed.data.tocEnabled ?? row.tocEnabled);
       const nextCustomSeo = parsed.data.customSeo !== undefined ? parsed.data.customSeo : row.customSeo;
       let nextScheduledAt = row.scheduledAt;
       if (parsed.data.status === 'scheduled' || parsed.data.scheduledAt !== undefined) {
@@ -1643,7 +1563,7 @@ export function createPostRoutes(deps: AppDeps) {
         }
       }
 
-      const rawNextTitle =
+      const rawNextTitle = isMoment ? '' :
         parsed.data.title !== undefined
           ? sanitizeTextInput(parsed.data.title, { singleLine: true })
           : row.title;
@@ -1652,8 +1572,8 @@ export function createPostRoutes(deps: AppDeps) {
           ? sanitizeTextInput(parsed.data.content)
           : row.content;
 
-      if (!rawNextTitle || !rawNextContent) {
-        return fail(c, ERROR_CODES.VALIDATION_ERROR, '标题和正文不能为空', 400);
+      if ((!isMoment && !rawNextTitle) || !rawNextContent) {
+        return fail(c, ERROR_CODES.VALIDATION_ERROR, !rawNextContent ? '正文不能为空' : '长文标题不能为空', 400);
       }
 
       const now = new Date(nowMs);
@@ -1734,19 +1654,8 @@ export function createPostRoutes(deps: AppDeps) {
               now
             );
           });
-          if (editModResult.shouldAlertAdmin) {
-            const alertPromise = moderation.notifyHighRisk({
-              result: editModResult,
-              targetType: 'post',
-              targetId: id,
-              adminUrl: resolveAdminUrl(env, '/admin/review'),
-            });
-            if (hasExecutionCtx(c) || deps.waitUntil) {
-              scheduleBackground(c, deps, alertPromise);
-            } else {
-              await alertPromise.catch((err) => console.error('[webhook]', err));
-            }
-          }
+          const pendingAlert = notifyReview(c, deps, editModResult, 'post', id);
+          if (pendingAlert) await pendingAlert;
           return fail(
             c,
             ERROR_CODES.CONTENT_BLOCKED,
@@ -1756,8 +1665,8 @@ export function createPostRoutes(deps: AppDeps) {
           );
         }
 
-        finalTitle = editModResult.sanitizedTitle.trim();
         finalContent = editModResult.sanitizedContent.trim();
+        finalTitle = isMoment ? momentTitle(finalContent) : editModResult.sanitizedTitle.trim();
         if (!finalTitle || !finalContent) {
           return fail(c, ERROR_CODES.CONTENT_BLOCKED, '内容不符合社区规范，暂无法保存', 400);
         }
@@ -2101,19 +2010,8 @@ export function createPostRoutes(deps: AppDeps) {
         return fail(c, ERROR_CODES.CONFLICT, '帖子状态已变更，请刷新后重试', 409);
       }
 
-      if (editModResult?.shouldAlertAdmin) {
-        const alertPromise = moderation.notifyHighRisk({
-          result: editModResult,
-          targetType: 'post',
-          targetId: id,
-          adminUrl: resolveAdminUrl(env, '/admin/review'),
-        });
-        if (hasExecutionCtx(c) || deps.waitUntil) {
-          scheduleBackground(c, deps, alertPromise);
-        } else {
-          await alertPromise.catch((err) => console.error('[webhook]', err));
-        }
-      }
+      const pendingAlert = notifyReview(c, deps, editModResult, 'post', id);
+      if (pendingAlert) await pendingAlert;
 
       if (conflictedMedia.length > 0) {
         for (const mv of conflictedMedia) {
@@ -2140,6 +2038,7 @@ export function createPostRoutes(deps: AppDeps) {
 
       return ok(c, {
         id,
+        postKind: row.postKind,
         title: finalTitle,
         content: finalContent,
         mediaIds: nextMediaIds,
@@ -2373,7 +2272,16 @@ export function createPostRoutes(deps: AppDeps) {
       const nextOffset = hasMore && offset + sliced.length <= 2000 ? offset + sliced.length : null;
 
       const pageRootIds = sliced.map(r => r.id);
-      const replyRows: CommentQueryRow[] = [];
+      const names = new Map<string, string>();
+      const remember = (r: Pick<CommentQueryRow, 'id' | 'isAnonymous' | 'authorName'>) =>
+        names.set(r.id, r.isAnonymous ? '匿名用户' : r.authorName || '用户');
+      const threads = new Map<string, { replies: CommentQueryRow[]; nextReplyOffset: number | null }>();
+      const authorIds = sliced.map(r => r.authorId);
+      const targets = new Set<string>();
+      for (const root of sliced) {
+        remember(root);
+        threads.set(root.id, { replies: [], nextReplyOffset: null });
+      }
       if (pageRootIds.length) {
         const ranked = db
           .select({
@@ -2397,65 +2305,43 @@ export function createPostRoutes(deps: AppDeps) {
         const page = await db.select().from(ranked)
           .where(sql`${ranked.position} > ${replyOffset} AND ${ranked.position} <= ${replyOffset + replyLimit + 1}`)
           .orderBy(asc(ranked.createdAt), asc(ranked.id));
-        replyRows.push(...page);
-      }
-
-      const rowById = new Map<string, CommentQueryRow>();
-      for (const r of sliced) rowById.set(r.id, r);
-      for (const r of replyRows) rowById.set(r.id, r);
-      const missingTargets = [...new Set(replyRows.map(r => r.replyToId)
-        .filter((id): id is string => Boolean(id && !rowById.has(id))))];
-      if (missingTargets.length) {
-        const targets = await db.select(COMMENT_SELECT_FIELDS).from(posts)
-          .innerJoin(users, eq(users.id, posts.authorId))
-          .where(and(commentCond, inArray(posts.id, missingTargets)));
-        for (const target of targets) rowById.set(target.id, target);
-      }
-
-      const customTitleMap = await loadCustomTitlesForUsers(
-        db,
-        [...sliced, ...replyRows].map((r) => r.authorId),
-      );
-
-      const rootIdSet = new Set(pageRootIds);
-      const rootIdOf = (r: CommentQueryRow): string => {
-        if (r.rootCommentId && rootIdSet.has(r.rootCommentId)) {
-          return r.rootCommentId;
+        // SQL restricts each partition to a page root. The extra row can still be a reply target.
+        for (const r of page) {
+          remember(r);
+          const root = r.rootCommentId || r.replyToId;
+          const thread = root && threads.get(root);
+          if (!thread || root === r.id) continue;
+          if (thread.replies.length === replyLimit) {
+            thread.nextReplyOffset = replyOffset + replyLimit;
+            continue;
+          }
+          thread.replies.push(r);
+          authorIds.push(r.authorId);
+          if (r.replyToId) targets.add(r.replyToId);
         }
-        let cur = r;
-        const seen = new Set<string>([r.id]);
-        for (let depth = 0; depth < 20; depth += 1) {
-          if (!cur.replyToId) return cur.id;
-          const parentRow = rowById.get(cur.replyToId);
-          if (!parentRow || seen.has(parentRow.id)) return cur.id;
-          seen.add(parentRow.id);
-          cur = parentRow;
-        }
-        return cur.id;
-      };
-
-      const repliesByRoot = new Map<string, ReturnType<typeof toCommentDto>[]>();
-      const revealAnonymousAuthor = Boolean(user && isSiteOwner(user.role));
-      for (const r of replyRows) {
-        const rootId = rootIdOf(r);
-        if (!rootIdSet.has(rootId) || rootId === r.id) continue;
-        const target = rowById.get(r.replyToId ?? '');
-        const replyToName = target
-          ? target.isAnonymous
-            ? '匿名用户'
-            : target.authorName || '用户'
-          : null;
-        const list = repliesByRoot.get(rootId) ?? [];
-        list.push(toCommentDto(r, postId, replyToName, customTitleMap, revealAnonymousAuthor));
-        repliesByRoot.set(rootId, list);
       }
 
-      const items = sliced.map((r) => ({
-        ...toCommentDto(r, postId, null, customTitleMap, revealAnonymousAuthor),
-        replies: (repliesByRoot.get(r.id) ?? []).slice(0, replyLimit),
-        nextReplyOffset: (repliesByRoot.get(r.id)?.length ?? 0) > replyLimit
-          ? replyOffset + replyLimit : null,
-      }));
+      const missing = [...targets].filter(id => !names.has(id));
+      if (missing.length) {
+        const rows = await db
+          .select({ id: posts.id, isAnonymous: posts.isAnonymous, authorName: users.name })
+          .from(posts).innerJoin(users, eq(users.id, posts.authorId))
+          .where(and(commentCond, inArray(posts.id, missing)));
+        for (const row of rows) remember(row);
+      }
+
+      const customTitleMap = await loadCustomTitlesForUsers(db, authorIds);
+      const reveal = Boolean(user && isSiteOwner(user.role));
+      const items = sliced.map(r => {
+        const { replies, nextReplyOffset } = threads.get(r.id)!;
+        return {
+          ...toCommentDto(r, postId, null, customTitleMap, reveal),
+          replies: replies.map(reply => toCommentDto(
+            reply, postId, names.get(reply.replyToId ?? '') ?? null, customTitleMap, reveal
+          )),
+          nextReplyOffset,
+        };
+      });
 
       return ok(c, {
         items,
@@ -2581,18 +2467,8 @@ export function createPostRoutes(deps: AppDeps) {
             now
           );
         });
-        if (modResult.shouldAlertAdmin) {
-          const alertPromise = moderation.notifyHighRisk({
-            result: modResult,
-            targetType: 'comment',
-            adminUrl: resolveAdminUrl(env, '/admin/review'),
-          });
-          if (hasExecutionCtx(c) || deps.waitUntil) {
-            scheduleBackground(c, deps, alertPromise);
-          } else {
-            await alertPromise.catch((err) => console.error('[webhook]', err));
-          }
-        }
+        const pendingAlert = notifyReview(c, deps, modResult, 'comment');
+        if (pendingAlert) await pendingAlert;
         return fail(
           c,
           ERROR_CODES.CONTENT_BLOCKED,
@@ -2769,19 +2645,8 @@ export function createPostRoutes(deps: AppDeps) {
           .catch(() => {});
       }
 
-      if (modResult.shouldAlertAdmin) {
-        const alertPromise = moderation.notifyHighRisk({
-          result: modResult,
-          targetType: 'comment',
-          targetId: cid,
-          adminUrl: resolveAdminUrl(env, '/admin/review'),
-        });
-        if (hasExecutionCtx(c) || deps.waitUntil) {
-          scheduleBackground(c, deps, alertPromise);
-        } else {
-          await alertPromise.catch((err) => console.error('[webhook]', err));
-        }
-      }
+      const pendingAlert = notifyReview(c, deps, modResult, 'comment', cid);
+      if (pendingAlert) await pendingAlert;
 
       const nextLevel = expResult ? expResult.level : user.level;
       const nextColor = expResult ? expResult.nameColor : computeNameColor(user.role, nextLevel);
@@ -2951,7 +2816,7 @@ export function createPostRoutes(deps: AppDeps) {
                 userId: target.authorId,
                 actorId: user.id,
                 type: 'like',
-                title: `${user.name} 赞了你的文章`,
+                title: `${user.name} 赞了你的${POST_KIND_LABELS[target.postKind]}`,
                 body: target.title || '无标题',
                 link: postLink,
                 isRead: false,
@@ -3020,22 +2885,11 @@ export function createPostRoutes(deps: AppDeps) {
       const q = parsed.data.q.trim();
       if (!q) return ok(c, { items: [], posts: [], total: 0, hasMore: false, nextOffset: null });
 
-      const blockSlug = parsed.data.block?.trim();
-      const tagSlug = parsed.data.tag?.trim().toLowerCase();
-      const seriesFilter = parsed.data.series?.trim();
       const limit = parsed.data.limit ?? 20;
       const offset = parsed.data.offset ?? 0;
 
       // 多词 + 中文连续二元分词扩展（提升中文长句检索精度，兼顾 PostgreSQL 与 PGlite）
       const rawTerms = [...new Set(q.split(/\s+/).filter(Boolean))].slice(0, 5);
-      const searchBigrams: string[] = [];
-      for (const t of rawTerms) {
-        if (/^[\u4e00-\u9fa5]{3,}$/.test(t)) {
-          for (let i = 0; i < t.length - 1 && searchBigrams.length < 6; i += 2) {
-            searchBigrams.push(t.slice(i, i + 2));
-          }
-        }
-      }
 
       const conds: SQL[] = [
         isNull(posts.parentId),
@@ -3046,21 +2900,7 @@ export function createPostRoutes(deps: AppDeps) {
         ...buildVisibilityWhereConditions(user),
       ];
 
-      if (blockSlug && blockSlug !== 'all') {
-        conds.push(eq(blocks.slug, blockSlug));
-      }
-      if (seriesFilter) {
-        conds.push(eq(posts.seriesName, seriesFilter));
-      }
-      if (tagSlug) {
-        conds.push(
-          sql`EXISTS (
-            SELECT 1 FROM ${postTags}
-            JOIN ${tags} ON ${tags.id} = ${postTags.tagId}
-            WHERE ${postTags.postId} = ${posts.id} AND ${tags.slug} = ${tagSlug}
-          )`,
-        );
-      }
+      addPostFilters(conds, parsed.data);
 
       for (const term of rawTerms) {
         conds.push(
@@ -3079,56 +2919,34 @@ export function createPostRoutes(deps: AppDeps) {
         );
       }
 
-      const firstTerm = rawTerms[0]!;
-      const bigramBoost =
-        searchBigrams.length > 0
-          ? sql` + ${sql.join(
-              searchBigrams.map((bg) => sql`(CASE WHEN ${ilikeEscaped(posts.title, bg)} THEN 15 WHEN ${ilikeEscaped(posts.content, bg)} THEN 8 ELSE 0 END)`),
-              sql` + `,
-            )}`
-          : sql``;
-      const scoreExpr = sql<number>`(
-        (CASE WHEN ${ilikeEscaped(posts.title, q)} THEN 120 ELSE 0 END) +
-        (CASE WHEN ${ilikeEscaped(posts.seriesName, q)} THEN 70 ELSE 0 END) +
-        (CASE WHEN ${ilikeEscaped(posts.content, q)} THEN 40 ELSE 0 END) +
-        (CASE WHEN ${ilikeEscaped(posts.title, firstTerm)} THEN 25 ELSE 0 END) +
-        (CASE WHEN ${posts.isPinned} = TRUE THEN 10 ELSE 0 END)
-        ${bigramBoost}
-      )`;
-
       const whereExpr = and(...conds);
-      const [countRows, rawList] = await Promise.all([
-        db
-          .select({ total: sql<number>`COUNT(*)::int` })
-          .from(posts)
-          .leftJoin(users, eq(users.id, posts.authorId))
-          .leftJoin(blocks, eq(blocks.id, posts.blockId))
-          .where(whereExpr),
-        db
-          .select(POST_EXCERPT_SELECT_FIELDS)
-          .from(posts)
-          .leftJoin(users, eq(users.id, posts.authorId))
-          .leftJoin(blocks, eq(blocks.id, posts.blockId))
-          .where(whereExpr)
-          .orderBy(
-            ...(parsed.data.sort === 'hot'
-              ? [desc(posts.isPinned), desc(sql`${posts.likeCount} * 2 + ${posts.commentCount}`)]
-              : parsed.data.sort === 'latest' ? [] : [desc(scoreExpr)]),
-            desc(publicationTime), asc(posts.id)
-          )
-          .limit(limit + 1)
-          .offset(offset),
-      ]);
+      const rawList = await db
+        .select({ ...POST_EXCERPT_SELECT_FIELDS, total: sql<number>`(COUNT(*) OVER ())::int` })
+        .from(posts)
+        .leftJoin(users, eq(users.id, posts.authorId))
+        .leftJoin(blocks, eq(blocks.id, posts.blockId))
+        .where(whereExpr)
+        .orderBy(...searchOrder(parsed.data.sort, q, rawTerms), desc(publicationTime), asc(posts.id))
+        .limit(limit)
+        .offset(offset);
 
-      const hasMore = rawList.length > limit;
-      const sliced = hasMore ? rawList.slice(0, limit) : rawList;
-      const nextOffset = hasMore && offset + limit <= 300 ? offset + limit : null;
-      const items = await serializeVisiblePosts(db, storage, sliced, user, await pollsEnabled());
-      const total = Math.max(items.length, Number(countRows[0]?.total ?? 0));
+      let total = Number(rawList[0]?.total ?? 0);
+      // A page past the last match has no row to carry the window count.
+      if (!rawList.length && offset > 0) {
+        const [count] = await db.select({ total: sql<number>`COUNT(*)::int` })
+          .from(posts)
+          .leftJoin(users, eq(users.id, posts.authorId))
+          .leftJoin(blocks, eq(blocks.id, posts.blockId))
+          .where(whereExpr);
+        total = Number(count?.total ?? 0);
+      }
+      const next = offset + limit;
+      const nextOffset = next < total && next <= 300 ? next : null;
+      const items = await serializeVisiblePosts(db, storage, rawList, user, await pollsEnabled());
 
       return ok(c, {
         items,
-        total,
+        total: Math.max(items.length, total),
         hasMore: nextOffset !== null,
         nextOffset,
       });
@@ -3204,8 +3022,7 @@ export function createPostRoutes(deps: AppDeps) {
       const [
         statRows,
         customTitleMap,
-        followerCountRows,
-        followingCountRows,
+        { followerCount, followingCount },
         followEdgeRows,
         recentPostRows,
         ownViewRows,
@@ -3219,16 +3036,7 @@ export function createPostRoutes(deps: AppDeps) {
           .leftJoin(blocks, eq(blocks.id, posts.blockId))
           .where(publicProfilePostCond),
         loadCustomTitlesForUsers(db, [u.id]),
-        db
-          .select({ c: sql<number>`COUNT(*)::int` })
-          .from(follows)
-          .innerJoin(users, eq(users.id, follows.followerId))
-          .where(and(eq(follows.followingId, u.id), isNotEffectivelyBannedSql(nowDate))),
-        db
-          .select({ c: sql<number>`COUNT(*)::int` })
-          .from(follows)
-          .innerJoin(users, eq(users.id, follows.followingId))
-          .where(and(eq(follows.followerId, u.id), isNotEffectivelyBannedSql(nowDate))),
+        getFollowCounts(db, u.id, nowDate),
         user && user.id !== u.id
           ? db
               .select({ followerId: follows.followerId })
@@ -3253,8 +3061,6 @@ export function createPostRoutes(deps: AppDeps) {
       ]);
 
       const recentPosts = await serializeVisiblePosts(db, storage, recentPostRows, user, await pollsEnabled());
-      const followerCount = Number(followerCountRows[0]?.c ?? 0);
-      const followingCount = Number(followingCountRows[0]?.c ?? 0);
       const isFollowing = followEdgeRows.length > 0;
 
       const levelInfo = computeLevelInfo(u.exp, u.level);

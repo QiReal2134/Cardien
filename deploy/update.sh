@@ -23,8 +23,8 @@ ENV_FILE="${ENV_FILE:-/etc/cardien/api.env}"
 REPO_EXPLICIT="${REPO:-${UPDATE_CHECK_REPO:-}}"
 REPO="${REPO:-${UPDATE_CHECK_REPO:-QiReal2134/Cardien}}"
 COMPONENT="${UPDATE_COMPONENT:-core}"
-GXSC_VERSION=""
-GAME_VERSION=""
+GXSC_VERSION="" GAME_VERSION=""
+GXSC_MANIFEST="" GAME_MANIFEST=""
 PLUGIN_UPDATED=0
 PLUGIN_ARGS=()
 case "$COMPONENT" in
@@ -139,7 +139,12 @@ stop_heartbeat() {
 
 # ---- 声明式更新步骤（deploy/update-steps.json）-------------------------------
 # 实现见 deploy/update-steps.sh；此处仅 source，不重复定义。
-STEPS_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/update-steps.sh"
+STEPS_LIB="${BASH_SOURCE[0]}"
+if [[ "$STEPS_LIB" = /* && "$STEPS_LIB" != */../* ]]; then
+  STEPS_LIB="${STEPS_LIB%/*}/update-steps.sh"
+else
+  STEPS_LIB="$(cd "$(dirname "$STEPS_LIB")" && pwd)/update-steps.sh"
+fi
 [ -f "$STEPS_LIB" ] || fail "缺少更新步骤库：$STEPS_LIB"
 # shellcheck source=deploy/update-steps.sh
 . "$STEPS_LIB"
@@ -281,15 +286,23 @@ fi
 node scripts/components.mjs status || fail "扩展校验失败"
 if [ -e GXSC-plugin ] || [ -e .gxsc-install.json ]; then
   [ -f .gxsc-install.json ] || fail "GXSC-plugin 不受安装器管理，拒绝覆盖"
-  GXSC_VERSION="$(node -p "require('./GXSC-plugin/manifest.json').version")"
+  GXSC_MANIFEST=./GXSC-plugin/manifest.json
 elif [ "$COMPONENT" = gxsc ]; then
   fail "GXSC-plugin 未安装"
 fi
 if [ -e Game-plugin ] || [ -e .game-install.json ]; then
   [ -f .game-install.json ] || fail "Game-plugin 不受安装器管理，拒绝覆盖"
-  GAME_VERSION="$(node -p "require('./Game-plugin/manifest.json').version")"
+  GAME_MANIFEST=./Game-plugin/manifest.json
 elif [ "$COMPONENT" = game ]; then
   fail "Game-plugin 未安装"
+fi
+
+# status 已校验两个插件版本。一起读取清单，核心版本仍在校验目标标签后读取。
+if [ -n "$GXSC_MANIFEST$GAME_MANIFEST" ]; then
+  versions="$(node -p '
+    process.argv.slice(1).map(file => file && require("node:util").format(require(file).version)).join(":")
+  ' "$GXSC_MANIFEST" "$GAME_MANIFEST")"
+  IFS=: read -r GXSC_VERSION GAME_VERSION <<< "$versions"
 fi
 
 EXPLICIT_TAG="$RELEASE_TAG"
@@ -310,13 +323,13 @@ fi
 [ -n "$RELEASE_TAG" ] || fail "无法确定 release tag，请显式传入 RELEASE_TAG=vX.Y.Z"
 validate_semver_tag "$RELEASE_TAG" || fail "非法的 release tag：$RELEASE_TAG"
 
-PREV_SHA="$(git rev-parse HEAD)"
 PREV_SHORT="$(git rev-parse --short HEAD)"
 
 # ---- 1. 解析目标提交（只读校验，不触碰工作区与依赖）------------------------
 TARGET_SHA=""
 TAG_VERSION=""
 if [ "$COMPONENT" = core ]; then
+  PREV_SHA="$(git rev-parse HEAD)"
   # The installer owns exactly three tracked entry points; preserve local edits elsewhere.
   # Ignore filemode-only diffs so servers upgrading from legacy 100644 deploy scripts are not blocked.
   git -c core.fileMode=false diff --quiet HEAD -- . ':!server/installed.ts' ':!shared/installed.ts' ':!web/src/installed.ts' || fail "本地代码已修改，拒绝覆盖"
@@ -367,7 +380,7 @@ ASSET_URL="https://github.com/$REPO/releases/download/$RELEASE_TAG/$ASSET_NAME"
 SHA_URL="${ASSET_URL}.sha256"
 
 log "下载前端产物：$ASSET_NAME（$RELEASE_TAG）"
-mkdir -p "$APP_DIR/web"
+[ -d "$APP_DIR/web" ] || mkdir -p "$APP_DIR/web"
 TMP_DIR="$(mktemp -d "$APP_DIR/web/.dist-stage.XXXXXX")"
 
 start_heartbeat "dist" "下载并校验前端产物（进行中）"
@@ -421,30 +434,21 @@ tar -tvzf "$TMP_DIR/dist.tar.gz" > "$TMP_DIR/listing.txt" \
 tar -tzf "$TMP_DIR/dist.tar.gz" > "$TMP_DIR/entries.txt" \
   || fail "无法列出 tar.gz 条目"
 
-if awk 'substr($1,1,1) != "-" && substr($1,1,1) != "d" { exit 1 }' "$TMP_DIR/listing.txt"; then
-  :
-else
-  fail "产物包含非普通文件/目录条目（如符号链接或硬链接），已拒绝解压"
-fi
+awk 'substr($1,1,1) != "-" && substr($1,1,1) != "d" { exit 1 }' "$TMP_DIR/listing.txt" \
+  || fail "产物包含非普通文件/目录条目（如符号链接或硬链接），已拒绝解压"
 
+has_index=0 has_assets=0
 while IFS= read -r entry; do
-  [ -n "$entry" ] || continue
   case "$entry" in
-    /*|*\\*|..|../*|*/..|*/../*)
-      fail "产物包含非法路径条目：$entry"
-      ;;
-    dist|dist/*)
-      ;;
-    *)
-      fail "产物包含超出 dist/ 范围的条目：$entry"
-      ;;
+    /*|*\\*|..|../*|*/..|*/../*) fail "产物包含非法路径条目：$entry" ;;
+    dist/index.html) has_index=1 ;;
+    dist/assets/*) has_assets=1 ;;
+    ""|dist|dist/*) ;;
+    *) fail "产物包含超出 dist/ 范围的条目：$entry" ;;
   esac
 done < "$TMP_DIR/entries.txt"
-
-grep -qx 'dist/index.html' "$TMP_DIR/entries.txt" \
-  || fail "产物缺少 dist/index.html（打包方式错误？详见 RELEASE.md）"
-grep -q '^dist/assets/' "$TMP_DIR/entries.txt" \
-  || fail "产物缺少 dist/assets/ 目录"
+[ "$has_index" = 1 ] || fail "产物缺少 dist/index.html（打包方式错误？详见 RELEASE.md）"
+[ "$has_assets" = 1 ] || fail "产物缺少 dist/assets/ 目录"
 
 tar --no-same-owner --no-same-permissions -xzf "$TMP_DIR/dist.tar.gz" -C "$TMP_DIR"
 [ -f "$TMP_DIR/dist/index.html" ] && [ ! -L "$TMP_DIR/dist/index.html" ] \
@@ -508,13 +512,10 @@ else
   git -C "$TMP_DIR/plugin" checkout -q --detach FETCH_HEAD
   [ "$(node -p "require(process.argv[1]).version" "$TMP_DIR/plugin/manifest.json")" = "$VERSION" ] || fail "插件标签与版本不符"
   if [ -n "$GAME_VERSION" ]; then
-    if [ "$COMPONENT" = game ]; then
-      diff -qr -x '*.gz' "$TMP_DIR/plugin/public/game" "$TMP_DIR/dist/game" \
-        || fail "前端游戏资源与 Game-plugin 不匹配"
-    else
-      diff -qr -x '*.gz' Game-plugin/public/game "$TMP_DIR/dist/game" \
-        || fail "前端游戏资源与 Game-plugin 不匹配"
-    fi
+    game_dir=Game-plugin/public/game
+    if [ "$COMPONENT" = game ]; then game_dir="$TMP_DIR/plugin/public/game"; fi
+    diff -qr -x '*.gz' "$game_dir" "$TMP_DIR/dist/game" \
+      || fail "前端游戏资源与 Game-plugin 不匹配"
   fi
   cp -a "$PLUGIN_DIR" "$TMP_DIR/plugin.previous"
   node scripts/components.mjs "${PLUGIN_ARGS[@]}" replace "$TMP_DIR/plugin"

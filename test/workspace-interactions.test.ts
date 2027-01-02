@@ -4,7 +4,7 @@ import { createApp, defineComponent, h, nextTick, ref, type App, type Component 
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router';
 import { createPinia, setActivePinia } from 'pinia';
 import { MAX_POST_CONTENT_LENGTH } from '@shared/constants';
-import { api, type AdminOverviewData } from '@web/api/client';
+import { api, ApiError, type AdminOverviewData } from '@web/api/client';
 import { useAuthStore } from '@web/stores/auth';
 import { usePrefsStore } from '@web/stores/prefs';
 import { useSiteStore } from '@web/stores/site';
@@ -80,8 +80,85 @@ it('keeps the saved board and text ahead of the entry board', async () => {
     isAnonymous: false, allowedUserIdsText: '', pollEnabled: false, pollOptions: ['', ''],
   });
   await mount(Compose, '/compose?block=share');
+  expect(get<HTMLInputElement>('#compose-title').value).toBe('草稿');
   expect(get<HTMLSelectElement>('#compose-block').value).toBe('general');
   expect(get<HTMLTextAreaElement>('#compose-body').value).toBe('未完成');
+});
+
+it('starts a title-free moment and submits the visible content without article metadata', async () => {
+  const create = vi.spyOn(api, 'createPost').mockReturnValue(new Promise(() => {}));
+  await mount(Compose, '/compose?block=share');
+  expect(get('.kind-options [aria-pressed=true]').textContent?.trim()).toBe('说说');
+  expect(get('#compose-title')).toBeNull();
+  expect(get('.mode-switch')).toBeNull();
+  expect(get('#seo-title')).toBeNull();
+  const body = get<HTMLTextAreaElement>('#compose-body');
+  key(body, 'Enter', { ctrlKey: true });
+  await flush();
+  expect(document.activeElement).toBe(body);
+  expect(get('#compose-error').textContent).toBe('请填写说说内容');
+  fill('#compose-body', '操场见！');
+  key(body, 'Enter', { ctrlKey: true, isComposing: true });
+  expect(create).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(600);
+  expect(usePrefsStore().readComposeDraft(user.id)).toMatchObject({ postKind: 'moment', content: '操场见！' });
+  key(body, 'Enter', { ctrlKey: true });
+  const payload = create.mock.calls[0][0];
+  expect(payload).toMatchObject({ postKind: 'moment', blockId: 'b_share', content: '操场见！', tocEnabled: false });
+  expect(payload).not.toHaveProperty('title');
+});
+
+it('switches between editors without losing text and requires a title for a long post', async () => {
+  const create = vi.spyOn(api, 'createPost').mockReturnValue(new Promise(() => {}));
+  await mount(Compose, '/compose?postKind=moment');
+  fill('#compose-body', '明天的赛程');
+  const [moment, article] = document.querySelectorAll<HTMLButtonElement>('.kind-options button');
+  article.click();
+  await flush();
+  expect(get<HTMLTextAreaElement>('#compose-body').value).toBe('明天的赛程');
+  expect(get('.mode-switch')).toBeTruthy();
+  key(get('#compose-body'), 'Enter', { ctrlKey: true });
+  await flush();
+  expect(document.activeElement).toBe(get('#compose-title'));
+  expect(create).not.toHaveBeenCalled();
+  fill('#compose-title', '运动会');
+  moment.click();
+  await flush();
+  expect(get('#compose-title')).toBeNull();
+  expect(get<HTMLTextAreaElement>('#compose-body').value).toBe('明天的赛程');
+  article.click();
+  await flush();
+  expect(get<HTMLInputElement>('#compose-title').value).toBe('运动会');
+  key(get('#compose-body'), 'Enter', { ctrlKey: true });
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({
+    postKind: 'article', title: '运动会', content: '明天的赛程',
+  }));
+});
+
+it('keeps a different local draft intact when opening an explicit moment', async () => {
+  const prefs = usePrefsStore();
+  prefs.saveComposeDraft(user.id, {
+    blockId: 'general', title: '草稿', content: '未完成', visibility: 'public',
+    isAnonymous: false, allowedUserIdsText: '', pollEnabled: false, pollOptions: ['', ''],
+  });
+  await mount(Compose, '/compose?postKind=moment');
+  expect(get<HTMLTextAreaElement>('#compose-body').value).toBe('');
+  fill('#compose-body', '新说说');
+  await vi.advanceTimersByTimeAsync(600);
+  expect(prefs.readComposeDraft(user.id)).toMatchObject({ title: '草稿', content: '未完成' });
+});
+
+it('edits a saved moment without displaying or sending its generated title', async () => {
+  vi.spyOn(api, 'getPost').mockResolvedValue({ post: { id: '123', title: '系统摘要', content: '原文',
+    postKind: 'moment', createdAt: '2026-09-01T00:00:00Z', status: 'published' }, isOwner: true });
+  const update = vi.spyOn(api, 'updatePost').mockReturnValue(new Promise(() => {}));
+  await mount(Compose, '/compose?edit=123&postKind=article');
+  expect(get('.kind-options')).toBeNull();
+  expect(get('#compose-title')).toBeNull();
+  expect(get('h1').textContent).toContain('编辑说说');
+  expect(document.body.textContent).not.toContain('系统摘要');
+  key(fill('#compose-body', '新内容'), 'Enter', { ctrlKey: true });
+  expect(update).toHaveBeenCalledWith({ id: '123', content: '新内容' });
 });
 
 it('requires explicit removal before publishing a restored poll when polls are disabled', async () => {
@@ -163,7 +240,7 @@ it('keeps keyboard focus with the selected auth tab and never toggles consent', 
 
 it('formats the current selection, respects IME and enforces the same limit as the textarea', async () => {
   const create = vi.spyOn(api, 'createPost');
-  await mount(Compose, '/compose');
+  await mount(Compose, '/compose?postKind=article');
   fill('#compose-title', '测试');
   const input = fill('#compose-body', '今天读书');
   input.setSelectionRange(2, 4);
@@ -186,7 +263,7 @@ it('formats the current selection, respects IME and enforces the same limit as t
 });
 
 it('preserves selected text across preview and keeps rendered tables and tasks accessible', async () => {
-  await mount(Compose, '/compose');
+  await mount(Compose, '/compose?postKind=article');
   const input = fill('#compose-body', '## 阅读\n\n- [x] 签到\n\n| 日期 | 活动 |\n| --- | --- |\n| 周五 | 分享 |');
   await flush();
   input.setSelectionRange(3, 5);
@@ -204,7 +281,7 @@ it('preserves selected text across preview and keeps rendered tables and tasks a
 });
 
 it('keeps formatting and typing undoable, and forgets history on an account change', async () => {
-  await mount(Compose, '/compose');
+  await mount(Compose, '/compose?postKind=article');
   const input = fill('#compose-body', '阅读\n写作');
   input.select();
   get('[data-tool="bullet"]').click();
@@ -227,7 +304,7 @@ it('keeps formatting and typing undoable, and forgets history on an account chan
 
 it('keeps composition intact and supports mobile line breaks without a keydown event', async () => {
   const create = vi.spyOn(api, 'createPost');
-  await mount(Compose, '/compose');
+  await mount(Compose, '/compose?postKind=article');
   fill('#compose-title', '活动');
   const input = fill('#compose-body', '1. 读');
   await flush();
@@ -254,7 +331,7 @@ it('keeps composition intact and supports mobile line breaks without a keydown e
 });
 
 it('opens a link dialog for the selection, validates the URL, and restores the editor', async () => {
-  await mount(Compose, '/compose');
+  await mount(Compose, '/compose?postKind=article');
   const input = fill('#compose-body', '活动');
   input.select();
   key(input, 'k', { ctrlKey: true });
@@ -274,7 +351,7 @@ it('opens a link dialog for the selection, validates the URL, and restores the e
 });
 
 it.each(['type', 'switch'])('ignores a delayed file read after a %s', async change => {
-  await mount(Compose, '/compose');
+  await mount(Compose, '/compose?postKind=article');
   let finish!: (data: ArrayBuffer) => void;
   const pending = new Promise<ArrayBuffer>(resolve => { finish = resolve; });
   const picker = get<HTMLInputElement>('.editor input[type=file]');
@@ -292,7 +369,7 @@ it.each(['type', 'switch'])('ignores a delayed file read after a %s', async chan
 it('does not replace a new writer’s draft or navigate on late publish success', async () => {
   let finish!: (value: Awaited<ReturnType<typeof api.createPost>>) => void;
   vi.spyOn(api, 'createPost').mockReturnValue(new Promise(resolve => { finish = resolve; }));
-  const router = await mount(Compose, '/compose?block=share');
+  const router = await mount(Compose, '/compose?block=share&postKind=article');
   fill('#compose-title', '第一份草稿');
   const input = fill('#compose-body', '正文');
   key(input, 'Enter', { ctrlKey: true });
@@ -308,6 +385,71 @@ it('does not replace a new writer’s draft or navigate on late publish success'
 });
 
 const detail = { id: '12', title: '测试主题', content: '正文', createdAt: '2026-12-12T07:00:00Z' };
+
+it('offers a single in-place retry after a transient post failure', async () => {
+  let finish!: (result: Awaited<ReturnType<typeof api.getPost>>) => void;
+  const load = vi.spyOn(api, 'getPost')
+    .mockRejectedValueOnce(new ApiError('请求超时', { status: 408 }))
+    .mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  vi.spyOn(api, 'getComments').mockResolvedValue({ items: [] });
+  const router = await mount(PostDetail, '/post/12');
+  expect(get('[role=alert]').textContent).toContain('请求超时');
+  const retry = get<HTMLButtonElement>('[role=alert] button');
+  expect(retry.textContent).toContain('重试');
+  retry.click();
+  retry.click();
+  await flush();
+  expect(load).toHaveBeenCalledTimes(2);
+  expect(get('[role=status]').textContent).toContain('加载中');
+  finish({ post: { ...detail } });
+  await flush();
+  expect(router.currentRoute.value.fullPath).toBe('/post/12');
+  expect(get('article').textContent).toContain(detail.title);
+  expect(get('[role=alert]')).toBeNull();
+});
+
+it('keeps the return action when a post is inaccessible', async () => {
+  vi.spyOn(api, 'getPost').mockRejectedValue(new ApiError('无权查看', { status: 403 }));
+  vi.spyOn(api, 'getComments').mockResolvedValue({ items: [] });
+  await mount(PostDetail, '/post/12');
+  expect(get('[role=alert] button').textContent).toBe('返回首页');
+});
+
+it.each(['评论', '回复'])('keeps an opted-in %s draft editable if anonymous posting closes', async kind => {
+  const site = useSiteStore();
+  site.config.allowAnonymous = true;
+  const rootComment = { id: 'c1', postId: detail.id, content: '集合地点？', createdAt: detail.createdAt };
+  vi.spyOn(api, 'getPost').mockResolvedValue({ post: { ...detail } });
+  vi.spyOn(api, 'getComments').mockResolvedValue({ items: [rootComment] });
+  const send = vi.spyOn(api, 'createComment').mockResolvedValue({ status: 'pending', comment: rootComment });
+  await mount(PostDetail, '/post/12');
+  const reply = kind === '回复';
+  if (reply) {
+    get('.comment-actions .post-action').click();
+    await flush();
+  }
+  const draft = fill(reply ? 'textarea[data-reply]' : '[aria-label="评论内容"]', '操场门口');
+  const form = draft.closest('form')!;
+  const checkbox = form.querySelector<HTMLInputElement>('input[type=checkbox]')!;
+  const submit = form.querySelector<HTMLButtonElement>('button[type=submit]')!;
+  checkbox.click();
+  await nextTick();
+  site.config.allowAnonymous = false;
+  await nextTick();
+  expect(form.textContent).toContain('匿名' + kind + '已关闭');
+  expect(submit.disabled).toBe(true);
+  key(draft, 'Enter', { ctrlKey: true });
+  expect(send).not.toHaveBeenCalled();
+  expect(draft.value).toBe('操场门口');
+  checkbox.click();
+  await nextTick();
+  expect(submit.disabled).toBe(false);
+  submit.click();
+  await flush();
+  expect(send).toHaveBeenCalledExactlyOnceWith({
+    postId: detail.id, content: '操场门口', isAnonymous: false, ...(reply ? { replyToId: rootComment.id } : {}),
+  });
+});
 
 it('refreshes guest article state on first sign-in even when guest bootstrap finished late', async () => {
   const auth = useAuthStore();

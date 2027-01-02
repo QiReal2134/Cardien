@@ -206,11 +206,11 @@ onUnmounted(() => {
       </div>
 
       <template v-if="multi">
-        <button type="button" class="home-poster-nav ds-glass-clear left-3" aria-label="上一张" @click="onPrev">
+        <button type="button" class="home-poster-nav left-0" aria-label="上一张" @click="onPrev">
           <IconSvg name="chevron-left" :size="16" />
         </button>
 
-        <button type="button" class="home-poster-nav ds-glass-clear right-3" aria-label="下一张" @click="onNext">
+        <button type="button" class="home-poster-nav right-0" aria-label="下一张" @click="onNext">
           <IconSvg name="chevron-right" :size="16" />
         </button>
       </template>
@@ -262,27 +262,26 @@ onUnmounted(() => {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  opacity: 0.9;
-  transition: opacity var(--dur-fast) var(--ds-ease), background-color var(--dur-fast) var(--ds-ease), transform var(--dur-fast) var(--ease-out);
+  transition: transform var(--dur-fast) var(--ease-out);
 }
+.home-poster-nav svg {
+  box-sizing: content-box;
+  padding: 6px;
+  background: var(--ds-color-surface);
+  color: var(--ds-color-text);
+  border-radius: 50%;
+}
+.home-poster-nav:hover svg { background: var(--ds-color-brand); color: var(--ds-color-on-brand); }
+.home-poster-nav:focus-visible { outline-offset: -4px; }
 .home-poster-nav:active {
   transform: translateY(-50%) scale(0.93);
 }
 @media (hover: hover) {
   .home-poster-nav:hover {
-    opacity: 1;
-    background: rgba(0, 0, 0, 0.56);
     transform: translateY(-50%) scale(1.06);
   }
   .home-poster-nav:hover:active {
     transform: translateY(-50%) scale(0.93);
-  }
-}
-@media (prefers-reduced-transparency: reduce) {
-  .home-poster-nav {
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-    background: rgba(0, 0, 0, 0.72);
   }
 }
 @media (prefers-reduced-motion: reduce) {

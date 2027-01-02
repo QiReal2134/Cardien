@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { DESKTOP_QUERY, useMediaQuery } from '@web/composables/useMediaQuery';
 import { useRoute, useRouter } from 'vue-router';
 import { api, ApiError } from '@web/api/client';
@@ -12,27 +12,10 @@ import AvatarBadge from '@web/components/AvatarBadge.vue';
 import { ChatRoomPanel } from '@web/installed';
 import IconSvg from '@web/components/IconSvg.vue';
 
-interface ConvItem {
-  peerId: string;
-  peerName: string;
-  peerUsername?: string | null;
-  peerRole?: string | null;
-  peerLevel: number;
-  peerNameColor: string | null;
-  peerAvatarUrl?: string | null;
-  lastMessage: string;
-  lastAt: string;
-  unreadCount: number;
-}
-
-interface DmItem {
-  id: string;
-  senderId: string;
-  recipientId: string;
-  content: string;
-  isRead: boolean;
-  createdAt: string;
-}
+type ConvItem = Awaited<ReturnType<typeof api.listConversations>>['items'][number];
+type ThreadPage = Awaited<ReturnType<typeof api.getConversationMessages>>;
+type DmItem = ThreadPage['items'][number];
+type ThreadRow = { message: DmItem; full: string; label: string };
 
 const route = useRoute();
 const router = useRouter();
@@ -59,8 +42,9 @@ const activeRoom = computed(() =>
 const hasActivePane = computed(() => activeRoom.value || Boolean(activePeerId.value));
 const canViewSoftRoom = computed(() => chatEnabled.value && !auth.isLoggedIn && site.config.loginWall === 'soft');
 const showGuestWall = computed(() => !auth.isLoggedIn && !canViewSoftRoom.value);
-const activePeer = ref<{ id: string; name: string; username?: string | null; role?: string | null; level: number; nameColor: string | null; avatarUrl?: string | null } | null>(null);
-const messages = ref<DmItem[]>([]);
+const activePeer = ref<ThreadPage['peer'] | null>(null);
+// Message pages are replaced on every merge. Individual messages are immutable.
+const messages = shallowRef<DmItem[]>([]);
 const loadingList = ref(false);
 const loadingThread = ref(false);
 const drafts = ref(new Map<string, string>());
@@ -113,6 +97,17 @@ function updateUnread(peerId: string, unread: number) {
   if (loadingList.value && newest) {
     readsDuringList.set(peerId, { unread, lastAt: Date.parse(newest.createdAt) });
   }
+  return target;
+}
+
+const threadIsCurrent = (seq: number, peerId: string) =>
+  !isUnmounted && seq === threadReqSeq && activePeerId.value === peerId && auth.isLoggedIn;
+const sameSender = (owner: typeof auth.currentUid) =>
+  !isUnmounted && auth.isLoggedIn && auth.currentUid === owner;
+
+function scrollToLatest() {
+  const el = threadEl.value;
+  if (el) el.scrollTop = el.scrollHeight;
 }
 
 async function loadConversations() {
@@ -156,7 +151,7 @@ async function loadThread(peerId: string) {
   threadError.value = '';
   try {
     const res = await api.getConversationMessages(peerId);
-    if (isUnmounted || seq !== threadReqSeq || activePeerId.value !== peerId || !auth.isLoggedIn) return;
+    if (!threadIsCurrent(seq, peerId)) return;
     activePeer.value = res.peer;
     messages.value = res.items || [];
     syncCursor = pageCursor(messages.value);
@@ -167,7 +162,7 @@ async function loadThread(peerId: string) {
     await nextTick();
     if (!isUnmounted && seq === threadReqSeq && threadEl.value) {
       if (desktop.value) msgInputEl.value?.focus({ preventScroll: true });
-      threadEl.value.scrollTop = threadEl.value.scrollHeight;
+      scrollToLatest();
     }
   } catch (err) {
     if (isUnmounted || seq !== threadReqSeq) return;
@@ -245,20 +240,28 @@ function toggleNewDm() {
   }
 }
 
-const threadRows = computed(() => {
-  let previousDay = '';
-  let previousTime = 0;
-  return messages.value.map((message) => {
-    const full = formatShanghaiFull(message.createdAt);
-    const day = full.slice(0, 10);
+const threadRows = computed<ThreadRow[]>((prior) => {
+  const list = messages.value;
+  const shift = list.length - (prior?.length ?? 0);
+  const rows: ThreadRow[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const message = list[i];
+    const prev = rows[i - 1];
+    // Appends keep the old index. Loading older messages shifts it by the page size.
+    const j = prior?.[i]?.message === message ? i : i - shift;
+    const saved = prior?.[j];
+    if (saved?.message === message && prior?.[j - 1]?.message === prev?.message) {
+      rows.push(saved);
+      continue;
+    }
     const time = Date.parse(message.createdAt);
-    const label = day !== previousDay
+    const full = formatShanghaiFull(time);
+    const label = full.slice(0, 10) !== (prev?.full.slice(0, 10) ?? '')
       ? full.slice(5)
-      : time - previousTime >= 5 * 60_000 ? formatShanghaiTime(time) : '';
-    previousDay = day;
-    previousTime = time;
-    return { message, full, label };
-  });
+      : time - (prev ? Date.parse(prev.message.createdAt) : 0) >= 5 * 60_000 ? formatShanghaiTime(time) : '';
+    rows.push({ message, full, label });
+  }
+  return rows;
 });
 
 async function sendThreadMessage() {
@@ -271,19 +274,16 @@ async function sendThreadMessage() {
   sending.value = true;
   try {
     const res = await api.sendDirectMessage({ toUserId: targetPeerId, content: text });
-    if (isUnmounted || !auth.isLoggedIn) return;
-    if (auth.currentUid !== owner) return;
+    if (!sameSender(owner)) return;
     if (drafts.value.get(targetPeerId) === draft) drafts.value.delete(targetPeerId);
     if (res.message && activePeerId.value === targetPeerId) {
       messages.value = mergeMessages(messages.value, [res.message]);
       await nextTick();
-      if (!isUnmounted && activePeerId.value === targetPeerId && threadEl.value) {
-        threadEl.value.scrollTop = threadEl.value.scrollHeight;
-      }
+      if (!isUnmounted && activePeerId.value === targetPeerId) scrollToLatest();
     }
     void loadConversations();
   } catch (err) {
-    if (!isUnmounted && auth.isLoggedIn && auth.currentUid === owner) {
+    if (sameSender(owner)) {
       site.notify(err instanceof ApiError ? err.message : '发送失败', 'error');
     }
   } finally {
@@ -305,7 +305,7 @@ async function sendNewMessage() {
         ? { toUserId: forcedUserId, content: text }
         : { toAccount: account, content: text }
     );
-    if (isUnmounted || !auth.isLoggedIn || auth.currentUid !== owner) return;
+    if (!sameSender(owner)) return;
     // A late reply must not take the reader back from a different conversation.
     const stillComposing = newModalOpen.value;
     peerCandidates.value = [];
@@ -316,16 +316,14 @@ async function sendNewMessage() {
       if (res.peerId === activePeerId.value && res.message) {
         messages.value = mergeMessages(messages.value, [res.message]);
         await nextTick();
-        if (!isUnmounted && activePeerId.value === res.peerId && threadEl.value) {
-          threadEl.value.scrollTop = threadEl.value.scrollHeight;
-        }
+        if (!isUnmounted && activePeerId.value === res.peerId) scrollToLatest();
       } else {
         selectPeer(res.peerId);
       }
     }
     void loadConversations();
   } catch (err) {
-    if (isUnmounted || !auth.isLoggedIn || auth.currentUid !== owner) return;
+    if (!sameSender(owner)) return;
     if (err instanceof ApiError && err.status === 409) {
       const details = err.details as { candidates?: Array<{ id: string; name: string; username?: string | null }> } | undefined;
       if (details?.candidates?.length) {
@@ -375,47 +373,41 @@ async function pollActiveThread() {
       peerId,
       last ? { after: last.createdAt, afterId: last.id } : undefined
     );
-    if (isUnmounted || seq !== threadReqSeq || activePeerId.value !== peerId || !auth.isLoggedIn) return;
+    if (!threadIsCurrent(seq, peerId)) return;
     const incoming = res.items || [];
     syncCursor = pageCursor(incoming) ?? last;
     if (!last) hasOlder.value = res.hasMore;
-    if (incoming.length > 0) {
-      const seen = new Set(messages.value.map((m) => m.id));
-      const fresh = incoming.filter((m) => !seen.has(m.id));
-      if (fresh.length > 0) {
-        const el = threadEl.value;
-        const nearBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-        messages.value = mergeMessages(messages.value, fresh);
-        if (nearBottom) {
-          await nextTick();
-          if (isUnmounted || seq !== threadReqSeq || activePeerId.value !== peerId || !auth.isLoggedIn) return;
-          if (threadEl.value) threadEl.value.scrollTop = threadEl.value.scrollHeight;
-        }
-        updateUnread(peerId, res.remainingUnread);
-        const target = conversations.value.find((c) => c.peerId === peerId);
-        if (target) {
-          const newest = messages.value[messages.value.length - 1]!;
-          target.lastMessage = newest.content;
-          target.lastAt = newest.createdAt;
-          if (conversations.value[0] !== target) {
-            conversations.value = [target, ...conversations.value.filter(c => c !== target)];
-          }
-        } else {
-          void loadConversations();
-        }
-        void site.refreshUnread(true);
-        pollDelayMs = DM_POLL_MIN_MS;
-      } else {
-        pollDelayMs = Math.min(DM_POLL_MAX_MS, Math.round(pollDelayMs * 1.5));
+    const merged = mergeMessages(messages.value, incoming, true);
+    if (merged === messages.value) {
+      pollDelayMs = Math.min(DM_POLL_MAX_MS, Math.round(pollDelayMs * 1.5));
+      return;
+    }
+    const el = threadEl.value;
+    const nearBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    messages.value = merged;
+    if (nearBottom) {
+      await nextTick();
+      if (!threadIsCurrent(seq, peerId)) return;
+      scrollToLatest();
+    }
+    const target = updateUnread(peerId, res.remainingUnread);
+    if (target) {
+      const newest = messages.value[messages.value.length - 1]!;
+      target.lastMessage = newest.content;
+      target.lastAt = newest.createdAt;
+      if (conversations.value[0] !== target) {
+        conversations.value = [target, ...conversations.value.filter(c => c !== target)];
       }
     } else {
-      pollDelayMs = Math.min(DM_POLL_MAX_MS, Math.round(pollDelayMs * 1.5));
+      void loadConversations();
     }
+    void site.refreshUnread(true);
+    pollDelayMs = DM_POLL_MIN_MS;
   } catch {
     if (isUnmounted || seq !== threadReqSeq) return;
     pollDelayMs = DM_POLL_MAX_MS;
   } finally {
-    if (!isUnmounted && seq === threadReqSeq && auth.isLoggedIn && activePeerId.value === peerId) {
+    if (threadIsCurrent(seq, peerId)) {
       scheduleThreadPoll();
     }
   }
@@ -551,10 +543,10 @@ onUnmounted(() => {
 
     <div v-else class="message-workspace ds-card overflow-hidden grid grid-cols-1 grid-rows-1 md:grid-cols-[minmax(280px,28%)_minmax(0,1fr)]">
       <aside
-        class="md:border-r border-[var(--ds-color-border)] flex-col min-h-0 min-w-0"
+        class="flex-col min-h-0 min-w-0"
         :class="hasActivePane ? 'hidden md:flex' : 'flex'"
       >
-        <div class="h-14 shrink-0 px-4 border-b border-[var(--ds-color-border)] flex items-center justify-between">
+        <div class="h-14 shrink-0 px-4 flex items-center justify-between">
           <h1 class="text-lg font-semibold">私信</h1>
           <button
             type="button"
@@ -568,18 +560,16 @@ onUnmounted(() => {
           </button>
         </div>
 
-        <div v-if="conversations.length && !newModalOpen" class="filter-wrap">
-          <label class="conversation-filter">
-            <IconSvg name="search" :size="16" />
-            <input v-model="conversationFilter" type="search" aria-label="筛选会话" placeholder="筛选会话"
-              maxlength="100" @keydown.esc.stop="!$event.isComposing && (conversationFilter = '')" />
-          </label>
-        </div>
+        <label v-if="conversations.length && !newModalOpen" class="relative flex items-center mx-4 my-2">
+          <IconSvg name="search" :size="16" class="absolute left-3 text-[var(--ds-color-muted)] pointer-events-none" />
+          <input v-model="conversationFilter" class="ds-input pl-9!" type="search" aria-label="筛选会话" placeholder="筛选会话"
+            maxlength="100" @keydown.esc.stop="!$event.isComposing && (conversationFilter = '')" />
+        </label>
         <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain">
           <Transition name="ds-expand">
             <form
               v-if="newModalOpen && auth.isLoggedIn"
-              class="p-4 border-b border-[var(--ds-color-border)] flex flex-col gap-3"
+              class="p-4 flex flex-col gap-3"
               @submit.prevent="sendNewMessage()"
               @keydown.esc.stop="!$event.isComposing && toggleNewDm()"
             >
@@ -674,7 +664,7 @@ onUnmounted(() => {
         <ChatRoomPanel v-if="activeRoom" :show-back="!desktop" @back="backToList" />
 
         <template v-else-if="activePeerId">
-          <div class="h-14 shrink-0 px-4 md:px-5 border-b border-[var(--ds-color-border)] flex items-center gap-2.5">
+          <div class="h-14 shrink-0 px-4 md:px-5 flex items-center gap-2.5">
             <button
               v-if="!desktop"
               type="button"
@@ -688,7 +678,7 @@ onUnmounted(() => {
             <h2 class="text-base font-semibold truncate">{{ activePeer?.name || '私信' }}</h2>
           </div>
 
-          <div ref="threadEl" class="flex-1 overflow-y-auto overscroll-contain p-4 md:p-6 flex flex-col gap-3 min-h-0">
+          <div ref="threadEl" class="flex-1 overflow-y-auto overscroll-contain p-4 md:p-6 flex flex-col gap-3 min-h-0 bg-[var(--ds-color-surface-soft)]">
             <button v-if="hasOlder && threadReady" type="button" class="ds-btn ds-btn--ghost ds-btn--sm self-center shrink-0"
               :disabled="loadingOlder" @click="loadOlder">{{ loadingOlder ? '加载中…' : '更早消息' }}</button>
             <div v-if="loadingThread" class="py-10 text-center text-sm text-[var(--ds-color-text-3)]">
@@ -712,14 +702,14 @@ onUnmounted(() => {
                 </time>
                 <div
                   class="max-w-[80%] md:max-w-[70%] px-3.5 py-2.5 rounded-[var(--ds-radius-md)] text-base break-words whitespace-pre-wrap"
-                  :class="m.senderId === auth.currentUid ? 'self-end bg-[var(--ds-color-brand-soft)]' : 'self-start bg-[var(--ds-color-surface-soft)]'"
+                  :class="m.senderId === auth.currentUid ? 'self-end bg-[var(--ds-color-brand)] text-[var(--ds-color-on-brand)]' : 'self-start bg-[var(--ds-color-surface)]'"
                   :title="full"
                 >{{ m.content }}</div>
               </div>
             </TransitionGroup>
           </div>
 
-          <form class="p-3 md:px-5 border-t border-[var(--ds-color-border)] flex items-center gap-2" @submit.prevent="sendThreadMessage">
+          <form class="p-3 md:px-5 flex items-center gap-2" @submit.prevent="sendThreadMessage">
             <input
               ref="msgInputEl"
               v-model="threadDraft"
@@ -764,9 +754,7 @@ onUnmounted(() => {
     height: calc(100dvh - var(--ds-tabbar) - env(safe-area-inset-bottom));
     min-height: 0;
     padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
-    border: 0;
     border-radius: 0;
-    box-shadow: none;
   }
 }
 
@@ -782,50 +770,17 @@ onUnmounted(() => {
 }
 .conversation-empty > svg { color: var(--ds-color-muted); }
 .empty-thread { background: var(--ds-color-surface-soft); }
-.filter-wrap { padding: 12px 16px 4px; }
-.conversation-filter {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding-inline: 12px;
-  color: var(--ds-color-muted);
-  background: var(--ds-color-surface-soft);
-  border: 1px solid var(--ds-color-border);
-  border-radius: var(--ds-radius-sm);
-}
-.conversation-filter:focus-within {
-  border-color: var(--ds-color-focus);
-  box-shadow: 0 0 0 2px var(--ds-color-focus-ring);
-}
-.conversation-filter input {
-  min-width: 0;
-  width: 100%;
-  height: 36px;
-  outline: none;
-  color: var(--ds-color-text);
-  font-size: var(--ds-text-sm);
-}
-.conversation-filter input::placeholder { color: var(--ds-color-muted); }
-@media (width < 48rem) {
-  .conversation-filter input { font-size: 16px; height: 44px; }
-}
 .conversation {
-  position: relative;
   display: flex;
   align-items: center;
-  width: 100%;
-  padding: 12px 16px;
+  width: calc(100% - 16px);
+  margin-inline: 8px;
+  padding: 12px 8px;
+  border-radius: var(--ds-radius-md);
   gap: 12px;
   text-align: left;
   cursor: pointer;
   transition: background-color var(--dur-fast) var(--ds-ease);
-}
-.conversation::after {
-  content: '';
-  position: absolute;
-  inset: auto 0 0 76px;
-  height: 1px;
-  background: var(--ds-color-border);
 }
 .conversation:hover,
 .conversation:active {
@@ -833,14 +788,7 @@ onUnmounted(() => {
 }
 .conversation[aria-current] {
   background: var(--ds-color-brand-soft);
-}
-.conversation[aria-current]::before {
-  content: '';
-  position: absolute;
-  inset: 18% auto 18% 0;
-  width: 3px;
-  background: var(--ds-color-brand);
-  border-radius: 2px;
+  color: var(--ds-color-brand-strong);
 }
 .conversation:focus-visible {
   outline-offset: -2px;
